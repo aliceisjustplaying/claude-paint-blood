@@ -155,6 +155,14 @@ pub fn Canvas.check_mask(c: Canvas, m: Mask) fails { PaintError } {
         fail PaintError { msg: "mask ${m.f.w}x${m.f.h} does not match canvas ${f.w}x${f.h} (build masks with canvas.frame())" }
     }
 }
+/// The same for a mask that may be of a window of the canvas.
+pub fn Canvas.check_window(c: Canvas, m: Mask) fails { PaintError } {
+    let f = c.f.whole()
+    let w = m.f
+    if w.whole() != f || w.w > f.w || w.h > f.h || w.x0 > f.w - w.w || w.y0 > f.h - w.h || m.data.len() != w.w * w.h {
+        fail PaintError { msg: "mask ${w.w}x${w.h} at ${w.x0},${w.y0} of ${w.full_w}x${w.full_h} does not match canvas ${f.w}x${f.h} (build masks with canvas.frame())" }
+    }
+}
 
 /// Works `mask` over with a brush.
 pub fn Canvas.work(mut c: Canvas, mask: Mask, hd: Handling, seed: u64) needs { std.tasks.Tasks } fails { PaintError } {

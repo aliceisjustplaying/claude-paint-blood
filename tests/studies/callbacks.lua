@@ -62,8 +62,8 @@ local first480, both = mask(function(x,y) return key() and 1 or 0 end), nil
 both = first480:map(function(v) return letter() and v or 0 end)
 print("iterators from outside", string.format("%.1f %.1f", first480:area(), both:area()), key(), letter())
 local ready = false
-print("waits for the first call", sum(mask(function(x,y) if x + y < 5 then ready = true end; while not ready do end; return 0.5 end)))
-print("fails at the first call", pcall(mask, function(x,y) if x + y < 5 then error("first", 0) end; while true do end end))
+print("waits for the first call", sum(mask(function(x,y) if x + y < 25 then ready = true end; while not ready do end; return 0.5 end)))
+print("fails at the first call", pcall(mask, function(x,y) if x + y < 25 then error("first", 0) end; while true do end end))
 print("by chance", sum(mask(function(x,y) return rand() end)), string.format("%.6f", rand()))
 print("at the end", pcall(mask, function(x,y) if x > 995 and y > 660 then count = -1; error("last") end; return 0 end), count)
 print("no number", pcall(mask, function(x,y) if y > 600 then return "0.5" end; return 0 end), pcall(mask, function(x,y) if y > 600 then return {} end; return 0 end))

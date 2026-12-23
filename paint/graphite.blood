@@ -610,7 +610,8 @@ pub fn Canvas.draw(mut c: Canvas, lead: Lead, marks: [GraphiteMark], worn_mm: f3
 }
 
 /// Rubs out what isn't fixed or painted over. The mask may be of a window of the canvas.
-pub fn Canvas.erase(mut c: Canvas, m: Mask, strength: f32) {
+pub fn Canvas.erase(mut c: Canvas, m: Mask, strength: f32) fails { PaintError } {
+    c.check_window(m)?
     if !c.has_drawing() { return }
     let .Some(b) = m.box() else { return }
     let f = c.f
@@ -716,7 +717,7 @@ test "erase leaves the guide where paint has sealed the drawing" {
         let f = c.f
         for i in 0..c.px.len() { if f.ux(i % f.w) < 500.0 { c.film[i] += 1.0 } }
         let before = c.drawing_guide()
-        c.erase(Mask.full(f), 1.0)
+        c.erase(Mask.full(f), 1.0)?
         let after = c.drawing_guide()
         let drawn: u64 = 0
         let wrong: u64 = 0
@@ -728,6 +729,30 @@ test "erase leaves the guide where paint has sealed the drawing" {
         }
         assert drawn > 100
         assert wrong == 0
+    }
+}
+test "erase refuses a mask that doesn't fit the canvas, and rubs nothing out" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(160, 1.5, [0.8; 3], .None, Switches {})
+        c.set_size_mm(440.0)
+        let lead = Lead.pencil("2B") ?? Lead.chalk()
+        let _ = c.draw(lead, [hand_line([pt(100.0, 100.0), pt(900.0, 100.0)], [0.6], false, true, 0.0, 5)], 0.0, 9)
+        let guide = c.drawing_guide()
+        let px = c.px.clone()
+        let f = c.f
+        for m in [
+            Mask.full(Canvas.new(80, 1.5, [0.8; 3], .None, Switches {}).f),
+            Mask.full(Frame { x0: 1, ..f }),
+            Mask.full(Frame { h: f.h + 1, ..f }),
+            Mask { f, data: Vec.filled(f.w, 1.0) },
+        ] {
+            let refused = false
+            c.erase(m, 1.0) catch { PaintError { .. } => { refused = true } }
+            assert refused
+            assert c.drawing_guide().data == guide.data && c.px == px
+        }
+        c.erase(Mask.full(f.window(Rect.of(80, 0, 160, 40))), 1.0)?
+        assert c.drawing_guide().data != guide.data
     }
 }
 test "pastel laid over fixed pastel comes off without a trace" {

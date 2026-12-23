@@ -559,7 +559,7 @@ fn Studio.erase_command(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std.
         _ => fail bad("erase: want a mask or points, got ${a.kind_name()}")
     }
     s.edit()?
-    s.canvas.erase(m, strength)
+    s.canvas.erase(m, strength)?
     s.mark_effects += 1
 }
 /// `smudge(pts, {...})` or `smudge(mask, {...})`.
