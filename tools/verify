@@ -42,7 +42,7 @@ def cases(full):
     for f in files("probes"): out[f"probes/{f.stem}"] = (f.read_text(), 64)
     head = "".join((TESTS / "probes/lua-utf8.lua").read_text().partition("--@ chunk 2\n")[:2])
     for k, v in lua_vm.probes().items(): out[f"probes/lua-{k}"] = (head + v.strip() + "\n", 64)
-    for name, width, own in ("sprig", 240, 500), ("breakwater", 240, 800), ("broken-edge", 244, 244):
+    for name, width, own in ("sprig", 240, 500), ("breakwater", 240, 800), ("broken-edge", 244, 244), ("callbacks", 240, 240):
         for w in {width, own if full else width}: out[f"studies/{name}-{w}"] = ((TESTS / f"studies/{name}.lua").read_text(), w)
     return out
 

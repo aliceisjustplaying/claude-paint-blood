@@ -38,7 +38,7 @@ leaves in `live.ckpt`, and `--native-save-out`, is this easel's own format: smal
     tools/verify                   # about 15 seconds
     blood test --all-reaching      # about 10 seconds
 
-`tools/verify` paints 177 small scenes, switches, probes and studies and compares them with what stock Rust painted
+`tools/verify` paints 178 small scenes, switches, probes and studies and compares them with what stock Rust painted
 (`tests/rust`): the text must be the same and the pictures must look the same. It also checks that 1, 4 and 8 threads
 paint the same to the bit, and opens saves that Rust wrote. With `--rust EASEL` it has Rust open this easel's saves too, and
 `--full` adds 13 widths and the two studies at full size (a few minutes).

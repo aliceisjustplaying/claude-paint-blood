@@ -67,7 +67,7 @@ pub fn Lua.new(limits: Limits) -> Lua {
     let l = Lua {
         limits, stack: Vec.filled(1024, .Nil), top: 1, cur: bottom, frames: [], ss: move ss, tabs: [], free_tabs: [], fns: [], free_fns: [], fnups: [], ups: [], free_ups: [], open: [], tbc: []
         protos: [], code: [], lines: [], consts: [], iters: [], free_iters: [], errs: [], free_errs: [], globals: 0, loaded: 0, string_meta: NONE, names, tm: move tm, serial: 0, metas: [], walks: [], rng: [0, 0, 0, 0]
-        depth: 0, budget: if limits.tick_every == 0 { std.i64.MAX } else { limits.tick_every.to_i64() }, used: 0, gc_at: 8000000, capped: false, in_chunk: false, declined: false, overflowing: false, pins: [], temps: [], last: .Nil, live: [], dead_code: 0, fbuf: [], buf: []
+        depth: 0, budget: if limits.tick_every == 0 { std.i64.MAX } else { limits.tick_every.to_i64() }, used: 0, gc_at: 8000000, capped: false, in_chunk: false, declined: false, apart: false, overflowing: false, pins: [], temps: [], last: .Nil, live: [], dead_code: 0, fbuf: [], buf: []
     }
     l.globals = l.new_table()
     l.loaded = l.new_table()
@@ -88,6 +88,15 @@ pub fn Lua.load(mut l: Lua, source: [u8], name: str) -> Value fails { LuaError }
     }
 }
 
+/// A copy for calling functions on another thread. What a call could leave for the next one to find fails in it: setting a
+/// variable of an outer function, a global or a field, making a table or a function (they are numbered), and any library
+/// function that does more than give a value. So calls that succeed give what they would have in `l`, in any order.
+pub fn Lua.apart(l: Lua) -> Lua {
+    let k = l.clone()
+    k.apart = true
+    for i in mut k.code { if op_lasts(i_op(i)) { i = i_set_op(i, OP_EXTRAARG) } }
+    k
+}
 /// Calls `f` and gives its first result. Allocates nothing itself. The result is safe from the
 /// collector until the next call.
 pub fn Lua.call(mut l: Lua, f: Value, args: [Value], host: (mut Lua, Ask) -> Result<(), LuaError>) -> Value fails { LuaError } {

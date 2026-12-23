@@ -63,6 +63,8 @@ pub struct Lua {
     /// A painting's chunk is running, which in the easel is called through two more functions.
     pub in_chunk: bool
     pub declined: bool
+    /// Made by `apart`: nothing that would outlast a call is done.
+    pub apart: bool
     /// The stack is past its limit, for handling the error of that.
     pub overflowing: bool
     pub pins: Vec<Value>

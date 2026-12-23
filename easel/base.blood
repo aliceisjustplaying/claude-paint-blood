@@ -55,15 +55,7 @@ fn Studio.base(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, 
             for i in 0..s.tubes.tubes.len() { let n = l.str(s.tubes.tubes[i].name); l.set_int(t, i.to_i64() + 1, n) }
             l.ret(t)
         }
-        6 => { let v = paint.smoothstep(arg_f32(l, 0)?, arg_f32(l, 1)?, arg_f32(l, 2)?); ret_f32(mut l, v) }
-        7 => { let v = paint.lerp(arg_f32(l, 0)?, arg_f32(l, 1)?, arg_f32(l, 2)?); ret_f32(mut l, v) }
-        8 => {
-            let x = arg_f32(l, 0)?
-            let lo = opt_f32(l, 1)? ?? 0.0
-            let hi = opt_f32(l, 2)? ?? 1.0
-            if !(lo <= hi) { fail plain("engine panic: min > max, or either was NaN. min = ${debug_f32(lo)}, max = ${debug_f32(hi)}") }
-            ret_f32(mut l, if x < lo { lo } else if x > hi { hi } else { x })
-        }
+        6 | 7 | 8 => { let _ = s.work_out(mut l, .Call(id))? }
         9 => {
             let v = paint.uneven(arg_whole(l, 0, "usize")?, arg_f32(l, 1)?, arg_f32(l, 2)?, opt_f32(l, 3)? ?? 0.6, opt_f32(l, 4)? ?? 0.3, (if l.arg(5) is .Nil { 1 } else { arg_whole(l, 5, "u32")? }).to_u32())
             ret_f32s(mut l, v)

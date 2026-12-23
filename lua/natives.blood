@@ -207,6 +207,7 @@ pub fn native_rank(id: u32) -> (u64, str) {
 /// Runs library function `id` in its frame; gives how many results it left on top.
 pub fn Lua.run_native(mut l: Lua, id: u32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
     if id < BUILTIN { return l.run_host(.Call(id), host)? }
+    if l.apart && !((id >= N_MATH_ABS && id <= N_MATH_TYPE) || id == N_CALL_USER || id == N_IPAIRS_NEXT || id == N_BASE_IPAIRS || id == N_BASE_SELECT || id == N_BASE_TYPE || id == N_BASE_TONUMBER) { fail l.rt("not in a call apart") }
     match id {
         N_CALL_USER => l.run_call_user(host)?
         N_IPAIRS_NEXT => l.ipairs_next(host)?

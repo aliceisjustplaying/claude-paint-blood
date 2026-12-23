@@ -422,6 +422,8 @@ pub fn Lua.step(mut l: Lua, i: u32, host: (mut Lua, Ask) -> Result<(), LuaError>
             fail l.rt("global '$name' already defined")
         }
         OP_VARARGPREP => l.prep_varargs()?
+        // Never run otherwise: the instruction before it reads it.
+        OP_EXTRAARG => fail l.rt("not in a call apart")
         _ => {}
     }
     false

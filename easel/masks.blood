@@ -180,28 +180,12 @@ fn Studio.masks(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
             l.ret(v)
         }
         10 => s.lose(mut l)?
-        20 => {
-            let i = s.held.masks.find(self_id(l, MASK)?)?
-            let at = pt_args(l)?
-            ret_f32(mut l, s.held.masks.at[i].v.sample(at.x, at.y))
-        }
+        20 | 60 | 61 | 70 => { let _ = s.work_out(mut l, .Call(MASKS + n))? }
         21 => {
             let i = s.held.masks.find(self_id(l, MASK)?)?
             let a = s.held.masks.at[i].v.area()
             s.held.masks.at[i].v.area = .Some(a)
             l.ret(.Num(a))
-        }
-        60 | 61 => {
-            let id = self_id(l, NOISE)?
-            let at = pt_args(l)?
-            let i = s.held.noises.find(id)?
-            ret_f32(mut l, if n == 61 { s.held.noises.at[i].v.get01(at.x, at.y) } else { s.held.noises.at[i].v.get(at.x, at.y) })
-        }
-        70 => {
-            let id = self_id(l, WORLEY)?
-            let at = pt_args(l)?
-            let c = s.held.worleys.at[s.held.worleys.find(id)?].v.get(at.x, at.y)
-            for q in [c.f1, c.f2, c.edge(), c.rand()] { ret_f32(mut l, q) }
         }
         _ => {
             let m = if n < 20 { s.shape_mask(mut l, n)? } else { s.changed_mask(mut l, n)? }
@@ -349,6 +333,8 @@ fn Studio.changed_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask need
 }
 fn Studio.pixels_of(s: Studio, id: u32) -> paint.Mask fails { lua.LuaError } { s.held.masks.at[s.held.masks.find(id)?].v.pixels() }
 fn Studio.map_pixels(mut s: Studio, mut l: lua.Lua, f: lua.Value, mut m: paint.Mask) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let was: [f32] = m.data
+    if s.call_apart(l, f, was.len(), 1, { i => [.Num(was[i].to_f64()), .Nil] }) is .Some(v) { m.data = v; return }
     for i in 0..m.data.len() {
         if i & 63 == 0 { s.check_deadline()? }
         let v = s.call(mut l, f, [.Num(m.data[i].to_f64())])?
@@ -367,6 +353,11 @@ pub fn Studio.eval_mask(mut s: Studio, mut l: lua.Lua, f: paint.Frame, g: lua.Va
 }
 fn Studio.fill_pixels(mut s: Studio, mut l: lua.Lua, g: lua.Value, mut m: paint.Mask) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     let f = m.f
+    if s.call_apart(l, g, m.data.len(), 2, { i => [.Num(paint.mask_mid(f, i % f.w).to_f64()), .Num(paint.mask_mid(f, i / f.w).to_f64())] }) is .Some(v) {
+        m.data = v
+        for q in mut m.data { q = paint.fclamp(q, 0.0, 1.0) }
+        return
+    }
     for y in 0..f.h {
         let yu = paint.mask_mid(f, y).to_f64()
         for x in 0..f.w {

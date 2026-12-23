@@ -83,6 +83,72 @@ fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks
     }
 }
 
+/// Answers what only works out a value from its arguments and what the studio holds, which any thread may ask. False for
+/// everything else.
+fn Studio.work_out(s: Studio, mut l: lua.Lua, ask: lua.Ask) -> bool fails { lua.LuaError } {
+    match ask {
+        .CallUser => s.call_user(mut l)?
+        .Index => {
+            let .User { kind, .. } = l.arg(0) else { return false }
+            if kind != MASK && kind != NOISE && kind != WORLEY { return false }
+            let .Some(m) = method_of(kind, l.text_of(l.arg(1))) else { return false }
+            l.ret(.Native(m))
+        }
+        // smoothstep, lerp and clamp
+        .Call(6) => { let v = paint.smoothstep(arg_f32(l, 0)?, arg_f32(l, 1)?, arg_f32(l, 2)?); ret_f32(mut l, v) }
+        .Call(7) => { let v = paint.lerp(arg_f32(l, 0)?, arg_f32(l, 1)?, arg_f32(l, 2)?); ret_f32(mut l, v) }
+        .Call(8) => {
+            let x = arg_f32(l, 0)?
+            let lo = opt_f32(l, 1)? ?? 0.0
+            let hi = opt_f32(l, 2)? ?? 1.0
+            if !(lo <= hi) { fail plain("engine panic: min > max, or either was NaN. min = ${debug_f32(lo)}, max = ${debug_f32(hi)}") }
+            ret_f32(mut l, if x < lo { lo } else if x > hi { hi } else { x })
+        }
+        .Call(id) if id == MASKS + 20 => {
+            let i = s.held.masks.find(self_id(l, MASK)?)?
+            let at = pt_args(l)?
+            ret_f32(mut l, s.held.masks.at[i].v.sample(at.x, at.y))
+        }
+        .Call(id) if id == MASKS + 60 || id == MASKS + 61 => {
+            let i = s.held.noises.find(self_id(l, NOISE)?)?
+            let at = pt_args(l)?
+            ret_f32(mut l, if id == MASKS + 61 { s.held.noises.at[i].v.get01(at.x, at.y) } else { s.held.noises.at[i].v.get(at.x, at.y) })
+        }
+        .Call(id) if id == MASKS + 70 => {
+            let i = s.held.worleys.find(self_id(l, WORLEY)?)?
+            let at = pt_args(l)?
+            let c = s.held.worleys.at[i].v.get(at.x, at.y)
+            for q in [c.f1, c.f2, c.edge(), c.rand()] { ret_f32(mut l, q) }
+        }
+        .Tick(_) => s.check_deadline()?
+        _ => return false
+    }
+    true
+}
+/// Calls `f` `n` times, with the first `count` of what `args` gives, on every thread at once. None if a call may change
+/// anything, fails or gives no number: nothing has happened then, and they are to be made in order.
+fn Studio.call_apart(s: Studio, l: lua.Lua, f: lua.Value, n: u64, count: u64, args: u64 -> [lua.Value; 2] from {}) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if width < 2 || n < 4096 { return .None }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    scope {
+        let bands = Vec.new_linear()
+        for k in 0..width { bands.push_linear(fork { call_band(s, l, f, n * k / width, n * (k + 1) / width, count, args) }) }
+        bands.drain_with({ move t => out.append_copy(std.tasks.Task.join_ok(move t)) })
+    }
+    if out.len() == n { .Some(move out) } else { .None }
+}
+fn call_band(s: Studio, l: lua.Lua, f: lua.Value, from: u64, to: u64, count: u64, args: u64 -> [lua.Value; 2] from {}) -> Vec<f32> {
+    let k = l.apart()
+    let out: Vec<f32> = Vec.with_capacity(to - from)
+    for i in from..to {
+        let a = args(i)
+        let v: Result<lua.Value, lua.LuaError> = try k.call(f, a[0..count]) { q, ask => try { if !s.work_out(mut q, ask)? { fail bad("not in a call apart") } } }
+        match v { .Ok(.Num(x)) => out.push(x.to_f32()), .Ok(.Int(x)) => out.push(x.to_f64().to_f32()), _ => return [] }
+    }
+    if k.serial == l.serial { out } else { [] }
+}
+
 /// The command a kind of thing runs for a method's name.
 fn method_of(kind: u32, name: str) -> Option<u32> {
     match kind {
@@ -159,7 +225,7 @@ fn Studio.set_index(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.
     if l.arg(0) is .User { kind: RAG, .. } { s.refuse_rag_field(mut l)? }
     l.decline()
 }
-fn Studio.call_user(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.call_user(s: Studio, mut l: lua.Lua) fails { lua.LuaError } {
     let .User { kind, id } = l.arg(0) else { l.decline(); return }
     if kind != NOISE && kind != WORLEY { l.decline(); return }
     let at = pt_args(l) catch { lua.LuaError { message, .. } => fail plain(about_op(message, kind, "__call")) }
