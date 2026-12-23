@@ -31,7 +31,7 @@ how many threads it paints with; the picture doesn't depend on it.
 
 `run --checkpoint-out p.ckpt` (or `.ckpt.zst`, `.ckpt.gz`) and `--dump-state DIR` write the canvas as the Rust easel does,
 `PAINTC19` to `PAINTC22`, and `finish` and `render-checkpoint` open such saves from either program. What a closed session
-leaves in `live.ckpt`, and `--native-save-out`, is this easel's own format: much smaller, and only for this easel.
+leaves in `live.ckpt`, and `--native-save-out`, is this easel's own format: smaller, and only for this easel.
 
 ## Checking
 

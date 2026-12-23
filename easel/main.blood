@@ -17,7 +17,7 @@ const USAGE_C: str = "  easel frames on|off save a look after every chunk"
 const USAGE_DEV: str = "  easel run <file.lua> [--out path.png] [--light az,el | --gallery] [--look] [--state-digest digests.txt]
                       replay at its width and write the PNG
       [--checkpoint-out path.ckpt[.zst|.gz]]   export the final finishable state after success, as the Rust easel does
-      [--native-save-out path.save]   the same as this easel keeps it: much smaller, and only for this easel
+      [--native-save-out path.save]   the same as this easel keeps it: smaller, and only for this easel
       [--frames-every <s> --frames-dir <dir> [--frame-width 1000]]   and a frame per <s> of hand time
       [--width <px>]   replay narrower, a preview for development (not the painting)
   easel finish <save> <out.png> [--log painting.lua] [--coats C] [--no-varnish] [--no-cracks] [--relief]
