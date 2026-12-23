@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Paint every case with this easel and see that it comes out as it does from stock Rust f2475748 (tests/rust).
+
+    tools/verify [--full] [--exe EASEL] [--rust EASEL] [TEXT...]     all cases, or those whose names hold any TEXT
+
+Pictures must look the same; printed text, errors and exit codes must be the same. A painting must come out the same to
+the bit from 1, 4 and 8 threads, and from its save. With --rust each program also opens the other's saves. --full, which
+needs --rust, adds 13 more widths and the two studies at their own. --record EASEL writes tests/rust with a stock Rust easel.
+"""
+import concurrent.futures as pool, gzip, json, math, os, re, shutil, struct, subprocess, sys, tempfile, zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = ROOT / "tests"
+GOLD = TESTS / "rust"
+WIDTHS = (16, 23, 32, 73, 113, 120, 127, 173, 192, 211, 240, 384, 512)
+# A pixel is off when a channel differs by more than OFF. So many may be, and so far may the picture be on the whole.
+OFF, SHARE_OFF, PSNR = 16, 0.02, 34.0
+# Scenes whose saves are kept, as Rust wrote them, with the finished picture.
+SAVED = ("07_work-96", "14_pastel-96", "15_raw-96", "28_finish-96", "31_skin-96")
+
+
+def historical(text, name):
+    """The scene as an old log has it: without the switches its head turns on."""
+    keep = ("--@ engine ", "--@ box ", "--@ material ") + (("--@ paper",) if name[:2] in ("13", "14") else ())
+    head, mark, body = text.partition("--@ chunk 1\n")
+    return "".join(l for l in head.splitlines(True) if not l.startswith("--@ ") or l.startswith(keep)) + mark + body
+
+
+def cases(full):
+    """name -> (source, width)"""
+    out = {}
+    def files(kind): return sorted((TESTS / kind).glob("*.lua"))
+    for f in files("scenes"):
+        for w in (96, *(WIDTHS if full else ())):
+            out[f"scenes/{f.stem}-{w}"] = (f.read_text(), w)
+            out[f"scenes/{f.stem}-{w}-old"] = (historical(f.read_text(), f.stem), w)
+    for f in files("switches"): out[f"switches/{f.stem}"] = (f.read_text(), 96)
+    for f in files("probes"): out[f"probes/{f.stem}"] = (f.read_text(), 64)
+    for name, own in ("sprig", 500), ("breakwater", 800):
+        for w in (240, *((own,) if full else ())): out[f"studies/{name}-{w}"] = ((TESTS / f"studies/{name}.lua").read_text(), w)
+    return out
+
+
+def picture(path):
+    """The size and pixels of an RGB8 PNG, whatever its filters."""
+    b, at, data = path.read_bytes(), 8, b""
+    while at < len(b):
+        n, kind = struct.unpack_from(">I4s", b, at)
+        if kind == b"IHDR": w, h, depth, color = struct.unpack_from(">IIBB", b, at + 8)
+        if kind == b"IDAT": data += b[at + 8:at + 8 + n]
+        at += n + 12
+    if (depth, color) != (8, 2): raise ValueError(f"{path}: not an RGB8 PNG")
+    raw, row, rows, step = zlib.decompress(data), bytes(w * 3), [], w * 3 + 1
+    for y in range(h):
+        f, line = raw[y * step], bytearray(raw[y * step + 1:(y + 1) * step])
+        if f == 1:
+            for i in range(3, len(line)): line[i] = (line[i] + line[i - 3]) & 255
+        elif f == 2: line = bytearray((a + b) & 255 for a, b in zip(line, row))
+        elif f == 3:
+            for i in range(len(line)): line[i] = (line[i] + ((line[i - 3] if i > 2 else 0) + row[i]) // 2) & 255
+        elif f == 4:
+            for i in range(len(line)):
+                a, c, u = (line[i - 3], row[i - 3], row[i]) if i > 2 else (0, 0, row[i])
+                p, q, r = abs(u - c), abs(a - c), abs(a + u - 2 * c)
+                line[i] = (line[i] + (a if p <= q and p <= r else u if q <= r else c)) & 255
+        row = bytes(line)
+        rows.append(row)
+    return (w, h), b"".join(rows)
+
+
+def differ(a, b):
+    """Why two pictures don't look the same, or None."""
+    (size, x), (other, y) = picture(a), picture(b)
+    if size != other: return f"{size}, not {other}"
+    d = [abs(p - q) for p, q in zip(x, y)]
+    off = sum(max(d[i:i + 3]) > OFF for i in range(0, len(d), 3)) / (len(d) / 3)
+    mean = sum(v * v for v in d) / len(d)
+    psnr = 10 * math.log10(65025 / mean) if mean else math.inf
+    return f"{off:.1%} of the pixels are off, {psnr:.1f} dB" if off > SHARE_OFF or psnr < PSNR else None
+
+
+class Easel:
+    def __init__(self, exe, folder, threads=1):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("EASEL_", "PAINT_"))}
+        self.exe, self.d = exe, folder
+        self.env = env | dict(EASEL_ROOT=str(folder), EASEL_GROUND_CACHE="off", RAYON_NUM_THREADS=str(threads), BLOOD_THREADS=str(threads), XDG_CACHE_HOME=str(folder))
+
+    def __call__(self, *args):
+        """Exit code, what it printed, and the last line of its errors."""
+        p = subprocess.run([self.exe, *map(str, args)], cwd=self.d, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
+        return p.returncode, p.stdout.decode(errors="replace"), (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1]
+
+    def run(self, source, width, stem):
+        (self.d / "log.lua").write_text(source)
+        r = self("run", "log.lua", "--width", width, "--gallery", "--out", stem + ".png", "--checkpoint-out", stem + ".ckpt", "--state-digest", stem + ".digest")
+        return {"exit": r[0], "said": r[1], "why": r[2] if r[0] else ""}
+
+
+SHOW, FINISH = ("render-checkpoint", "--mode", "gallery"), ("finish", "--coats", "0.4")
+
+
+def check(exe, rust, name, source, width):
+    """What is wrong with one case."""
+    bad = []
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        got, gold = Easel(exe, d).run(source, width, "a"), GOLD / (name + ".png")
+        if gold.with_suffix(".json").exists(): want = json.loads(gold.with_suffix(".json").read_text())
+        elif rust: want, gold = Easel(rust, d).run(source, width, "r"), d / "r.png"
+        else: return ["there is no reference picture: --rust paints one"]
+        for k in want:
+            if want[k] != got[k]: bad.append(f"{k}: {got[k]!r}, not {want[k]!r}")
+        if bad or got["exit"] or name.startswith("probes/"): return bad
+
+        def same(what, a, b):
+            why = differ(a, b)
+            if why: bad.append(f"{what}: {why}")
+        def opened(by, how, save, out):
+            """The picture an easel makes of a save."""
+            r = Easel(by, d)(how[0], save, out, *how[1:])
+            if r[0]: bad.append(f"{how[0]} {Path(save).name}: {r[2]}")
+            return d / out if r[0] == 0 else None
+        same("picture", d / "a.png", gold)
+        b = opened(exe, SHOW, "a.ckpt", "b.png")
+        if b and picture(b) != picture(d / "a.png"): bad.append("its save shows another picture")
+        save = GOLD / "saves" / (name.split("/")[1] + ".ckpt.gz")
+        if save.exists():
+            for how, want in (SHOW, gold), (FINISH, GOLD / "saves" / (name.split("/")[1] + ".png")):
+                b = opened(exe, how, save, "c.png")
+                if b: same(f"{how[0]} of Rust's save", b, want)
+        if rust and width == 96:
+            for how in SHOW, FINISH:
+                a, b = opened(exe, how, "a.ckpt", "x.png"), opened(rust, how, "a.ckpt", "y.png")
+                if a and b: same(f"{how[0]} of its save by Rust", a, b)
+        if name.startswith("studies/") or name == "scenes/07_work-96":
+            def all_of(s): return picture(d / (s + ".png")), re.sub(r" secs=\S+", "", (d / (s + ".digest")).read_text())
+            for n in 4, 8:
+                Easel(exe, d, n).run(source, width, "t")
+                if all_of("a") != all_of("t"): bad.append(f"{n} threads paint something else than 1")
+    return bad
+
+
+def record(exe, name, source, width):
+    out, saves = GOLD / (name + ".png"), GOLD / "saves"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        got = Easel(exe, d).run(source, width, "a")
+        out.with_suffix(".json").write_text(json.dumps(got) + "\n")
+        if got["exit"] or name.startswith("probes/"): return
+        shutil.copy(d / "a.png", out)
+        if name.removeprefix("scenes/") in SAVED:
+            saves.mkdir(exist_ok=True)
+            (saves / (name.split("/")[1] + ".ckpt.gz")).write_bytes(gzip.compress((d / "a.ckpt").read_bytes(), 9, mtime=0))
+            Easel(exe, d)(FINISH[0], "a.ckpt", saves / (name.split("/")[1] + ".png"), *FINISH[1:])
+
+
+def main():
+    args, full, exes = sys.argv[1:], False, {}
+    while args and args[0].startswith("--"):
+        a = args.pop(0)
+        if a == "--full": full = True
+        elif a in ("--exe", "--rust", "--record") and args: exes[a] = str(Path(args.pop(0)).resolve())
+        else: sys.exit(__doc__)
+    todo = {k: v for k, v in cases(full).items() if not args or any(a in k for a in args)}
+    failed = 0
+    with pool.ProcessPoolExecutor() as p:
+        jobs = {}
+        # The big ones first, so that none is left alone at the end.
+        for k in sorted(todo, key=lambda k: -todo[k][1]):
+            job = p.submit(record, exes["--record"], k, *todo[k]) if "--record" in exes else p.submit(check, exes.get("--exe", str(ROOT / "out/easel")), exes.get("--rust"), k, *todo[k])
+            jobs[job] = k
+        for job in pool.as_completed(jobs):
+            bad = job.result()
+            if bad:
+                failed += 1
+                print(f"{jobs[job]}: {'; '.join(bad)}", flush=True)
+    print(f"{len(todo) - failed} of {len(todo)} cases passed")
+    return failed > 0
+
+
+if __name__ == "__main__": sys.exit(main())

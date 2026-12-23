@@ -1,0 +1,1 @@
+{"exit": 1, "said": "", "why": "runtime error: canvas: paper= needs the paper-and-pastel switch, which this painting doesn't have: its log's head has no \"--@ paper\" line (it was begun before paper)"}
