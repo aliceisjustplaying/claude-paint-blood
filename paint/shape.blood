@@ -96,18 +96,29 @@ pub fn Shape.into_paths(move s: Shape) -> Vec<Path> {
     parts
 }
 
-/// The canvas under a shape.
+/// The canvas, or a window of it, under a shape.
 pub fn Mask.from_shape(f: Frame, move shape: Shape) -> Mask {
     let paths = (move shape).into_paths()
     if paths.len() == 0 { return Mask.empty(f) }
     let plane: Vec<u8> = Vec.filled(f.w * f.h, 0)
     for p in mut paths {
-        for q in mut p.pts { q = pt(q.x * f.scale, q.y * f.scale) }
+        for q in mut p.pts { q = pt(q.x * f.scale - f.x0.to_f32(), q.y * f.scale - f.y0.to_f32()) }
         raster_fill(p, f.w, f.h, mut plane)
     }
     let m = Mask.empty(f)
     for i in 0..plane.len() { m.data[i] = plane[i].to_f32() / 255.0 }
     m
+}
+
+/// A line `width` wide with a soft edge, in a window no larger than it needs.
+pub fn Mask.soft_line(whole: Frame, pts: [Pt], width: f32, soft: f32) -> Mask needs { std.tasks.Tasks } {
+    let b = SPAN4_NONE
+    for p in pts { b = Span4 { x0: fmin(b.x0, p.x), y0: fmin(b.y0, p.y), x1: fmax(b.x1, p.x), y1: fmax(b.y1, p.y) } }
+    // Three blurs, each reaching a little over half of `soft`.
+    let pad = 0.5 * width + 1.8 * soft + 4.0 / whole.scale
+    let shape = Shape.new()
+    shape.ribbon(pts, [width])
+    Mask.from_shape(whole.window(Rect.of(((b.x0 - pad) * whole.scale).to_u64(), ((b.y0 - pad) * whole.scale).to_u64(), ((b.x1 + pad) * whole.scale).to_u64(), ((b.y1 + pad) * whole.scale).to_u64())), move shape).blur(soft)
 }
 
 test "a filled square covers its pixels and half its edge" {

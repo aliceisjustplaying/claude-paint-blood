@@ -10,6 +10,22 @@ pub fn Mask.full(f: Frame) -> Mask { Mask { f, data: Vec.filled(f.w * f.h, 1.0) 
 /// The middle of pixel `x` (or row `y`), in units.
 @inline(always) pub fn mask_mid(f: Frame, x: u64) -> f32 { (x.to_f32() + 0.5) * (1.0 / f.scale) }
 
+/// The pixels over 0, in the mask's own frame.
+pub fn Mask.box(m: Mask) -> Option<Rect> {
+    let w = m.f.w
+    let r = Rect.of(w, m.f.h, 0, 0)
+    for y in 0..m.f.h {
+        let row = m.data.view_of()[y * w..(y + 1) * w]
+        let from: u64 = 0
+        while from < w && !(row[from] > 0.0) { from += 1 }
+        if from == w { continue }
+        let to = w
+        while !(row[to - 1] > 0.0) { to -= 1 }
+        r = Rect.of(umin(r.x0, from), umin(r.y0, y), umax(r.x1, to), y + 1)
+    }
+    if r.is_empty() { .None } else { .Some(r) }
+}
+
 /// How many rows one task takes.
 pub const MASK_ROWS: u64 = 16
 

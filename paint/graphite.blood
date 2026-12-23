@@ -576,39 +576,42 @@ pub fn Canvas.draw(mut c: Canvas, lead: Lead, mark: GraphiteMark, worn_mm: f32, 
     s[n - 1] * mmu
 }
 
-/// Rubs out what isn't fixed or painted over.
-pub fn Canvas.erase(mut c: Canvas, m: Mask, strength: f32) fails { PaintError } {
-    c.check_mask(m)?
+/// Rubs out what isn't fixed or painted over. The mask may be of a window of the canvas.
+pub fn Canvas.erase(mut c: Canvas, m: Mask, strength: f32) {
     if !c.has_drawing() { return }
+    let .Some(b) = m.box() else { return }
     let f = c.f
     let st = fclamp(strength, 0.0, 1.0)
-    let rt = fmax((0.35 / c.px_mm()).round(), 1.0).to_u64()
     let d = c.take_drawing()
-    let has_floor = d.guide_floor.is_some()
     let fl: Vec<f32> = if std.mem.replace(mut d.guide_floor, .None) is .Some(v) { move v } else { [] }
-    for k in 0..d.guide.len() {
-        let mv = fmin(m.data[k], 1.0)
+    for my in b.y0..b.y1 { for mx in b.x0..b.x1 {
+        let (x, y) = (m.f.x0 + mx, m.f.y0 + my)
+        let k = y * f.full_w + x
+        let mv = fmin(m.data[my * m.f.w + mx], 1.0)
         let g = d.guide[k]
         if mv <= 0.0 || g <= 0.0 { continue }
-        let x = k % f.full_w
-        let y = k / f.full_w
         if x >= f.x0 && x < f.x0 + f.w && y >= f.y0 && y < f.y0 + f.h {
             let i = (y - f.y0) * f.w + x - f.x0
             if c.sheet_over(i) { continue }
             if c.on.sealed_drawing_guide && (c.film[i] > fmax(d.cells[i].film, 0.0) + 1e-4 || c.wet.vol[i] > 1e-5) { continue }
         }
-        let floor: f32 = if has_floor { fl[k] } else { 0.0 }
+        let floor: f32 = if fl.len() > 0 { fl[k] } else { 0.0 }
         d.guide[k] = fmax(g * (1.0 - fmin(st * mv * GUIDE_LIFT, 0.97)), fmin(floor, g))
-    }
-    if has_floor { d.guide_floor = .Some(move fl) }
-    let wide = rt > 1 && c.px.len() > 256
-    let tops: Vec<f32> = if wide { rag_local_max(c.height, f.w, f.h, rt) } else { [] }
-    for i in 0..c.px.len() {
-        let mv = m.data[f.whole_index(i)]
+    } }
+    if fl.len() > 0 { d.guide_floor = .Some(move fl) }
+    let .Some(r) = f.clip(Rect.of(m.f.x0 + b.x0, m.f.y0 + b.y0, m.f.x0 + b.x1, m.f.y0 + b.y1)) else { c.drawing = .Some(move d); return }
+    // The highest point near each pixel, over the rectangle and what lies within reach of it.
+    let rt = fmax((0.35 / c.px_mm()).round(), 1.0).to_u64()
+    let near = Rect.of(r.x0.saturating_sub(rt), r.y0.saturating_sub(rt), umin(r.x1 + rt, f.w), umin(r.y1 + rt, f.h))
+    let ground: Vec<f32> = Vec.with_capacity(near.w() * near.h())
+    for y in near.y0..near.y1 { for v in c.height.view_of()[y * f.w + near.x0..y * f.w + near.x1] { ground.push(v) } }
+    let tops = rag_local_max(ground, near.w(), near.h(), rt)
+    for y in r.y0..r.y1 { for x in r.x0..r.x1 {
+        let i = y * f.w + x
+        let mv = m.data[(y + f.y0 - m.f.y0) * m.f.w + x + f.x0 - m.f.x0]
         if mv <= 0.0 || d.cells[i].a <= 0.0 || c.film[i] > d.cells[i].film + 1e-4 || c.wet.vol[i] > 1e-5 || c.sheet_over(i) { continue }
         let q = d.cells[i]
-        let top = if wide { tops[i] } else { graphite_top(c.height, f.w, f.h, i, rt) }
-        let reach = 1.0 - fclamp((top - c.height[i]) / 10.0, 0.0, 1.0)
+        let reach = 1.0 - fclamp((tops[(y - near.y0) * near.w() + x - near.x0] - c.height[i]) / 10.0, 0.0, 1.0)
         let take = fmin(st * fmin(mv, 1.0) * q.lift * (0.55 + 0.4 * reach), 0.97)
         let a0 = q.a
         let r0 = q.reflectance()
@@ -623,7 +626,7 @@ pub fn Canvas.erase(mut c: Canvas, m: Mask, strength: f32) fails { PaintError } 
         q.a = a1
         c.px[i] = q.repaint(c.px[i], a0, r0)
         d.cells[i] = q
-    }
+    } }
     c.drawing = .Some(move d)
 }
 
@@ -680,7 +683,7 @@ test "erase leaves the guide where paint has sealed the drawing" {
         let f = c.f
         for i in 0..c.px.len() { if f.ux(i % f.w) < 500.0 { c.film[i] += 1.0 } }
         let before = c.drawing_guide()
-        c.erase(Mask.full(f), 1.0)?
+        c.erase(Mask.full(f), 1.0)
         let after = c.drawing_guide()
         let drawn: u64 = 0
         let wrong: u64 = 0

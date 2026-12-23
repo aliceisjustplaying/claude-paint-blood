@@ -8,20 +8,7 @@ pub const FIELD_STEP: f32 = 2.0
 /// pixels covered. Nothing covered gives empty ones.
 pub fn support(m: paint.Mask, pad: f32) -> ([f32; 4], paint.Rect) {
     let f = m.f
-    let r = paint.Rect.of(std.u64.MAX, std.u64.MAX, 0, 0)
-    for y in 0..f.h {
-        let row = m.data.view_of()[y * f.w..(y + 1) * f.w]
-        let from: u64 = 0
-        while from < f.w && !(row[from] > 0.0) { from += 1 }
-        if from == f.w { continue }
-        let to = f.w
-        while !(row[to - 1] > 0.0) { to -= 1 }
-        r.x0 = paint.umin(r.x0, from)
-        r.x1 = paint.umax(r.x1, to)
-        r.y0 = paint.umin(r.y0, y)
-        r.y1 = y + 1
-    }
-    if r.x0 == std.u64.MAX { return ([0.0; 4], paint.Rect.of(0, 0, 0, 0)) }
+    let .Some(r) = m.box() else { return ([0.0; 4], paint.Rect.of(0, 0, 0, 0)) }
     let s = f.scale
     ([paint.fmax(r.x0.to_f32() / s - pad, 0.0), paint.fmax(r.y0.to_f32() / s - pad, 0.0), paint.fmin(r.x1.to_f32() / s + pad, f.width()), paint.fmin(r.y1.to_f32() / s + pad, f.height())], r)
 }

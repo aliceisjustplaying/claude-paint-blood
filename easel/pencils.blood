@@ -560,14 +560,12 @@ fn Studio.erase_command(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std.
             let pts = points(l, a)?
             let w = paint.fmax(num_or(l, o, "width", 4.0 / s.units_mm()?)?, 0.1)
             if pts.len() == 1 { pts.push(paint.pt(pts[0].x + 0.01, pts[0].y)) }
-            let shape = paint.Shape.new()
-            shape.ribbon(pts, Vec.filled(pts.len(), w))
-            paint.Mask.from_shape(s.canvas.f, move shape).blur(0.12 * w)
+            paint.Mask.soft_line(s.canvas.f, pts, w, 0.12 * w)
         }
         _ => fail bad("erase: want a mask or points, got ${a.kind_name()}")
     }
     s.edit()?
-    s.canvas.erase(m, strength)?
+    s.canvas.erase(m, strength)
     s.mark_effects += 1
 }
 /// `smudge(pts, {...})` or `smudge(mask, {...})`.
