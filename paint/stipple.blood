@@ -34,12 +34,12 @@ pub fn Stipple.set_dips(mut s: Stipple, every: u64, load: f32, wipe: f32) {
     s.load = load
     s.wipe = wipe
 }
-priv fn Stipple.paint_for(s: Stipple, color: [f32; 3], mut rng: Rng) -> Paint {
+priv fn Stipple.paint_for(s: Stipple, color: [f32; 3], m: Model, mut rng: Rng) -> Paint {
     let lab = to_oklab(color)
     lab[0] += rng.normal() * s.jitter[0]
     lab[1] += rng.normal() * s.jitter[1]
     lab[2] += rng.normal() * s.jitter[1]
-    Paint.new(from_oklab(lab), s.hiding, s.stiff)
+    Paint.new(from_oklab(lab), s.hiding, s.stiff).with_model(m)
 }
 
 /// One planned touch. A tile's first of every `dip_every` dips, in the paint wanted at `color_at`.
@@ -199,7 +199,7 @@ pub fn Canvas.stipple_with<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mas
             c.tally.touch()
             if tiles[t][k].rect is .Some(q) { bounds_grow(mut rects[t], q) }
             if tiles[t][k].dips {
-                stipple_dip(mut tiles[t][k], sp, mut prng)
+                stipple_dip(mut tiles[t][k], sp, c.on.model, mut prng)
                 piles.trip(mut c.tally, tiles[t][k].want)
             }
         }
@@ -225,7 +225,7 @@ priv fn stipple_tile_size(sp: Stipple, f: Frame) -> f32 fails { PaintError } {
     let reach = fmax(fmax(x - r.x0.to_f32(), r.x1.to_f32() - x), fmax(y - r.y0.to_f32(), r.y1.to_f32() - y)) * (1.0 / f.scale)
     fmax(fmax(2.0 * reach + 4.0 * (1.0 / f.scale), sp.tool.width * 12.0), 16.0)
 }
-priv fn stipple_dip(mut p: StipplePlan, sp: Stipple, mut prng: Rng) {
+priv fn stipple_dip(mut p: StipplePlan, sp: Stipple, m: Model, mut prng: Rng) {
     if sp.pile is .Some(q) {
         p.want = q.pile.color
         p.dip_seed = prng.next_u64()
@@ -235,7 +235,7 @@ priv fn stipple_dip(mut p: StipplePlan, sp: Stipple, mut prng: Rng) {
     } else {
         p.want = sp.color.at(p.color_at.x, p.color_at.y)
         let rng = Rng.new(prng.next_u64())
-        p.dip = .Some(sp.paint_for(p.want, mut rng))
+        p.dip = .Some(sp.paint_for(p.want, m, mut rng))
     }
 }
 

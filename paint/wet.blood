@@ -12,7 +12,7 @@ const BEAD_ASPECT: f32 = 0.5
 /// Pigment in some paint: its latent, the tubes it came from, and any films stacked in it from
 /// the bottom up. `mask` has a bit for each latent channel that may not be zero.
 pub struct Latent {
-    pub color: [f32; 48]
+    pub color: [f32; 52]
     pub parts: Shares
     pub layers: Vec<Layer>
     pub mask: u64
@@ -49,7 +49,7 @@ impl keep.Keep for Latent {
         if tag & 1 != 0 {
             let m = r.b8()?
             l.mask = m
-            if m >> 48 != 0 { fail keep.Bad { at: 0 } }
+            if m >> 52 != 0 { fail keep.Bad { at: 0 } }
             while m != 0 {
                 l.color[m.trailing_zeros()] = f32.from_bits(r.b4()?)
                 m &= m - 1
@@ -65,18 +65,18 @@ impl keep.Keep for Latent {
 }
 
 @inline fn Latent.is_nothing(l: Latent) -> bool { l.mask == 0 && l.parts.is_empty() && l.layers.len() == 0 }
-pub fn Latent.empty() -> Latent { Latent { color: [0.0; 48], parts: Shares.empty(), layers: [], mask: 0 } }
+pub fn Latent.empty() -> Latent { Latent { color: [0.0; 52], parts: Shares.empty(), layers: [], mask: 0 } }
 impl std.Default for Latent { fn default() -> Latent { Latent.empty() } }
 
-pub fn latent_mask(color: [f32; 48]) -> u64 {
+pub fn latent_mask(color: [f32; 52]) -> u64 {
     let m: u64 = 0
-    for k in 0..48 { if color[k] != 0.0 { m |= 1 << k } }
+    for k in 0..52 { if color[k] != 0.0 { m |= 1 << k } }
     m
 }
-pub fn Latent.from_color(color: [f32; 48]) -> Latent { Latent { color, parts: Shares.empty(), layers: [], mask: latent_mask(color) } }
+pub fn Latent.from_color(color: [f32; 52]) -> Latent { Latent { color, parts: Shares.empty(), layers: [], mask: latent_mask(color) } }
 
 /// The groups of four channels that `mask` has any of, a bit at the first of each.
-@inline(always) pub fn latent_groups(mask: u64) -> u64 { (mask | (mask >> 1) | (mask >> 2) | (mask >> 3)) & 0x1111_1111_1111 }
+@inline(always) pub fn latent_groups(mask: u64) -> u64 { (mask | (mask >> 1) | (mask >> 2) | (mask >> 3)) & 0x1_1111_1111_1111 }
 
 /// Moves this pigment a share `a` of the way to `other`.
 @inline(always)
@@ -279,8 +279,9 @@ pub fn Latent.split_top(mut l: Latent, volume: f32, hide: [f32; 10], take: f32, 
 /// Paint as mixed on the palette.
 @derive(keep.Keep)
 pub struct Paint {
-    pub pigment_latent: Option<[f32; 48]>
+    pub pigment_latent: Option<[f32; 52]>
     pub spectral_films: bool
+    pub model: Model
     pub parts: Vec<Share>
     pub color: [f32; 3]
     pub scatter: f32
@@ -296,13 +297,18 @@ pub struct Paint {
 
 pub fn Paint.km(color: [f32; 3], scatter: f32, stiff: f32) -> Paint {
     Paint {
-        pigment_latent: .None, spectral_films: false, parts: [], color, scatter, stiff, drying: 1.0, thinner: 0.0,
+        pigment_latent: .None, spectral_films: false, model: .Ten, parts: [], color, scatter, stiff, drying: 1.0, thinner: 0.0,
         solvent: 0.0, oil: 1.0, packed: PACKED_OIL, floor: DRAINED_FLOOR, oil_volume: OIL_VOLUME,
     }
 }
 pub fn Paint.new(color: [f32; 3], hiding: f32, stiff: f32) -> Paint { Paint.km(color, scatter_for(luminance(color), hiding), stiff) }
 pub fn Paint.body(color: [f32; 3]) -> Paint { Paint.new(color, 0.92, 1.0) }
 pub fn Paint.scumble(color: [f32; 3]) -> Paint { Paint.new(color, 0.5, 0.6) }
+/// Mixed by these tables. Paint that already has its latent keeps its own.
+pub fn Paint.with_model(move p: Paint, m: Model) -> Paint {
+    if p.pigment_latent.is_none() { p.model = m }
+    p
+}
 pub fn Paint.with_hiding(move p: Paint, hiding: f32) -> Paint {
     p.scatter = scatter_for(luminance(p.color), hiding)
     p
@@ -319,13 +325,13 @@ pub fn Paint.prop(p: Paint) -> [f32; 10] { [p.scatter, p.stiff, p.drying, p.solv
 pub fn Paint.hiding(p: Paint) -> f32 { hiding_of(luminance(p.color), p.scatter) }
 pub fn Paint.pigment(p: Paint) -> Pigment { Pigment.masstone(p.color, p.scatter) }
 pub fn Paint.latent(p: Paint) -> Latent {
-    let l = Latent.from_color(if p.pigment_latent is .Some(c) { c } else { mixer_encode9(p.color) })
+    let l = Latent.from_color(if p.pigment_latent is .Some(c) { c } else { p.model.encode(p.color) })
     l.parts = Shares.from_vec(p.parts.clone())
     l
 }
 /// `coats` of this paint, dry, over a colour.
 pub fn Paint.over(p: Paint, under: [f32; 3], coats: f32) -> [f32; 3] {
-    if p.spectral_films { mixer_over9(p.latent().color, p.scatter, under, coats) } else { p.pigment().over(under, coats) }
+    if p.spectral_films { p.model.over(p.latent().color, p.scatter, under, coats) } else { p.pigment().over(under, coats) }
 }
 
 /// The wet film over the canvas, a plane per property. `lat` stays empty until paint is laid, and
@@ -385,20 +391,20 @@ priv fn wet_over_share(pig: Pigment, under: [f32; 3], coats: f32, cover: f32) ->
     lerp3(under, pig.over(under, fmin(coats / cover, 1e4)), cover)
 }
 /// A wet film's look over a colour, without a spectral backing.
-pub fn over_latent(lat: Latent, scatter: f32, under: [f32; 3], coats: f32, cover0: f32, spectral: bool) -> [f32; 3] {
-    if !spectral && lat.layers.len() == 0 { return wet_over_share(Pigment.masstone(mixer_decode9(lat.color), scatter), under, coats, cover0) }
+pub fn over_latent(m: Model, lat: Latent, scatter: f32, under: [f32; 3], coats: f32, cover0: f32, spectral: bool) -> [f32; 3] {
+    if !spectral && lat.layers.len() == 0 { return wet_over_share(Pigment.masstone(m.decode(lat.color), scatter), under, coats, cover0) }
     if !(cover0 > 0.0) { return under }
     let cover = fmin(cover0, 1.0)
     let over = under
     if lat.layers.len() == 0 {
-        over = mixer_over9(lat.color, scatter, under, fmin(coats / cover, 1e4))
+        over = m.over(lat.color, scatter, under, fmin(coats / cover, 1e4))
     } else {
         let mean: f32 = 0.0
         for l in lat.layers { mean += l.share * l.hide[0] }
         let scale: f32 = if mean > 0.0 { scatter / mean } else { 1.0 }
         for l in lat.layers {
             let t = fmin(coats * l.share / cover, 1e4)
-            over = if spectral { mixer_over9(l.lat.color, l.hide[0] * scale, over, t) } else { Pigment.masstone(mixer_decode9(l.lat.color), l.hide[0] * scale).over(over, t) }
+            over = if spectral { m.over(l.lat.color, l.hide[0] * scale, over, t) } else { Pigment.masstone(m.decode(l.lat.color), l.hide[0] * scale).over(over, t) }
         }
     }
     lerp3(under, over, cover)
@@ -430,7 +436,7 @@ test "trimming a canvas's films changes none of them" {
     provide { std.tasks.PoolTasks } {
         let w = Wet.new(12)
         w.lat = Vec.from_fn(12) { _ => Latent.empty() }
-        let film = Layer { share: 0.5, lat: Latent.from_color([0.25; 48]), hide: HIDE_NONE }
+        let film = Layer { share: 0.5, lat: Latent.from_color([0.25; 52]), hide: HIDE_NONE }
         for i in 0..12 { for _k in 0..i * 3 { w.lat[i].layers.push(film.clone()) }; if i % 2 == 0 { while w.lat[i].layers.len() > i / 2 { let _ = w.lat[i].layers.try_pop() } } }
         w.dirty = .Some(Rect.of(0, 0, 4, 3))
         let was = keep.bytes(w)

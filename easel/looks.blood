@@ -381,7 +381,7 @@ fn Session.held_paint(q: Session, name: str) -> (paint.Paint, f32, f32) fails { 
             let r: Result<u64, lua.LuaError> = try q.s.p.tools.knives.find(id)
             if r is .Ok(i) {
                 let k = q.s.p.tools.knives.at[i].v
-                if k.paint() is .Some(p) { return (p.clone(), k.width, paint.fclamp(k.fullness(), 0.0, 1.0)) }
+                if k.paint(q.s.tubes.model) is .Some(p) { return (p.clone(), k.width, paint.fclamp(k.fullness(), 0.0, 1.0)) }
                 fail trouble("look --hold $name: the knife is clean; load it first (k:load(pile))")
             }
         }

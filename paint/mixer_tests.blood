@@ -20,8 +20,10 @@ test "a colour comes back from its latent" {
     let colors: [u32; 4] = [0x365b7e, 0xd0c060, 0x101418, 0xefe9dc]
     for h in colors {
         let c = hex_rgb(h)
-        let d = mixer_decode9(mixer_encode9(c))
-        for k in 0..3 { assert (c[k] - d[k]).abs() < 2e-6 }
+        for m in [Model.Nine, Model.Ten] {
+            let d = m.decode(m.encode(c))
+            for k in 0..3 { assert (c[k] - d[k]).abs() < 2e-6 }
+        }
     }
     assert mixer_lerp(hex_rgb(0x365b7e), hex_rgb(0xd0c060), 0.0)[1] == hex_rgb(0x365b7e)[1]
 }
@@ -29,10 +31,10 @@ test "films laid one by one on a kept backing are the film laid at once" {
     let p = Palette.new("study", palette_pick(["Prussian blue"])).pile([Share { i: 0, f: 1.0 }])
     let ground: [f32; 3] = [0.8, 0.7, 0.6]
     let lat = mixer_normalized9(p.pigment_latent)
-    let once = BACKING_NONE.under([0.8, 0.7, 0.6]).over(lat, p.scatter, 0.4, 1.0)
-    let twice = BACKING_NONE.under([0.8, 0.7, 0.6]).over(lat, p.scatter, 0.1, 1.0).over(lat, p.scatter, 0.3, 1.0)
+    let once = BACKING_NONE.under([0.8, 0.7, 0.6]).over(p.model, lat, p.scatter, 0.4, 1.0)
+    let twice = BACKING_NONE.under([0.8, 0.7, 0.6]).over(p.model, lat, p.scatter, 0.1, 1.0).over(p.model, lat, p.scatter, 0.3, 1.0)
     for k in 0..3 { assert (once.color[k] - twice.color[k]).abs() < 2e-5 }
-    let half = BACKING_NONE.under([0.8, 0.7, 0.6]).over(lat, p.scatter, 0.2, 0.5)
+    let half = BACKING_NONE.under([0.8, 0.7, 0.6]).over(p.model, lat, p.scatter, 0.2, 0.5)
     for k in 0..3 { assert (half.color[k] - 0.5 * (once.color[k] + ground[k])).abs() < 2e-5 }
 }
 test "dry pigments are paler than in oil by their index" {

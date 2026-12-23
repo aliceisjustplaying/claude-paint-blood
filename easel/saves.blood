@@ -134,7 +134,7 @@ fn canvas_of(mut p: Pack, i: u64, width: u64) -> paint.Canvas fails { Trouble } 
     c
 }
 /// Which layout of the painting's state `SaveFacts` goes with: count it up when a kept type changes.
-const STATE_LAYOUT: u64 = 1
+const STATE_LAYOUT: u64 = 2
 
 // ---- the finishable save
 
@@ -159,7 +159,7 @@ const HEAD_FLAGS: [(str, str, u64); 6] = [("carried_paint", "1", 1), ("limbs", "
 const OIL_RELIEF: str = "3d75c28f,3bc49ba6"
 fn canvas_head(q: Session, program: str) -> str {
     let p = q.s.p
-    let h = "easel save 1\nlog_fnv=${hex_pad(fnv1a(std.bytes.of_str(program)), 16)}\nchunks=${q.log.len()}\nbox=${q.s.tubes.name}\nengine=9\n"
+    let h = "easel save 1\nlog_fnv=${hex_pad(fnv1a(std.bytes.of_str(program)), 16)}\nchunks=${q.log.len()}\nbox=${q.s.tubes.name}\nengine=${q.s.tubes.model.engine()}\n"
     for f in HEAD_FLAGS { if get_flag(q.s.tubes, f.2) { h.push("${f.0}=${f.1}\n") } }
     if q.s.tubes.drain { h.push("drain=1\n") }
     if q.s.paper { h.push("paper=1\n") }
@@ -201,6 +201,7 @@ fn restore_canvas(h: House, move c: paint.Canvas, head: str, tubes: u64) -> Rest
     for f in HEAD_FLAGS { if head_flag(kv, f.0, f.1)? { logged.push("${FLAGS[f.2]}\n") } }
     for f in [(on.knife_skim, 0u64), (on.blend_feather, 4), (on.brush_skim, 5), (on.glaze_film, 7), (on.liquid_film_levels, 8), (on.sealed_drawing_guide, 9), (on.drawing_optics, 10), (on.rag_lift, 11)] { if f.0 { logged.push("${FLAGS[f.1]}\n") } }
     if on.material > 0 { logged.push("$MATERIAL_MARK ${on.material}\n") }
+    if head_word(kv, "engine")? != "${on.model.engine()}" { fail trouble("the save's header and its canvas disagree on the engine") }
     if head_flag(kv, "drain", "1")? != on.drain { fail trouble("the save's header and its canvas disagree on the drain switch") }
     if on.drain { logged.push("--@ drain\n") }
     if head_number(kv, "width", paint.WIDTH_MAX)? != c.f.full_w { fail trouble("the save's header and its canvas disagree on the width") }

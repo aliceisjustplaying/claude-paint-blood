@@ -71,6 +71,7 @@ pub struct Switches {
     pub sealed_drawing_guide: bool = true
     pub drawing_optics: bool = true
     pub material: u32 = 0
+    pub model: Model = .Ten
     /// Strokes as the reference's engine 3 lays them: hairs don't clump, and a stroke's tip trails
     /// to its end. Only brushed grounds are laid so.
     pub early_brush: bool = false
@@ -253,9 +254,9 @@ pub fn Canvas.look_px(c: Canvas, i: u64) -> [f32; 3] {
     let cover = bead_cover(c.wet.cover[i], v, c.px_mm() * 1000.0)
     if c.on.glaze_film {
         let b = if c.backing.len() > 0 { c.backing[i / c.f.w].get(i % c.f.w) } else { BACKING_NONE }
-        return b.under(c.px[i]).over_wet(c.wet.lat[i], c.wet.hide[i][0], v, cover).color
+        return b.under(c.px[i]).over_wet(c.on.model, c.wet.lat[i], c.wet.hide[i][0], v, cover).color
     }
-    over_latent(c.wet.lat[i], c.wet.hide[i][0], c.px[i], v, cover, false)
+    over_latent(c.on.model, c.wet.lat[i], c.wet.hide[i][0], c.px[i], v, cover, false)
 }
 /// Pixel `i` as the eye sees it.
 pub fn Canvas.seen_at(c: Canvas, i: u64) -> [f32; 3] {
@@ -353,7 +354,7 @@ pub fn canvas_painted(f: Frame, paint: Paint, under: [[f32; 3]], coats: [f32]) -
         let p = paint.pigment()
         return canvas_each(f, { i => p.over(under[i], coats[i]) })
     }
-    let film = Filmed.new(mixer_normalized9(paint.latent().color))
+    let film = Filmed.new(paint.model, mixer_normalized9(paint.latent().color))
     let out: Vec<[f32; 3]> = Vec.filled(f.w * f.h, [0.0; 3])
     std.tasks.par_for_chunks_mut(mut out, f.w) { y, row =>
         // Neighbours mostly lie on the same colour.

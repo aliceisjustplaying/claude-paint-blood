@@ -57,16 +57,16 @@ test "spatter lands near where it is flicked, and spends the brush" {
 }
 /// How light a white knife stroke shows over dark paint.
 priv fn test_knifed(skim: bool, dried: bool) -> f32 needs { std.tasks.Tasks } {
-    let c = Canvas.new(300, 1.0, hex_rgb(0xe8e0d0), .None, Switches { knife_skim: skim, drain: false, brush_skim: false, glaze_film: false })
+    let c = Canvas.new(300, 1.0, hex_rgb(0xe8e0d0), .None, Switches { knife_skim: skim, drain: false, brush_skim: false, glaze_film: false, model: .Nine })
     let k = Knife.new(120.0)
     for i in 0..4 {
         let x = 350.0 + 100.0 * i.to_f32()
-        k.load(Paint.body(hex_rgb(0x1c2430)), 1.0)
+        k.load(Paint.body(hex_rgb(0x1c2430)).with_model(.Nine), 1.0)
         c.knife(mut k, [pt(x, 250.0), pt(x, 750.0)], KnifePull { p0: 0.45, p1: 0.45, angle: .Some(0.0), lift: 0.1 })
     }
     if dried { c.dry() }
     k.wipe()
-    k.load(Paint.body(hex_rgb(0xf2ece0)), 1.0)
+    k.load(Paint.body(hex_rgb(0xf2ece0)).with_model(.Nine), 1.0)
     c.knife(mut k, [pt(500.0, 350.0), pt(500.0, 650.0)], KnifePull { p0: 0.05, p1: 0.05, angle: .Some(0.0), lift: 0.1 })
     let sum: f32 = 0.0
     for y in 126..174 { for x in 141..159 { sum += luminance(c.seen_at(y * 300 + x)) } }

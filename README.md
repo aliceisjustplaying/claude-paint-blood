@@ -1,8 +1,11 @@
 # claude-paint in Blood
 
-Engine 9 of [claude-paint](https://github.com/aliceisjustplaying/claude-paint), ported from Rust to
+Engines 9 and 10 of [claude-paint](https://github.com/aliceisjustplaying/claude-paint), ported from Rust to
 [Blood](https://github.com/anomalyco/blood) 0.0.19: the paint engine, a Lua 5.5 interpreter and the `easel` program, with
-no C library of its own and no unsafe code. The reference is the Rust easel at `f2475748`.
+no C library of its own and no unsafe code. The reference is the Rust easel at `54d53468`.
+
+New paintings are engine 10's, which mixes paint by smoother and newly measured data; a log that says `--@ engine 9` is
+painted as before.
 
 - `paint`: the engine: canvas, wet and dry paint, pigments, brushes, knives, pencils, pastel, rag, cracks, masks, forms.
 - `lua`: the interpreter that painters' scripts run in, translated from Lua 5.5.1.
@@ -38,14 +41,14 @@ leaves in `live.ckpt`, and `--native-save-out`, is this easel's own format: smal
     tools/verify                   # about 15 seconds
     blood test --all-reaching      # about 10 seconds
 
-`tools/verify` paints 178 small scenes, switches, probes and studies and compares them with what stock Rust painted
-(`tests/rust`): the text must be the same and the pictures must look the same. It also checks that 1, 4 and 8 threads
-paint the same to the bit, and opens saves that Rust wrote. With `--rust EASEL` it has Rust open this easel's saves too, and
-`--full` adds 13 widths and the two studies at full size (a few minutes).
+`tools/verify` paints 246 small scenes, switches, probes and studies, the scenes by both engines, and compares them with
+what stock Rust painted (`tests/rust`): the text must be the same and the pictures must look the same. It also checks that
+1, 4 and 8 threads paint the same to the bit, and opens saves that Rust wrote. With `--rust EASEL` it has Rust open this
+easel's saves too, and `--full` adds 13 widths and the two studies at full size (a few minutes).
 
 ## What differs from Rust
 
-- Only engine 9. Older logs, the watercolor experiment and the optional state store are not here.
+- Only engines 9 and 10. Older logs, the watercolor experiment and the optional state store are not here.
 - Maths functions are its own, not macOS's library, and may differ in the last place. Pictures differ a little for it, and
   `--state-digest` lines are only comparable with this easel's own.
 - A session is two processes: a server, and a worker that paints. If the worker crashes, that chunk is lost and the

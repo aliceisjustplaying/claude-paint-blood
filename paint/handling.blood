@@ -278,7 +278,7 @@ priv fn work_plan(c: Canvas, mask: Mask, hd: Handling, gap: f32, seed: u64, mut 
         let knots = 2 + fclamp(len / (4.0 * fmax(tool.width, 1.0)), 1.0, 4.0).to_u64()
         let pieces: u64 = if second.len() > 0 { 2 } else { 1 }
         for piece in 0..pieces {
-            let p = work_finish(c.f, c.on.early_brush, hd, tool, at, if piece == 0 { std.mem.take(mut pts) } else { std.mem.take(mut second) }, mut rng)?
+            let p = work_finish(c.f, c.on, hd, tool, at, if piece == 0 { std.mem.take(mut pts) } else { std.mem.take(mut second) }, mut rng)?
             if scaled {
                 p.tool = .Some(tool)
                 p.sized = true
@@ -346,7 +346,7 @@ priv fn Canvas.work_fill<D: Dipper>(mut c: Canvas, mask: Mask, hd: Handling, bef
             let k = fmin(hd.scale_here(f, at.x, at.y), kmax)
             let tool = if scaled { work_sized(hd.tool, k) } else { hd.tool }
             let pts = work_trace(hd, drift, at, len * k, bend, mut rng)
-            let p = work_finish(f, c.on.early_brush, hd, tool, at, move pts, mut rng)?
+            let p = work_finish(f, c.on, hd, tool, at, move pts, mut rng)?
             p.load *= fclamp(len / fmax(hd.length[0], 1e-3), 0.25, 1.0)
             p.fresh = true
             if scaled { p.tool = .Some(tool) }
@@ -397,7 +397,7 @@ priv fn Canvas.work_cut_in<D: Dipper>(mut c: Canvas, mask: Mask, tool: Tool, hd:
                         continue
                     }
                 }
-                if run.len() >= 2 { work_cut_run(c.f, hd, tool, run, mut rng, mut plans)? }
+                if run.len() >= 2 { work_cut_run(c.f, c.on, hd, tool, run, mut rng, mut plans)? }
                 run.clear()
             }
         }
@@ -409,7 +409,7 @@ priv fn Canvas.work_cut_in<D: Dipper>(mut c: Canvas, mask: Mask, tool: Tool, hd:
     c.work_run(move plans, run, hd, clip, mut rng, mut piles, mut dip, hook)?
 }
 /// Overlapping strokes along one run of the edge.
-priv fn work_cut_run(f: Frame, hd: Handling, tool: Tool, run: [Pt], mut rng: Rng, mut plans: Vec<WorkPlan>) fails { PaintError } {
+priv fn work_cut_run(f: Frame, on: Switches, hd: Handling, tool: Tool, run: [Pt], mut rng: Rng, mut plans: Vec<WorkPlan>) fails { PaintError } {
     let k: u64 = 0
     while k + 1 < run.len() {
         let len = rng.range(6.0, 16.0) * fmax(tool.width, 1.0)
@@ -421,7 +421,7 @@ priv fn work_cut_run(f: Frame, hd: Handling, tool: Tool, run: [Pt], mut rng: Rng
         }
         let pts = run[k..j + 1].to_vec()
         let at = pts[pts.len() / 2]
-        plans.push(work_finish(f, false, hd, tool, at, move pts, mut rng)?)
+        plans.push(work_finish(f, on, hd, tool, at, move pts, mut rng)?)
         if j + 1 >= run.len() { return }
         k = umax(k + (j - k) * 2 / 3, k + 1)
     }
@@ -638,8 +638,8 @@ priv fn shares_mix(mut dst: Vec<Share>, src: [Share], w: f32, sum: f32) {
 }
 
 /// A stroke along `pts`, with its pressure and its paint.
-priv fn work_finish(f: Frame, early: bool, hd: Handling, tool: Tool, at: Pt, move pts: Vec<Pt>, mut rng: Rng) -> WorkPlan fails { PaintError } {
-    let rect = if early { footprint_conservative(tool, pts, hd.shake, f.scale, f.full_w, f.full_h)? } else { footprint_planned(tool, pts, hd.shake, hd.orient, f.scale, f.full_w, f.full_h)? }
+priv fn work_finish(f: Frame, on: Switches, hd: Handling, tool: Tool, at: Pt, move pts: Vec<Pt>, mut rng: Rng) -> WorkPlan fails { PaintError } {
+    let rect = if on.early_brush { footprint_conservative(tool, pts, hd.shake, f.scale, f.full_w, f.full_h)? } else { footprint_planned(tool, pts, hd.shake, hd.orient, f.scale, f.full_w, f.full_h)? }
     let p0 = rng.range(hd.pressure[0], hd.pressure[1])
     let fade = rng.range(0.75, 1.05)
     let more: f32 = if hd.load_at is .Some(l) { fmax(l.at(at.x, at.y), 0.0) } else { 1.0 }
@@ -651,7 +651,7 @@ priv fn work_finish(f: Frame, early: bool, hd: Handling, tool: Tool, at: Pt, mov
         lab[0] += rng.normal() * hd.jitter[0]
         lab[1] += rng.normal() * hd.jitter[1]
         lab[2] += rng.normal() * hd.jitter[1]
-        return WorkPlan { at, rect, g: move g, sources: [], dip: .Some(Paint.new(from_oklab(lab), hd.hiding, hd.stiff)), load, want }
+        return WorkPlan { at, rect, g: move g, sources: [], dip: .Some(Paint.new(from_oklab(lab), hd.hiding, hd.stiff).with_model(on.model)), load, want }
     }
     let graded: Option<WorkMix> = .None
     if hd.piles_at is .Some(ps) { graded = work_graded(piled.palette, ps, at) }

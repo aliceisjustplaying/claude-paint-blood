@@ -36,8 +36,8 @@ test "a tube's hiding controls its opacity, and a changed tube is mixed anew" {
 test "the stored proxy latents are what the encoder finds" {
     let t = catalog_tube("magenta") ?? catalog_tube("lead white") ?? palette_tube_at(0)
     let a = mixer_encode_tube9(t.color, t.hiding)
-    let b = palette_latent(t)
-    for k in 0..48 { assert (a[k] - b[k]).abs() < 1e-5 }
+    let b = palette_latent9(t)
+    for k in 0..52 { assert (a[k] - b[k]).abs() < 1e-5 }
 }
 test "recipes read as the painter mixed them" {
     let p = Palette.cobalt_box()

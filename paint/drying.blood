@@ -584,6 +584,7 @@ priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) ne
     let w = c.f.w
     let ew = ex.w()
     let px_um = c.px_mm() * 1000.0
+    let model = c.on.model
     let par = ew * ex.h() >= SURFACE_PAR_MIN
     if c.on.glaze_film {
         if c.backing.len() == 0 { c.backing = Vec.from_fn(c.f.h) { _ => BackingRow.new(w) } }
@@ -599,7 +600,7 @@ priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) ne
                     if add[at] <= 0.0 { continue }
                     let i = (ex.y0 + y) * w + x
                     let ti = add[at] / COAT_UM
-                    let layer = rows[j].get(x).under(px[i]).over_wet(lat[i], hide[i][0], ti, bead_cover(cover[at], ti, px_um))
+                    let layer = rows[j].get(x).under(px[i]).over_wet(model, lat[i], hide[i][0], ti, bead_cover(cover[at], ti, px_um))
                     rows[j].set(x, layer)
                 }
             }
@@ -618,7 +619,7 @@ priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) ne
             if add[at] <= 0.0 { continue }
             let i = ex.y0 * w + q * step + j
             let ti = add[at] / COAT_UM
-            part[j] = over_latent(lat[i], hide[i][0], part[j], ti, bead_cover(cover[at], ti, px_um), false)
+            part[j] = over_latent(model, lat[i], hide[i][0], part[j], ti, bead_cover(cover[at], ti, px_um), false)
         }
     }
 }

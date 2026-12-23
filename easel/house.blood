@@ -112,7 +112,7 @@ fn House.find_box(h: House, name: str) -> paint.Palette fails { Trouble } {
 pub fn House.box_for(h: House, log: Option<str>) -> paint.Palette needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
     let configured = h.configured_box()?
     let .Some(text) = log else {
-        // Every switch is on, and the material is the plain one.
+        // Every switch is on, the material is the plain one, and the engine the newest.
         return h.find_box(if configured is .Some(c) { c.0.clone() } else { paint.Palette.fallback_box() })?
     }
     let logged = logged_box(text)?
@@ -125,10 +125,11 @@ pub fn House.box_for(h: House, log: Option<str>) -> paint.Palette needs { std.sy
         }
     }
     let engine = logged_engine(text)?
-    if engine != 9 { fail trouble("the log is engine $engine's${if head_value(text, ENGINE_MARK, "")? is .Some(_) { "" } else { " (its head names no engine, which means engine 1)" }}, and this easel paints with engine 9 only: replay it with the easel it was painted with; nothing ran") }
+    let .Some(model) = paint.Model.of(engine) else { fail trouble("the log is engine $engine's${if head_value(text, ENGINE_MARK, "")? is .Some(_) { "" } else { " (its head names no engine, which means engine 1)" }}, and this easel paints with engines 9 and 10 only: replay it with the easel it was painted with; nothing ran") }
     if head_has(text, "--@ adaptive-sweep") { fail trouble("the log's adaptive sweep switch requires engine 5") }
     if head_value(text, "--@ work-tiles", "the log's head gives its work tiles twice")? is .Some(_) { fail trouble("the log asks for quarter work tiles (--@ work-tiles quarter), but only engine 5 paints with them") }
     let b = h.find_box(name)?
+    if model != b.model { b.model = model; b.refresh() }
     b.material = logged_material(text)?
     b.drain = head_has(text, "--@ drain")
     for i in 0..FLAGS.len() { set_flag(mut b, i, head_has(text, FLAGS[i])) }
@@ -167,7 +168,7 @@ fn get_flag(p: paint.Palette, i: u64) -> bool {
 pub fn log_head(name: str, t: paint.Palette, width: u64, paper: bool) -> str {
     let s = "-- easel session ${quoted(name)}: a painting replayed chunk by chunk.\n-- Each ${quoted(MARK)} line starts one chunk as it was run at the easel.\n"
     if t.name != paint.DEFAULT_BOX { s.push("$BOX_MARK ${t.name}\n") }
-    s.push("$ENGINE_MARK 9\n")
+    s.push("$ENGINE_MARK ${t.model.engine()}\n")
     for i in 0..FLAGS.len() { if get_flag(t, i) { s.push("${FLAGS[i]}\n") } }
     if width == SKETCH_WIDTH { s.push("$SKETCH_MARK\n") }
     if width == WIDTHS[1] { s.push("$WIDTH_MARK $width\n") }
@@ -251,7 +252,7 @@ test "a log's head comes back as the box it was painted from" {
         let old = h.box_for(.Some(text.replace("--@ rag-lift\n", "")))?
         assert !old.rag_lift && old.knife_skim
         let r: Result<paint.Palette, Trouble> = try h.box_for(.Some("--@ engine 8\n--@ chunk 1\nx=1\n"))
-        if r is .Err(e) { assert e.msg.contains("engine 8's") && e.msg.contains("engine 9 only") } else { assert false }
+        if r is .Err(e) { assert e.msg.contains("engine 8's") && e.msg.contains("engines 9 and 10 only") } else { assert false }
         let r2: Result<paint.Palette, Trouble> = try h.box_for(.Some("--@ chunk 1\nx=1\n"))
         if r2 is .Err(e) { assert e.msg.contains("names no engine") } else { assert false }
     }

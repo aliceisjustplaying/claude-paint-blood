@@ -25,7 +25,7 @@ priv fn Acc.reset(mut a: Acc, j: u64, k: f32) {
     a.cure = 0.0
     a.cover = 0.0
     a.solv = 0.0
-    a.lat.color = [0.0; 48]
+    a.lat.color = [0.0; 52]
     a.lat.mask = 0
     a.lat.parts.clear()
     a.hide = props_of([0.0; 10])

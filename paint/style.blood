@@ -52,10 +52,10 @@ pub fn Style.oil_with(move palette: Palette) -> Style {
     }
 }
 
-/// Everything a log can switch, off: how the reference lays every ground.
+/// Everything a log can switch, off, and colours mixed the older way: how the reference lays every ground.
 const STYLE_GROUND_SWITCHES: Switches = Switches {
     drain: false, knife_skim: false, glaze_film: false, blend_feather: false, brush_skim: false, rag_lift: false, liquid_film_levels: false,
-    sealed_drawing_guide: false, drawing_optics: false, material: 0, early_brush: true,
+    sealed_drawing_guide: false, drawing_optics: false, material: 0, model: .Nine, early_brush: true,
 }
 
 /// A primed linen canvas with the palette's switches, `drain` among them.

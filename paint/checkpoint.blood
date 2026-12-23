@@ -1,7 +1,7 @@
-/// A canvas as the Rust easel saves it: "PAINTC19" to "PAINTC22", for engine 9. Everything goes through in order, a piece
-/// at a time, so that a save of some gigabytes needs little memory: the writer hands its pieces to `put`, and the reader
-/// asks `more` to add some to what it has, which adds none when there are no more. What is read is made as large as the canvas's own size and
-/// counts say, and only as the bytes for it arrive.
+/// A canvas as the Rust easel saves it: "PAINTC19" to "PAINTC22", for engines 9 and 10. Everything goes through
+/// in order, a piece at a time, so that a save of some gigabytes needs little memory: the writer hands its pieces to `put`,
+/// and the reader asks `more` to add some to what it has, which adds none when there are no more. What is read is made as
+/// large as the canvas's own size and counts say, and only as the bytes for it arrive.
 namespace paint
 
 /// Bytes in a piece.
@@ -12,8 +12,13 @@ const SOAK_SECTION: u64 = 0x4b414f53
 const DRAIN_SECTION: u64 = 0x4e415244
 const SKIN_SECTION: u64 = 0x4e494b53
 /// The reference's mark for the measured pigments its latents are made of, without spectral films and with them.
-const MIXER_MARK: u64 = 7147162658311690579
-const MIXER_FILM_MARK: u64 = 5927624455346489264
+priv fn Model.mark(m: Model, films: bool) -> u64 {
+    match m { .Nine => if films { 5927624455346489264 } else { 7147162658311690579 }, .Ten => if films { 17427582741946995638 } else { 1049257226381749905 } }
+}
+priv fn model_of_mark(mark: u64) -> Option<Model> {
+    for m in [Model.Nine, Model.Ten] { if mark == m.mark(false) || mark == m.mark(true) { return .Some(m) } }
+    .None
+}
 
 /// The switches as the format's bits, from bit 3 up.
 priv fn switch_bits(s: Switches) -> u64 {
@@ -81,6 +86,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     let n = f.w * f.h
     let w: view Wet = c.wet
     let painted = w.lat.len() == n
+    let width = c.on.model.width()
     let layers = false
     let pigments = false
     for l in w.lat { layers = layers || !l.layers.is_empty(); pigments = pigments || !l.parts.is_empty() }
@@ -92,7 +98,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     b.push_str(header)
     if c.on.material > 0 { b.push_u64_le(kind) }
     let support: u64 = if c.sheet.is_some() { if c.on.drain { 17 } else { 15 } } else if c.paper.is_some() { if c.on.drain { 16 } else { 13 } } else if c.on.drain { 14 } else if c.soak.is_some() { 12 } else { 11 }
-    put_u64s(mut b, [if c.on.glaze_film { MIXER_FILM_MARK } else { MIXER_MARK }, support, if pigments { 1 } else { 0 }])
+    put_u64s(mut b, [c.on.model.mark(c.on.glaze_film), support, if pigments { 1 } else { 0 }])
     put_u64s(mut b, [f.w, f.h, f.x0, f.y0, f.full_w, f.full_h, c.keep.x0, c.keep.y0, c.keep.x1, c.keep.y1])
     put_f32s(mut b, [f.scale, c.mm_per_unit])
     if c.linen is .Some(l) {
@@ -106,7 +112,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     put_plane<E>(mut b, c.height, put)?
     put_plane<E>(mut b, c.film, put)?
     put_plane<E>(mut b, w.vol, put)?
-    put_each<E>(mut b, n, { b, i => for k in 0..48 { b.push_u32_le(if painted { w.lat[i].color[k].to_bits() } else { 0 }) } }, put)?
+    put_each<E>(mut b, n, { b, i => for k in 0..width { b.push_u32_le(if painted { w.lat[i].color[k].to_bits() } else { 0 }) } }, put)?
     put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.hide[i][0..5]) }, put)?
     put_each<E>(mut b, n, { b, i => b.push_u32_le(w.stroke[i]) }, put)?
     put_each<E>(mut b, n, { b, i => b.push_u32_le(w.touched[i]) }, put)?
@@ -120,7 +126,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     if c.hand_slice is .Some(m) { b.push_u64_le(1); b.push_u32_le(m.to_bits()) } else { b.push_u64_le(0) }
     let t = c.tally
     put_u64s(mut b, [t.strokes, t.touches, t.remixes, t.wipes, t.lines, t.length_mm.to_bits(), t.reloads.to_bits(), t.secs.to_bits(), t.clocked.to_bits()])
-    b.push_u64_le((switch_bits(c.on) << 32) | 9)
+    b.push_u64_le((switch_bits(c.on) << 32) | c.on.model.engine())
     put_plane<E>(mut b, c.gloss, put)?
     put_plane<E>(mut b, c.absorb, put)?
     put_plane<E>(mut b, w.solv, put)?
@@ -138,7 +144,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
             b.push_u64_le(w.lat[i].layers.len())
             for l in w.lat[i].layers {
                 b.push_u32_le(l.share.to_bits())
-                put_f32s(mut b, l.lat.color)
+                put_f32s(mut b, l.lat.color[0..width])
                 put_f32s(mut b, l.hide)
                 put_shares(mut b, l.lat.parts)
             }
@@ -257,7 +263,7 @@ priv fn Incoming.shares(mut r: Incoming, mut seen: u64, more: (mut Vec<u8>) -> (
     seen |= has
     Shares.from_vec(move out)
 }
-@inline priv fn color_at(v: [f32], at: u64) -> [f32; 48] { let c: [f32; 48] = [0.0; 48]; for k in 0..48 { c[k] = v[at + k] }; c }
+@inline priv fn color_at(v: [f32]) -> [f32; 52] { let c: [f32; 52] = [0.0; 52]; for k in 0..v.len() { c[k] = v[k] }; c }
 @inline priv fn rgb_at(v: [f32], i: u64) -> [f32; 3] { [v[3 * i], v[3 * i + 1], v[3 * i + 2]] }
 
 /// The widest canvas there is.
@@ -289,7 +295,7 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
     let r = Incoming.new()
     let at = r.take(8, more)?
     let kind = std.num.parse_u64(std.text.from_utf8_lossy(r.buf.view_of()[at..at + 8]).replace("PAINTC", "")) ?? 0
-    if kind < 19 || kind > 22 { fail PaintError { msg: "not an engine 9 canvas save (PAINTC19 to PAINTC22)" } }
+    if kind < 19 || kind > 22 { fail PaintError { msg: "not an engine 9 or 10 canvas save (PAINTC19 to PAINTC22)" } }
     let long = r.u64(more)?
     if long > PIECE { fail damaged("header") }
     let from = r.take(long, more)?
@@ -298,7 +304,8 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
     if material { kind = r.u64(more)? }
     if kind < 19 || kind > 21 { fail damaged("format") }
     let mark = r.u64(more)?
-    if mark != MIXER_MARK && mark != MIXER_FILM_MARK { fail PaintError { msg: "the save's pigments were measured for another easel: replay its log" } }
+    let .Some(model) = model_of_mark(mark) else { fail PaintError { msg: "the save's pigments were measured for another easel: replay its log" } }
+    let width = model.width()
     let support = r.u64(more)?
     if support < 11 || support > 17 { fail damaged("support") }
     let pigments = r.flag("pigment flag", more)?
@@ -331,14 +338,14 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
     // No pigment anywhere is written as nothing but zeros, and kept as nothing.
     c.wet.lat = []
     for y in 0..f.h {
-        let row = r.f32s(48 * f.w, "pigment", more)?
+        let row = r.f32s(width * f.w, "pigment", more)?
         if c.wet.lat.is_empty() {
             let any: u32 = 0
             for v in row { any |= v.to_bits() }
             if any == 0 { continue }
             rag_ready(mut c)
         }
-        for x in 0..f.w { c.wet.lat[y * f.w + x] = Latent.from_color(color_at(row, 48 * x)) }
+        for x in 0..f.w { c.wet.lat[y * f.w + x] = Latent.from_color(color_at(row[width * x..width * (x + 1)])) }
     }
     let hide = r.f32s(5 * n, "paint's hiding", more)?
     c.wet.hide = Vec.from_fn(n) { i => {
@@ -383,11 +390,11 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
         length_mm: r.f64("hand time", more)?, reloads: r.f64("hand time", more)?, secs: r.f64("hand time", more)?, clocked: r.f64("hand time", more)?
     }
     let word = r.u64(more)?
-    if word.to_u32() != 9 { fail PaintError { msg: "the save is engine ${word.to_u32()}'s, and this easel paints with engine 9 only" } }
+    if word.to_u32().to_u64() != model.engine() { fail PaintError { msg: "the save is engine ${word.to_u32()}'s, but its pigments are engine ${model.engine()}'s" } }
     let bit: [bool; 8] = [false; 8]
     for i in 0..8 { bit[i] = (word >> (35 + i)) & 1 == 1 }
-    c.on = Switches { drain: support == 14 || support > 15, knife_skim: bit[0], glaze_film: bit[1], blend_feather: bit[2], brush_skim: bit[3], rag_lift: bit[4], liquid_film_levels: bit[5], sealed_drawing_guide: bit[6], drawing_optics: bit[7] }
-    if switch_bits(c.on) != word >> 32 || c.on.glaze_film != (mark == MIXER_FILM_MARK) { fail damaged("switches") }
+    c.on = Switches { drain: support == 14 || support > 15, knife_skim: bit[0], glaze_film: bit[1], blend_feather: bit[2], brush_skim: bit[3], rag_lift: bit[4], liquid_film_levels: bit[5], sealed_drawing_guide: bit[6], drawing_optics: bit[7], model }
+    if switch_bits(c.on) != word >> 32 || mark != model.mark(c.on.glaze_film) { fail damaged("switches") }
     if c.drawing is .Some(d) { if d.optics != c.on.drawing_optics { fail damaged("drawing") } }
     c.gloss = r.plane(n, "gloss", more)?
     c.absorb = r.plane(n, "absorbency", more)?
@@ -456,10 +463,10 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
             let share: f32 = 0.0
             let count = r.up_to(1 << 20, "films", more)?
             for _ in 0..count {
-                let v = r.f32s(59, "films", more)?
+                let v = r.f32s(width + 11, "films", more)?
                 let hide: [f32; 10] = [0.0; 10]
-                for k in 0..10 { hide[k] = v[49 + k] }
-                let lat = Latent.from_color(color_at(v, 1))
+                for k in 0..10 { hide[k] = v[width + 1 + k] }
+                let lat = Latent.from_color(color_at(v[1..width + 1]))
                 lat.parts = r.shares(mut tubes, more)?
                 share += v[0]
                 if !(v[0] > 0.0) { fail damaged("films") }

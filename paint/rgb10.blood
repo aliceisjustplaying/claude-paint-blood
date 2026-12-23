@@ -1,0 +1,164 @@
+/// Engine 10's latent of a paint known only by its colour.
+///
+/// The colour gives the smoothest reflectance curve that shows it, and its lightness gives its scattering, by measured
+/// lead white. Absorption is then what makes a 100 um film show that curve. At most `RGB10_MOST` pigments of the tables
+/// stand in for the two, and an RGB residual makes up what they miss.
+namespace paint
+
+const RGB10_MOST: u64 = 5
+/// Mean scattering per 100 um and luminance of measured lead white, and the exponent fitted to measured mixtures.
+const RGB10_WHITE_SCATTER: f64 = 6.27
+const RGB10_WHITE_LUMINANCE: f64 = 0.872
+const RGB10_EXPONENT: f64 = 0.4
+/// A slight pull to flat, for the ends of the spectrum that the colour hardly sees.
+const RGB10_FLAT: f64 = 0.03
+
+/// Solves `a x = b` in place for a symmetric positive `a`, of which only the upper half is read.
+priv fn rgb10_solve(mut a: [[f64; 38]; 38], mut b: [f64; 38]) {
+    for i in 0..38 {
+        let top = a[i]
+        for r in i + 1..38 {
+            let f = top[r] / top[i]
+            for c in r..38 { a[r][c] -= f * top[c] }
+            b[r] -= f * b[i]
+        }
+    }
+    for q in 0..38 {
+        let i = 37 - q
+        for c in i + 1..38 { b[i] -= a[i][c] * b[c] }
+        b[i] /= a[i][i]
+    }
+}
+/// The reflectance `1 / (1 + exp(-2z))` of least curvature in `z` that shows `rgb`.
+priv fn rgb10_reflectance(rgb: [f64; 3]) -> [f64; 38] {
+    let show: [[f64; 38]; 3] = [[0.0; 38]; 3]
+    for k in 0..3 { for w in 0..38 { for x in 0..3 { show[k][w] += XYZ_RGB[k][x] * SPECTRAL_CMF[x][w] } } }
+    let bend: [[f64; 38]; 38] = [[0.0; 38]; 38]
+    let second: [f64; 3] = [1.0, -2.0, 1.0]
+    for i in 0..36 { for p in 0..3 { for q in 0..3 { bend[i + p][i + q] += second[p] * second[q] } } }
+    for i in 0..37 {
+        bend[i][i] += RGB10_FLAT
+        bend[i + 1][i + 1] += RGB10_FLAT
+        bend[i][i + 1] -= RGB10_FLAT
+        bend[i + 1][i] -= RGB10_FLAT
+    }
+    let y = dclamp(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2], 0.01, 0.9)
+    let z: [f64; 38] = [0.5 * (y / (1.0 - y)).ln(); 38]
+    let r: [f64; 38] = [y; 38]
+    // Gauss-Newton: the colour's weight grows until the curve shows it.
+    let weights: [f64; 4] = [1e3, 1e4, 1e5, 1e6]
+    for weight in weights {
+        for _ in 0..12 {
+            let a = bend
+            let b: [f64; 38] = [0.0; 38]
+            for i in 0..38 {
+                for j in 0..38 { b[i] -= bend[i][j] * z[j] }
+                a[i][i] += 1e-6
+            }
+            for k in 0..3 {
+                let miss = rgb[k]
+                let slope: [f64; 38] = [0.0; 38]
+                for w in 0..38 {
+                    miss -= show[k][w] * r[w]
+                    slope[w] = show[k][w] * 2.0 * r[w] * (1.0 - r[w])
+                }
+                for i in 0..38 {
+                    let s = weight * slope[i]
+                    b[i] += s * miss
+                    for j in i..38 { a[i][j] += s * slope[j] }
+                }
+            }
+            rgb10_solve(mut a, mut b)
+            let most: f64 = 0.0
+            for v in b { most = dmax(most, v.abs()) }
+            let scale = dmin(1.5 / dmax(most, 1e-12), 1.0)
+            for w in 0..38 {
+                z[w] = dclamp(z[w] + b[w] * scale, -9.0, 9.0)
+                r[w] = 1.0 / (1.0 + (-2.0 * z[w]).exp())
+            }
+            if most < 1e-7 { break }
+        }
+    }
+    r
+}
+/// The amounts, none negative, of the pigments in `on` that fit best: coordinate descent on the normal equations.
+priv fn rgb10_amounts(gram: [[f64; 45]; 45], dot: [f64; 45], on: [u64]) -> [f64; 45] {
+    let x: [f64; 45] = [0.0; 45]
+    for _ in 0..4000 {
+        let moved: f64 = 0.0
+        for i in on {
+            let g: f64 = 0.0
+            for j in on { g += gram[i][j] * x[j] }
+            let next = dmax(x[i] + (dot[i] - g) / gram[i][i], 0.0)
+            moved = dmax(moved, (next - x[i]).abs() / (next + 1e-3))
+            x[i] = next
+        }
+        if moved < 1e-7 { break }
+    }
+    x
+}
+
+pub fn rgb10_encode(raw: [f32; 3]) -> [f32; 52] {
+    let rgb: [f32; 3] = [0.0; 3]
+    let shown: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        rgb[k] = if raw[k].is_nan() { 0.0 } else { fclamp(raw[k], 0.0, 1.0) }
+        shown[k] = dclamp(rgb[k].to_f64(), 2e-3, 0.93)
+    }
+    let light = 0.2126 * shown[0] + 0.7152 * shown[1] + 0.0722 * shown[2]
+    let scatter = RGB10_WHITE_SCATTER * (light / RGB10_WHITE_LUMINANCE).pow(RGB10_EXPONENT)
+    let curve = rgb10_reflectance(shown)
+    let absorb: [f64; 38] = [0.0; 38]
+    // Misses count by the film's own absorption and scattering.
+    let by_k: [f64; 38] = [0.0; 38]
+    let by_s = 0.7 / scatter
+    for w in 0..38 {
+        let out = dmin(curve[w], 0.955).to_f32()
+        let target = out / ((1.0 - 0.04) * (1.0 - 0.49) + 0.49 * out)
+        let lo: f64 = -14.0
+        let hi: f64 = 9.0
+        for _ in 0..34 {
+            let mid = 0.5 * (lo + hi)
+            if mixer_film(mid.exp().to_f32(), scatter.to_f32(), REFERENCE_R[w]) > target { lo = mid } else { hi = mid }
+        }
+        absorb[w] = (0.5 * (lo + hi)).exp()
+        by_k[w] = 1.0 / (absorb[w] + 0.15 * scatter + 0.05)
+    }
+    let rows: [[f64; 76]; 45] = [[0.0; 76]; 45]
+    let gram: [[f64; 45]; 45] = [[0.0; 45]; 45]
+    let dot: [f64; 45] = [0.0; 45]
+    let size: [f64; 45] = [0.0; 45]
+    for i in 0..45 {
+        let ks = if i < 18 { CALIBRATED10_KS[i] } else { RESEARCHED10_KS[i - 18] }
+        for w in 0..38 {
+            size[i] += (ks[0][w] + ks[1][w]).to_f64()
+            rows[i][w] = ks[0][w].to_f64() * by_k[w]
+            rows[i][38 + w] = ks[1][w].to_f64() * by_s
+            dot[i] += rows[i][w] * absorb[w] * by_k[w] + rows[i][38 + w] * scatter * by_s
+        }
+        for j in 0..=i {
+            for w in 0..76 { gram[i][j] += rows[i][w] * rows[j][w] }
+            gram[j][i] = gram[i][j]
+        }
+    }
+    let on: Vec<u64> = Vec.from_fn(45) { i => i }
+    let x = rgb10_amounts(gram, dot, on)
+    loop {
+        on.retain { i => x[i] > 0.0 }
+        if on.len() <= RGB10_MOST { break }
+        // The pigment that does least goes.
+        let least = on[0]
+        for i in on { if x[i] * size[i] < x[least] * size[least] { least = i } }
+        on.retain { i => i != least }
+        x = rgb10_amounts(gram, dot, on)
+    }
+    let lat: [f32; 52] = [0.0; 52]
+    let total: f64 = 0.0
+    for i in on {
+        lat[if i < 18 { i } else { i - 18 + LAT_EXTRA }] = x[i].to_f32()
+        total += x[i]
+    }
+    let base = Model.Ten.decode(lat)
+    for k in 0..3 { lat[18 + k] = (rgb[k] - base[k]) * total.to_f32() }
+    lat
+}

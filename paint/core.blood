@@ -1,4 +1,4 @@
-/// A small procedural painting engine (engine 9 of claude-paint).
+/// A small procedural painting engine (engines 9 and 10 of claude-paint).
 ///
 /// Coordinates are in "units": the canvas is always 1000 units wide and `1000 / aspect` units
 /// tall, whatever its pixel resolution, so preview and full renders match. Colours are

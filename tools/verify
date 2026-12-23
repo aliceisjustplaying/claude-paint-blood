@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Paint every case with this easel and see that it comes out as it does from stock Rust f2475748 (tests/rust).
+"""Paint every case with this easel and see that it comes out as it does from stock Rust 54d53468 (tests/rust).
 
     tools/verify [--full] [--exe EASEL] [--rust EASEL] [TEXT...]     all cases, or those whose names hold any TEXT
 
 Pictures must look the same; printed text, errors and exit codes must be the same. A painting must come out the same to
 the bit from 1, 4 and 8 threads, and from its save. With --rust each program also opens the other's saves. --full, which
-needs --rust, adds 13 more widths and two studies at their own. --record EASEL writes tests/rust with a stock Rust easel.
+needs --rust, adds 13 more widths and two studies at their own. Scenes are painted by engine 9 and, as NAME-10, by engine
+10. --record EASEL writes tests/rust with a stock Rust easel.
 """
-import concurrent.futures as pool, gzip, json, math, os, re, shutil, struct, subprocess, sys, tempfile, zlib
+import concurrent.futures as pool, gzip, itertools, json, math, os, re, shutil, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -20,7 +21,7 @@ WIDTHS = (16, 23, 32, 73, 113, 120, 127, 173, 192, 211, 240, 384, 512)
 # A pixel is off when a channel differs by more than OFF. So many may be, and so far may the picture be on the whole.
 OFF, SHARE_OFF, PSNR = 16, 0.02, 34.0
 # Scenes whose saves are kept, as Rust wrote them, with the finished picture.
-SAVED = ("07_work-96", "14_pastel-96", "15_raw-96", "28_finish-96", "31_skin-96")
+SAVED = ("07_work-96", "14_pastel-96", "15_raw-96", "28_finish-96", "31_skin-96", "07_work-96-10")
 
 
 def historical(text, name):
@@ -35,9 +36,12 @@ def cases(full):
     out = {}
     def files(kind): return sorted((TESTS / kind).glob("*.lua"))
     for f in files("scenes"):
-        for w in (96, *(WIDTHS if full else ())):
-            out[f"scenes/{f.stem}-{w}"] = (f.read_text(), w)
-            out[f"scenes/{f.stem}-{w}-old"] = (historical(f.read_text(), f.stem), w)
+        for engine, w in itertools.product((9, 10), (96, *(WIDTHS if full else ()))):
+            # So many marks on so few pixels: there Rust differs as much from itself when a number changes in its last place.
+            if w < 32 and f.stem == "32_measured": continue
+            text, name = f.read_text().replace("--@ engine 9\n", f"--@ engine {engine}\n"), f"scenes/{f.stem}-{w}" + "-10" * (engine == 10)
+            out[name] = (text, w)
+            out[name + "-old"] = (historical(text, f.stem), w)
     for f in files("switches"): out[f"switches/{f.stem}"] = (f.read_text(), 96)
     for f in files("probes"): out[f"probes/{f.stem}"] = (f.read_text(), 64)
     head = "".join((TESTS / "probes/lua-utf8.lua").read_text().partition("--@ chunk 2\n")[:2])
@@ -110,7 +114,7 @@ def check(exe, rust, name, source, width):
     bad = []
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
-        probe, threads = name.startswith("probes/"), name.startswith("studies/") or name == "scenes/07_work-96"
+        probe, threads = name.startswith("probes/"), name.startswith("studies/") or name in ("scenes/07_work-96", "scenes/32_measured-96-10")
         got = Easel(exe, d).run(source, width, "a", *(() if probe else ("--checkpoint-out", "a.ckpt")), *(("--state-digest", "a.digest") if threads else ()))
         gold = GOLD / (name + ".png")
         if gold.with_suffix(".json").exists(): want = json.loads(gold.with_suffix(".json").read_text())

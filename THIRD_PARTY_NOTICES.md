@@ -1,6 +1,6 @@
 # Third-party notices
 
-This is a Blood port of engine 9 of claude-paint, under the same MIT licence (`LICENSE`). Paths under `crates/` and
+This is a Blood port of engines 9 and 10 of claude-paint, under the same MIT licence (`LICENSE`). Paths under `crates/` and
 `scripts/` below are the original project's: https://github.com/aliceisjustplaying/claude-paint.
 
 - `lua/` is a translation of parts of Lua 5.5.1: see `lua/NOTICE.md`.
@@ -153,3 +153,14 @@ these sources and retain their attribution and CC BY 4.0 terms. Selection,
 resampling, averaging and constrained oil-film inference are project
 modifications, not author-endorsed measurements of oil K and S. The fitter
 and runtime code remain MIT.
+
+## Engine 10 pigment measurements
+
+- `scripts/pigment_data/otero-chromates.json`: V. Otero et al., "Barium, zinc and strontium yellows in late 19th–early 20th
+  century oil paintings", Heritage Science 5:46 (2017), https://doi.org/10.1186/s40494-017-0160-3, CC BY 4.0. Values copied from
+  Table 3; the engine's coefficients (`paint/mixer_data10.blood`) are derived from them.
+- `scripts/pigment_data/golden-indian-yellow.json`: Golden Artist Colors, Inc., spectrophotometer data for genuine Indian yellow,
+  Just Paint (2021), https://justpaint.org/meeting-a-ghost-a-sample-of-genuine-indian-yellow/, offered by the publisher as a
+  data set for readers to add to their repositories.
+- `scripts/pigment_data/lbnl-films.json`: values read from the Lawrence Berkeley National Laboratory Pigment Database, charts Y02,
+  R04 and R05, https://coolcolors.lbl.gov/LBNL-Pigment-Database/.
