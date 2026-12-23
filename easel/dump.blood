@@ -1,0 +1,95 @@
+/// `run --dump-state`: every value of the session after a chunk, as named fields that `scripts/state_compare` reads.
+///
+/// "CPSTATE1", the length of a JSON header, the header, then the fields' values, little end first.
+namespace easel
+
+struct Dump { head: Vec<str>, data: std.bytes.Bytes }
+fn Dump.add(mut d: Dump, name: str, dtype: str, shape: [u64], bytes: [u8]) {
+    let dims: Vec<str> = []
+    for n in shape { dims.push("$n") }
+    d.head.push("{\"name\": \"$name\", \"dtype\": \"$dtype\", \"shape\": [${std.text.join(dims, ", ")}], \"offset\": ${d.data.len()}, \"nbytes\": ${bytes.len()}}")
+    d.data.push_bytes(bytes)
+}
+fn Dump.f32s(mut d: Dump, name: str, shape: [u64], v: [f32]) {
+    if v.is_empty() { return }
+    let b = std.bytes.Bytes.with_capacity(v.len() * 4)
+    for x in v { b.push_u32_le(x.to_bits()) }
+    d.add(name, "f32", shape, b)
+}
+fn Dump.u32s(mut d: Dump, name: str, shape: [u64], v: [u32]) {
+    if v.is_empty() { return }
+    let b = std.bytes.Bytes.with_capacity(v.len() * 4)
+    for x in v { b.push_u32_le(x) }
+    d.add(name, "u32", shape, b)
+}
+fn Dump.word(mut d: Dump, name: str, dtype: str, v: u64) { let b = std.bytes.Bytes.new(); b.push_u64_le(v); d.add(name, dtype, [1], b) }
+
+fn dump_shares(mut v: Vec<f32>, l: paint.Latent) {
+    let parts = l.parts.to_vec()
+    v.push(parts.len().to_f32())
+    for q in parts { v.push(q.i.to_f32()); v.push(q.f) }
+}
+/// Each pixel's tubes and films, one after another.
+fn dump_films(mut v: Vec<f32>, films: [paint.Layer]) {
+    v.push(films.len().to_f32())
+    for f in films {
+        v.push(f.share)
+        for x in f.hide { v.push(x) }
+        for x in f.lat.color { v.push(x) }
+        dump_shares(mut v, f.lat)
+    }
+}
+
+pub fn dump_state(q: Session, n: u64, dir: str) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    let d = Dump { head: [], data: std.bytes.Bytes.new() }
+    if q.s.has_canvas {
+        let c = q.s.canvas
+        let hw: [u64; 2] = [c.f.h, c.f.w]
+        let flat: Vec<f32> = []
+        for p in c.px { for v in p { flat.push(v) } }
+        d.f32s("px", [c.f.h, c.f.w, 3], flat)
+        d.f32s("height", hw, c.height)
+        d.f32s("film", hw, c.film)
+        d.f32s("gloss", hw, c.gloss)
+        d.f32s("absorb", hw, c.absorb)
+        d.f32s("wet.vol", hw, c.wet.vol)
+        let hide: Vec<f32> = []
+        for p in c.wet.hide { for v in p { hide.push(v) } }
+        d.f32s("wet.hide", [c.f.h, c.f.w, 10], hide)
+        let lat: Vec<f32> = []
+        let bands: u64 = 0
+        for p in c.wet.lat { bands = p.color.len(); for v in p.color { lat.push(v) } }
+        d.f32s("wet.lat", [c.f.h, c.f.w, bands], lat)
+        let films: Vec<f32> = []
+        for p in c.wet.lat { dump_shares(mut films, p); dump_films(mut films, p.layers) }
+        d.f32s("wet.films", [films.len()], films)
+        d.u32s("wet.stroke", hw, c.wet.stroke)
+        d.u32s("wet.touched", hw, c.wet.touched)
+        d.f32s("wet.cover", hw, c.wet.cover)
+        d.f32s("wet.solv", hw, c.wet.solv)
+        if !c.wet.dry.is_empty() {
+            let dry: Vec<f32> = []
+            for p in c.wet.dry { for v in [p.cure, p.lev, p.seen, p.sub, p.srate, p.th] { dry.push(v) } }
+            d.f32s("wet.clock.px", [c.f.h, c.f.w, 6], dry)
+        }
+        d.word("wet.clock.now", "f64", c.wet.now.to_bits())
+        d.word("tally.secs", "f64", c.tally.secs.to_bits())
+    }
+    d.word("studio.seed", "u64", q.s.p.seed)
+    d.word("studio.chunk", "u64", q.s.p.chunk)
+    d.word("studio.calls", "u64", q.s.p.calls)
+    d.word("studio.clock", "f64", q.s.p.clock.to_bits())
+    d.word("studio.clock0", "f64", q.s.p.clock0.to_bits())
+    let piles: Vec<f32> = []
+    for p in q.s.p.piles.piles { for v in p { piles.push(v) } }
+    d.f32s("studio.piles", [q.s.p.piles.piles.len(), 3], piles)
+    let head = "{\"format\": \"CPSTATE1\", \"chunk\": $n, \"digest\": \"${state_digest(q, n, 0.0).trim_end()}\", \"fields\": [${std.text.join(d.head, ", ")}]}\n"
+    let out = std.bytes.Bytes.with_capacity(head.len() + d.data.len() + 16)
+    out.push_str("CPSTATE1")
+    out.push_u64_le(head.len())
+    out.push_str(head)
+    out.push_bytes(d.data)
+    make_dirs(dir)?
+    let path = "$dir/chunk-${pad0(n, 3)}.state"
+    std.sys.Fs.write(path, out.view_of().to_vec()) catch { e => fail path_trouble(path, e) }
+}

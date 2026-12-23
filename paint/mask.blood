@@ -1,0 +1,390 @@
+/// Coverage over the whole canvas, 0 to 1.
+namespace paint
+
+@derive(keep.Keep)
+pub struct Mask { pub f: Frame, pub data: Vec<f32> }
+
+pub fn Mask.empty(f: Frame) -> Mask { Mask { f, data: Vec.filled(f.w * f.h, 0.0) } }
+pub fn Mask.full(f: Frame) -> Mask { Mask { f, data: Vec.filled(f.w * f.h, 1.0) } }
+
+/// The middle of pixel `x` (or row `y`), in units.
+@inline(always) pub fn mask_mid(f: Frame, x: u64) -> f32 { (x.to_f32() + 0.5) * (1.0 / f.scale) }
+
+/// How many rows one task takes.
+pub const MASK_ROWS: u64 = 16
+
+/// `g` at the middle of every pixel, in units. Safe to call from many threads at once.
+///
+/// A closure given to a function can be run on a worker by a fork that names it, but not from
+/// inside another closure, so what takes one forks its own bands of rows.
+pub fn Mask.from_fn(f: Frame, g: (f32, f32) -> f32 from {}) -> Mask needs { std.tasks.Tasks } {
+    let data: Vec<f32> = Vec.with_capacity(f.w * f.h)
+    scope {
+        let bands = Vec.new_linear()
+        for b in 0..div_ceil(f.h, MASK_ROWS) { bands.push_linear(fork { mask_fn_band(f, b, g) }) }
+        bands.drain_with({ move t => data.append_copy(std.tasks.Task.join_ok(move t)) })
+    }
+    Mask { f, data: move data }
+}
+priv fn mask_fn_band(f: Frame, b: u64, g: (f32, f32) -> f32 from {}) -> Vec<f32> {
+    let y0 = b * MASK_ROWS
+    let rows = umin(f.h - y0, MASK_ROWS)
+    let v: Vec<f32> = Vec.filled(f.w * rows, 0.0)
+    for y in 0..rows {
+        let yu = mask_mid(f, y0 + y)
+        for x in 0..f.w { v[y * f.w + x] = g(mask_mid(f, x), yu) }
+    }
+    v
+}
+/// `g` of every index and value, on this thread: for work of a few operations.
+@inline
+priv fn mask_each(mut data: Vec<f32>, g: (u64, f32) -> f32) { for i in 0..data.len() { data[i] = g(i, data[i]) } }
+
+/// Three box blurs, close to a Gaussian of `radius` units.
+pub fn Mask.blur(move m: Mask, radius: f32) -> Mask needs { std.tasks.Tasks } {
+    let r = (radius * m.f.scale / 1.7).round().to_u64()
+    if r == 0 { return m }
+    let tmp: Vec<f32> = []
+    for _ in 0..3 {
+        box_blur_into(m.data, m.f.w, m.f.h, r, mut tmp)
+        std.mem.swap(mut m.data, mut tmp)
+    }
+    m
+}
+/// Breaks up the outline with noise of `period` units, moving it by up to about `amount`; `edge` is
+/// how wide it then fades.
+pub fn Mask.roughen(m: Mask, seed: u32, period: f32, amount: f32, edge: f32) -> Mask needs { std.tasks.Tasks } {
+    let n = Fbm.new(seed, 5, period)
+    let sd = m.signed_distance_px()
+    let f = m.f
+    let half = fmax(edge * f.scale * 0.5, 0.5)
+    let shift = amount * f.scale
+    let band = shift.abs() * 1.25 + half + 1.0
+    std.tasks.par_for_chunks_mut(mut sd, f.w) { y, row =>
+        for x in 0..row.len() {
+            let v = m.data[y * f.w + x]
+            let d = if row[x].abs() < 1.0 && v > 0.0 && v < 1.0 { v - 0.5 } else { row[x] }
+            row[x] = if d.abs() > band { if d > 0.0 { 1.0 } else { 0.0 } } else { smoothstep(-half, half, d + n.get(mask_mid(f, x), mask_mid(f, y)) * shift) }
+        }
+    }
+    Mask { f, data: move sd }
+}
+
+pub fn Mask.map(move m: Mask, g: f32 -> f32) -> Mask {
+    for v in mut m.data { v = g(v) }
+    m
+}
+pub fn Mask.mul(move m: Mask, o: Mask) -> Mask {
+    mask_each(mut m.data) { i, v => v * o.data[i] }
+    m
+}
+pub fn Mask.union(move m: Mask, o: Mask) -> Mask {
+    mask_each(mut m.data) { i, v => fmax(v, o.data[i]) }
+    m
+}
+pub fn Mask.subtract(move m: Mask, o: Mask) -> Mask {
+    mask_each(mut m.data) { i, v => v * (1.0 - o.data[i]) }
+    m
+}
+pub fn Mask.invert(move m: Mask) -> Mask {
+    mask_each(mut m.data) { _, v => 1.0 - v }
+    m
+}
+@inline pub fn Mask.at(m: Mask, i: u64) -> f32 { m.data[i] }
+
+/// Read between pixels, bilinearly, the border carried on outside.
+pub fn Mask.sample(m: Mask, x: f32, y: f32) -> f32 { mask_sample_with(m.f, x, y, { i => m.data[i] }) }
+/// The same for a mask held in another layout.
+@inline
+pub fn mask_sample_with(f: Frame, x: f32, y: f32, pixel: u64 -> f32) -> f32 {
+    let px = x * f.scale - 0.5
+    let py = y * f.scale - 0.5
+    let x0 = px.floor()
+    let y0 = py.floor()
+    let tx = px - x0
+    let ty = py - y0
+    let i0 = umin(x0.to_u64(), f.w - 1)
+    let i1 = umin((x0 + 1.0).to_u64(), f.w - 1)
+    let j0 = umin(y0.to_u64(), f.h - 1) * f.w
+    let j1 = umin((y0 + 1.0).to_u64(), f.h - 1) * f.w
+    let v: [f32; 4] = [0.0; 4]
+    for k in 0..4 { v[k] = pixel((if k < 2 { j0 } else { j1 }) + if k % 2 == 0 { i0 } else { i1 }) }
+    let a = lerp(v[0], v[1], tx)
+    a + (lerp(v[2], v[3], tx) - a) * ty
+}
+
+/// How far each pixel is inside the outline, in units; negative outside.
+pub fn Mask.distance(m: Mask) -> Mask needs { std.tasks.Tasks } {
+    let sd = m.signed_distance_px()
+    let inv = 1.0 / m.f.scale
+    mask_each(mut sd) { _, d => d * inv }
+    Mask { f: m.f, data: move sd }
+}
+/// The same in pixels.
+pub fn Mask.signed_distance_px(m: Mask) -> Vec<f32> needs { std.tasks.Tasks } {
+    let f = m.f
+    let inside = m.inside()
+    let other = edt_other(inside, f.w, f.h)
+    let out: Vec<f32> = Vec.filled(f.w * f.h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, f.w * MASK_ROWS) { c, part =>
+        let e = EdtRows.new(other, f.w, f.h, c * MASK_ROWS, part.len() / f.w)
+        for r in 0..e.rows {
+            e.run(inside, r)
+            for x in 0..f.w { part[r * f.w + x] = e.sd[x] }
+        }
+    }
+    out
+}
+/// Whether each pixel is at least half covered.
+pub fn Mask.inside(m: Mask) -> Vec<bool> {
+    let v: Vec<bool> = Vec.filled(m.data.len(), false)
+    for i in 0..v.len() { v[i] = m.data[i] >= 0.5 }
+    v
+}
+/// The outline moved out by `d` units (in when negative).
+pub fn Mask.offset(m: Mask, d: f32) -> Mask needs { std.tasks.Tasks } {
+    let sd = m.signed_distance_px()
+    let k = d * m.f.scale
+    mask_each(mut sd) { _, v => fclamp(v + k + 0.5, 0.0, 1.0) }
+    Mask { f: m.f, data: move sd }
+}
+pub fn Mask.dilate(m: Mask, d: f32) -> Mask needs { std.tasks.Tasks } { m.offset(d.abs()) }
+pub fn Mask.erode(m: Mask, d: f32) -> Mask needs { std.tasks.Tasks } { m.offset(-d.abs()) }
+/// A strip `width` units wide just inside the outline.
+pub fn Mask.rim(m: Mask, width: f32, soft: f32) -> Mask needs { std.tasks.Tasks } {
+    let sd = m.signed_distance_px()
+    let w0 = width * m.f.scale
+    let s = fmax(soft, 1e-3) * m.f.scale
+    mask_each(mut sd) { _, v => fclamp(v + 0.5, 0.0, 1.0) * (1.0 - smoothstep(w0 - s * 0.5, w0 + s * 0.5, v)) }
+    Mask { f: m.f, data: move sd }
+}
+/// 1 where the value is between `lo` and `hi`.
+pub fn Mask.band(move m: Mask, lo: f32, hi: f32, soft: f32) -> Mask {
+    let s = fmax(soft, 1e-6)
+    mask_each(mut m.data) { _, v => smoothstep(lo - s, lo + s, v) * (1.0 - smoothstep(hi - s, hi + s, v)) }
+    m
+}
+/// The outline faded over `width` units, which can vary along it.
+pub fn Mask.soften(m: Mask, width: (f32, f32) -> f32 from {}) -> Mask needs { std.tasks.Tasks } { soften_region(m.f, m.inside(), Mask.from_fn(m.f, width).data) }
+/// The same, keeping the mask's own partial values.
+pub fn Mask.soften_graded(m: Mask, width: (f32, f32) -> f32 from {}) -> Mask needs { std.tasks.Tasks } {
+    let out = m.soften(width)
+    mask_each(mut out.data) { i, r => if m.data[i] >= 0.5 { fmin(r, m.data[i]) } else { fmax(r, m.data[i]) } }
+    out
+}
+/// Fades outwards from the outline over `d` units.
+pub fn Mask.reach(m: Mask, d: (f32, f32) -> f32 from {}) -> Mask needs { std.tasks.Tasks } {
+    let f = m.f
+    let far = Mask.from_fn(f, d)
+    let inside = m.inside()
+    let other = edt_other(inside, f.w, f.h)
+    let out: Vec<f32> = Vec.filled(f.w * f.h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, f.w * MASK_ROWS) { c, part =>
+        let e = EdtRows.new(other, f.w, f.h, c * MASK_ROWS, part.len() / f.w)
+        for r in 0..e.rows {
+            e.run(inside, r)
+            for x in 0..f.w {
+                let v = m.data[(e.y0 + r) * f.w + x]
+                let j = e.near[x]
+                part[r * f.w + x] = if j == std.u32.MAX { v } else { fmax(1.0 - smoothstep(0.0, fmax(far.data[j.to_u64()] * f.scale, 1.0), -e.sd[x]), v) }
+            }
+        }
+    }
+    Mask { f, data: move out }
+}
+/// A region's outline faded over `width` units, a plane read at the region's nearest pixel.
+pub fn soften_region(f: Frame, inside: Vec<bool>, width: Vec<f32>) -> Mask needs { std.tasks.Tasks } {
+    let other = edt_other(inside, f.w, f.h)
+    let out: Vec<f32> = Vec.filled(f.w * f.h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, f.w * MASK_ROWS) { c, part =>
+        let e = EdtRows.new(other, f.w, f.h, c * MASK_ROWS, part.len() / f.w)
+        for r in 0..e.rows {
+            e.run(inside, r)
+            for x in 0..f.w {
+                let j = e.near[x]
+                if j != std.u32.MAX {
+                    let s = fmax(width[j.to_u64()] * f.scale, 1.0)
+                    part[r * f.w + x] = smoothstep(-0.5 * s, 0.5 * s, e.sd[x])
+                }
+            }
+        }
+    }
+    Mask { f, data: move out }
+}
+
+// The distance transform. For each pixel, a sweep down and up its column finds the nearest pixel
+// on the other side of the outline. Along a row those distances are parabolas, and the lowest at
+// each pixel is the exact answer (Felzenszwalb and Huttenlocher).
+
+priv fn edt_other(inside: Vec<bool>, w: u64, h: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let other: Vec<u32> = Vec.filled(w * h, 0)
+    std.tasks.par_for_chunks_mut(mut other, h * MASK_ROWS) { c, part => edt_columns(inside, w, h, c * MASK_ROWS, mut part) }
+    other
+}
+/// A band of rows, answered one at a time.
+struct EdtRows {
+    w: u64
+    y0: u64
+    rows: u64
+    /// `edt_other` for these rows, a row at a time.
+    opp: Vec<u32>
+    din: EdtRow
+    dout: EdtRow
+    /// The row's distances inside the region (negative outside), in pixels.
+    sd: Vec<f32>
+    /// The region's nearest pixel, itself when inside; `u32.MAX` when there is none.
+    near: Vec<u32>
+}
+priv fn EdtRows.new(other: Vec<u32>, w: u64, h: u64, y0: u64, rows: u64) -> EdtRows {
+    let opp: Vec<u32> = Vec.filled(w * rows, 0)
+    for x in 0..w { for r in 0..rows { opp[r * w + x] = other[x * h + y0 + r] } }
+    EdtRows { w, y0, rows, opp, din: EdtRow.new(w), dout: EdtRow.new(w), sd: Vec.filled(w, 0.0), near: Vec.filled(w, 0) }
+}
+priv fn EdtRows.run(mut e: EdtRows, inside: Vec<bool>, r: u64) {
+    let y = e.y0 + r
+    let pix = inside.view_of()[y * e.w..(y + 1) * e.w]
+    let opp = e.opp.view_of()[r * e.w..(r + 1) * e.w]
+    e.din.run(true, pix, opp, y)
+    e.dout.run(false, pix, opp, y)
+    for x in 0..e.w {
+        e.sd[x] = if pix[x] { e.dout.d[x].sqrt() - 0.5 } else { 0.5 - e.din.d[x].sqrt() }
+        e.near[x] = if pix[x] { (y * e.w + x).to_u32() } else { e.din.near[x] }
+    }
+}
+
+/// For columns `x0` on: the row of the nearest pixel in the column that is on the other side of the
+/// outline, the upper of two as near, `u32.MAX` for none. `out` holds a column at a time.
+priv fn edt_columns(inside: Vec<bool>, w: u64, h: u64, x0: u64, mut out: [u32]) {
+    let n = out.len() / h
+    let last: [[u32; 2]; 16] = [[std.u32.MAX; 2]; 16]
+    for y in 0..h {
+        for c in 0..umin(n, 16) {
+            let here = if inside[y * w + x0 + c] { 1 } else { 0 }
+            last[c][here] = y.to_u32()
+            out[c * h + y] = last[c][1 - here]
+        }
+    }
+    last = [[std.u32.MAX; 2]; 16]
+    for k in 0..h {
+        let y = h - 1 - k
+        for c in 0..umin(n, 16) {
+            let here = if inside[y * w + x0 + c] { 1 } else { 0 }
+            last[c][here] = y.to_u32()
+            let below = last[c][1 - here]
+            let above = out[c * h + y]
+            if below != std.u32.MAX && (above == std.u32.MAX || below - y.to_u32() < y.to_u32() - above) { out[c * h + y] = below }
+        }
+    }
+}
+
+/// Working space for one row of the transform, and its answer.
+struct EdtRow {
+    /// The parabolas on the lower envelope: their column, their height at column 0, where each begins.
+    at: Vec<u64>
+    g: Vec<f64>
+    z: Vec<f64>
+    d: Vec<f32>
+    near: Vec<u32>
+}
+priv fn EdtRow.new(w: u64) -> EdtRow {
+    EdtRow { at: Vec.filled(w, 0), g: Vec.filled(w, 0.0), z: Vec.filled(w, 0.0), d: Vec.filled(w, 0.0), near: Vec.filled(w, 0) }
+}
+/// The squared distance from each pixel of row `y` that isn't on side `want` to the nearest that
+/// is. Values on the side itself mean nothing.
+priv fn EdtRow.run(mut e: EdtRow, want: bool, pix: [bool], opp: [u32], y: u64) {
+    let w = pix.len()
+    let n: u64 = 0
+    for x in 0..w {
+        let c: f64 = 0.0
+        if pix[x] == want {
+            // Inside a run of such pixels, one at an end is always nearer to what is outside it.
+            if x > 0 && x + 1 < w && pix[x - 1] == want && pix[x + 1] == want { continue }
+        } else {
+            if opp[x] == std.u32.MAX { continue }
+            let dy = y.to_f64() - opp[x].to_f64()
+            c = (dy * dy).to_f32().to_f64()
+        }
+        let g = c + x.to_f64() * x.to_f64()
+        let s = -std.f64.INFINITY
+        while n > 0 {
+            s = (g - e.g[n - 1]) / (2.0 * (x - e.at[n - 1]).to_f64())
+            if s > e.z[n - 1] { break }
+            n -= 1
+        }
+        e.at[n] = x
+        e.g[n] = g
+        e.z[n] = s
+        n += 1
+    }
+    if n == 0 {
+        for x in 0..w {
+            e.d[x] = std.f32.MAX
+            e.near[x] = std.u32.MAX
+        }
+        return
+    }
+    let q: u64 = 0
+    for k in 0..n {
+        let p = e.at[k]
+        let row = if pix[p] == want { y } else { opp[p].to_u64() }
+        let end = if k + 1 < n {
+            if e.z[k + 1] < 0.0 { 0 } else { umin(e.z[k + 1].to_u64() + 1, w) }
+        } else { w }
+        let base = e.g[k] - p.to_f64() * p.to_f64()
+        let near = (row * w + p).to_u32()
+        edt_span(mut e.d, mut e.near, q, end, p.to_f64(), base, near)
+        q = umax(q, end)
+    }
+}
+@inline
+priv fn edt_span(mut d: [f32], mut near: [u32], from: u64, to: u64, p: f64, base: f64, j: u32) {
+    for q in from..to {
+        let dx = q.to_f64() - p
+        d[q] = (dx * dx + base).to_f32()
+        near[q] = j
+    }
+}
+
+test "distances are exact on both sides of an edge" {
+    provide { std.tasks.PoolTasks } {
+        let f = Frame.new(40, 30, 0.04)
+        let m = Mask.empty(f)
+        for y in 10..20 { for x in 5..25 { m.data[y * 40 + x] = 1.0 } }
+        let d = m.signed_distance_px()
+        assert d[15 * 40 + 5] == 0.5 && d[15 * 40 + 4] == -0.5 && d[15 * 40 + 15] == 4.5 && d[15 * 40 + 35] == -10.5
+        assert (d[7 * 40 + 1] - (0.5 - 5.0)).abs() < 1e-6
+        let none = Mask.empty(f).signed_distance_px()
+        assert none[0] < -1e18
+    }
+}
+test "every distance matches a search of the whole canvas" {
+    provide { std.tasks.PoolTasks } {
+        let f = Frame.new(37, 41, 0.037)
+        let r = Rng.new(5)
+        let m = Mask.empty(f)
+        for i in 0..m.data.len() { if r.f() < 0.02 { m.data[i] = 1.0 } }
+        for y in 20..30 { for x in 10..30 { m.data[y * 37 + x] = 1.0 } }
+        let d = m.signed_distance_px()
+        for i in 0..d.len() {
+            let best: f32 = 1e9
+            for j in 0..d.len() {
+                if (m.data[j] >= 0.5) != (m.data[i] >= 0.5) {
+                    let dx = (i % 37).to_f32() - (j % 37).to_f32()
+                    let dy = (i / 37).to_f32() - (j / 37).to_f32()
+                    best = fmin(best, dx * dx + dy * dy)
+                }
+            }
+            let want = if m.data[i] >= 0.5 { best.sqrt() - 0.5 } else { 0.5 - best.sqrt() }
+            assert d[i] == want
+        }
+    }
+}
+test "softening fades over the width asked for" {
+    provide { std.tasks.PoolTasks } {
+        let f = Frame.new(100, 60, 0.1)
+        let m = Mask.from_fn(f, { x, _ => if x < 500.0 { 1.0 } else { 0.0 } })
+        let s = m.soften({ _, y => if y < 300.0 { 200.0 } else { 10.0 } })
+        assert (s.data[10 * 100 + 49] - 0.5).abs() < 0.05 && s.data[10 * 100 + 45] < 0.9 && s.data[50 * 100 + 45] == 1.0
+        assert (m.sample(500.0, 300.0) - 0.5).abs() < 1e-4
+    }
+}

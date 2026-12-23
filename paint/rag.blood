@@ -1,0 +1,683 @@
+/// A rag: a soft cotton pad wiped or blotted over open wet paint to lift it.
+namespace paint
+
+pub const RAG_MM_S: f64 = 150.0
+pub const RAG_BLOT_PRESS: f64 = 0.6
+pub const RAG_REFOLD: f64 = 3.0
+pub const RAG_FRESH: f64 = 5.0
+pub const RAG_DIP: f64 = 2.5
+
+pub const PAD_MM: f32 = 40.0
+pub const DAMP_HALF_MIN: f64 = 3.0
+/// A rag this loaded is full.
+pub const RAG_FULL: f32 = 0.95
+
+const RAG_LIFT_K: f32 = 4.0
+const RAG_BLOT: f32 = 0.8
+const RAG_BRIDGE_MM: f32 = 0.7
+const RAG_SAG_UM: f32 = 60.0
+const RAG_WICK: f32 = 0.25
+const RAG_CAP_UM: f32 = 400.0
+const RAG_DRY_DAMP: f32 = 0.01
+const RAG_FACES: f64 = 12.0
+const RAG_CREASE_MM: f32 = 3.0
+const RAG_SHIFT_MM: f32 = 25.0
+const RAG_MISS0: f32 = 0.25
+const RAG_MISS1: f32 = 0.5
+const RAG_FOLD_PRESS: f32 = 0.2
+const RAG_DAMP_LIFT: f32 = 1.0
+const RAG_DAMP_REACH: f32 = 0.3
+const RAG_DAMP_WICK: f32 = 0.3
+const RAG_SLOW_COATS: f32 = 0.04
+const RAG_SLOW_DAMP: f32 = 1.0
+const RAG_RIM_PRESS: f32 = 0.3
+const RAG_RIM_EDGE: f32 = 0.85
+const RAG_WANDER_W: f32 = 0.25
+const RAG_WANDER_OFF: f32 = 0.15
+const RAG_FRAY: f32 = 0.35
+const RAG_FRAY_MM: f32 = 6.0
+const RAG_END_MM: f32 = 8.0
+const RAG_SOAK: f32 = 0.35
+const RAG_SMEAR: f32 = 0.2
+
+/// Paint a rag pushes along with it: coats times pixels, and solvent in um times pixels.
+@derive(keep.Keep)
+pub struct RagPool { pub vol: f32, pub lat: Latent, pub hide: [f32; 10], pub cure: f32, pub solv: f32 }
+pub fn RagPool.new() -> RagPool { RagPool { vol: 0.0, lat: Latent.empty(), hide: [0.0; 10], cure: 0.0, solv: 0.0 } }
+/// The same between strokes, in mm3.
+@derive(keep.Keep)
+pub struct RagMobile { pub mm3: f32, pub lat: Latent, pub hide: [f32; 10], pub cure: f32, pub solv_mm3: f32, pub at_min: f64, pub at_secs: f64 }
+pub fn RagMobile.new() -> RagMobile { RagMobile { mm3: 0.0, lat: Latent.empty(), hide: [0.0; 10], cure: 0.0, solv_mm3: 0.0, at_min: 0.0, at_secs: 0.0 } }
+
+/// How long the cloth stays on a place, and how far it slides there.
+@derive(Copy) pub struct RagTouch { pub secs: f32, pub slip_mm: f32 }
+@derive(Copy) priv struct RagSeg { a: Pt, t: Pt, l: f32, s: f32, side: Pt }
+
+@derive(keep.Keep)
+pub struct Rag {
+    pub width: f32
+    pub load: f32
+    pub soaked: f32
+    pub damp: f32
+    pub wet_at: f64
+    pub fold: u32
+    pub seed: u64
+    pub solvent_mm3: f64
+    pub mobile: RagMobile
+}
+pub fn Rag.new(width: f32, seed: u64) -> Rag {
+    Rag { width: fmax(width, 0.1), load: 0.0, soaked: 0.0, damp: 0.0, wet_at: 0.0, fold: 0, seed, solvent_mm3: 0.0, mobile: RagMobile.new() }
+}
+/// Folds a fresh face out.
+@overflow(wrap)
+pub fn Rag.refold(mut r: Rag, mut t: Tally) {
+    r.fold += 1
+    r.load = fclamp(r.soaked, 0.0, 1.0)
+    r.mobile = RagMobile.new()
+    t.secs += RAG_REFOLD
+}
+/// Damps it with solvent.
+pub fn Rag.dip(mut r: Rag, amount: f32, now_min: f64, mut t: Tally) {
+    r.evaporate(now_min + RAG_DIP / 60.0)
+    r.damp = fmax(r.damp, fclamp(amount, 0.0, 1.0))
+    t.secs += RAG_DIP
+}
+pub fn Rag.evaporate(mut r: Rag, now_min: f64) {
+    r.damp = r.damp_at(now_min)
+    r.wet_at = dmax(r.wet_at, now_min)
+}
+pub fn Rag.damp_at(r: Rag, now_min: f64) -> f32 {
+    let dt = now_min - r.wet_at
+    if !(dt > 0.0 && r.damp > 0.0) { return r.damp }
+    let d = (r.damp.to_f64() * (-dt * 0.693147180559945309 / DAMP_HALF_MIN).exp()).to_f32()
+    if d < RAG_DRY_DAMP { 0.0 } else { d }
+}
+priv fn rag_thirst(r: Rag) -> f32 { 1.0 - sq(fclamp(r.load, 0.0, 1.0)) }
+@overflow(wrap)
+priv fn rag_cloth_seed(r: Rag, s: u64) -> u64 { r.seed ^ (r.fold.to_u64() * 0x9E37_79B9_7F4A_7C15) ^ (s * 0xD6E8_FEB8_6659_FD93) }
+
+pub fn Tally.rag_stroke(mut t: Tally, len_mm: f64, w_mm: f64) {
+    let hop = dmax(len_mm, PACE_HOP_MIN_W * w_mm)
+    let aim = PACE_FITTS_A + PACE_FITTS_B * (1.0 + hop / (2.0 * dmax(w_mm, 0.05))).log2()
+    t.strokes += 1
+    t.length_mm += len_mm
+    t.secs += aim + len_mm / RAG_MM_S
+}
+pub fn Tally.rag_blot(mut t: Tally) {
+    t.touches += 1
+    t.secs += touch_secs() + RAG_BLOT_PRESS
+}
+
+/// The largest value within `r` of each of `n` places `step` apart in `src`, written at the same places.
+priv fn rag_slide_max(src: [f32], at: u64, step: u64, n: u64, r: u64, mut dq: Vec<u64>, mut out: [f32]) {
+    dq.clear()
+    let head: u64 = 0
+    for j in 0..n + r {
+        if j < n {
+            let v = src[at + j * step]
+            while dq.len() > head && src[at + dq[dq.len() - 1] * step] <= v { dq.truncate(dq.len() - 1) }
+            dq.push(j)
+        }
+        if j < r { continue }
+        let i = j - r
+        while dq[head] + r < i { head += 1 }
+        out[at + i * step] = src[at + dq[head] * step]
+    }
+}
+/// The largest value within `r` pixels each way.
+pub fn rag_local_max(v: [f32], w: u64, h: u64, r: u64) -> Vec<f32> {
+    if r == 0 || w == 0 || h == 0 { return v.to_vec() }
+    let a: Vec<f32> = Vec.filled(v.len(), 0.0)
+    let b: Vec<f32> = Vec.filled(v.len(), 0.0)
+    let dq: Vec<u64> = []
+    for y in 0..h { rag_slide_max(v, y * w, 1, w, r, mut dq, mut a) }
+    for x in 0..w { rag_slide_max(a, x, w, h, r, mut dq, mut b) }
+    b
+}
+
+/// How well the folds of the cloth touch at a place on it, pressed `p`.
+@inline
+priv fn rag_cloth(u: f32, v: f32, seed: u64, p: f32) -> f32 {
+    let t = 0.55 * vnoise(u / RAG_CREASE_MM, v / RAG_SHIFT_MM, seed) + 0.45 * vnoise(u / (3.0 * RAG_CREASE_MM), v / (2.0 * RAG_SHIFT_MM), seed ^ 0x51ED)
+    let sh = RAG_FOLD_PRESS * (fclamp(p, 0.0, 1.0) - 0.5)
+    smoothstep(RAG_MISS0 - sh, RAG_MISS1 - sh, t)
+}
+
+/// How the cloth lies on a point: how much of it passes, how well it touches, how near its rim, and how hard it presses.
+@derive(Copy) pub struct RagExpo { pub pad: f32, pub cloth: f32, pub rim: f32, pub press: f32 }
+const RAG_AWAY: RagExpo = RagExpo { pad: 0.0, cloth: 0.0, rim: 0.0, press: 0.0 }
+@derive(Copy) priv struct RagStep { r: f32, len: f32, p: f32, mmu: f32, cs: u64 }
+
+priv fn rag_pad(pieces: [RagSeg], q: RagStep, x: f32, y: f32) -> RagExpo {
+    let r = q.r
+    let cs = q.cs
+    let o = RAG_AWAY
+    for g in pieces {
+        let qx = x - g.a.x
+        let qy = y - g.a.y
+        let sp = qx * g.t.x + qy * g.t.y
+        let d = qx * g.side.x + qy * g.side.y
+        let ad = d.abs()
+        if ad >= r { continue }
+        let c = (r * r - d * d).sqrt()
+        let over = fmin(sp + c, g.l) - fmax(sp - c, 0.0)
+        if over <= 0.0 { continue }
+        let sg = g.s + sp
+        let fray = 0.6 * vnoise(sg * q.mmu / RAG_FRAY_MM, if d > 0.0 { 3.1 } else { 7.3 }, cs ^ 0xD4) + 0.4 * vnoise(sg * q.mmu * 3.0 / RAG_FRAY_MM, if d > 0.0 { 5.2 } else { 9.4 }, cs ^ 0xD5)
+        let re = r * (1.0 - RAG_FRAY * fray)
+        let edge = 1.0 - smoothstep(RAG_RIM_EDGE * re, re, ad)
+        if edge <= 0.0 { continue }
+        let start = fclamp((sg + r * (1.2 * vnoise(d * q.mmu / RAG_END_MM, 13.7, cs ^ 0xE6) - 0.4)) / (0.25 * r), 0.0, 1.0)
+        let end = fclamp((q.len + r * (1.2 * vnoise(d * q.mmu / RAG_END_MM, 11.3, cs ^ 0xE5) - 0.4) - sg) / (0.25 * r), 0.0, 1.0)
+        let e = over / (2.0 * r) * edge * start * end
+        if e <= 0.0 { continue }
+        let rm = fmax(smoothstep(0.4 * re, re, ad), smoothstep(q.len - r, q.len + 0.5 * r, sg))
+        let pr = 1.0 - smoothstep(RAG_RIM_PRESS * re, re, ad)
+        o.pad += e
+        o.cloth += e * rag_cloth(d * q.mmu, sg * q.mmu, cs, q.p)
+        o.rim += e * rm
+        o.press += e * pr
+    }
+    if o.pad <= 0.0 { RAG_AWAY } else { RagExpo { pad: o.pad, cloth: o.cloth / o.pad, rim: o.rim / o.pad, press: o.press / o.pad } }
+}
+
+pub struct RagPass { pub pressure: f32, pub angle: f32, pub passes: u32, pub refold: Option<f32>, pub seed: u64, pub graded: bool }
+
+/// Brings the pigment plane up, which stays empty until paint is laid.
+priv fn rag_ready(mut c: Canvas) {
+    let n = c.f.w * c.f.h
+    if c.wet.lat.len() != n { c.wet.lat = Vec.from_fn(n) { _ => Latent.empty() } }
+}
+/// Takes volume and its share of the solvent off a pixel. Returns the solvent, in coats.
+priv fn rag_take(mut w: Wet, i: u64, take: f32) -> f32 {
+    let v0 = w.vol[i]
+    let ts: f32 = 0.0
+    let s = w.solv[i]
+    if s > 0.0 && v0 > 0.0 {
+        let tu = fmin(s * take / v0, s)
+        w.solv[i] = s - tu
+        ts = tu / COAT_UM
+    }
+    w.vol[i] = v0 - take
+    if v0 - take < 1e-5 && w.dry.len() > 0 { w.dry[i].cure = 0.0 }
+    ts
+}
+/// Adds `v` coats taken from pixel `i` to what was got.
+priv fn rag_gather(mut got: RagPool, lat: Latent, h: [f32; 10], n: u64, cure: f32, v: f32) {
+    got.lat.add_parts(lat, v)
+    got.lat.add_scaled(lat, v)
+    for q in 0..n { got.hide[q] += h[q] * v }
+    got.cure += cure * v
+    got.vol += v
+}
+
+@derive(Copy) priv struct RagRow { near: f32, i: u64, take: f32 }
+
+/// Presses the cloth on every pixel of `bbox` (units) that `expo` reaches, and lifts paint into it. Returns the mm3 lifted.
+priv fn rag_contact(mut c: Canvas, mut rag: Rag, bbox: Span4, pressure: f32, touch: RagTouch, mut pool: Option<RagPool>, expo: (f32, f32) -> RagExpo) -> f64 {
+    let f = c.f
+    let s = f.scale
+    let r = Rect.of((bbox.x0 * s).floor().to_u64(), (bbox.y0 * s).floor().to_u64(), umin((bbox.x1 * s).ceil().to_u64() + 1, f.full_w), umin((bbox.y1 * s).ceil().to_u64() + 1, f.full_h))
+    if r.is_empty() { return 0.0 }
+    let .Some(b) = f.clip(r) else { return 0.0 }
+    let p = fclamp(pressure, 0.0, 1.0)
+    let px_mm = c.px_mm()
+    let rb = umax((RAG_BRIDGE_MM / px_mm).round().to_u64(), 1)
+    let g = Rect.of(b.x0.saturating_sub(rb), b.y0.saturating_sub(rb), umin(b.x1 + rb, f.w), umin(b.y1 + rb, f.h))
+    let bw = g.w()
+    let surf: Vec<f32> = Vec.with_capacity(bw * g.h())
+    for y in g.y0..g.y1 {
+        for x in g.x0..g.x1 {
+            let i = y * f.w + x
+            surf.push(c.height[i] + fmax(c.wet.vol[i], 0.0) * COAT_UM)
+        }
+    }
+    let peaks = rag_local_max(surf, bw, g.h(), rb)
+    rag.evaporate(c.now_min())
+    let d = fclamp(rag.damp, 0.0, 1.0)
+    let reach0 = RAG_SAG_UM * (0.25 + 1.5 * p) * (1.0 + RAG_DAMP_REACH * d)
+    let wick0 = RAG_WICK + (1.0 - RAG_WICK) * fmin(RAG_DAMP_WICK * d, 1.0)
+    let k = RAG_LIFT_K * (0.7 + 0.6 * p) * rag_thirst(rag) * (1.0 + RAG_DAMP_LIFT * d)
+    let timed = c.wet.dry.len() > 0
+    let asks: Vec<Share> = []
+    let rows: Vec<u64> = Vec.with_capacity(b.h())
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = y * f.w + x
+            let v = c.wet.vol[i]
+            if v <= 1e-6 { continue }
+            let q = expo(f.ux(x), f.uy(y))
+            if q.pad * q.cloth <= 0.0 { continue }
+            let fl: f32 = if timed { fmax(drying_fluid(c.wet.dry[i].cure), 0.0).sqrt() } else { 1.0 }
+            if fl <= 0.0 { continue }
+            let j = (y - g.y0) * bw + (x - g.x0)
+            let reach = if q.press < 1.0 { RAG_SAG_UM * (0.25 + 1.5 * p * q.press) * (1.0 + RAG_DAMP_REACH * d) } else { reach0 }
+            let wick = if q.press < 1.0 { wick0 * q.press } else { wick0 }
+            let near = fclamp((surf[j] - (peaks[j] - reach)) / COAT_UM, 0.0, v)
+            let avail = near + wick * (v - near)
+            let frac = (1.0 - exact_exp(-k * fl * q.pad)) * q.cloth
+            let h = RAG_SLOW_COATS * (2.0 - near / v) / (1.0 + RAG_SLOW_DAMP * d)
+            let take = fmin(avail * frac * v / (v + h), v)
+            if take > 0.0 { asks.push(Share { i, f: take }) }
+        }
+        rows.push(asks.len())
+    }
+    let unit = px_mm.to_f64() * px_mm.to_f64() * (COAT_UM.to_f64() / 1000.0)
+    let w_mm = (rag.width * c.mm_per_unit).to_f64()
+    let cap = w_mm * w_mm * (RAG_CAP_UM.to_f64() / 1000.0)
+    let want: f64 = 0.0
+    for a in asks { want += a.f.to_f64() }
+    want *= unit
+    let room = dmax(1.0 - rag.load.to_f64(), 0.0) * cap
+    let scale: f32 = if want > room { (room / want).to_f32() } else { 1.0 }
+    let pooled = pool is .Some(_)
+    let props: u64 = if c.on.drain { 10 } else { 5 }
+    let got = RagPool.new()
+    let lifted: f64 = 0.0
+    let lifted_s: f64 = 0.0
+    let below: Vec<Layer> = []
+    let top: Vec<Layer> = []
+    let k0: u64 = 0
+    if asks.len() > 0 { rag_ready(mut c) }
+    for k1 in rows {
+        let row: f32 = 0.0
+        let row_s: f32 = 0.0
+        for a in k0..k1 {
+            let i = asks[a].i
+            let take = asks[a].f * scale
+            if take <= 0.0 { continue }
+            let cure: f32 = if timed { c.wet.dry[i].cure } else { 0.0 }
+            let ts: f32 = 0.0
+            if c.wet.lat[i].layers.len() > 0 {
+                c.wet.lat[i].split_top(c.wet.vol[i], c.wet.hide[i], take, c.on.drain, mut below, mut top)
+                let left = layers_finish(mut below)
+                let up = layers_finish(mut top)
+                if pooled { rag_gather(mut got, up.lat, if c.on.drain { fluid_of(up.hide) } else { up.hide }, props, cure, take) }
+                ts = rag_take(mut c.wet, i, take)
+                c.wet.vol[i] = left.vol
+                c.wet.hide[i] = left.hide
+                std.mem.swap(mut c.wet.lat[i], mut left.lat)
+            } else {
+                let h = if c.on.drain { take_from(mut c.wet.hide[i], c.wet.vol[i], take) } else { c.wet.hide[i] }
+                if pooled { rag_gather(mut got, c.wet.lat[i], h, props, cure, take) }
+                ts = rag_take(mut c.wet, i, take)
+            }
+            got.solv += ts * COAT_UM
+            row_s += ts
+            row += take
+        }
+        lifted += row.to_f64()
+        lifted_s += row_s.to_f64()
+        k0 = k1
+    }
+    if std.mem.replace(mut pool, .None) is .Some(pl) {
+        let kept = move pl
+        let (laid, laid_s) = rag_smear(mut c, mut kept, got, b, touch, 0.25 * w_mm.to_f32(), expo)
+        lifted -= laid
+        lifted_s -= laid_s
+        pool = .Some(move kept)
+    }
+    let mm3 = lifted * unit
+    rag.solvent_mm3 += lifted_s * unit
+    rag.load = fclamp(rag.load + (mm3 / cap).to_f32(), 0.0, 1.0)
+    rag.soaked = fclamp(rag.soaked + (mm3 / (cap * RAG_FACES)).to_f32(), 0.0, 1.0)
+    mm3
+}
+
+/// Lays some of what the rag pushes along under its rim, then takes in what it got. Returns the coats and solvent laid.
+priv fn rag_smear(mut c: Canvas, mut pl: RagPool, got: RagPool, b: Rect, touch: RagTouch, quarter_mm: f32, expo: (f32, f32) -> RagExpo) -> (f64, f64) {
+    let f = c.f
+    let quarter = fmax(quarter_mm, 1e-6)
+    let kept: f32 = 1.0 - RAG_SMEAR
+    let dry: f32 = 1.0 - RAG_SOAK
+    let smear = 1.0 - kept.pow(touch.slip_mm / quarter)
+    let left = dry.pow(touch.secs * RAG_MM_S.to_f32() / quarter)
+    let out: f32 = 0.0
+    if pl.vol > 1e-9 {
+        rag_ready(mut c)
+        let rate = smear * pl.vol / fmax((b.w() * b.h()).to_f32(), 1.0)
+        let per_s = pl.solv / pl.vol
+        let bounds: Option<Rect> = .None
+        for y in b.y0..b.y1 {
+            for x in b.x0..b.x1 {
+                let q = expo(f.ux(x), f.uy(y))
+                let a = fmin(rate * q.rim, pl.vol - out)
+                if q.pad <= 0.0 || q.rim <= 0.0 || a <= 0.0 { continue }
+                rag_lay(mut c, y * f.w + x, a, pl, a * per_s)
+                out += a
+                bounds_grow(mut bounds, Rect.of(x, y, x + 1, y + 1))
+            }
+        }
+        if bounds is .Some(r) { c.wet.touch(r) }
+    }
+    let laid_s: f32 = if pl.vol > 1e-9 { out * pl.solv / pl.vol } else { 0.0 }
+    pl.solv -= laid_s
+    pl.vol -= out
+    let v0 = fmax(pl.vol, 0.0) * left
+    let t = v0 + got.vol
+    if t > 0.0 {
+        pl.lat.scale_parts(v0)
+        pl.lat.add_parts(got.lat, 1.0)
+        pl.lat.scale_parts(1.0 / t)
+        pl.lat.scale_color(v0)
+        pl.lat.add_scaled(got.lat, 1.0)
+        pl.lat.scale_color(1.0 / t)
+        for q in 0..10 { pl.hide[q] = (pl.hide[q] * v0 + got.hide[q]) / t }
+        pl.cure = (pl.cure * v0 + got.cure) / t
+    }
+    pl.vol = t
+    pl.solv = fmax(pl.solv, 0.0) * left + got.solv
+    (out.to_f64(), (laid_s / COAT_UM).to_f64())
+}
+/// Smears `v` coats of the rag's paint onto a pixel.
+priv fn rag_lay(mut c: Canvas, i: u64, v: f32, pl: RagPool, solv_um: f32) {
+    let t = c.wet.vol[i] + v
+    let a = v / t
+    c.wet.lat[i].blend_color(pl.lat, a)
+    c.wet.lat[i].blend_parts(pl.lat, a)
+    let ph = if c.on.drain { fluid_of(pl.hide) } else { pl.hide }
+    let hd = c.wet.hide[i]
+    for k in 0..10 { hd[k] += (ph[k] - hd[k]) * a }
+    if c.wet.dry.len() > 0 { c.wet.dry[i].cure = if t < 1e-5 { 0.0 } else { c.wet.dry[i].cure + (pl.cure - c.wet.dry[i].cure) * a } }
+    c.wet.cover[i] = 1.0
+    if c.on.drain && c.absorb_any {
+        let scatter = hd[0]
+        t = ground_drain(mut c.absorb[i], t, mut hd)
+        if scatter > 0.0 { c.wet.lat[i].concentrate(hd[0] / scatter) }
+    }
+    c.wet.vol[i] = t
+    c.wet.hide[i] = hd
+    if solv_um > 0.0 { c.wet.solv[i] += solv_um }
+}
+
+/// What the rag still pushes, `busy_s` before the end of a stroke starting now.
+priv fn rag_pool(c: Canvas, rag: Rag, busy_s: f64) -> RagPool {
+    let m = rag.mobile
+    if m.mm3 <= 0.0 { return RagPool.new() }
+    let hand: f64 = if c.hand_slice_secs() is .None { c.tally.secs - m.at_secs } else { 0.0 }
+    let dt = dmax((c.now_min() - m.at_min) * 60.0 + hand - busy_s, 0.0).to_f32()
+    let dry: f32 = 1.0 - RAG_SOAK
+    let left = dry.pow(dt * RAG_MM_S.to_f32() / fmax(0.25 * rag.width * c.mm_per_unit, 1e-6))
+    let sunit = sq(c.px_mm()) / 1000.0
+    RagPool { vol: m.mm3 * left / (sunit * COAT_UM), lat: m.lat.clone(), hide: m.hide, cure: m.cure, solv: m.solv_mm3 * left / sunit }
+}
+priv fn rag_keep(c: Canvas, mut rag: Rag, move pl: RagPool) {
+    let RagPool { vol, lat, hide, cure, solv } = move pl
+    let sunit = sq(c.px_mm()) / 1000.0
+    rag.mobile = if vol > 0.0 {
+        RagMobile { mm3: vol * sunit * COAT_UM, lat: move lat, hide, cure, solv_mm3: fmax(solv, 0.0) * sunit, at_min: c.now_min(), at_secs: c.tally.secs }
+    } else { RagMobile.new() }
+}
+
+/// Wipes along a path. Returns the mm3 lifted.
+pub fn Canvas.rag_wipe(mut c: Canvas, mut rag: Rag, pts: [Pt], pressure: [f32], seed: u64) -> f64 { rag_wipe_in(mut c, mut rag, pts, pressure, seed, .None) }
+
+priv fn rag_pressure(pressure: [f32], t: f32) -> f32 {
+    let n = pressure.len()
+    if n == 0 { return 0.5 }
+    if n == 1 { return pressure[0] }
+    let x = fclamp(t, 0.0, 1.0) * (n - 1).to_f32()
+    let i = umin(x.to_u64(), n - 2)
+    pressure[i] + (pressure[i + 1] - pressure[i]) * (x - i.to_f32())
+}
+priv fn rag_wipe_in(mut c: Canvas, mut rag: Rag, pts: [Pt], pressure: [f32], seed: u64, clip: Option<view Mask>) -> f64 {
+    if pts.len() == 0 { return 0.0 }
+    let len: f32 = 0.0
+    for i in 1..pts.len() { len += (pts[i].x - pts[i - 1].x).hypot(pts[i].y - pts[i - 1].y) }
+    if pts.len() == 1 || len < 1e-3 { return c.rag_blot(mut rag, pts[0].x, pts[0].y, rag_pressure(pressure, 0.0), seed) }
+    let mmu = c.mm_per_unit
+    let cs = rag_cloth_seed(rag, seed)
+    c.tally.rag_stroke((len * mmu).to_f64(), (rag.width * mmu).to_f64())
+    let segs: Vec<RagSeg> = Vec.with_capacity(pts.len())
+    let s: f32 = 0.0
+    for i in 1..pts.len() {
+        let dx = pts[i].x - pts[i - 1].x
+        let dy = pts[i].y - pts[i - 1].y
+        let l = dx.hypot(dy)
+        if l < 1e-6 { continue }
+        let t = pt(dx / l, dy / l)
+        let side = pt(-t.y, t.x)
+        if segs.len() > 0 {
+            let q = segs[segs.len() - 1].side
+            if side.x * q.x + side.y * q.y < 0.0 { side = pt(-side.x, -side.y) }
+        }
+        segs.push(RagSeg { a: pts[i - 1], t, l, s, side })
+        s += l
+    }
+    len = s
+    if segs.len() == 0 { return 0.0 }
+    let w = rag.width
+    let r0 = 0.5 * w
+    let n = fmax((len / (0.5 * r0)).ceil(), 1.0).to_u64()
+    let sl = len / n.to_f32()
+    let touch = RagTouch { secs: sl * mmu / RAG_MM_S.to_f32(), slip_mm: sl * mmu }
+    let pool: Option<RagPool> = if c.on.rag_lift { .None } else { .Some(rag_pool(c, rag, (len * mmu).to_f64() / RAG_MM_S)) }
+    let total: f64 = 0.0
+    let first: u64 = 0
+    let pieces: Vec<RagSeg> = []
+    for k in 0..n {
+        let s0 = len * k.to_f32() / n.to_f32()
+        let s1 = if k + 1 == n { len } else { len * (k + 1).to_f32() / n.to_f32() }
+        let sm = 0.5 * (s0 + s1)
+        let wob = 0.65 * (2.0 * vnoise(sm / (2.5 * w), 0.5, cs ^ 0xA1) - 1.0) + 0.35 * (2.0 * vnoise(sm / (0.7 * w), 2.5, cs ^ 0xA7) - 1.0)
+        let side = 0.65 * (2.0 * vnoise(sm / (3.0 * w), 1.5, cs ^ 0xB2) - 1.0) + 0.35 * (2.0 * vnoise(sm / (0.7 * w), 3.5, cs ^ 0xB8) - 1.0)
+        let r = r0 * (1.0 + RAG_WANDER_W * wob)
+        let off = RAG_WANDER_OFF * w * side
+        let p = rag_pressure(pressure, sm / len)
+        while first + 1 < segs.len() && segs[first].s + segs[first].l <= s0 { first += 1 }
+        pieces.clear()
+        for j in first..segs.len() {
+            let g = segs[j]
+            if g.s >= s1 { break }
+            let u0 = fmax(s0 - g.s, 0.0)
+            let u1 = fmin(s1 - g.s, g.l)
+            if u1 > u0 { pieces.push(RagSeg { a: pt(g.a.x + g.t.x * u0, g.a.y + g.t.y * u0), l: u1 - u0, s: g.s + u0, ..g }) }
+        }
+        if pieces.len() == 0 { continue }
+        let nx: f32 = 0.0
+        let ny: f32 = 0.0
+        for q in pieces {
+            nx += q.side.x * q.l
+            ny += q.side.y * q.l
+        }
+        let nl = nx.hypot(ny)
+        let nrm = if nl > 1e-6 { pt(nx / nl, ny / nl) } else { pieces[0].side }
+        let box = SPAN4_NONE
+        for q in mut pieces {
+            q.a = pt(q.a.x + off * nrm.x, q.a.y + off * nrm.y)
+            let ex = q.a.x + q.t.x * q.l
+            let ey = q.a.y + q.t.y * q.l
+            box = Span4 {
+                x0: fmin(box.x0, fmin(q.a.x, ex) - r - 1.0), y0: fmin(box.y0, fmin(q.a.y, ey) - r - 1.0),
+                x1: fmax(box.x1, fmax(q.a.x, ex) + r + 1.0), y1: fmax(box.y1, fmax(q.a.y, ey) + r + 1.0),
+            }
+        }
+        let step = RagStep { r, len, p, mmu, cs }
+        total += rag_contact(mut c, mut rag, box, p, touch, mut pool, { x, y =>
+            let e = rag_pad(pieces, step, x, y)
+            if clip is .Some(m) { if e.pad > 0.0 { e.pad *= fclamp(m.sample(x, y), 0.0, 1.0) } }
+            e
+        })
+    }
+    if move pool is .Some(pl) { rag_keep(c, mut rag, move pl) }
+    total
+}
+
+/// Presses the rag straight down once. Returns the mm3 lifted.
+pub fn Canvas.rag_blot(mut c: Canvas, mut rag: Rag, x: f32, y: f32, pressure: f32, seed: u64) -> f64 {
+    c.tally.rag_blot()
+    let cs = rag_cloth_seed(rag, seed)
+    let mmu = c.mm_per_unit
+    let r0 = 0.5 * rag.width
+    let (st, ct) = exact_sin_cos(hash2(1, 2, cs) * std.f32.TAU)
+    let box = Span4 { x0: x - 1.2 * r0 - 1.0, y0: y - 1.2 * r0 - 1.0, x1: x + 1.2 * r0 + 1.0, y1: y + 1.2 * r0 + 1.0 }
+    let touch = RagTouch { secs: RAG_BLOT_PRESS.to_f32(), slip_mm: 0.0 }
+    let pool: Option<RagPool> = if c.on.rag_lift { .None } else { .Some(rag_pool(c, rag, RAG_BLOT_PRESS)) }
+    let got = rag_contact(mut c, mut rag, box, pressure, touch, mut pool, { px, py =>
+        let qx = px - x
+        let qy = py - y
+        let d = qx.hypot(qy)
+        let (sa, ca) = exact_sin_cos(qy.atan2(qx))
+        let r = r0 * (1.0 + 0.18 * (2.0 * vnoise(3.0 * (ca + 1.0), 3.0 * (sa + 1.0), cs ^ 0xC3) - 1.0))
+        if d >= r { RAG_AWAY } else {
+            let u = qx * ct + qy * st
+            let v = -qx * st + qy * ct
+            RagExpo { pad: RAG_BLOT * (1.0 - smoothstep(0.5 * r, r, d)), cloth: rag_cloth(u * mmu, v * mmu * (RAG_SHIFT_MM / RAG_CREASE_MM), cs, pressure), rim: 0.0, press: 1.0 }
+        }
+    })
+    if move pool is .Some(pl) { rag_keep(c, mut rag, move pl) }
+    got
+}
+
+@overflow(wrap) priv fn rag_seed(seed: u64, pass: u32, k: u64) -> u64 { seed + ((pass.to_u64() << 32) | k) }
+/// Wipes a whole region. Returns the wipes made and how many began with a full rag.
+pub fn Canvas.rag_region(mut c: Canvas, mut rag: Rag, m: Mask, o: RagPass, hook: (view Canvas) -> ()) -> (u64, u64) needs { std.tasks.Tasks } fails { PaintError } {
+    c.check_mask(m)?
+    let rng = Rng.new(o.seed ^ 0x7A6E_0000)
+    let n: u64 = 0
+    let full: u64 = 0
+    for pass in 0..std.num.max(o.passes, 1) {
+        let ang = o.angle + (if pass == 0 { 0.0 } else { rng.range(-0.18, 0.18) })
+        let plan = rag_plan_region(m, rag.width, ang, if pass % 2 == 1 { 0.5 } else { 0.0 }, o.graded, mut rng)
+        for k in 0..plan.len() {
+            if o.refold is .Some(lim) { if rag.load > lim { rag.refold(mut c.tally) } }
+            let p = fclamp(o.pressure * (1.0 + 0.1 * rng.normal()), 0.0, 1.0)
+            let a = p * rng.range(0.8, 0.95)
+            let b = p * rng.range(0.85, 1.0)
+            if rag.load >= RAG_FULL { full += 1 }
+            let _ = rag_wipe_in(mut c, mut rag, plan[k], [a, p, b], rag_seed(o.seed, pass, k), if c.on.rag_lift { .Some(m) } else { .None })
+            n += 1
+            if c.hand_slice_secs() is .Some(slice) {
+                let owed = c.hand_owed_secs()
+                if owed >= slice { c.hand_pass(owed, hook)? }
+            }
+        }
+    }
+    (n, full)
+}
+
+/// The wipes that cover a mask, back and forth.
+pub fn rag_plan_region(m: Mask, w: f32, ang: f32, shift: f32, graded: bool, mut rng: Rng) -> Vec<Vec<Pt>> {
+    let f = m.f
+    let out: Vec<Vec<Pt>> = []
+    let cut: f32 = 0.5
+    if graded {
+        let most: f32 = 0.0
+        for v in m.data { most = fmax(most, v) }
+        cut = 0.5 * fmin(most, 1.0)
+    }
+    if cut <= 0.0 { return out }
+    let (s, c) = exact_sin_cos(ang)
+    let stride = umax((0.1 * w * f.scale).to_u64(), 1)
+    let e = SPAN4_NONE
+    for py in 0..div_ceil(f.h, stride) {
+        for px in 0..div_ceil(f.w, stride) {
+            if m.data[py * stride * f.w + px * stride] >= cut {
+                let x = f.ux(px * stride)
+                let y = f.uy(py * stride)
+                let u = x * c + y * s
+                let v = -x * s + y * c
+                e = Span4 { x0: fmin(e.x0, u), y0: fmin(e.y0, v), x1: fmax(e.x1, u), y1: fmax(e.y1, v) }
+            }
+        }
+    }
+    if e.x0 > e.x1 { return out }
+    let gap = 0.6 * w
+    let du = 0.125 * w
+    let narrow = e.y1 - e.y0 < 0.6 * w
+    let v = if narrow { 0.5 * (e.y0 + e.y1) } else { e.y0 + 0.3 * w + shift * gap }
+    let row: u64 = 0
+    let runs: Vec<Pt> = []
+    while (narrow && row == 0) || (!narrow && v <= e.y1 - 0.2 * w) {
+        runs.clear()
+        let start: Option<f32> = .None
+        let u = e.x0 - du
+        while u <= e.x1 + du {
+            let inside = m.sample(u * c - v * s, u * s + v * c) >= cut
+            if start is .Some(a) {
+                if !inside {
+                    runs.push(pt(a, u - du))
+                    start = .None
+                }
+            } else if inside { start = .Some(u) }
+            u += du
+        }
+        if start is .Some(a) { runs.push(pt(a, e.x1)) }
+        let back = row % 2 == 1
+        if back { runs.reverse() }
+        for r in runs {
+            let a = r.x
+            let b = r.y
+            let ua = a + w * rng.range(0.2, 0.4)
+            let ub = b - w * rng.range(0.2, 0.4)
+            if ub - ua < 0.2 * w {
+                let mid = 0.5 * (a + b)
+                ua = mid - 0.1 * w
+                ub = mid + 0.1 * w
+            }
+            let tilt = rng.range(-0.06, 0.06)
+            let bow = w * rng.range(-0.08, 0.08)
+            let vv = v + w * 0.08 * rng.normal()
+            let k = fclamp(((ub - ua) / w).ceil(), 2.0, 12.0).to_u64()
+            let pts: Vec<Pt> = Vec.with_capacity(k + 1)
+            for j in 0..=k {
+                let t = j.to_f32() / k.to_f32()
+                let uu = ua + (ub - ua) * t
+                let v1 = vv + (t - 0.5) * (ub - ua) * tilt + bow * 4.0 * t * (1.0 - t)
+                pts.push(pt(uu * c - v1 * s, uu * s + v1 * c))
+            }
+            if back { pts.reverse() }
+            out.push(move pts)
+        }
+        v += gap * fclamp(1.0 + 0.15 * rng.normal(), 0.7, 1.3)
+        row += 1
+    }
+    out
+}
+
+test "a rag lifts wet paint and takes it in" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(160, 1.0, hex_rgb(0xe8e0d0), .None, Switches {})
+        let h = Held.new(Tool.filbert(120.0), 3)
+        for x in [330.0f32, 430.0] {
+            h.reload(Paint.body(hex_rgb(0x1c2430)), 1.0)
+            c.drag(mut h, Gesture.line(pt(x, 200.0), pt(x, 800.0)), .Open)?
+        }
+        let before = c.wet_total()
+        let unit = (COAT_UM * c.mm_per_unit * c.mm_per_unit / 1000.0).to_f64()
+        let r = Rag.new(80.0, 7)
+        r.dip(0.5, c.now_min(), mut c.tally)
+        let mm3 = c.rag_wipe(mut r, [pt(250.0, 500.0), pt(900.0, 500.0)], [0.6], 11)
+        assert mm3 > 0.0 && r.load > 0.0
+        assert (before * unit - c.wet_total() * unit - mm3).abs() < 1e-3 * before * unit
+        assert r.damp_at(c.now_min() + 3.1) < 0.26 && r.damp_at(100.0) == 0.0
+        r.refold(mut c.tally)
+        assert r.load == r.soaked
+    }
+}
+test "paint a rag smears drains into the ground without losing pigment" {
+    let c = Canvas.new(2, 1.0, [0.3; 3], .None, Switches {})
+    c.ground_finish(1.0)
+    rag_ready(mut c)
+    let pl = RagPool { hide: [1.0, 0.6, 1.0, 0.0, 1.0, 0.7, 0.4, 0.0, 0.5, 0.0], ..RagPool.new() }
+    let mass: f32 = 0.0
+    for v in [1.0f32, 0.2, 0.4] {
+        rag_lay(mut c, 0, v, pl, 0.0)
+        mass += v
+        assert (c.wet.vol[0] * c.wet.hide[0][0] - mass).abs() < 1e-6
+    }
+    assert c.wet.vol[0] < 1.6
+}
+test "rag_local_max is the largest within its reach" {
+    let v: Vec<f32> = Vec.from_fn(35) { i => ((i * 37) % 101).to_f32() }
+    let m = rag_local_max(v, 7, 5, 2)
+    let wrong: u64 = 0
+    for y in 0..5 {
+        for x in 0..7 {
+            let best: f32 = 0.0
+            for j in y.saturating_sub(2)..umin(y + 3, 5) { for i in x.saturating_sub(2)..umin(x + 3, 7) { best = fmax(best, v[j * 7 + i]) } }
+            if best != m[y * 7 + x] { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+}

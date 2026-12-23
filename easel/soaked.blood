@@ -1,0 +1,22 @@
+/// Raw cloth: `canvas{raw=...}` and `soaked(x, y)`.
+namespace easel
+
+/// The cloth `raw=` names; `None` for a primed canvas.
+pub fn fabric_of(l: lua.Lua, o: lua.Value) -> Option<paint.Fabric> fails { lua.LuaError } {
+    let .Some(n) = opt_text(l, o, "raw")? else { return .None }
+    let .Some(cloth) = paint.Fabric.named(n) else { fail bad("canvas: raw= names the cloth: ${paint.Fabric.names()}") }
+    let g = field(l, o, "ground")
+    if !(g is .Nil) && !(g is .Table(_) && l.keys(g).is_empty()) { fail bad("canvas: a raw canvas has no ground (leave ground= out)") }
+    .Some(cloth.clone())
+}
+/// What has soaked into the cloth at a point, in words.
+fn Studio.soaked_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let x = arg_f32(l, 0)?
+    let y = arg_f32(l, 1)?
+    s.verb_begin(.Query)?
+    s.need_canvas()?
+    let said = if s.canvas.soaked_at(x, y) is .Some(t) { t.clone() } else if s.canvas.is_raw() { "outside the canvas" } else { "primed (nothing soaks in)" }
+    s.verb_end(.Query)?
+    let v = l.str(said)
+    l.ret(v)
+}

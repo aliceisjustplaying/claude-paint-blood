@@ -1,0 +1,318 @@
+/// The interpreter's state and its objects: strings, tables, functions and upvalues, each kind in
+/// its own arena. A handle is an index into one.
+namespace lua
+
+pub const NONE: u32 = 0xffffffff
+/// The seed the easel builds Lua with; string hashes, and so table layouts, depend on it.
+pub const SEED: u32 = 0x5eed
+/// `User` values of this kind are the interpreter's: errors raised by the host.
+pub const ERROR_KIND: u32 = 0xffffffff
+/// Longer strings are "long" in Lua: hashed only as keys, never in short-string opcodes.
+pub const SHORT_LEN: u32 = 40
+
+/// `Lua` as plain data. Snapshot: `l.clone()`. Rollback: `l = move snapshot`.
+@derive(bind.Pack)
+pub struct Lua {
+    pub limits: Limits
+    pub stack: Vec<Value>
+    pub top: u64
+    /// The running function; its callers are in `frames`, innermost last.
+    pub cur: Frame
+    pub frames: Vec<Frame>
+    pub ss: Strings
+    pub tabs: Vec<Table>
+    pub free_tabs: Vec<u32>
+    pub fns: Vec<Closure>
+    pub free_fns: Vec<u32>
+    /// The upvalue handles of all closures, end to end.
+    pub fnups: Vec<u32>
+    pub ups: Vec<UpVal>
+    pub free_ups: Vec<u32>
+    /// Upvalues still on the stack, by rising stack place.
+    pub open: Vec<u32>
+    /// Stack places of variables to be closed, rising.
+    pub tbc: Vec<u32>
+    pub protos: Vec<Proto>
+    pub code: Vec<u32>
+    pub lines: Vec<u32>
+    pub consts: Vec<Value>
+    pub iters: Vec<Iter>
+    pub free_iters: Vec<u32>
+    pub errs: Vec<ErrObj>
+    pub free_errs: Vec<u32>
+    pub globals: u32
+    /// The libraries by name, `_G` among them.
+    pub loaded: u32
+    pub string_meta: u32
+    pub names: Names
+    /// Names of the metamethods, by `TM_` number.
+    pub tm: Vec<u32>
+    pub serial: u64
+    /// Metatables given to `setmetatable`: looked at after each chunk for `__gc` and `__mode`.
+    pub metas: Vec<u32>
+    /// The order each table was last walked in by `next`.
+    pub walks: Vec<Walk>
+    pub rng: Vec<u64>
+    /// Nested calls through the interpreter itself, as Lua counts its C stack.
+    pub depth: u32
+    pub budget: i64
+    /// Bytes in use as Lua would count them, and where to collect next.
+    pub used: i64
+    pub gc_at: i64
+    pub capped: bool
+    /// A painting's chunk is running, which in the easel is called through two more functions.
+    pub in_chunk: bool
+    pub declined: bool
+    /// The stack is past its limit, for handling the error of that.
+    pub overflowing: bool
+    pub pins: Vec<Value>
+    /// What the host made in host calls now running.
+    pub temps: Vec<Value>
+    pub last: Value
+    pub live: Vec<Value>
+    pub dead_code: u64
+    /// Scratch for building strings, and for `string.format`.
+    pub fbuf: Vec<u8>
+    pub buf: Vec<u8>
+}
+
+/// A call in progress. `func` is the function's stack place, registers start at `base`.
+@derive(Copy, bind.Pack)
+pub struct Frame {
+    pub func: u32
+    pub base: u32
+    pub top: u32
+    pub pc: u32
+    pub kb: u32
+    pub ub: u32
+    pub proto: u32
+    /// Extra arguments of a vararg function, kept below `func`.
+    pub extra: u32
+    /// Results wanted, -1 for all.
+    pub want: i32
+    pub flags: u32
+}
+/// Frame flags.
+pub const FR_NATIVE: u32 = 1
+/// The interpreter's loop returns when this frame does.
+pub const FR_FRESH: u32 = 2
+pub const FR_TAIL: u32 = 4
+/// The bottom of the stack: no function runs here.
+pub const FR_BASE: u32 = 8
+/// Count of `__call` steps, in the bits from here up.
+pub const FR_CALLS_SHIFT: u32 = 8
+
+@derive(Copy, bind.Pack)
+pub struct Closure { pub proto: u32, pub up: u32, pub n: u32, pub serial: u64 }
+/// `Closure.proto` of the iterators `pairs` and `gmatch` give; `up` is then their place in `iters`.
+pub const PROTO_PAIRS: u32 = 0xfffffff0
+pub const PROTO_GMATCH: u32 = 0xfffffff1
+
+@derive(bind.Pack)
+pub struct Iter { pub keys: Vec<Value>, pub a: Value, pub b: Value, pub i: u64, pub last: u64, pub done: bool }
+@derive(bind.Pack)
+pub struct Walk { pub t: u32, pub keys: Vec<Value>, pub at: u64 }
+
+/// `at` is its stack place while open, `CLOSED` once `v` holds it.
+@derive(Copy, bind.Pack)
+pub struct UpVal { pub at: u32, pub live: bool, pub v: Value }
+pub const CLOSED: u32 = 0xffffffff
+
+/// What a call needs of a function, close together.
+@derive(Copy, bind.Pack)
+pub struct Entry { pub code: u32, pub k: u32, pub size: u8, pub params: u8, pub vararg: bool }
+@derive(bind.Pack)
+pub struct Proto {
+    pub entry: Entry
+    pub code: u32
+    pub n_code: u32
+    pub k: u32
+    pub n_k: u32
+    pub ups: Vec<UpDesc>
+    pub locals: Vec<LocVar>
+    pub protos: Vec<u32>
+    pub source: u32
+    pub line: u32
+    pub last_line: u32
+    pub params: u8
+    pub max_stack: u8
+    pub flag: u8
+    pub live: bool
+}
+@derive(Copy, bind.Pack)
+pub struct UpDesc { pub name: u32, pub in_stack: bool, pub idx: u8, pub kind: u8 }
+@derive(Copy, bind.Pack)
+pub struct LocVar { pub name: u32, pub start: u32, pub end: u32 }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum ErrKind {
+    Runtime
+    Syntax
+    Memory
+    /// Shown without a word before it.
+    Plain
+    /// The host stopped the chunk in a tick: no `pcall` catches it.
+    Stopped
+}
+/// An error the host raised, as the painter's `pcall` sees it: mlua's `CallbackError`.
+@derive(bind.Pack)
+pub struct ErrObj { pub kind: ErrKind, pub message: str, pub inner: str, pub traces: Vec<str>, pub live: bool }
+
+/// Names the interpreter looks up itself.
+@derive(Copy, bind.Pack)
+pub struct Names { pub env: u32, pub brk: u32, pub global: u32, pub name: u32, pub pairs: u32, pub metatable: u32, pub tostring: u32, pub n: u32, pub empty: u32, pub gc: u32, pub mode: u32 }
+
+/// Metamethods, in Lua's order.
+pub const TM_INDEX: u32 = 0
+pub const TM_NEWINDEX: u32 = 1
+pub const TM_LEN: u32 = 4
+pub const TM_EQ: u32 = 5
+pub const TM_ADD: u32 = 6
+pub const TM_SUB: u32 = 7
+pub const TM_MUL: u32 = 8
+pub const TM_MOD: u32 = 9
+pub const TM_POW: u32 = 10
+pub const TM_DIV: u32 = 11
+pub const TM_IDIV: u32 = 12
+pub const TM_BAND: u32 = 13
+pub const TM_BOR: u32 = 14
+pub const TM_BXOR: u32 = 15
+pub const TM_SHL: u32 = 16
+pub const TM_SHR: u32 = 17
+pub const TM_UNM: u32 = 18
+pub const TM_BNOT: u32 = 19
+pub const TM_LT: u32 = 20
+pub const TM_LE: u32 = 21
+pub const TM_CONCAT: u32 = 22
+pub const TM_CALL: u32 = 23
+pub const TM_CLOSE: u32 = 24
+priv const TM_NAMES: [str; 25] = ["__index", "__newindex", "__gc", "__mode", "__len", "__eq", "__add", "__sub", "__mul", "__mod", "__pow", "__div", "__idiv", "__band", "__bor", "__bxor", "__shl", "__shr", "__unm", "__bnot", "__lt", "__le", "__concat", "__call", "__close"]
+/// Reserved words are the first strings made, in token order.
+pub const RESERVED: [str; 23] = ["and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"]
+
+pub fn tm_event(tm: u32) -> str { TM_NAMES[tm][2..] }
+
+pub fn Names.new(mut ss: Strings) -> Names {
+    for w in RESERVED { let _ = ss.intern(w) }
+    Names { env: ss.intern("_ENV"), brk: ss.intern("break"), global: ss.intern("global"), name: ss.intern("__name"), pairs: ss.intern("__pairs"), metatable: ss.intern("__metatable"), tostring: ss.intern("__tostring"), n: ss.intern("n"), empty: ss.intern(""), gc: ss.intern("__gc"), mode: ss.intern("__mode") }
+}
+
+pub fn tm_names(mut ss: Strings) -> Vec<u32> { Vec.from_fn(25) { i => ss.intern(TM_NAMES[i]) } }
+
+// ---------------------------------------------------------------- strings
+
+/// All strings, each kept once, so equal strings have equal handles.
+@derive(bind.Pack)
+pub struct Strings {
+    pub objs: Vec<StrObj>
+    pub data: Vec<u8>
+    /// Hash buckets: the first string of each chain.
+    pub tab: Vec<u32>
+    pub free: Vec<u32>
+    pub count: u64
+    /// Bytes of `data` no string uses.
+    pub dead: u64
+    /// Bytes made since last asked, as Lua counts them.
+    pub made: i64
+}
+@derive(Copy, bind.Pack)
+pub struct StrObj { pub off: u64, pub len: u32, pub hash: u32, pub key: u32, pub next: u32, pub live: bool, pub hashed: bool }
+
+/// Lua's own string hash, which places keys in tables.
+@overflow(wrap)
+pub fn str_hash(s: [u8]) -> u32 {
+    let h: u32 = SEED ^ s.len().to_u32()
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        h ^= (h << 5) + (h >> 2) + s[i].to_u32()
+    }
+    h
+}
+
+pub fn Strings.new() -> Strings { Strings { objs: [], data: [], tab: Vec.filled(256, NONE), free: [], count: 0, dead: 0, made: 0 } }
+
+/// The bytes of string `id`.
+@inline(always)
+pub fn Strings.get(ss: Strings, id: u32) -> [u8] from { ss } {
+    let o = ss.objs[id]
+    ss.data[o.off..o.off + o.len.to_u64()]
+}
+@inline(always)
+pub fn Strings.len_of(ss: Strings, id: u32) -> u64 { ss.objs[id].len.to_u64() }
+
+@overflow(wrap)
+pub fn Strings.intern(mut ss: Strings, s: [u8]) -> u32 {
+    let long = s.len() > SHORT_LEN.to_u64()
+    let hash = if long { std.hash.wyhash(s, 0).to_u32() } else { str_hash(s) }
+    let slot = (hash & (ss.tab.len().to_u32() - 1)).to_u64()
+    let id = ss.tab[slot]
+    while id != NONE {
+        let o = ss.objs[id]
+        if o.hash == hash && o.len == s.len() && bytes_eq(ss.data[o.off..o.off + o.len.to_u64()], s) { return id }
+        id = o.next
+    }
+    let obj = StrObj { off: ss.data.len(), len: s.len().to_u32(), hash, key: hash, next: ss.tab[slot], live: true, hashed: !long }
+    ss.data.push_bytes(s)
+    ss.made += s.len().to_i64() + 41
+    let at = ss.objs.len().to_u32()
+    if ss.free.try_pop() is .Some(f) {
+        at = f
+        ss.objs[at] = obj
+    } else { ss.objs.push(obj) }
+    ss.tab[slot] = at
+    ss.count += 1
+    if ss.count > ss.tab.len() { ss.rehash(ss.tab.len() * 2) }
+    at
+}
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool { a.eq(b) }
+
+@overflow(wrap)
+pub fn Strings.rehash(mut ss: Strings, size: u64) {
+    let tab = Vec.filled(size, NONE)
+    for i in 0..ss.objs.len() {
+        if ss.objs[i].live {
+            let slot = (ss.objs[i].hash & (size.to_u32() - 1)).to_u64()
+            ss.objs[i].next = tab[slot]
+            tab[slot] = i.to_u32()
+        }
+    }
+    ss.tab = move tab
+}
+/// The string with these bytes, or `NONE` if there is none.
+@overflow(wrap)
+pub fn Strings.find(ss: Strings, s: [u8]) -> u32 {
+    let hash = if s.len() > SHORT_LEN.to_u64() { std.hash.wyhash(s, 0).to_u32() } else { str_hash(s) }
+    let id = ss.tab[(hash & (ss.tab.len().to_u32() - 1)).to_u64()]
+    while id != NONE {
+        let o = ss.objs[id]
+        if o.hash == hash && bytes_eq(ss.get(id), s) { return id }
+        id = o.next
+    }
+    NONE
+}
+/// Lua's hash of string `id` as a table key; long strings are hashed when first asked.
+pub fn Strings.key_hash(ss: Strings, id: u32) -> u32 {
+    let o = ss.objs[id]
+    if o.hashed { o.key } else { str_hash(ss.get(id)) }
+}
+pub fn Strings.keep_hash(mut ss: Strings, id: u32) {
+    if !ss.objs[id].hashed {
+        let h = str_hash(ss.get(id))
+        ss.objs[id].key = h
+        ss.objs[id].hashed = true
+    }
+}
+/// Byte order with embedded zeros, as Lua's `<` in the C locale: below 0, 0 or above 0.
+pub fn Strings.compare(ss: Strings, a: u32, b: u32) -> i32 {
+    if a == b { return 0 }
+    let x = ss.get(a)
+    let y = ss.get(b)
+    let n = umin(x.len(), y.len())
+    for i in 0..n { if x[i] != y[i] { return if x[i] < y[i] { -1 } else { 1 } } }
+    if x.len() == y.len() { 0 } else if x.len() < y.len() { -1 } else { 1 }
+}
+
+@inline(always) priv fn umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+@inline(always) priv fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }

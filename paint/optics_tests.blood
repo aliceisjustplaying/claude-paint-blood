@@ -1,0 +1,47 @@
+namespace paint
+
+priv fn optics_ridge() -> PreparedLighting needs { std.tasks.Tasks } {
+    let z: Vec<f32> = Vec.filled(40 * 20, 0.0)
+    for y in 0..20 { for x in 18..22 { z[y * 40 + x] = 400.0 } }
+    PreparedLighting.new(move z, 40, 20, 100.0)
+}
+test "a ridge shades the side away from a low lamp, and nothing under one overhead" {
+    provide { std.tasks.PoolTasks } {
+        let l = optics_ridge()
+        let grey: Vec<[f32; 3]> = Vec.filled(800, [0.5; 3])
+        let dry: Vec<f32> = Vec.filled(800, 0.0)
+        let low = l.lit(grey, dry, 180.0, 20.0, 1.0)
+        assert low[10 * 40 + 26][0] < 0.6 * low[10 * 40 + 8][0]
+        assert low[10 * 40 + 18][0] > low[10 * 40 + 8][0]
+        let top = l.lit(grey, dry, 180.0, 90.0, 1.0)
+        assert (top[10 * 40 + 26][0] - top[10 * 40 + 8][0]).abs() < 1e-6
+        let flat = l.lit(grey, dry, 180.0, 0.0, 1.0)
+        assert flat[10 * 40 + 26][0] < flat[10 * 40 + 17][0]
+        let wet: Vec<f32> = Vec.filled(800, 1.0)
+        assert l.lit(grey, wet, 180.0, 80.0, 1.0)[8][1] > l.lit(grey, dry, 180.0, 80.0, 1.0)[8][1]
+    }
+}
+test "a crop is the same pixels as the whole, and owned colours come out alike" {
+    provide { std.tasks.PoolTasks } {
+        let l = optics_ridge()
+        let c: Vec<[f32; 3]> = Vec.from_fn(800) { i => [(i % 7).to_f32() * 0.1, 0.4, 0.2] }
+        let wet: Vec<f32> = Vec.from_fn(800) { i => (i % 5).to_f32() * 0.1 }
+        let all = l.lit(c, wet, 135.0, 25.0, 1.0)
+        let part = l.lit_region(c, wet, Rect.of(13, 5, 40, 15), 135.0, 25.0, 1.0)
+        for i in 0..part.len() { assert part[i][0] == all[(5 + i / 27) * 40 + 13 + i % 27][0] }
+        let own = l.lit_owned(c.clone(), wet, 135.0, 25.0, 1.0)
+        for i in 0..800 { assert own[i][2] == all[i][2] }
+    }
+}
+test "a prepared canvas keeps one lit view" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(30, 1.5, [0.6; 3], .None, Switches {})
+        c.set_linen(Linen.fine(2))
+        let o = c.prepare_optics().with_light(115.0, 55.0)
+        assert o.dimensions() == (30, 20)
+        assert o.prepared_light(115.0, 50.0).is_none()
+        let direct = c.seen_lit(115.0, 55.0, 1.0)
+        let .Some(kept) = o.prepared_light(115.0, 55.0) else { return }
+        for i in 0..kept.len() { assert kept[i][0] == direct[i][0] }
+    }
+}

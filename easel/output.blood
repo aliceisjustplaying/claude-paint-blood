@@ -1,0 +1,288 @@
+/// Pictures: canvas light to bytes, PNG and JPEG, and other people's pictures read in.
+namespace easel
+
+/// An RGB picture, 8 bits a channel, sRGB.
+pub struct Picture { pub w: u64, pub h: u64, pub rgb: Vec<u8> }
+pub fn Picture.filled(w: u64, h: u64, c: [u8; 3]) -> Picture {
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for _i in 0..w * h { for q in c { rgb.push(q) } }
+    Picture { w, h, rgb }
+}
+
+@inline pub fn srgb8(v: f32) -> u8 { (paint.linear_to_srgb(v) * 255.0).round().to_u8() }
+/// `srgb8` of each sixteen-bit level. It never falls, so only where it steps up is looked for.
+fn srgb_table() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(65536)
+    for v in 0..256u64 {
+        let lo = out.len()
+        let hi: u64 = 65536
+        while lo < hi { let mid = (lo + hi) / 2; if srgb8(mid.to_f32() / 65535.0).to_u64() > v { hi = mid } else { lo = mid + 1 } }
+        for _i in out.len()..lo { out.push(v.to_u8()) }
+    }
+    out
+}
+/// The least light at each byte, from 1 on, then infinity: `srgb8` never falls as light rises.
+fn srgb_steps() -> Vec<f32> {
+    let one: f32 = 1.0
+    Vec.from_fn(256) { k =>
+        if k == 255 { std.f32.INFINITY } else {
+            // Positive floats come in the order of their bits.
+            let lo: u32 = 0
+            let hi = one.to_bits()
+            while lo < hi { let mid = (lo + hi) / 2; if srgb8(f32.from_bits(mid)).to_u64() > k { hi = mid } else { lo = mid + 1 } }
+            f32.from_bits(lo)
+        }
+    }
+}
+/// `srgb8` by the tables above: a sixteen-bit level is less than a byte from the next.
+@inline fn srgb8_of(v: f32, table: [u8], steps: [f32]) -> u8 {
+    let c = paint.fclamp(v, 0.0, 1.0)
+    let k = table[((c * 65535.0).to_u32() & 65535).to_u64()]
+    if c >= steps[k.to_u64()] { k + 1 } else { k }
+}
+/// The canvas's pixels as a picture, each channel worked out exactly.
+pub fn picture_exact(px: [[f32; 3]], w: u64) -> Picture needs { std.tasks.Tasks } {
+    let h = px.len() / w
+    let rgb: Vec<u8> = Vec.filled(w * h * 3, 0)
+    let table = srgb_table()
+    let steps = srgb_steps()
+    std.tasks.par_for_chunks_mut(mut rgb, w * 3) { y, row => for x in 0..w { let p = px[y * w + x]; for q in 0..3 { row[x * 3 + q] = srgb8_of(p[q], table, steps) } } }
+    Picture { w, h, rgb }
+}
+/// The same through a table: what looks and frames use.
+pub fn picture_of(px: [[f32; 3]], w: u64) -> Picture needs { std.tasks.Tasks } {
+    let h = px.len() / w
+    let table = srgb_table()
+    let rgb: Vec<u8> = Vec.filled(w * h * 3, 0)
+    std.tasks.par_for_chunks_mut(mut rgb, w * 3) { y, row => picture_row(px[y * w..(y + 1) * w], table, mut row) }
+    Picture { w, h, rgb }
+}
+
+fn picture_row(px: [[f32; 3]], table: [u8], mut row: [u8]) {
+    if table.len() != 65536 || row.len() != px.len() * 3 { return }
+    for x in 0..px.len() {
+        let p = px[x]
+        // To the nearest level. Just under a half goes up, but levels 0 and 1 are both black.
+        let i = (paint.fclamp(p[0], 0.0, 1.0) * 65535.0 + 0.5).to_u32() & 65535
+        let j = (paint.fclamp(p[1], 0.0, 1.0) * 65535.0 + 0.5).to_u32() & 65535
+        let k = (paint.fclamp(p[2], 0.0, 1.0) * 65535.0 + 0.5).to_u32() & 65535
+        row[x * 3] = table[i.to_u64()]
+        row[x * 3 + 1] = table[j.to_u64()]
+        row[x * 3 + 2] = table[k.to_u64()]
+    }
+}
+
+/// `r` of `px` (rows of `w`) averaged down to `ow` by `oh`.
+pub fn average_linear(px: [[f32; 3]], w: u64, r: paint.Rect, ow: u64, oh: u64) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    let cw = r.w()
+    let ch = r.h()
+    let out: Vec<[f32; 3]> = Vec.filled(ow * oh, [0.0; 3])
+    std.tasks.par_for_chunks_mut(mut out, ow) { oy, row => {
+        let y0 = r.y0 + oy * ch / oh
+        let y1 = paint.umax(r.y0 + (oy + 1) * ch / oh, y0 + 1)
+        for ox in 0..ow {
+            let x0 = r.x0 + ox * cw / ow
+            let x1 = paint.umax(r.x0 + (ox + 1) * cw / ow, x0 + 1)
+            let acc: [f32; 3] = [0.0; 3]
+            for y in y0..y1 { for x in x0..x1 { let p = px[y * w + x]; acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2] } }
+            let n = ((y1 - y0) * (x1 - x0)).to_f32()
+            row[ox] = [acc[0] / n, acc[1] / n, acc[2] / n]
+        }
+    } }
+    out
+}
+/// A box average in 8 bits, sized as the reference's `thumbnail` sizes it.
+pub fn Picture.thumbnail(p: Picture, w: u64, h: u64) -> Picture needs { std.tasks.Tasks } fails { Trouble } {
+    if w > p.w || h > p.h { return p.resize(w, h)? }
+    let xr = p.w.to_f32() / w.to_f32()
+    let yr = p.h.to_f32() / h.to_f32()
+    let rgb: Vec<u8> = Vec.filled(w * h * 3, 0)
+    std.tasks.par_for_chunks_mut(mut rgb, w * 3) { y, row => {
+        let from = y.to_f32() * yr
+        let y0 = paint.umin(from.ceil().to_u64(), p.h - 1)
+        let y1 = paint.uclamp((from + yr).ceil().to_u64(), y0, p.h)
+        for x in 0..w {
+            let left = x.to_f32() * xr
+            let x0 = paint.umin(left.ceil().to_u64(), p.w - 1)
+            let x1 = paint.uclamp((left + xr).ceil().to_u64(), x0, p.w)
+            let sum: [u64; 3] = [0; 3]
+            for sy in y0..y1 { for sx in x0..x1 { for q in 0..3 { sum[q] += p.rgb[(sy * p.w + sx) * 3 + q].to_u64() } } }
+            let n = (x1 - x0) * (y1 - y0)
+            for q in 0..3 { row[x * 3 + q] = ((sum[q] + n / 2) / n).to_u8() }
+        }
+    } }
+    Picture { w, h, rgb }
+}
+/// Lanczos, up or down.
+pub fn Picture.resize(p: Picture, w: u64, h: u64) -> Picture fails { Trouble } {
+    if w == p.w && h == p.h { return p.clone() }
+    let r = image.resize(p.to_image(), w.to_u32(), h.to_u32()) catch { e => fail trouble("$e") }
+    picture_from(r)
+}
+/// Copies `top` onto `p` with its corner at `x`, `y`; what falls outside is lost.
+pub fn Picture.put(mut p: Picture, top: Picture, x: i64, y: i64) {
+    for ty in 0..top.h {
+        let py = y + ty.to_i64()
+        if py < 0 || py >= p.h.to_i64() { continue }
+        for tx in 0..top.w {
+            let px = x + tx.to_i64()
+            if px < 0 || px >= p.w.to_i64() { continue }
+            let to = (py.to_u64() * p.w + px.to_u64()) * 3
+            let from = (ty * top.w + tx) * 3
+            for q in 0..3 { p.rgb[to + q] = top.rgb[from + q] }
+        }
+    }
+}
+fn Picture.to_image(p: Picture) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(p.w * p.h * 4)
+    for i in 0..p.w * p.h { pixels.push(p.rgb[i * 3]); pixels.push(p.rgb[i * 3 + 1]); pixels.push(p.rgb[i * 3 + 2]); pixels.push(255) }
+    image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels }
+}
+fn picture_from(m: image.Image) -> Picture {
+    let n = m.w.to_u64() * m.h.to_u64()
+    let rgb: Vec<u8> = Vec.with_capacity(n * 3)
+    for i in 0..n { rgb.push(m.pixels[i * 4]); rgb.push(m.pixels[i * 4 + 1]); rgb.push(m.pixels[i * 4 + 2]) }
+    Picture { w: m.w.to_u64(), h: m.h.to_u64(), rgb }
+}
+pub fn Picture.png(p: Picture) -> Vec<u8> needs { std.tasks.Tasks } fails { Trouble } { image.png.encode_rgb(p.rgb, p.w, p.h) catch { e => fail trouble("PNG: $e") } }
+pub fn Picture.jpeg(p: Picture, quality: u32) -> Vec<u8> fails { Trouble } { image.jpeg_encode(p.to_image(), quality) catch { e => fail trouble("JPEG: $e") } }
+
+/// A PNG, JPEG or WebP (or any other format the package reads), its transparency dropped.
+pub fn read_picture(data: [u8]) -> Picture fails { Trouble } {
+    let caps = image.Caps { max_pixels: 67108864, ..image.Caps.default() }
+    picture_from(image.decode(data, caps) catch { e => fail trouble("$e") })
+}
+/// The same, turned upright as its EXIF asks.
+pub fn read_upright(data: [u8]) -> Picture fails { Trouble } { read_picture(data)?.turned(orientation(data)) }
+fn Picture.turned(p: Picture, how: u64) -> Picture {
+    if how < 2 || how > 8 { return p.clone() }
+    let (w, h) = if how >= 5 { (p.h, p.w) } else { (p.w, p.h) }
+    let out = Picture.filled(w, h, [0, 0, 0])
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match how {
+                2 => (p.w - 1 - x, y), 3 => (p.w - 1 - x, p.h - 1 - y), 4 => (x, p.h - 1 - y)
+                5 => (y, x), 6 => (y, p.h - 1 - x), 7 => (p.w - 1 - y, p.h - 1 - x), _ => (p.w - 1 - y, x)
+            }
+            for q in 0..3 { out.rgb[(y * w + x) * 3 + q] = p.rgb[(sy * p.w + sx) * 3 + q] }
+        }
+    }
+    out
+}
+fn be(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | (if at + i < b.len() { b[at + i].to_u64() } else { 0 }) }
+    v
+}
+/// The EXIF orientation of a JPEG, PNG or WebP: 1 to 8, 1 if it says nothing.
+fn orientation(b: [u8]) -> u64 {
+    if b.len() < 16 { return 1 }
+    if be(b, 0, 2) == 0xFFD8 {
+        let at: u64 = 2
+        while at + 4 <= b.len() && b[at] == 0xFF {
+            let kind = b[at + 1]
+            if kind == 0xDA { break }
+            let len = be(b, at + 2, 2)
+            if kind == 0xE1 && be(b, at + 4, 4) == 0x45786966 { return tiff_orientation(b, at + 10) }
+            at += 2 + len
+        }
+    } else if be(b, 0, 4) == 0x89504E47 {
+        let at: u64 = 8
+        while at + 12 <= b.len() {
+            if be(b, at + 4, 4) == 0x65584966 { return tiff_orientation(b, at + 8) }
+            at += 12 + be(b, at, 4)
+        }
+    } else if be(b, 0, 4) == 0x52494646 && be(b, 8, 4) == 0x57454250 {
+        let at: u64 = 12
+        while at + 8 <= b.len() {
+            let len = tiff_num(b, at + 4, 4, true)
+            if be(b, at, 4) == 0x45584946 { return tiff_orientation(b, if be(b, at + 8, 4) == 0x45786966 { at + 14 } else { at + 8 }) }
+            at += 8 + len + len % 2
+        }
+    }
+    1
+}
+fn tiff_num(b: [u8], at: u64, n: u64, little: bool) -> u64 {
+    if !little { return be(b, at, n) }
+    let v: u64 = 0
+    for i in 0..n { if at + i < b.len() { v |= b[at + i].to_u64() << (8 * i) } }
+    v
+}
+fn tiff_orientation(b: [u8], at: u64) -> u64 {
+    let little = be(b, at, 2) == 0x4949
+    let dir = at + tiff_num(b, at + 4, 4, little)
+    for i in 0..tiff_num(b, dir, 2, little) {
+        let e = dir + 2 + i * 12
+        if e + 12 > b.len() { break }
+        if tiff_num(b, e, 2, little) == 0x112 { return tiff_num(b, e + 8, 2, little) }
+    }
+    1
+}
+
+/// The canvas as seen, or lit on its relief from `light` (azimuth, elevation).
+pub fn seen_for(c: paint.Canvas, light: Option<(f32, f32)>) -> Vec<[f32; 3]> needs { std.tasks.Tasks } { if light is .Some(l) { c.seen_lit(l.0, l.1, 1.0) } else { c.seen() } }
+/// The same from optics worked out before.
+pub fn deliver_prepared(o: paint.PreparedOptics, path: str, light: Option<(f32, f32)>) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    let w = o.frame().w
+    let png = (if light is .Some(l) { picture_exact(o.seen_lit(l.0, l.1, 1.0), w) } else { picture_exact(o.color(), w) }).png()?
+    ensure_parent(path)?
+    std.sys.Fs.write(path, png) catch { e => fail path_trouble(path, e) }
+}
+/// Writes the canvas at full size.
+pub fn deliver(c: paint.Canvas, path: str, light: Option<(f32, f32)>) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    let png = picture_exact(seen_for(c, light), c.f.w).png()?
+    ensure_parent(path)?
+    std.sys.Fs.write(path, png) catch { e => fail path_trouble(path, e) }
+}
+
+test "pictures survive PNG and come out of JPEG close; EXIF turns them" {
+    provide { std.tasks.PoolTasks } {
+    let p = Picture { w: 40, h: 25, rgb: Vec.from_fn(3000) { i => (i / 12).to_u8() } }
+    let back = read_picture(p.png()?)?
+    assert back.w == 40 && back.h == 25 && back.rgb == p.rgb
+    let j = read_picture(p.jpeg(90)?)?
+    let worst: u64 = 0
+    for i in 0..3000 { let a = p.rgb[i].to_u64(); let b = j.rgb[i].to_u64(); worst = paint.umax(worst, if a > b { a - b } else { b - a }) }
+    assert worst < 30
+    let r = Picture { w: 2, h: 1, rgb: [1, 1, 1, 2, 2, 2] }
+    assert r.turned(6).w == 1 && r.turned(6).rgb == [1, 1, 1, 2, 2, 2] && r.turned(8).rgb == [2, 2, 2, 1, 1, 1] && r.turned(3).rgb == [2, 2, 2, 1, 1, 1]
+    }
+}
+test "PNGs of all sorts and sizes come back the same" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(1u64, 1u64), (3, 2), (5, 300), (700, 1), (333, 257), (640, 480)] {
+            for kind in 0..5u64 {
+                let s: u64 = 1
+                let rgb: Vec<u8> = Vec.from_fn(w * h * 3) { i =>
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                    let (x, y) = (i / 3 % w, i / 3 / w)
+                    if kind == 0 { 77 } else if kind == 1 { (s >> 56).to_u8() } else if kind == 2 { ((x / 7 + y / 5) % 11 * 20).to_u8() } else if kind == 3 { ((x + 2 * y) / 9 + (s >> 62)).to_u8() } else { (if (x / 40 + y / 40) % 2 == 0 { 250 } else { s >> 60 }).to_u8() }
+                }
+                let png = image.png.encode_rgb(rgb, w, h)?
+                let back = image.decode(png, image.Caps.default())?
+                assert back.w.to_u64() == w && back.h.to_u64() == h
+                let same = true
+                for i in 0..w * h { for q in 0..3 { same = same && back.pixels[i * 4 + q] == rgb[i * 3 + q] } }
+                assert same
+            }
+        }
+    }
+}
+test "the table of levels is what srgb8 says" {
+    let t = srgb_table()
+    assert t.len() == 65536
+    let same = true
+    for i in 0..65536 { same = same && t[i] == srgb8(i.to_f32() / 65535.0) }
+    assert same
+}
+test "bytes by steps are what srgb8 says, on both sides of every step and between" {
+    let table = srgb_table()
+    let steps = srgb_steps()
+    let same = true
+    for k in 0..255 {
+        let b = steps[k].to_bits()
+        for d in 0..401u32 { let v = f32.from_bits(b + d - 200); same = same && srgb8_of(v, table, steps) == srgb8(v) }
+    }
+    for i in 0..300000 { let v = i.to_f32() / 290000.0 - 0.01; same = same && srgb8_of(v, table, steps) == srgb8(v) }
+    assert same && srgb8_of(std.f32.NAN, table, steps) == srgb8(std.f32.NAN)
+}

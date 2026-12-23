@@ -1,0 +1,172 @@
+/// The commands a painter types: each asks the session's server and shows its answer.
+namespace easel
+
+pub fn valid_name(n: str) fails { Trouble } {
+    let ok = !n.is_empty()
+    for i in 0..n.len() { let c = n.byte(i); if !(c == '_' || c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { ok = false } }
+    if !ok { fail trouble("session name ${quoted(n)}: letters, digits, _ and - only") }
+}
+/// Asks a session: whether it went well, and what it said.
+pub fn ask(h: House, name: str, cmd: str, args: [str], payload: [u8]) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Unix } fails { Trouble } { ask_within(h, name, cmd, args, payload, 86_400_000_000_000)? }
+/// The same, but a session that says nothing for `wait_ns` is taken as slow: "no answer".
+fn ask_within(h: House, name: str, cmd: str, args: [str], payload: [u8], wait_ns: u64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Unix } fails { Trouble } {
+    let nobody = if h.painter { "no painting open: easel open" } else { "no easel session ${quoted(name)} running: easel open $name" }
+    let fd = std.os.into_raw(std.sys.Unix.connect(sock_path(h, name)) catch { _ => fail trouble(nobody) })
+    let head = cmd.clone()
+    for a in args { head.push("\t"); head.push(a.replace("\t", " ").replace("\n", " ")) }
+    head.push("\n")
+    let b = std.bytes.Bytes.new()
+    b.push_u64(head.len() + payload.len())
+    b.push_byte('\n')
+    b.push_str(head)
+    b.push_bytes(payload)
+    let sent = write_all_raw(fd, b, 600_000_000_000)
+    let r = std.bytes.Bytes.new()
+    loop {
+        if !ready(fd, 1, wait_ns) { close_raw(fd); return (false, "no answer") }
+        let n = read_within(fd, mut r, 65536, wait_ns) catch { _ => break }
+        if n == 0 { break }
+    }
+    close_raw(fd)
+    if r.is_empty() { fail trouble(if sent { "the easel closed without answering ${quoted(cmd)}" } else { "Broken pipe (os error 32)" }) }
+    let text = std.text.from_utf8_lossy(r)
+    let nl = text.find("\n") ?? text.len()
+    (text[..nl] == "ok", if nl < text.len() { text[nl + 1..].clone() } else { "" })
+}
+/// The session a command is for: the one named, or the last opened.
+pub fn current_session(h: House, name: Option<str>) -> str needs { std.sys.Fs } fails { Trouble } {
+    if name is .Some(n) { return n.clone() }
+    (read_file_text("${h.root}/out/easel/current") catch { Trouble { .. } => fail trouble("no session: easel open <name> first (or pass -s <name>)") }).trim()
+}
+pub fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { Trouble } {
+    let b = std.bytes.Bytes.new()
+    loop { let n = std.sys.Stdio.read_in(mut b) catch { e => fail trouble(os_text(e)) }; if n == 0 { break } }
+    std.bytes.Bytes.into_vec(move b)
+}
+pub fn say(text: str) needs { std.sys.Stdio } { let _: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(text)) }
+
+/// `do`, `look`, `status` and the rest.
+pub fn client(h: House, cmd: str, args0: [str], who: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.Unix, std.sys.ProcSys } fails { Trouble } {
+    let name = current_session(h, who)?
+    let args = args0.to_vec()
+    let payload: Vec<u8> = []
+    if cmd == "do" {
+        let flags: Vec<str> = []
+        let rest: Vec<str> = []
+        if has(args, "--look") { flags.push("--look") }
+        for a in args { if a == "--scratch" || a == "--new" { flags.push(a.clone()) } else if a != "--look" { rest.push(a.clone()) } }
+        if rest.is_empty() { fail trouble("do: give a chunk: easel do '<lua>' | -f file.lua | - (stdin)") }
+        payload = if rest[0] == "-f" {
+            if rest.len() < 2 { fail trouble("do -f <file>") }
+            std.sys.Fs.read(rest[1]) catch { e => fail trouble(os_text(e)) }
+        } else if rest[0] == "-" { read_stdin()? } else { std.bytes.of_str(rest[0]) }
+        args = move flags
+    }
+    let (ok, said) = ask(h, name, cmd, args, payload)?
+    if !ok { fail trouble(said.trim_end()) }
+    say(said)
+}
+pub fn note(h: House, args: [str], who: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.Unix, std.sys.ProcSys } fails { Trouble } {
+    if args.is_empty() { fail trouble("note: give text") }
+    let text = if args[0] == "-" { read_stdin()? } else { std.bytes.of_str(std.text.join(args.to_vec(), " ")) }
+    let (ok, said) = ask(h, current_session(h, who)?, "note", [], text)?
+    if !ok { fail trouble(said) }
+    say(said)
+}
+
+fn still_opening(status: str) -> bool { status.starts_with("rebuilding from the log (") || status.starts_with(STARTING) }
+/// `open`: starts the session's server if none runs, and waits until it answers, showing how far the replay is.
+pub fn open_session(h: House, args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Unix, std.sys.ProcSys } fails { Trouble } {
+    let name: str = PAINTING
+    if h.painter {
+        if !args.is_empty() { fail trouble("open: this studio has one painting; easel open takes no name or option (got ${quoted(args[0])})") }
+    } else {
+        if args.is_empty() || args[0].starts_with("-") { fail trouble("open <name>") }
+        name = args[0].clone()
+        valid_name(name)?
+        if args.len() != 1 { fail trouble("open: no width option (a log replays at its own width; a file `width` beside the easel, or EASEL_WIDTH, sets a new painting's)") }
+    }
+    let dir = h.session_dir(name)
+    make_dirs(dir)?
+    let log = "$dir/server.log"
+    let first: Result<(bool, str), Trouble> = try ask(h, name, "status", [], b"")
+    if first is .Ok(r) { if !still_opening(r.1) {
+        if !r.0 { fail trouble(r.1) }
+        set_current(h, name)?
+        say("reattached to ${quoted(name)}: ${r.1}")
+        return
+    } }
+    let width = if there(h.log_path(name)) { logged_width(read_file_text(h.log_path(name)) ?? "") ?? LIVE_WIDTH } else { LIVE_WIDTH }
+    let stall_ns = paint.umax(chunk_limit(width) * 60 + 600, 1800) * 1_000_000_000
+    let shown: u64 = 0
+    let moved = std.perf.now_ns()
+    let server: Option<i32> = .None
+    let died = false
+    loop {
+        if server is .None && first.is_err() {
+            // Nobody answers. If someone holds the lock all the same, it is starting or going: wait. Several who find
+            // it free take turns, so that only one starts a server.
+            let turn = lock_now("$dir/open.lock")
+            if turn >= 0 && lock_is_free("$dir/lock") {
+                remove_quiet(log)
+                let cmd = std.sys.command(h.exe)
+                cmd.args = ["serve", name.clone()]
+                let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .File { path: log.clone(), append: true }, own_group: true, reset_sigpipe: true, detached: true }) catch { e => fail trouble("could not start the session: ${os_text(e)}") }
+                server = .Some(c.pid().to_i32())
+                let_go(move c)
+                shown = 0
+                while lock_is_free("$dir/lock") { if server is .Some(pid) { if reaped(pid.to_u32()) { died = true; break } }; std.sys.Clock.sleep(std.time.millis(2)) }
+            }
+            if turn >= 0 { close_raw(turn) }
+        }
+        std.sys.Clock.sleep(std.time.millis(if shown == 0 && elapsed(moved) < 1.0 { 10 } else { 100 }))
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(log) ?? [])
+        if show_progress(text, mut shown) { moved = std.perf.now_ns() }
+        let r: Result<(bool, str), Trouble> = try ask(h, name, "status", [], b"")
+        if r is .Ok(a) { if !still_opening(a.1) {
+            if !a.0 { fail trouble(a.1) }
+            let _ = show_progress(std.text.from_utf8_lossy(std.sys.Fs.read(log) ?? []), mut shown)
+            set_current(h, name)?
+            say("easel ${quoted(name)} open: ${a.1}")
+            return
+        } }
+        if server is .Some(pid) { if died || reaped(pid.to_u32()) {
+            let last = std.text.from_utf8_lossy(std.sys.Fs.read(log) ?? [])
+            if last.contains("easel: fatal") { fail trouble(last) }
+            fail trouble("the session's server stopped without saying why; see $log")
+        } }
+        if std.perf.now_ns() - moved > stall_ns { fail trouble("session made no replay progress for ${stall_ns / 60_000_000_000} minutes; see $log") }
+    }
+}
+/// Takes a lock if nobody has it: its descriptor, or -1.
+fn lock_now(p: str) -> i32 needs { std.sys.Fs, std.os.Libc } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(p, .ReadWriteCreate)
+    match move r {
+        .Err(_) => -1
+        .Ok(fd) => { let raw = std.os.into_raw(move fd); if flock(raw) { raw } else { close_raw(raw); -1 } }
+    }
+}
+fn lock_is_free(p: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(p, .ReadWriteCreate)
+    match move r {
+        .Err(_) => true
+        .Ok(fd) => { let raw = std.os.into_raw(move fd); let free = flock(raw); close_raw(raw); free }
+    }
+}
+fn set_current(h: House, name: str) needs { std.sys.Fs } fails { Trouble } {
+    if h.painter { return }
+    std.sys.write_text("${h.root}/out/easel/current", name) catch { e => fail trouble(os_text(e)) }
+}
+/// Shows the new lines about the replay. True if there were any lines.
+fn show_progress(log: str, mut shown: u64) -> bool needs { std.sys.Stdio } {
+    if log.len() < shown { shown = 0 }
+    let end = shown
+    for i in shown..log.len() { if log.byte(i) == '\n' { end = i + 1 } }
+    if end == shown { return false }
+    for l in log[shown..end].lines() {
+        if l.starts_with("warning: replay checkpoint") { log_line(l) }
+        else if l.starts_with("resuming ") || l.starts_with("resumed ") || l.starts_with("reconstructed ") || l.starts_with("warning") { say("$l\n") }
+    }
+    shown = end
+    true
+}

@@ -1,0 +1,138 @@
+/// The reference's acceptance checks for thinned paint (tests/thinner_physics.rs) and for paint on a
+/// thirsty ground (src/tests.rs), at engine 9.
+namespace paint
+
+priv fn physics_canvas(px: u64, linen: bool) -> Canvas needs { std.tasks.Tasks } {
+    let c = Canvas.new(px, 1.0, hex_rgb(0xd8cdb8), .None, Switches { drain: false })
+    if linen { c.set_linen(Linen.fine(3)) }
+    c.prime(hex_rgb(0xb9a98c), 0.9, 60.0, 0.6, if linen { 0.2 } else { 0.0 }, 7)
+    c
+}
+priv fn physics_tube(name: str) -> Paint {
+    let p = palette_pick([name.clone()])
+    Palette.new("inness", move p).pile([Share { i: 0, f: 1.0 }]).laid(0.0)
+}
+priv fn physics_stroke(mut c: Canvas, mut h: Held, pts: [Pt], pressure: f32) needs { std.tasks.Tasks } fails { PaintError } {
+    c.drag(mut h, Gesture { pts: std.slice.to_vec(pts), p0: pressure, p1: pressure, swell: [] }, .Open)?
+}
+/// Overlapping strokes 25 units apart, each from a freshly loaded flat.
+priv fn physics_patch(mut c: Canvas, p: Paint, x: (f32, f32), y: (f32, f32), seed: u64) needs { std.tasks.Tasks } fails { PaintError } {
+    let rows = ((y.1 - y.0) / 25.0).ceil().to_u64()
+    for k in 0..rows {
+        let at = y.0 + (y.1 - y.0) * (k.to_f32() + 0.5) / rows.to_f32()
+        let h = Held.new(Tool.hog_flat(40.0), seed + k)
+        h.load(p, 0.9)
+        physics_stroke(mut c, mut h, [pt(x.0, at), pt(x.1, at + 3.0)], 0.85)?
+    }
+}
+priv fn physics_balances(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-4 * dmax(a.abs(), b.abs()) }
+
+test "a stroke and a wipe account for all paint and solvent" {
+    provide { std.tasks.PoolTasks } {
+        let c = physics_canvas(240, true)
+        physics_patch(mut c, physics_tube("raw sienna").with_thinner(0.5), (150.0, 850.0), (280.0, 420.0), 1)?
+        assert c.solvent_total() > 0.0
+        let paints: Vec<Paint> = [
+            physics_tube("raw sienna").with_thinner(0.5), physics_tube("lead white").with_thinner(0.2), physics_tube("lead white").with_thinner(0.9), physics_tube("raw sienna"),
+        ]
+        for k in 0..4 {
+            let h = Held.new(Tool.filbert(20.0), 10 + k)
+            h.load(paints[k], 0.6)
+            let had = h.carried()
+            let paint0 = c.wet_total() + had.0
+            let solv0 = c.solvent_total() + had.1
+            let film = c.wet.vol.clone()
+            let y = 300.0 + 30.0 * k.to_f32()
+            physics_stroke(mut c, mut h, [pt(120.0, y - 60.0), pt(500.0, y), pt(880.0, y + 50.0)], 0.8)?
+            let moved: f64 = 0.0
+            let all: f64 = 0.0
+            for i in 0..film.len() {
+                moved += (c.wet.vol[i] - film[i]).abs().to_f64()
+                all += film[i].to_f64()
+            }
+            assert moved > 1e-3 * all
+            assert physics_balances(paint0, c.wet_total() + h.carried().0)
+            assert physics_balances(solv0, c.solvent_total() + h.carried().1)
+            if k == 3 { assert h.carried().1 > 0.0 }
+        }
+        let mm3 = COAT_UM.to_f64() / 1000.0 * c.mm_per_unit.to_f64() * c.mm_per_unit.to_f64()
+        for k in 0..2 {
+            let r = Rag.new(60.0, 3)
+            if k == 1 { r.dip(0.5, 0.0, mut c.tally) }
+            let paint0 = c.wet_total()
+            let solv0 = c.solvent_total()
+            let lifted = c.rag_wipe(mut r, [pt(150.0, 350.0), pt(850.0, 350.0)], [0.7], 5)
+            assert lifted > 0.0 && r.solvent_mm3 > 0.0
+            assert physics_balances(paint0, c.wet_total() + lifted / mm3)
+            assert physics_balances(solv0, c.solvent_total() + r.solvent_mm3 / mm3)
+        }
+        assert c.clock() == 0.0
+    }
+}
+test "solvent leaves strokes by the law for their thickness, slower from a thick film, and the paint stays" {
+    provide { std.tasks.PoolTasks } {
+        let c = physics_canvas(200, false)
+        let p = physics_tube("raw sienna").with_thinner(0.5)
+        physics_patch(mut c, p, (100.0, 450.0), (300.0, 700.0), 41)?
+        for k in 0..5 { physics_patch(mut c, p, (550.0, 900.0), (300.0, 700.0), 141 + 20 * k)? }
+        let paint0 = c.wet_total()
+        let solv0 = c.solvent_total()
+        let last = solv0
+        let seen: [u64; 2] = [0; 2]
+        let loss: [f64; 2] = [0.0; 2]
+        for _ in 0..30 {
+            let ph = c.wet.vol.clone()
+            let ps = c.wet.solv.clone()
+            c.wait(1.0)?
+            let lawful = true
+            for y in 71..129 {
+                for x in 31..169 {
+                    if x > 78 && x < 121 { continue }
+                    let i = y * 200 + x
+                    let d = ((c.wet.vol[i] - ph[i]) / fmax(ph[i], 1e-6)).abs().to_f64()
+                    if ph[i] * COAT_UM < 1.0 || d > 1e-3 || ps[i] < 0.01 { continue }
+                    let left = c.wet.solv[i].to_f64() / ps[i].to_f64()
+                    lawful = lawful && (left - (-1.0 / evaporation_tau_min(ph[i] * COAT_UM)).exp()).abs() <= 2e-4 + 2.0 * d
+                    let g: u64 = if x < 100 { 0 } else { 1 }
+                    seen[g] += 1
+                    loss[g] += 1.0 - left
+                }
+            }
+            assert lawful
+            assert c.solvent_total() < last || last == 0.0
+            assert physics_balances(paint0, c.wet_total())
+            last = c.solvent_total()
+        }
+        assert seen[0] >= 200 && seen[1] >= 200
+        assert loss[1] / seen[1].to_f64() < loss[0] / seen[0].to_f64()
+        assert last < 1e-3 * solv0
+    }
+}
+/// Paint properties and gloss in the middle of strokes of one tube, dried.
+priv fn physics_drained(tube: str, absorbent: f32, passes: u64) -> ([f32; 10], f32) needs { std.tasks.Tasks } fails { PaintError } {
+    let p = Palette.new("tube box", palette_pick([tube.clone()]))
+    let c = Canvas.new(200, 1.0, [0.8; 3], .None, Switches {})
+    c.ground_finish(absorbent)
+    for _ in 0..passes {
+        let h = Held.new(Tool.filbert(60.0), 3)
+        h.load(p.pile([Share { i: 0, f: 1.0 }]).laid(0.0), if passes > 1 { 1.0 } else { 0.4 })
+        physics_stroke(mut c, mut h, [pt(100.0, 500.0), pt(900.0, 500.0)], 0.9)?
+    }
+    let i = c.f.index(500.0, 500.0)
+    let hd = c.wet.hide[i]
+    c.dry()
+    (hd, c.gloss[i])
+}
+/// The reference's numbers for these strokes at engine 9.
+test "a thirsty ground packs paint and dulls it, coarse smalt less than fine blue, a thick film hardly" {
+    provide { std.tasks.PoolTasks } {
+        let smalt = physics_drained("smalt", 1.0, 1)?
+        let blue = physics_drained("Prussian blue", 1.0, 1)?
+        let thick = physics_drained("smalt", 1.0, 8)?
+        let sealed = physics_drained("smalt", 0.0, 8)?
+        assert (smalt.0[7] - 0.2287).abs() < 0.01 && (smalt.0[4] - 0.6875).abs() < 0.01 && (smalt.1 - 0.4286).abs() < 0.01
+        assert blue.0[7] == 1.0 && (blue.0[4] - 0.5904).abs() < 1e-3 && (blue.1 - 0.3698).abs() < 0.01
+        assert (thick.0[7] - 0.1371).abs() < 0.01 && (thick.1 - 0.6434).abs() < 0.01
+        assert sealed.0[7] == 0.0 && (sealed.1 - 0.6434).abs() < 0.01
+    }
+}

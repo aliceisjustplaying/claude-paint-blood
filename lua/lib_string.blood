@@ -1,0 +1,899 @@
+/// The string library (lstrlib.c).
+namespace lua
+
+@inline
+priv fn Lua.give_bytes(mut l: Lua, s: [u8]) -> u64 {
+    let id = l.ss.intern(s)
+    l.give(.Str(id))
+}
+/// A start position: 1 or more, negative ones counted from the end.
+@overflow(wrap)
+priv fn s_start(pos: i64, len: u64) -> u64 { if pos > 0 { pos.to_u64() } else if pos == 0 || pos < 0 - len.to_i64() { 1 } else { (len.to_i64() + pos + 1).to_u64() } }
+@overflow(wrap)
+priv fn s_end(pos: i64, len: u64) -> u64 { if pos > len.to_i64() { len } else if pos >= 0 { pos.to_u64() } else if pos < 0 - len.to_i64() { 0 } else { (len.to_i64() + pos + 1).to_u64() } }
+
+pub fn Lua.str_len(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    l.give(.Int(l.ss.len_of(s).to_i64()))
+}
+/// A part of a string as a new one; goes through `buf`, as the string may move while it is made.
+priv fn Lua.give_part(mut l: Lua, s: u32, from: u64, to: u64) -> u64 {
+    let buf = std.mem.take(mut l.buf)
+    buf.clear()
+    buf.push_bytes(l.ss.get(s)[from..to])
+    let id = l.ss.intern(buf)
+    l.buf = move buf
+    l.give(.Str(id))
+}
+pub fn Lua.str_sub(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let len = l.ss.len_of(s)
+    let from = s_start(l.arg_int(2, host)?, len)
+    let to = s_end(l.arg_int_or(3, -1, host)?, len)
+    if from > to { return l.give(.Str(l.names.empty)) }
+    l.give_part(s, from - 1, to)
+}
+priv fn Lua.str_each(mut l: Lua, f: (u8) -> u8, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let out: Vec<u8> = Vec.with_capacity(l.ss.len_of(s))
+    for c in l.ss.get(s) { out.push(f(c)) }
+    l.give_bytes(out)
+}
+pub fn Lua.str_lower(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } { l.str_each({ c => ch_to_lower(c) }, host)? }
+pub fn Lua.str_upper(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } { l.str_each({ c => ch_to_upper(c) }, host)? }
+pub fn Lua.str_reverse(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let out: Vec<u8> = l.ss.get(s).to_vec()
+    out.reverse()
+    l.give_bytes(out)
+}
+pub fn Lua.str_rep(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let n = l.arg_int(2, host)?
+    let sep = if l.a(3) is .Nil { l.names.empty } else { l.arg_str(3, host)? }
+    let each = l.ss.len_of(s) + l.ss.len_of(sep)
+    if n <= 0 || each == 0 { return l.give(.Str(l.names.empty)) }
+    if each.to_i64() > std.i64.MAX / n { fail l.lib_error("resulting string too large") }
+    l.can_use(each * n.to_u64())?
+    let out: Vec<u8> = Vec.with_capacity(each * n.to_u64())
+    for i in 0..n {
+        if i > 0 { out.push_bytes(l.ss.get(sep)) }
+        out.push_bytes(l.ss.get(s))
+    }
+    l.give_bytes(out)
+}
+pub fn Lua.str_byte(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let len = l.ss.len_of(s)
+    let i = l.arg_int_or(2, 1, host)?
+    let from = s_start(i, len)
+    let to = s_end(l.arg_int_or(3, i, host)?, len)
+    if from > to { return 0 }
+    if l.top + (to - from) + 1 >= MAX_STACK { fail l.lib_error("stack overflow (string slice too long)") }
+    l.need(to - from + 1)?
+    for j in from - 1..to { l.push(.Int(l.ss.get(s)[j].to_i64())) }
+    to - from + 1
+}
+pub fn Lua.str_char(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let out: Vec<u8> = []
+    for i in 1..l.argc() + 1 {
+        let c = l.arg_int(i, host)?
+        if c < 0 || c > 255 { fail l.arg_error(i, "value out of range") }
+        out.push(c.to_u8())
+    }
+    l.give_bytes(out)
+}
+/// Arithmetic on strings that read as numbers.
+pub fn Lua.str_arith(mut l: Lua, tm: u32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let a = l.a(1)
+    let b = l.a(2)
+    let x = if a is .Str(s) { num_parse(l.ss.get(s)) } else { a }
+    let y = if b is .Str(s) { num_parse(l.ss.get(s)) } else { b }
+    if is_num(x) && is_num(y) {
+        let r = l.arith(x, y, tm, LOC_NONE, LOC_NONE, host)?
+        return l.give(r)
+    }
+    if !(b is .Str(_)) {
+        if is_host(b) {
+            let r = l.try_bin(b, a, tm, host)?
+            if r is .Some(v) { return l.give(v) }
+        }
+        let f = l.tm_of(b, tm)
+        if !(f is .Nil) {
+            let v = l.call_tm(f, [a, b], host)?
+            return l.give(v)
+        }
+    }
+    fail l.lib_error("attempt to ${tm_event(tm)} a '${a.type_name()}' with a '${b.type_name()}'")
+}
+
+// ---------------------------------------------------------------- patterns
+
+pub struct PatternError { pub message: str }
+priv const CAP_OPEN: i64 = -1
+priv const CAP_POS: i64 = -2
+priv const NO_MATCH: u64 = 0xffffffffffffffff
+/// A match in progress: captures as start and length, or `CAP_OPEN` or `CAP_POS` for the length.
+pub struct Matcher { pub start: [u64; 32], pub len: [i64; 32], pub level: u64, pub depth: u32 }
+priv fn Matcher.new() -> Matcher { Matcher { start: [0; 32], len: [0; 32], level: 0, depth: 200 } }
+@cold
+priv fn pattern_error(m: str) -> PatternError { PatternError { message: m.clone() } }
+
+priv fn class_end(p: [u8], at: u64) -> u64 fails { PatternError } {
+    let i = at + 1
+    if p[at] == '%' {
+        if i >= p.len() { fail pattern_error("malformed pattern (ends with '%')") }
+        return i + 1
+    }
+    if p[at] == '[' {
+        if i < p.len() && p[i] == '^' { i += 1 }
+        while true {
+            if i >= p.len() { fail pattern_error("malformed pattern (missing ']')") }
+            let c = p[i]
+            i += 1
+            if c == '%' && i < p.len() { i += 1 }
+            if i < p.len() && p[i] == ']' { break }
+            if i >= p.len() { fail pattern_error("malformed pattern (missing ']')") }
+        }
+        return i + 1
+    }
+    i
+}
+priv fn in_class(c: u8, cl: u8) -> bool {
+    let r = false
+    match ch_to_lower(cl) {
+        'a' => r = ch_alpha(c)
+        'c' => r = ch_cntrl(c)
+        'd' => r = ch_digit(c)
+        'g' => r = ch_graph(c)
+        'l' => r = ch_lower(c)
+        'p' => r = ch_punct(c)
+        's' => r = ch_space(c)
+        'u' => r = ch_upper(c)
+        'w' => r = ch_alnum(c)
+        'x' => r = ch_xdigit(c)
+        'z' => r = c == 0
+        _ => return cl == c
+    }
+    if ch_lower(cl) { r } else { !r }
+}
+/// `p[at]` is `[` and `p[ec]` its `]`.
+priv fn in_set(c: u8, p: [u8], at: u64, ec: u64) -> bool {
+    let i = at + 1
+    let sig = true
+    if p[i] == '^' {
+        sig = false
+        i += 1
+    }
+    while i < ec {
+        if p[i] == '%' {
+            i += 1
+            if in_class(c, p[i]) { return sig }
+            i += 1
+        } else if i + 2 < ec && p[i + 1] == '-' {
+            if p[i] <= c && c <= p[i + 2] { return sig }
+            i += 3
+        } else {
+            if p[i] == c { return sig }
+            i += 1
+        }
+    }
+    !sig
+}
+@inline
+priv fn single(s: [u8], i: u64, p: [u8], at: u64, ep: u64) -> bool {
+    if i >= s.len() { return false }
+    let c = s[i]
+    match p[at] {
+        '.' => true
+        '%' => in_class(c, p[at + 1])
+        '[' => in_set(c, p, at, ep - 1)
+        x => x == c
+    }
+}
+priv fn Matcher.check_capture(m: Matcher, c: u8) -> u64 fails { PatternError } {
+    let n = c.to_i64() - 49
+    if n < 0 || n >= m.level.to_i64() || m.len[n.to_u64()] == CAP_OPEN { fail PatternError { message: "invalid capture index %${n + 1}" } }
+    n.to_u64()
+}
+/// Matches `p` from `at0` at place `i0` of `s`; where the match ends, or `NO_MATCH`.
+@overflow(wrap)
+priv fn Matcher.go(mut m: Matcher, s: [u8], i0: u64, p: [u8], at0: u64) -> u64 fails { PatternError } {
+    if m.depth == 0 { fail pattern_error("pattern too complex") }
+    m.depth -= 1
+    let i = i0
+    let at = at0
+    let r = NO_MATCH
+    while true {
+        if at == p.len() {
+            r = i
+            break
+        }
+        let c = p[at]
+        if c == '(' {
+            if m.level >= 32 { fail pattern_error("too many captures") }
+            let pos = at + 1 < p.len() && p[at + 1] == ')'
+            m.start[m.level] = i
+            m.len[m.level] = if pos { CAP_POS } else { CAP_OPEN }
+            m.level += 1
+            r = m.go(s, i, p, at + if pos { 2 } else { 1 })?
+            if r == NO_MATCH { m.level -= 1 }
+            break
+        }
+        if c == ')' {
+            let k = m.level
+            while k > 0 && m.len[k - 1] != CAP_OPEN { k -= 1 }
+            if k == 0 { fail pattern_error("invalid pattern capture") }
+            m.len[k - 1] = (i - m.start[k - 1]).to_i64()
+            r = m.go(s, i, p, at + 1)?
+            if r == NO_MATCH { m.len[k - 1] = CAP_OPEN }
+            break
+        }
+        if c == '$' && at + 1 == p.len() {
+            r = if i == s.len() { i } else { NO_MATCH }
+            break
+        }
+        if c == '%' && at + 1 < p.len() {
+            let d = p[at + 1]
+            if d == 'b' {
+                if at + 3 >= p.len() { fail pattern_error("malformed pattern (missing arguments to '%b')") }
+                let e = match_balance(s, i, p[at + 2], p[at + 3])
+                if e == NO_MATCH { break }
+                i = e
+                at += 4
+                continue
+            }
+            if d == 'f' {
+                at += 2
+                if at >= p.len() || p[at] != '[' { fail pattern_error("missing '[' after '%f' in pattern") }
+                let ep = class_end(p, at)?
+                let before: u8 = if i == 0 { 0 } else { s[i - 1] }
+                let now: u8 = if i < s.len() { s[i] } else { 0 }
+                if in_set(before, p, at, ep - 1) || !in_set(now, p, at, ep - 1) { break }
+                at = ep
+                continue
+            }
+            if ch_digit(d) {
+                let k = m.check_capture(d)?
+                let n = m.len[k].to_u64()
+                if s.len() - i < n || !bytes_eq(s[m.start[k]..m.start[k] + n], s[i..i + n]) { break }
+                i += n
+                at += 2
+                continue
+            }
+        }
+        let ep = class_end(p, at)?
+        let suffix: u8 = if ep < p.len() { p[ep] } else { 0 }
+        if suffix == '*' || suffix == '+' {
+            let n: u64 = 0
+            while single(s, i + n, p, at, ep) { n += 1 }
+            let least: u64 = if suffix == '+' { 1 } else { 0 }
+            if n < least { break }
+            while true {
+                r = m.go(s, i + n, p, ep + 1)?
+                if r != NO_MATCH || n == least { break }
+                n -= 1
+            }
+            break
+        }
+        if suffix == '-' {
+            while true {
+                r = m.go(s, i, p, ep + 1)?
+                if r != NO_MATCH || !single(s, i, p, at, ep) { break }
+                i += 1
+            }
+            break
+        }
+        let hit = single(s, i, p, at, ep)
+        if suffix == '?' {
+            if hit {
+                r = m.go(s, i + 1, p, ep + 1)?
+                if r != NO_MATCH { break }
+            }
+            at = ep + 1
+            continue
+        }
+        if !hit { break }
+        i += 1
+        at = ep
+    }
+    m.depth += 1
+    r
+}
+priv fn match_balance(s: [u8], i: u64, b: u8, e: u8) -> u64 {
+    if i >= s.len() || s[i] != b { return NO_MATCH }
+    let depth: u64 = 1
+    let j = i + 1
+    while j < s.len() {
+        if s[j] == e {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        } else if s[j] == b { depth += 1 }
+        j += 1
+    }
+    NO_MATCH
+}
+priv fn find_plain(s: [u8], p: [u8], from: u64) -> u64 {
+    if p.len() == 0 { return from }
+    if p.len() > s.len() { return NO_MATCH }
+    let i = from
+    let last = s.len() - p.len()
+    while i <= last {
+        if s[i] == p[0] && bytes_eq(s[i..i + p.len()], p) { return i }
+        i += 1
+    }
+    NO_MATCH
+}
+priv fn no_specials(p: [u8]) -> bool {
+    for c in p { if c == '^' || c == '$' || c == '*' || c == '+' || c == '?' || c == '.' || c == '(' || c == '[' || c == '%' || c == '-' { return false } }
+    true
+}
+@cold
+priv fn Lua.pattern_failed(mut l: Lua, e: PatternError) -> LuaError { l.lib_error(e.message) }
+/// Pushes capture `i` of a match of `s` from `from` to `to`.
+priv fn Lua.push_capture(mut l: Lua, m: Matcher, i: u64, s: u32, from: u64, to: u64) fails { LuaError } {
+    if i >= m.level {
+        if i != 0 { fail l.lib_error("invalid capture index %${i + 1}") }
+        let _ = l.give_part(s, from, to)
+        return
+    }
+    let n = m.len[i]
+    if n == CAP_OPEN { fail l.lib_error("unfinished capture") }
+    if n == CAP_POS { l.push(.Int(m.start[i].to_i64() + 1)) } else { let _ = l.give_part(s, m.start[i], m.start[i] + n.to_u64()) }
+}
+/// Pushes all captures, or with `whole` the whole match when there are none.
+priv fn Lua.push_captures(mut l: Lua, m: Matcher, s: u32, from: u64, to: u64, whole: bool) -> u64 fails { LuaError } {
+    let n = if m.level == 0 && whole { 1 } else { m.level }
+    l.need(n)?
+    for i in 0..n { l.push_capture(m, i, s, from, to)? }
+    n
+}
+priv fn Lua.find_in(mut l: Lua, find: bool, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let p = l.arg_str(2, host)?
+    let len = l.ss.len_of(s)
+    let init = s_start(l.arg_int_or(3, 1, host)?, len) - 1
+    if init > len { return l.give(.Nil) }
+    if find && (l.a(4).truthy() || no_specials(l.ss.get(p))) {
+        let at = find_plain(l.ss.get(s), l.ss.get(p), init)
+        if at == NO_MATCH { return l.give(.Nil) }
+        l.push(.Int(at.to_i64() + 1))
+        l.push(.Int((at + l.ss.len_of(p)).to_i64()))
+        return 2
+    }
+    let m = Matcher.new()
+    let i = init
+    let anchor = l.ss.len_of(p) > 0 && l.ss.get(p)[0] == '^'
+    let r = try search(l.ss.get(s), mut i, l.ss.get(p)[if anchor { 1 } else { 0 }..], anchor, mut m)
+    match move r {
+        .Err(e) => fail l.pattern_failed(e)
+        .Ok(e) => {
+            if e == NO_MATCH { return l.give(.Nil) }
+            if !find { return l.push_captures(m, s, i, e, true)? }
+            l.push(.Int(i.to_i64() + 1))
+            l.push(.Int(e.to_i64()))
+            l.push_captures(m, s, i, e, false)? + 2
+        }
+    }
+}
+/// The first match from `i` on; `i` leaves as its start.
+priv fn search(s: [u8], mut i: u64, p: [u8], anchor: bool, mut m: Matcher) -> u64 fails { PatternError } {
+    while true {
+        m.level = 0
+        m.depth = 200
+        let e = m.go(s, i, p, 0)?
+        if e != NO_MATCH { return e }
+        i += 1
+        if anchor || i > s.len() { return NO_MATCH }
+    }
+    NO_MATCH
+}
+pub fn Lua.str_find(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } { l.find_in(true, host)? }
+pub fn Lua.str_match(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } { l.find_in(false, host)? }
+
+/// The prelude's `gmatch`: the iterator keeps its place where a rollback restores it.
+@overflow(wrap)
+pub fn Lua.str_gmatch(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    for i in 1..3 {
+        if !(l.a(i) is .Str(_) | .Int(_) | .Num(_)) {
+            let got = if l.a(i) is .Nil { "no value" } else { l.a(i).type_name() }
+            fail l.lib_error("bad argument #$i to 'gmatch' (string expected, got $got)")
+        }
+    }
+    let s = l.arg_str(1, host)?
+    let p = l.arg_str(2, host)?
+    let len = l.ss.len_of(s).to_i64()
+    let pos: i64 = 1
+    if !(l.a(3) is .Nil) {
+        let .Some(i) = l.to_int(l.a(3)) else { fail l.lib_error("bad argument #3 to 'gmatch' (number has no integer representation)") }
+        pos = if i > 0 { i } else if i == 0 || i < 0 - len { 1 } else { len + i + 1 }
+    }
+    let it = l.new_iter(Iter { keys: [], a: .Str(s), b: .Str(p), i: pos.to_u64() - 1, last: NO_MATCH, done: pos > len + 1 }, PROTO_GMATCH)
+    l.give(it)
+}
+pub fn Lua.gmatch_next(mut l: Lua, at: u32) -> u64 fails { LuaError } {
+    let .Str(s) = l.iters[at].a else { return 0 }
+    let .Str(p) = l.iters[at].b else { return 0 }
+    let m = Matcher.new()
+    while !l.iters[at].done {
+        let i = l.iters[at].i
+        let r = try search(l.ss.get(s), mut i, l.ss.get(p), false, mut m)
+        match move r {
+            .Err(e) => {
+                // in the prelude, on whose line the search was
+                let pre = "[string \"prelude.lua\"]:196: "
+                fail l.throw_text("$pre${e.message}")
+            }
+            .Ok(e) => {
+                if e == NO_MATCH { l.iters[at].done = true }
+                else if e != l.iters[at].last {
+                    l.iters[at].i = e
+                    l.iters[at].last = e
+                    return l.push_captures(m, s, i, e, true)?
+                } else {
+                    l.iters[at].i = i + 1
+                    l.iters[at].done = i + 1 > l.ss.len_of(s)
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn Lua.str_gsub(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let p = l.arg_str(2, host)?
+    let len = l.ss.len_of(s)
+    let kind = l.a(3)
+    let most = l.arg_int_or(4, len.to_i64() + 1, host)?
+    if !(kind is .Str(_) | .Int(_) | .Num(_) | .Table(_) | .Fn(_) | .Native(_)) { fail l.arg_type_error(3, "string/function/table", host) }
+    let by_text = kind is .Str(_) | .Int(_) | .Num(_)
+    let with = if by_text { l.arg_str(3, host)? } else { 0 }
+    let anchor = l.ss.len_of(p) > 0 && l.ss.get(p)[0] == '^'
+    let skip: u64 = if anchor { 1 } else { 0 }
+    let out: Vec<u8> = []
+    let m = Matcher.new()
+    let i: u64 = 0
+    let last = NO_MATCH
+    let n: i64 = 0
+    let changed = false
+    while n < most {
+        m.level = 0
+        m.depth = 200
+        let r = try m.go(l.ss.get(s), i, l.ss.get(p)[skip..], 0)
+        let e = NO_MATCH
+        match move r {
+            .Err(x) => fail l.pattern_failed(x)
+            .Ok(x) => e = x
+        }
+        if e != NO_MATCH && e != last {
+            n += 1
+            if by_text {
+                l.add_replacement(mut out, m, s, i, e, with)?
+                changed = true
+            } else {
+                let at = l.top
+                let v: Value = .Nil
+                if kind is .Table(_) {
+                    l.push_capture(m, 0, s, i, e)?
+                    v = l.index(kind, l.stack[at], LOC_NONE, host)?
+                } else {
+                    l.push(kind)
+                    let _ = l.push_captures(m, s, i, e, true)?
+                    l.call_at(at, 1, host)?
+                    v = l.stack[at]
+                }
+                l.top = at
+                if !v.truthy() { out.push_bytes(l.ss.get(s)[i..e]) } else {
+                    if !l.append_text(mut out, v) { fail l.lib_error("invalid replacement value (a ${v.type_name()})") }
+                    changed = true
+                }
+            }
+            i = e
+            last = e
+        } else if i < len {
+            out.push(l.ss.get(s)[i])
+            i += 1
+        } else { break }
+        if anchor { break }
+    }
+    if !changed { l.push(.Str(s)) } else {
+        out.push_bytes(l.ss.get(s)[i..])
+        l.can_use(out.len())?
+        let _ = l.give_bytes(out)
+    }
+    l.push(.Int(n))
+    2
+}
+priv fn Lua.add_replacement(mut l: Lua, mut out: Vec<u8>, m: Matcher, s: u32, from: u64, to: u64, with: u32) fails { LuaError } {
+    let j: u64 = 0
+    let n = l.ss.len_of(with)
+    while j < n {
+        let c = l.ss.get(with)[j]
+        j += 1
+        if c != '%' {
+            out.push(c)
+            continue
+        }
+        let d: u8 = if j < n { l.ss.get(with)[j] } else { 0 }
+        j += 1
+        if d == '%' && j <= n { out.push(d) }
+        else if d == '0' { out.push_bytes(l.ss.get(s)[from..to]) }
+        else if ch_digit(d) {
+            let k = (d - '1').to_u64()
+            if k >= m.level {
+                if k != 0 { fail l.lib_error("invalid capture index %${k + 1}") }
+                out.push_bytes(l.ss.get(s)[from..to])
+            } else if m.len[k] == CAP_OPEN { fail l.lib_error("unfinished capture") }
+            else if m.len[k] == CAP_POS { push_int(mut out, m.start[k].to_i64() + 1) }
+            else { out.push_bytes(l.ss.get(s)[m.start[k]..m.start[k] + m.len[k].to_u64()]) }
+        } else { fail l.lib_error("invalid use of '%' in replacement string") }
+    }
+}
+
+// ---------------------------------------------------------------- format
+
+priv fn add_quoted(mut out: Vec<u8>, s: [u8]) {
+    out.push('"')
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '"' || c == '\\' || c == '\n' {
+            out.push('\\')
+            out.push(c)
+        } else if ch_cntrl(c) {
+            out.push('\\')
+            if i + 1 < s.len() && ch_digit(s[i + 1]) {
+                if c < 100 { out.push('0') }
+                if c < 10 { out.push('0') }
+            }
+            push_uint(mut out, c.to_u64())
+        } else { out.push(c) }
+    }
+    out.push('"')
+}
+/// Reads the flags, width and precision of a conversion. `flags` are those it takes.
+priv fn read_spec(form: [u8], flags: str, precision: bool, mut sp: Spec) -> bool {
+    let i: u64 = 1
+    while i < form.len() && flags.contains(std.text.from_utf8_lossy(form[i..i + 1])) && form[i] != '%' {
+        let c = form[i]
+        if c == '-' { sp.left = true } else if c == '+' { sp.plus = true } else if c == '#' { sp.alt = true } else if c == '0' { sp.zero = true } else { sp.space = true }
+        i += 1
+    }
+    if i < form.len() && form[i] != '0' {
+        let n: u64 = 0
+        while n < 2 && ch_digit(form[i]) {
+            sp.width = sp.width * 10 + (form[i] - '0').to_u64()
+            i += 1
+            n += 1
+        }
+        if form[i] == '.' && precision {
+            i += 1
+            sp.prec = 0
+            n = 0
+            while n < 2 && ch_digit(form[i]) {
+                sp.prec = sp.prec * 10 + (form[i] - '0').to_i64()
+                i += 1
+                n += 1
+            }
+        }
+    }
+    i < form.len() && ch_alpha(form[i])
+}
+const NO_ADDRESS: str = "%p shows a memory address, which differs between the live easel and a replay of the log"
+pub fn Lua.str_format(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let f = l.arg_str(1, host)?
+    let n = l.ss.len_of(f)
+    let out = std.mem.take(mut l.fbuf)
+    out.clear()
+    let arg: u64 = 1
+    let i: u64 = 0
+    while i < n {
+        let c = l.ss.get(f)[i]
+        i += 1
+        if c != '%' {
+            out.push(c)
+            continue
+        }
+        if i < n && l.ss.get(f)[i] == '%' {
+            out.push('%')
+            i += 1
+            continue
+        }
+        arg += 1
+        let at = i
+        while i < n && (ch_digit(l.ss.get(f)[i]) || l.ss.get(f)[i] == '-' || l.ss.get(f)[i] == '+' || l.ss.get(f)[i] == '#' || l.ss.get(f)[i] == ' ' || l.ss.get(f)[i] == '.') { i += 1 }
+        if i < n && l.ss.get(f)[i] == 'p' && i - at <= 21 { fail l.arg_error(arg, NO_ADDRESS) }
+        if arg > l.argc() { fail l.arg_error(arg, "no value") }
+        if i - at + 1 >= 22 { fail l.lib_error("invalid format (too long)") }
+        let form: Vec<u8> = ['%']
+        form.push_bytes(l.ss.get(f)[at..umin(i + 1, n)])
+        let conv: u8 = if i < n { l.ss.get(f)[i] } else { 0 }
+        i += 1
+        let sp = Spec.plain(conv, -1)
+        let ok = true
+        if conv == 'c' {
+            ok = read_spec(form, "-", false, mut sp)
+            if ok {
+                let v = l.arg_int(arg, host)?
+                fmt_bytes(mut out, [v.to_u8()], sp)
+            }
+        } else if conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X' {
+            let v = l.arg_int(arg, host)?
+            ok = read_spec(form, if conv == 'u' { "-0" } else if conv == 'd' || conv == 'i' { "-+0 " } else { "-#0" }, true, mut sp)
+            if ok { fmt_int(mut out, v, sp) }
+        } else if conv == 'a' || conv == 'A' {
+            ok = read_spec(form, "-+#0 ", true, mut sp)
+            if ok {
+                let v = l.arg_num(arg, host)?
+                fmt_float(mut out, v, sp)
+            }
+        } else if conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' {
+            let v = l.arg_num(arg, host)?
+            ok = read_spec(form, "-+#0 ", true, mut sp)
+            if ok { fmt_float(mut out, v, sp) }
+        } else if conv == 'q' {
+            if form.len() > 2 { fail l.lib_error("specifier '%q' cannot have modifiers") }
+            match l.a(arg) {
+                .Str(s) => add_quoted(mut out, l.ss.get(s))
+                .Int(v) => if v == std.i64.MIN { out.push_bytes("0x8000000000000000") } else { push_int(mut out, v) }
+                .Num(x) => {
+                    if x.is_nan() { out.push_bytes("(0/0)") } else if !x.is_finite() { out.push_bytes(if x > 0.0 { "1e9999" } else { "-1e9999" }) }
+                    else { fmt_float(mut out, x, Spec.plain('a', -1)) }
+                }
+                .Nil => out.push_bytes("nil")
+                .Bool(b) => out.push_bytes(if b { "true" } else { "false" })
+                _ => fail l.arg_error(arg, "value has no literal form")
+            }
+        } else if conv == 's' {
+            let s = l.show(l.a(arg), host)?
+            if form.len() == 2 { out.push_bytes(l.ss.get(s)) } else {
+                for b in l.ss.get(s) { if b == 0 { ok = false } }
+                if !ok { fail l.arg_error(arg, "string contains zeros") }
+                ok = read_spec(form, "-", true, mut sp)
+                if ok { if sp.prec < 0 && l.ss.len_of(s) >= 100 { out.push_bytes(l.ss.get(s)) } else { fmt_bytes(mut out, l.ss.get(s), sp) } }
+            }
+        } else {
+            let shown = std.text.from_utf8_lossy(form)
+            fail l.lib_error("invalid conversion '$shown' to 'format'")
+        }
+        if !ok {
+            let shown = std.text.from_utf8_lossy(form)
+            fail l.lib_error("invalid conversion specification: '$shown'")
+        }
+    }
+    let r = l.give_bytes(out)
+    l.fbuf = move out
+    r
+}
+
+// ---------------------------------------------------------------- pack and unpack
+
+/// Kinds of items: `i` signed, `u` unsigned, `f` float, `d` double, `c` fixed text, `s` counted
+/// text, `z` zero-ended text, `x` padding byte, `X` alignment, ` ` nothing.
+@derive(Copy)
+priv struct Packing { little: bool, align: u64 }
+@derive(Copy)
+priv struct PackItem { kind: u8, size: u64, pad: u64 }
+priv fn pack_digits(f: [u8], mut i: u64, d: u64) -> u64 {
+    if i >= f.len() || !ch_digit(f[i]) { return d }
+    let a: u64 = 0
+    while i < f.len() && ch_digit(f[i]) && a <= 922337203685477579 {
+        a = a * 10 + (f[i] - '0').to_u64()
+        i += 1
+    }
+    a
+}
+priv fn Lua.pack_limit(mut l: Lua, f: u32, mut i: u64, d: u64) -> u64 fails { LuaError } {
+    let n = pack_digits(l.ss.get(f), mut i, d)
+    if n < 1 || n > 16 { fail l.lib_error("integral size ($n) out of limits [1,16]") }
+    n
+}
+priv fn Lua.pack_option(mut l: Lua, f: u32, mut i: u64, mut h: Packing) -> (u8, u64) fails { LuaError } {
+    let c = l.ss.get(f)[i]
+    i += 1
+    match c {
+        'b' => ('i', 1)
+        'B' => ('u', 1)
+        'h' => ('i', 2)
+        'H' => ('u', 2)
+        'l' | 'j' => ('i', 8)
+        'L' | 'J' | 'T' => ('u', 8)
+        'f' => ('f', 4)
+        'n' | 'd' => ('d', 8)
+        'i' => ('i', l.pack_limit(f, mut i, 4)?)
+        'I' => ('u', l.pack_limit(f, mut i, 4)?)
+        's' => ('s', l.pack_limit(f, mut i, 8)?)
+        'c' => {
+            let n = pack_digits(l.ss.get(f), mut i, NO_MATCH)
+            if n == NO_MATCH { fail l.lib_error("missing size for format option 'c'") }
+            ('c', n)
+        }
+        'z' => ('z', 0)
+        'x' => ('x', 1)
+        'X' => ('X', 0)
+        ' ' => (' ', 0)
+        '<' | '=' => {
+            h.little = true
+            (' ', 0)
+        }
+        '>' => {
+            h.little = false
+            (' ', 0)
+        }
+        '!' => {
+            h.align = l.pack_limit(f, mut i, 8)?
+            (' ', 0)
+        }
+        _ => {
+            let shown = std.text.from_utf8_lossy([c])
+            fail l.lib_error("invalid format option '$shown'")
+        }
+    }
+}
+priv fn Lua.pack_item(mut l: Lua, f: u32, mut i: u64, mut h: Packing, total: u64) -> PackItem fails { LuaError } {
+    let (kind, size) = l.pack_option(f, mut i, mut h)?
+    let align = size
+    if kind == 'X' {
+        let ok = i < l.ss.len_of(f)
+        if ok {
+            let (k2, a2) = l.pack_option(f, mut i, mut h)?
+            align = a2
+            ok = k2 != 'c' && a2 != 0
+        }
+        if !ok { fail l.arg_error(1, "invalid next option for option 'X'") }
+    }
+    let pad: u64 = 0
+    if align > 1 && kind != 'c' {
+        if align > h.align { align = h.align }
+        if align & (align - 1) != 0 { fail l.arg_error(1, "format asks for alignment not power of 2") }
+        pad = (align - (total & (align - 1))) & (align - 1)
+    }
+    PackItem { kind, size, pad }
+}
+@overflow(wrap)
+priv fn pack_int(mut out: Vec<u8>, v: u64, little: bool, size: u64, neg: bool) {
+    let at = out.len()
+    for i in 0..size { out.push(if i < 8 { (v >> (i * 8)).to_u8() } else if neg { 255 } else { 0 }) }
+    if !little {
+        let a = at
+        let b = out.len()
+        while a + 1 < b {
+            b -= 1
+            out.swap(a, b)
+            a += 1
+        }
+    }
+}
+pub fn Lua.str_pack(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let f = l.arg_str(1, host)?
+    let h = Packing { little: true, align: 1 }
+    let out: Vec<u8> = []
+    let arg: u64 = 1
+    let i: u64 = 0
+    while i < l.ss.len_of(f) && l.ss.get(f)[i] != 0 {
+        let it = l.pack_item(f, mut i, mut h, out.len())?
+        l.can_use(it.size + it.pad)?
+        for _ in 0..it.pad { out.push(0) }
+        if it.kind == 'x' { out.push(0) }
+        if it.kind == 'x' || it.kind == 'X' || it.kind == ' ' { continue }
+        arg += 1
+        if it.kind == 'i' || it.kind == 'u' {
+            let v = l.arg_int(arg, host)?
+            if it.size < 8 {
+                if it.kind == 'i' {
+                    let lim: i64 = 1i64 << (it.size * 8 - 1).to_i64()
+                    if v < 0 - lim || v >= lim { fail l.arg_error(arg, "integer overflow") }
+                } else if v.to_u64() >= 1u64 << (it.size * 8) { fail l.arg_error(arg, "unsigned overflow") }
+            }
+            pack_int(mut out, v.to_u64(), h.little, it.size, it.kind == 'i' && v < 0)
+        } else if it.kind == 'f' {
+            let x = l.arg_num(arg, host)?
+            pack_int(mut out, x.to_f32().to_bits().to_u64(), h.little, 4, false)
+        } else if it.kind == 'd' {
+            let x = l.arg_num(arg, host)?
+            pack_int(mut out, x.to_bits(), h.little, 8, false)
+        } else {
+            let s = l.arg_str(arg, host)?
+            let len = l.ss.len_of(s)
+            if it.kind == 'c' {
+                if len > it.size { fail l.arg_error(arg, "string longer than given size") }
+                out.push_bytes(l.ss.get(s))
+                for _ in len..it.size { out.push(0) }
+            } else if it.kind == 's' {
+                if it.size < 8 && len >= 1u64 << (it.size * 8) { fail l.arg_error(arg, "string length does not fit in given size") }
+                pack_int(mut out, len, h.little, it.size, false)
+                out.push_bytes(l.ss.get(s))
+            } else {
+                let zero = false
+                for b in l.ss.get(s) { if b == 0 { zero = true } }
+                if zero { fail l.arg_error(arg, "string contains zeros") }
+                out.push_bytes(l.ss.get(s))
+                out.push(0)
+            }
+        }
+    }
+    l.give_bytes(out)
+}
+pub fn Lua.str_packsize(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let f = l.arg_str(1, host)?
+    let h = Packing { little: true, align: 1 }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < l.ss.len_of(f) && l.ss.get(f)[i] != 0 {
+        let it = l.pack_item(f, mut i, mut h, total)?
+        if it.kind == 's' || it.kind == 'z' { fail l.arg_error(1, "variable-length format") }
+        if it.size > 9223372036854775807 - total - it.pad { fail l.arg_error(1, "format result too large") }
+        total += it.size + it.pad
+    }
+    l.give(.Int(total.to_i64()))
+}
+@overflow(wrap)
+priv fn unpack_int(b: [u8], at: u64, little: bool, size: u64, signed: bool) -> Option<i64> {
+    let r: u64 = 0
+    let n = umin(size, 8)
+    let i = n
+    while i > 0 {
+        i -= 1
+        r = (r << 8) | b[at + if little { i } else { size - 1 - i }].to_u64()
+    }
+    if size < 8 {
+        if signed {
+            let mask = 1u64 << (size * 8 - 1)
+            r = (r ^ mask) - mask
+        }
+    } else if size > 8 {
+        let fill: u8 = if !signed || r.to_i64() >= 0 { 0 } else { 255 }
+        for j in 8..size { if b[at + if little { j } else { size - 1 - j }] != fill { return .None } }
+    }
+    .Some(r.to_i64())
+}
+pub fn Lua.str_unpack(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let f = l.arg_str(1, host)?
+    let s = l.arg_str(2, host)?
+    let len = l.ss.len_of(s)
+    let pos = s_start(l.arg_int_or(3, 1, host)?, len) - 1
+    if pos > len { fail l.arg_error(3, "initial position out of string") }
+    let h = Packing { little: true, align: 1 }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < l.ss.len_of(f) && l.ss.get(f)[i] != 0 {
+        let it = l.pack_item(f, mut i, mut h, pos)?
+        if it.size > len || it.pad + it.size > len - pos { fail l.arg_error(2, "data string too short") }
+        pos += it.pad
+        l.need(2)?
+        if it.kind == 'i' || it.kind == 'u' {
+            let v = unpack_int(l.ss.get(s), pos, h.little, it.size, it.kind == 'i')
+            let .Some(x) = v else { fail l.lib_error("${it.size}-byte integer does not fit into Lua Integer") }
+            l.push(.Int(x))
+            n += 1
+        } else if it.kind == 'f' {
+            let v = unpack_int(l.ss.get(s), pos, h.little, 4, false) ?? 0
+            l.push(.Num(std.f32.from_bits(v.to_u32()).to_f64()))
+            n += 1
+        } else if it.kind == 'd' {
+            let v = unpack_int(l.ss.get(s), pos, h.little, 8, false) ?? 0
+            l.push(.Num(std.f64.from_bits(v.to_u64())))
+            n += 1
+        } else if it.kind == 'c' {
+            let _ = l.give_part(s, pos, pos + it.size)
+            n += 1
+        } else if it.kind == 's' {
+            let v = unpack_int(l.ss.get(s), pos, h.little, it.size, false)
+            let .Some(x) = v else { fail l.lib_error("${it.size}-byte integer does not fit into Lua Integer") }
+            if x.to_u64() > len - pos - it.size { fail l.arg_error(2, "data string too short") }
+            let _ = l.give_part(s, pos + it.size, pos + it.size + x.to_u64())
+            pos += x.to_u64()
+            n += 1
+        } else if it.kind == 'z' {
+            let e = pos
+            while e < len && l.ss.get(s)[e] != 0 { e += 1 }
+            if e >= len { fail l.arg_error(2, "unfinished string for format 'z'") }
+            let _ = l.give_part(s, pos, e)
+            pos = e + 1
+            n += 1
+        }
+        pos += it.size
+    }
+    l.push(.Int(pos.to_i64() + 1))
+    n + 1
+}

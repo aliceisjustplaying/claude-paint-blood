@@ -1,0 +1,680 @@
+/// The paint exchange between one hair's contact and the canvas: pick up, lay down, plough aside.
+namespace paint
+
+/// The most pixels a contact may span and still use the gathering path.
+const WINDOW_CAP: u64 = 1024
+
+@derive(Copy)
+pub struct Hit { pub i: u64, pub x: u32, pub y: u32, pub fl: f32, pub wt: f32 }
+/// Paint gathered, weighted by volume.
+pub struct Acc {
+    pub vol: f32
+    pub cure: f32
+    pub cover: f32
+    pub solv: f32
+    pub lat: Latent
+    pub hide: Props
+    /// The pixel it goes to, and how much of it is let through there.
+    pub j: u64
+    pub k: f32
+}
+priv fn Acc.empty() -> Acc { Acc { vol: 0.0, cure: 0.0, cover: 0.0, solv: 0.0, lat: Latent.empty(), hide: props_of([0.0; 10]), j: 0, k: 0.0 } }
+@inline
+priv fn Acc.reset(mut a: Acc, j: u64, k: f32) {
+    a.vol = 0.0
+    a.cure = 0.0
+    a.cover = 0.0
+    a.solv = 0.0
+    a.lat.color = [0.0; 48]
+    a.lat.mask = 0
+    a.lat.parts.clear()
+    a.hide = props_of([0.0; 10])
+    a.j = j
+    a.k = k
+}
+@inline(always)
+priv fn Acc.gather(mut a: Acc, lat: Latent, hd: Props, cure: f32, cover: f32, solv: f32, v: f32) {
+    a.vol += v
+    a.lat.add_scaled(lat, v)
+    a.lat.add_parts(lat, v)
+    a.hide.gather(hd, v)
+    a.cure += cure * v
+    a.cover += cover * v
+    a.solv += solv * v
+}
+/// Makes the pigment and properties what they are in each part of the paint: over its volume.
+@inline
+priv fn Acc.settle(mut a: Acc) {
+    let inv = 1.0 / a.vol
+    a.lat.scale_color(inv)
+    a.lat.scale_parts(inv)
+    let k = std.simd.f32x4.splat(inv)
+    a.hide = Props { a: a.hide.a * k, b: a.hide.b * k, c: a.hide.c * inv }
+}
+/// The same, divided rather than scaled, as Rust averages what a hair picks up.
+@overflow(wrap)
+priv fn Acc.average(mut a: Acc) {
+    let v = f4(a.vol)
+    let g = latent_groups(a.lat.mask)
+    while g != 0 {
+        let k = g.trailing_zeros()
+        g &= g - 1
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(a.lat.color, k) / v, mut a.lat.color, k)
+    }
+    a.lat.parts.divide(a.vol)
+    a.hide = Props { a: a.hide.a / v, b: a.hide.b / v, c: a.hide.c / a.vol }
+}
+
+/// A brush's working memory: the pixels a contact hits and the paint it ploughs aside.
+pub struct Window {
+    r: Rect
+    generation: u64
+    hits: Vec<Hit>
+    cells: Vec<Acc>
+    stamp: Vec<u64>
+    used: Vec<u32>
+    got: Acc
+    /// Pigment on its way from one pixel to others.
+    lat: Latent
+}
+pub fn Window.new() -> Window {
+    Window { r: Rect.of(0, 0, 0, 0), generation: 0, hits: Vec.with_capacity(WINDOW_CAP), cells: [], stamp: [], used: [], got: Acc.empty(), lat: Latent.empty() }
+}
+/// No gathering: only the pixels ploughed paint may reach.
+priv fn Window.straight(mut w: Window, r: Rect) {
+    w.r = r
+    w.used.clear()
+}
+priv fn Window.begin(mut w: Window, r: Rect) {
+    w.r = r
+    w.generation += 1
+    w.used.clear()
+    let n = r.w() * r.h()
+    while w.cells.len() < n {
+        w.cells.push(Acc.empty())
+        w.stamp.push(0)
+    }
+}
+
+/// Whether a contact and what it ploughs into fit the gathering window.
+priv fn exchange_gathers(a: Pt, b: Pt, rb: f32, whole: Rect, lim: Rect, pad: u64) -> bool {
+    if ((b.x - a.x).abs() + 2.0 * rb + 4.0) * ((b.y - a.y).abs() + 2.0 * rb + 4.0) > WINDOW_CAP.to_f32() { return false }
+    let .Some(e) = whole.meet(lim) else { return true }
+    let w = umin(e.x1 + pad, lim.x1) - umax(e.x0.saturating_sub(pad), lim.x0)
+    let h = umin(e.y1 + pad, lim.y1) - umax(e.y0.saturating_sub(pad), lim.y0)
+    w * h <= WINDOW_CAP
+}
+
+/// Where ploughed paint goes: up to four pixels by share, for each side of the hair's path.
+@derive(Copy)
+priv struct Throw { dx: i64, dy: i64, share: f32 }
+/// Without the pixel's own place among them.
+@inline priv fn throw_out(t: [Throw; 4]) -> [Throw; 4] {
+    let o = t
+    for q in 0..4 { if o[q].dx == 0 && o[q].dy == 0 { o[q].share = 0.0 } }
+    o
+}
+const THROW_NONE: Throw = Throw { dx: 0, dy: 0, share: 0.0 }
+
+priv fn exchange_throw(side: f32, mx: f32, my: f32, off: f32, spread: bool) -> [Throw; 4] {
+    let ddx = (-my * side * 0.75 + mx * 0.45) * off
+    let ddy = (mx * side * 0.75 + my * 0.45) * off
+    let t: [Throw; 4] = [THROW_NONE; 4]
+    if !spread {
+        t[0] = Throw { dx: (0.5 + ddx).floor().to_i64(), dy: (0.5 + ddy).floor().to_i64(), share: 1.0 }
+        return t
+    }
+    let gx = ddx.floor()
+    let gy = ddy.floor()
+    let fx = ddx - gx
+    let fy = ddy - gy
+    let bx = gx.to_i64()
+    let by = gy.to_i64()
+    t[0] = Throw { dx: bx, dy: by, share: (1.0 - fx) * (1.0 - fy) }
+    t[1] = Throw { dx: bx + 1, dy: by, share: fx * (1.0 - fy) }
+    t[2] = Throw { dx: bx, dy: by + 1, share: (1.0 - fx) * fy }
+    t[3] = Throw { dx: bx + 1, dy: by + 1, share: fx * fy }
+    t
+}
+@inline(always)
+priv fn exchange_ramp(e0: f32, inv: f32, x: f32) -> f32 {
+    let t = fclamp((x - e0) * inv, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always) priv fn f4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+@inline(always)
+priv fn f4_clamp01(x: simd<f32, 4>) -> simd<f32, 4> {
+    let low = std.simd.f32x4.select(x > f4(1.0), f4(1.0), x)
+    std.simd.f32x4.select(x < f4(0.0), f4(0.0), low)
+}
+@inline(always)
+priv fn exchange_ramp4(e0: f32, inv: f32, x: simd<f32, 4>) -> simd<f32, 4> {
+    let t = f4_clamp01((x - f4(e0)) * f4(inv))
+    t * t * (f4(3.0) - f4(2.0) * t)
+}
+/// Four from `at` on, or what there is of them.
+@inline(always)
+priv fn exchange_load(xs: [f32], at: u64) -> simd<f32, 4> {
+    if at + 4 <= xs.len() { return std.simd.f32x4.load_slice(xs, at) }
+    let v: [f32; 4] = [0.0; 4]
+    for q in 0..umin(xs.len() - at, 4) { v[q] = xs[at + q] }
+    std.simd.f32x4.from_array(v)
+}
+
+/// One contact. `bounds` grows, in whole-canvas pixels, by what it may have changed.
+///
+/// What it ploughs aside is gathered per pixel and laid at the end, unless the contact or the
+/// pixels it could plough into are more than `WINDOW_CAP`: then each hit ploughs straight into its
+/// neighbours.
+pub fn exchange(mut sf: Surf, un: Under, mut br: Bristle, tool: Tool, c: Contact, clip: Clip, mut bounds: Option<Rect>, mut win: Window) {
+    let a = c.a
+    let b = c.b
+    let rb = c.rb
+    let lim = c.lim
+    let s = sf.scale
+    let px_area = 1.0 / (s * s)
+    let touching = c.dep.is_some()
+    let whole = Rect {
+        x0: (fmin(a.x, b.x) - rb - 1.0).floor().to_u64(), y0: (fmin(a.y, b.y) - rb - 1.0).floor().to_u64(),
+        x1: umin((fmax(a.x, b.x) + rb + 1.0).ceil().to_u64(), sf.fw), y1: umin((fmax(a.y, b.y) + rb + 1.0).ceil().to_u64(), sf.fh),
+    }
+    if whole.is_empty() { return }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let seg2 = dx * dx + dy * dy
+    let seg = seg2.sqrt()
+    let fine = tool.point > 0.0 && !touching
+    let own = sf.rect()
+    let .Some(inside) = whole.meet(sf.frame) else {
+        ghost_step(mut br, tool, seg, s, rb, c.dep)
+        return
+    }
+    let cut = inside != whole
+    let .Some(bound) = lim.meet(own) else { return }
+    let .Some(r) = inside.meet(bound) else { return }
+
+    let stiffen: f32 = if sf.early { 0.0 } else { fclamp((fclamp(br.hide[1] * sq(1.0 - br.hide[3]), 0.0, 1.0) - 0.4) / 0.6, 0.0, 1.0) }
+    let hair = if fine || touching { rb } else { fmin(tool.hair_radius() * s, rb) }
+    let push_k = tool.push * fclamp(seg / (2.0 * hair), 0.0, 1.0) * (hair / rb)
+    let off = if touching { rb + 1.0 }
+        else if stiffen > 0.0 && !fine && br.rx.abs() > 0.7 { fmin(fmax(2.0 * tool.hair_radius() * s * (1.0 + 4.0 * stiffen * stiffen), 2.0 * hair), 3.0) }
+        else { 2.0 * hair }
+    let pad = off.to_u64() + 3
+    let gathers = !sf.early && exchange_gathers(a, b, rb, whole, lim, pad)
+    let mx: f32 = if seg > 1e-4 { dx / seg } else { 0.0 }
+    let my: f32 = if seg > 1e-4 { dy / seg } else { 0.0 }
+    let liquid = br.vol + br.solvent
+    let phi: f32 = if br.solvent > 0.0 { br.solvent / liquid } else { 0.0 }
+    let capped = phi > 0.0 || sf.film.is_some()
+    let cap = std.f32.INFINITY
+    if sf.film is .Some(f) { cap = f.cap }
+    if phi > 0.0 { cap = fmin(cap, stroke_limit_um(phi) / COAT_UM) }
+    let wick = WET_REACH * smoothstep(0.1, 0.8, liquid / c.full)
+    if tool.point > 0.0 { wick = fmax(tool.point * smoothstep(0.02, 0.25, liquid / c.full), wick) }
+    let th = 1.0 - fmax(c.reach, wick) * 1.6
+    let r_out = rb + 0.5
+    let give = 0.15 + 0.45 * fclamp(1.0 - tool.stiffness, 0.0, 1.0)
+    let r_out2 = r_out * r_out
+    let r_in2: f32 = if touching { 0.0 } else { (rb * 0.5) * (rb * 0.5) }
+    let cov_e0: f32 = if touching { 0.0 } else { rb * 0.5 }
+    let cov_inv = if touching { 1.0 / rb } else { 1.0 / (r_out - rb * 0.5) }
+    let s_e0 = th - give
+    let s_inv = 1.0 / (0.2 + give)
+    let inv_seg2: f32 = if seg2 > 1e-8 { 1.0 / seg2 } else { 0.0 }
+    let dt = dx * inv_seg2
+    let aging = sf.dry.len() > 0
+
+    // Which pixels the hair reaches, and how hard: four at a time, added up in order.
+    win.hits.clear()
+    let sum_w: f32 = 0.0
+    let sum_cov: f32 = 0.0
+    let sum_tack: f32 = 0.0
+    let sum_fence: f32 = 0.0
+    let sum_r: f32 = 0.0
+    let open = clip is .Open
+    let fenced = clip is .Fence { .. }
+    let n = r.x1 - r.x0
+    for y in r.y0..r.y1 {
+        let py = y.to_f32() + 0.5
+        let row = (y - sf.oy) * sf.w + r.x0 - sf.ox
+        let vols = sf.vol.view_of()[row..row + n]
+        let under = (y - un.oy) * un.w + r.x0 - un.ox
+        let bases = un.base[under..under + n]
+        let t_raw = ((r.x0.to_f32() + 0.5 - a.x) * dx + (py - a.y) * dy) * inv_seg2
+        let k: u64 = 0
+        while k < n {
+            let covs: simd<f32, 4> = f4(0.0)
+            let live: u32 = 0
+            if fine {
+                let each: [f32; 4] = [0.0; 4]
+                for q in 0..umin(4, n - k) {
+                    each[q] = fine_cover(a, b, rb, (r.x0 + k + q).to_f32() + 0.5, py)
+                    if !(each[q] <= 0.0) { live |= 1 << q.to_u32() }
+                }
+                covs = std.simd.f32x4.from_array(each)
+            } else {
+                let t1 = t_raw + dt
+                let t2 = t1 + dt
+                let t3 = t2 + dt
+                let t = f4_clamp01(std.simd.f32x4.from_array([t_raw, t1, t2, t3]))
+                t_raw = t3 + dt
+                let px = f4((r.x0 + k).to_f32()) + std.simd.f32x4.from_array([0.5, 1.5, 2.5, 3.5])
+                let qx = f4(a.x) + f4(dx) * t - px
+                let qy = f4(a.y) + f4(dy) * t - f4(py)
+                let d2 = qx * qx + qy * qy
+                let near = (d2 <= f4(r_out2)).bitmask()
+                if n - k < 4 { near &= (1 << (n - k).to_u32()) - 1 }
+                if near == 0 {
+                    k += 4
+                    continue
+                }
+                covs = std.simd.f32x4.select(d2 > f4(r_in2), f4(1.0) - exchange_ramp4(cov_e0, cov_inv, std.simd.f32x4.sqrt(d2)), f4(1.0))
+                live = near & (covs > f4(0.0)).bitmask()
+            }
+            if live == 0 {
+                k += 4
+                continue
+            }
+            let v4 = exchange_load(vols, k)
+            let lift4 = exchange_load(bases, k) + f4(0.35) * v4
+            let level = std.simd.f32x4.select(lift4 < f4(1.5), lift4, f4(1.5))
+            let wts = covs * exchange_ramp4(s_e0, s_inv, level)
+            while live != 0 {
+                let q = (live.trailing_zeros() & 3).to_u64()
+                live &= live - 1
+                let x = r.x0 + k + q
+                let i = row + k + q
+                let cov = std.simd.f32x4.lane(covs, q)
+                let wt = std.simd.f32x4.lane(wts, q)
+                sum_cov += cov
+                if !open {
+                    let (let_by, lift) = clip.at(y * sf.fw + x)
+                    if fenced {
+                        wt = cov * exchange_ramp(s_e0 + lift, s_inv, std.simd.f32x4.lane(level, q)) * let_by
+                        sum_fence += wt * let_by * let_by
+                    } else {
+                        wt *= let_by
+                    }
+                }
+                let fl: f32 = 1.0
+                if aging {
+                    let (f, tack) = drying_feel(std.simd.f32x4.lane(v4, q), sf.dry[i].cure, sf.dry[i].sub)
+                    sum_tack += wt * tack
+                    fl = f
+                }
+                if wt <= 0.0 { continue }
+                sum_w += wt
+                sum_r += wt * un.takes(x, y)
+                win.hits.push(Hit { i, x: x.to_u32(), y: y.to_u32(), fl, wt })
+            }
+            k += 4
+        }
+    }
+    if sum_w <= 1e-6 { return }
+
+    // How much it lays.
+    let travel = fmax(seg / s, rb / s * 0.5)
+    let touch = fmin(sum_w / fmax(sum_cov, 1e-6), 1.0)
+    let dep_total: f32 = 0.0
+    if c.dep is .Some(v) { dep_total = fmin(v, liquid * 0.5) * touch } else { dep_total = liquid * (1.0 - exact_exp(-travel / tool.run)) * touch }
+    if fenced { dep_total *= fmin(sum_fence / sum_w, 1.0) }
+    let tack = sum_tack / sum_w
+    if tack > 0.0 {
+        let g = drying_grab(tack) * drying_stick(b.x, b.y, rb, br.seed, tack)
+        dep_total = fmin(if touching { dep_total * g } else { liquid * (1.0 - exact_exp(-travel * g / tool.run)) * touch }, liquid * 0.9)
+    }
+    if !touching && !fine && stiffen > 0.0 {
+        // Stiff paint clumps the hairs, so it lies in ridges.
+        let bands = fclamp(tool.width / (2.0 * tool.hair_radius() * (1.0 + 4.0 * stiffen * stiffen)), 2.0, 48.0)
+        let u = (fclamp(br.rx, -1.0, 1.0) + 1.0) * 0.5 * bands
+        let b0 = u.floor()
+        let h0 = hash2(b0.to_i64(), c.id.to_i64(), 0x51C0)
+        let band = h0 + (hash2(b0.to_i64() + 1, c.id.to_i64(), 0x51C0) - h0) * smoothstep(0.0, 1.0, u - b0)
+        dep_total = fmin(dep_total * (1.0 + 0.6 * stiffen * (2.0 * band - 1.0)), liquid * 0.95)
+    }
+    let kept: f32 = if un.receptive.is_some() { fmin(sum_r / sum_w, 1.0) } else { 1.0 }
+    let share: f32 = if cut { fmin(sum_cov / fmax(capsule_cover(a, b, rb, fine, whole), 1e-6), 1.0) } else { 1.0 }
+    let dep_per_w = dep_total * share / sum_w / px_area
+    let spent = fclamp(1.0 - liquid / c.full, 0.0, 1.0)
+    // Rust works this out one way to gather and another to plough straight; so does this, to the bit.
+    let pickup = tool.pickup * (0.35 + 0.65 * spent * spent.sqrt())
+    let hunger: f32 = if gathers { 0.0 } else { 0.35 + 0.65 * exact_pow(spent, 1.5) }
+    let (keep, laid_hide) = lean_out(props_of(br.hide), sf.drain)
+
+    let reach = Rect {
+        x0: umax(r.x0.saturating_sub(pad), bound.x0), y0: umax(r.y0.saturating_sub(pad), bound.y0),
+        x1: umin(r.x1 + pad, bound.x1), y1: umin(r.y1 + pad, bound.y1),
+    }
+    if gathers { win.begin(reach) } else { win.straight(reach) }
+    win.got.reset(0, 1.0)
+    let throw_l = throw_out(exchange_throw(1.0, mx, my, off, !touching))
+    let throw_r = throw_out(exchange_throw(-1.0, mx, my, off, !touching))
+    let plain = !gathers && !capped && !fine
+    let got_s: f32 = 0.0
+    let laid: f32 = 0.0
+    // A ground that drains paint may pack it between laying and ploughing.
+    let simple = plain && sf.skim <= 0.0 && dep_per_w > 0.0 && !(sf.drain && sf.absorb.len() > 0)
+    let how = HitPlain { id: c.id, pickup: tool.pickup, hunger, dep_per_w, push_k, px_area, keep, drain: sf.drain, mx, my, a, w: win.r.w(), h: win.r.h(), row: sf.w, full: sf.fw, under_row: un.w }
+    for h in 0..win.hits.len() {
+        let hit = win.hits[h]
+        let i = hit.i
+        if simple && sf.lat[i].layers.len() == 0 && sf.solv[i] <= 0.0 && !(sf.drain && sf.hide[i][7] > 0.0) {
+            let place = PloughPlace { i, x: hit.x.to_u64() - win.r.x0, y: hit.y.to_u64() - win.r.y0, at: hit.y.to_u64() * sf.fw + hit.x.to_u64(), under: un.at(hit.x.to_u64(), hit.y.to_u64()) }
+            hit_plain(
+                mut sf.vol, mut sf.lat, mut sf.hide, mut sf.cover, mut sf.solv, mut sf.dry, mut sf.absorb, mut sf.stroke, mut sf.touched, mut sf.floor, mut win.got, mut win.lat,
+                br.lat, laid_hide, br.cure, how, hit, place, throw_l, throw_r, un.receptive, clip,
+            )
+            continue
+        }
+        let wt = hit.wt
+        let fl = hit.fl
+        let x = hit.x.to_u64()
+        let y = hit.y.to_u64()
+        let v = sf.vol[i]
+        if sf.touched[i] != c.id {
+            sf.touched[i] = c.id
+            sf.floor[i] = v * (1.0 - tool.pickup * fl)
+        }
+        if v > 1e-6 {
+            let own: f32 = if sf.stroke[i] == c.id { 0.15 } else { 1.0 }
+            let want = if gathers { v * pickup * wt * own * fl } else { v * (tool.pickup * wt * hunger * own * fl) }
+            let tk = fmin(want, fmax(v - sf.floor[i], 0.0))
+            if tk > 0.0 {
+                let cure: f32 = if aging { sf.dry[i].cure } else { 0.0 }
+                if sf.solv[i] > 0.0 {
+                    let ts = fmin(sf.solv[i] * tk / v, sf.solv[i])
+                    sf.solv[i] -= ts
+                    sf.film_give(i, ts / COAT_UM)
+                    got_s += ts / COAT_UM * px_area
+                }
+                let (hp, lifted) = sf.take(i, tk, mut win.lat)
+                if lifted { win.got.gather(win.lat, hp, cure, 0.0, 0.0, tk * px_area) } else { win.got.gather(sf.lat[i], hp, cure, 0.0, 0.0, tk * px_area) }
+            }
+        }
+        if dep_per_w > 0.0 {
+            let d = dep_per_w * wt * un.takes(x, y)
+            if sf.film is .Some(f) { d *= sf.film_lay(i, f.from, if open { cap } else { cap * clip.at(y * sf.fw + x).0 }, c.id, d) }
+            else if capped { d = sf.stroke_lay(i, cap, c.id, d) }
+            if d > 0.0 || !capped {
+                sf.cover[i] = if fine { fmin((if sf.vol[i] < 1e-6 { 0.0 } else { sf.cover[i] }) + wt, 1.0) } else { 1.0 }
+                sf.lay_prepared(i, d * (1.0 - phi), keep, br.lat, laid_hide, br.cure, sf.skim)
+                if phi > 0.0 { sf.solv[i] += d * phi * COAT_UM }
+                sf.stroke[i] = c.id
+                laid += d * px_area
+            }
+        }
+        if push_k <= 0.0 { continue }
+        let left = sf.vol[i]
+        let m = left * push_k * wt * fl
+        if m <= 1e-6 { continue }
+        let side = (x.to_f32() + 0.5 - a.x) * -my + (y.to_f32() + 0.5 - a.y) * mx
+        let to = if side < 0.0 { throw_r } else { throw_l }
+        if plain && sf.lat[i].layers.len() == 0 && !(sf.drain && sf.hide[i][7] > 0.0) {
+            win.lat.copy_from(sf.lat[i])
+            let place = PloughPlace { i, x: x - win.r.x0, y: y - win.r.y0, at: y * sf.fw + x, under: un.at(x, y) }
+            plough_plain(mut sf.vol, mut sf.lat, mut sf.hide, mut sf.cover, mut sf.solv, mut sf.dry, mut sf.absorb, win.lat, how, place, to, m, un.receptive, clip)
+        } else if gathers { exchange_plough(mut sf, un, mut win, hit, to, m, left, cap, capped, fine, c.id, clip) }
+        else { exchange_plough_straight(mut sf, un, win.r, mut win.lat, hit, to, m, left, cap, capped, fine, c.id, clip) }
+    }
+
+    for u in 0..win.used.len() {
+        let q = win.used[u].to_u64()
+        let vol = win.cells[q].vol
+        if vol <= 0.0 || !(1.0 / vol).is_finite() { continue }
+        let j = win.cells[q].j
+        win.cells[q].settle()
+        sf.solv[j] += win.cells[q].solv
+        sf.cover[j] = if fine { fmin((if sf.vol[j] < 1e-6 { 0.0 } else { sf.cover[j] }) + win.cells[q].cover, 1.0) } else { 1.0 }
+        sf.add(j, vol, win.cells[q].lat, win.cells[q].hide, win.cells[q].cure * (1.0 / vol))
+    }
+
+    if capped {
+        let gone = fmin(laid + dep_total * (1.0 - share), liquid)
+        br.vol = fmax(br.vol - gone * (1.0 - phi), 0.0)
+        br.solvent = fmax(br.solvent - gone * phi, 0.0)
+    } else {
+        br.vol = fmax(br.vol - dep_total * kept, 0.0)
+    }
+    br.solvent += got_s
+    let got = win.got.vol
+    if got > 0.0 {
+        win.got.average()
+        br.cure = mix_cure(br.cure, br.vol, win.got.cure / got, got)
+        mix_into(mut br.vol, mut br.lat, mut br.hide, got, win.got.lat, win.got.hide.list())
+    }
+    let edge = (off + 2.0).to_u64()
+    bounds_grow(mut bounds, Rect {
+        x0: umax(r.x0.saturating_sub(edge), sf.frame.x0), y0: umax(r.y0.saturating_sub(edge), sf.frame.y0),
+        x1: umin(r.x1 + edge, sf.frame.x1), y1: umin(r.y1 + edge, sf.frame.y1),
+    })
+}
+
+/// Pushes `m` coats from under the hair to the pixels beside its path.
+@inline
+priv fn exchange_plough(mut sf: Surf, un: Under, mut win: Window, hit: Hit, to: [Throw; 4], m: f32, v: f32, cap: f32, capped: bool, fine: bool, id: u32, clip: Clip) {
+    let i = hit.i
+    let solvent = sf.solv[i]
+    let src_solv: f32 = if solvent > 0.0 && v > 0.0 { solvent / v } else { 0.0 }
+    let src_cover: f32 = if fine { sf.cover[i] / fmax(v, 1e-9) } else { 0.0 }
+    let cells: [u64; 4] = [0; 4]
+    let moved: [f32; 4] = [0.0; 4]
+    let n: u64 = 0
+    let out: f32 = 0.0
+    for q in 0..4 {
+        let t = to[q]
+        if t.share <= 0.0 { continue }
+        let tx = hit.x.to_i64() + t.dx
+        let ty = hit.y.to_i64() + t.dy
+        if tx < win.r.x0.to_i64() || ty < win.r.y0.to_i64() || tx >= win.r.x1.to_i64() || ty >= win.r.y1.to_i64() { continue }
+        let x = tx.to_u64()
+        let y = ty.to_u64()
+        let j = (y - sf.oy) * sf.w + x - sf.ox
+        let cell = (y - win.r.y0) * win.r.w() + (x - win.r.x0)
+        if win.stamp[cell] != win.generation {
+            win.stamp[cell] = win.generation
+            win.used.push(cell.to_u32())
+            win.cells[cell].reset(j, clip.at(y * sf.fw + x).0 * un.takes(x, y))
+        }
+        let k = win.cells[cell].k
+        let mm = m * t.share * k
+        if mm <= 0.0 { continue }
+        if capped {
+            if sf.film is .Some(f) { mm *= sf.film_lay(j, f.from, cap * k, id, mm * (1.0 + src_solv / COAT_UM)) }
+            else { mm *= sf.stroke_share(j, cap, id, mm + src_solv / COAT_UM * mm) }
+        }
+        if mm > 0.0 {
+            cells[n] = cell
+            moved[n] = mm
+            n += 1
+            out += mm
+        }
+    }
+    if out <= 0.0 { return }
+    let cure: f32 = if sf.dry.len() > 0 { sf.dry[i].cure } else { 0.0 }
+    if solvent > 0.0 {
+        let left = fmax(solvent - src_solv * out, 0.0)
+        sf.solv[i] = left
+        sf.film_give(i, (solvent - left) / COAT_UM)
+    }
+    let (hp, lifted) = sf.take(i, out, mut win.lat)
+    for q in 0..n {
+        if lifted { win.cells[cells[q]].gather(win.lat, hp, cure, src_cover, src_solv, moved[q]) } else { win.cells[cells[q]].gather(sf.lat[i], hp, cure, src_cover, src_solv, moved[q]) }
+    }
+}
+
+/// What stays the same over one contact whose paint nothing limits.
+@derive(Copy)
+priv struct HitPlain {
+    id: u32, pickup: f32, hunger: f32, dep_per_w: f32, push_k: f32, px_area: f32, keep: f32, drain: bool, mx: f32, my: f32, a: Pt,
+    w: u64, h: u64, row: u64, full: u64, under_row: u64,
+}
+/// Where a pixel under the hair is: in the window, in what may be reached (`w` by `h`), on the whole canvas and in `Under`.
+@derive(Copy)
+priv struct PloughPlace { i: u64, x: u64, y: u64, at: u64, under: u64 }
+
+/// All that a hair does to one pixel of plain paint, with no solvent and none of it packed: picks up, lays down and ploughs
+/// aside. The same sums as the loop in `exchange`.
+@inline(never)
+priv fn hit_plain(
+    mut vol: [f32], mut lat: [Latent], mut hide: [[f32; 10]], mut cover: [f32], mut solv: [f32], mut dry: [DryPx], mut absorb: [f32],
+    mut stroke: [u32], mut touched: [u32], mut floor: [f32], mut got: Acc, mut lent: Latent,
+    own: Latent, own_hide: Props, own_cure: f32, c: HitPlain, hit: Hit, p: PloughPlace, left: [Throw; 4], right: [Throw; 4], receptive: Option<[f32]>, clip: Clip,
+) {
+    let i = p.i
+    let v = vol[i]
+    let timed = dry.len() > 0
+    let low = floor[i]
+    if touched[i] != c.id {
+        touched[i] = c.id
+        low = v * (1.0 - c.pickup * hit.fl)
+        floor[i] = low
+    }
+    if v > 1e-6 {
+        let again: f32 = if stroke[i] == c.id { 0.15 } else { 1.0 }
+        let tk = fmin(v * (c.pickup * hit.wt * c.hunger * again * hit.fl), fmax(v - low, 0.0))
+        if tk > 0.0 {
+            let h = props_of(hide[i])
+            got.gather(lat[i], if c.drain { h.fluid() } else { h }, if timed { dry[i].cure } else { 0.0 }, 0.0, 0.0, tk * c.px_area)
+            v -= tk
+            if timed && v < 1e-5 { dry[i].cure = 0.0 }
+        }
+    }
+    let d = c.dep_per_w * hit.wt
+    if receptive is .Some(r) { d *= r[p.under] }
+    cover[i] = 1.0
+    let fresh = d * c.keep
+    if fresh > 0.0 {
+        let all = v + fresh
+        let a = fresh / all
+        px_stir(mut lat[i], mut hide[i], own, own_hide, a)
+        if timed { px_cure(mut dry[i], all, own_cure, a) }
+        if absorb.len() > 0 { all = px_drink(mut lat[i], mut hide[i], mut absorb[i], fresh, all, c.drain) }
+        v = all
+    }
+    stroke[i] = c.id
+    vol[i] = v
+    if c.push_k <= 0.0 { return }
+    let m = v * c.push_k * hit.wt * hit.fl
+    if m <= 1e-6 { return }
+    let side = (hit.x.to_f32() + 0.5 - c.a.x) * -c.my + (hit.y.to_f32() + 0.5 - c.a.y) * c.mx
+    lent.copy_from(lat[i])
+    plough_plain(mut vol, mut lat, mut hide, mut cover, mut solv, mut dry, mut absorb, lent, c, p, if side < 0.0 { right } else { left }, m, receptive, clip)
+}
+/// Ploughs from a pixel of one paint, `lent`, none of it packed, straight onto its neighbours, when nothing limits how much
+/// they take. The same sums as `exchange_plough_straight`.
+@inline
+@overflow(wrap)
+priv fn plough_plain(
+    mut vol: [f32], mut lat: [Latent], mut hide: [[f32; 10]], mut cover: [f32], mut solv: [f32], mut dry: [DryPx], mut absorb: [f32], lent: Latent,
+    c: HitPlain, p: PloughPlace, to: [Throw; 4], m: f32, receptive: Option<[f32]>, clip: Clip,
+) {
+    let vi = vol[p.i]
+    let wet = solv[p.i]
+    let timed = dry.len() > 0
+    let cure: f32 = if timed { dry[p.i].cure } else { 0.0 }
+    let (keep, h) = lean_out(props_of(hide[p.i]), c.drain)
+    let open = clip is .Open
+    for q in 0..4 {
+        let t = to[q]
+        if t.share <= 0.0 || p.x + t.dx.to_u64() >= c.w || p.y + t.dy.to_u64() >= c.h { continue }
+        let j = p.i + t.dy.to_u64() * c.row + t.dx.to_u64()
+        let mm = m * t.share
+        if !open { mm *= clip.at(p.at + t.dy.to_u64() * c.full + t.dx.to_u64()).0 }
+        if receptive is .Some(r) { mm *= r[p.under + t.dy.to_u64() * c.under_row + t.dx.to_u64()] }
+        if mm <= 0.0 { continue }
+        if wet > 0.0 && vi > 0.0 {
+            let sol = wet / COAT_UM
+            let ms = fmin(sol * mm / vi, sol)
+            if ms > 0.0 {
+                let mu = fmin(ms * COAT_UM, wet)
+                wet -= mu
+                solv[j] += mu
+            }
+        }
+        cover[j] = 1.0
+        vi -= mm
+        let v = mm * keep
+        if v > 0.0 {
+            let all = vol[j] + v
+            let a = v / all
+            px_stir(mut lat[j], mut hide[j], lent, h, a)
+            if timed { px_cure(mut dry[j], all, cure, a) }
+            if absorb.len() > 0 { all = px_drink(mut lat[j], mut hide[j], mut absorb[j], v, all, c.drain) }
+            vol[j] = all
+        }
+        if vi < 1e-5 { cure = 0.0 }
+    }
+    solv[p.i] = wet
+    vol[p.i] = vi
+    if timed { dry[p.i].cure = cure }
+}
+
+/// The same, laid at once on each pixel in turn.
+@inline(never)
+priv fn exchange_plough_straight(mut sf: Surf, un: Under, r: Rect, mut lent: Latent, hit: Hit, to: [Throw; 4], m: f32, v: f32, cap: f32, capped: bool, fine: bool, id: u32, clip: Clip) {
+    let i = hit.i
+    // A pixel of one paint lends its pigment to all four; one of several films gives from the top each time.
+    let one = sf.lat[i].layers.len() == 0
+    if one { lent.copy_from(sf.lat[i]) }
+    let timed = sf.dry.len() > 0
+    let hide = sf.hide[i]
+    let vi = sf.vol[i]
+    let solv = sf.solv[i]
+    let cure: f32 = if timed { sf.dry[i].cure } else { 0.0 }
+    let src_cover: f32 = if fine { sf.cover[i] } else { 0.0 }
+    for q in 0..4 {
+        let t = to[q]
+        if t.share <= 0.0 { continue }
+        let tx = hit.x.to_i64() + t.dx
+        let ty = hit.y.to_i64() + t.dy
+        if tx < r.x0.to_i64() || ty < r.y0.to_i64() || tx >= r.x1.to_i64() || ty >= r.y1.to_i64() { continue }
+        let x = tx.to_u64()
+        let y = ty.to_u64()
+        let j = (y - sf.oy) * sf.w + x - sf.ox
+        let k = clip.at(y * sf.fw + x).0
+        let mm = m * t.share * k * un.takes(x, y)
+        if mm <= 0.0 { continue }
+        let sol = solv / COAT_UM
+        let ms: f32 = if sol > 0.0 && vi > 0.0 { fmin(sol * mm / vi, sol) } else { 0.0 }
+        if capped {
+            let liquid = mm + ms
+            let f = if sf.film is .Some(p) { sf.film_lay(j, p.from, cap * k, id, liquid) } else { sf.stroke_share(j, cap, id, liquid) }
+            mm *= f
+            ms *= f
+        }
+        if mm <= 0.0 { continue }
+        if ms > 0.0 {
+            let mu = fmin(ms * COAT_UM, solv)
+            solv -= mu
+            sf.film_give(i, mu / COAT_UM)
+            sf.solv[j] += mu
+        }
+        sf.cover[j] = if fine { fmin((if sf.vol[j] < 1e-6 { 0.0 } else { sf.cover[j] }) + fmin(mm / fmax(v, 1e-9), 1.0) * src_cover, 1.0) } else { 1.0 }
+        let was = cure
+        if one {
+            sf.film_give(i, mm)
+            let hd = if sf.drain { take_props(mut hide, vi, mm) } else { props_of(hide) }
+            vi -= mm
+            if vi < 1e-5 { cure = 0.0 }
+            sf.add(j, mm, lent, hd, was)
+        } else {
+            let (hd, _) = sf.take(i, mm, mut lent)
+            vi = sf.vol[i]
+            if timed { cure = sf.dry[i].cure }
+            // Its last film may be all that is left.
+            sf.add(j, mm, lent, hd, was)
+            if sf.lat[i].layers.len() == 0 {
+                one = true
+                hide = sf.hide[i]
+                lent.copy_from(sf.lat[i])
+            }
+        }
+    }
+    sf.solv[i] = solv
+    if one {
+        sf.hide[i] = hide
+        sf.vol[i] = vi
+        if timed { sf.dry[i].cure = cure }
+    }
+}

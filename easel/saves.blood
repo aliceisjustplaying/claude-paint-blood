@@ -1,0 +1,201 @@
+/// The files a painting is kept in: the finishable save a closed session leaves, and the replay checkpoint a
+/// session or a batch goes on from.
+///
+/// Both are a `Pack`: a few facts, then the parts of the state, each written by several tasks. They belong to the
+/// program that wrote them: a save says how that program lays out its state, a checkpoint names the program itself.
+namespace easel
+
+const PACK_MAGIC: [u8; 8] = b"EASELBL1"
+
+/// Parts of a state, each a list of shares (`keep.shares`).
+struct Pack { facts: Vec<u8>, parts: Vec<Vec<Vec<u8>>> }
+fn Pack.write(p: Pack, path: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(PACK_MAGIC)
+    head.push_u64_le(p.facts.len())
+    head.push_bytes(p.facts)
+    head.push_u32_le(p.parts.len().to_u32())
+    for part in p.parts { head.push_u32_le(part.len().to_u32()); for s in part { head.push_u64_le(s.len()) } }
+    // Written beside it, then moved over it: a reader finds the old file or the whole new one.
+    ensure_parent(path)?
+    let tmp = "$path.${std.sys.Process.pid()}.part"
+    let fd = std.sys.Fs.open(tmp, .Truncate) catch { e => fail path_trouble(tmp, e) }
+    let h = std.crypto.Sha256.new()
+    let total: u64 = head.len()
+    h.update(head)
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, head)?
+        for part in p.parts { for s in part { h.update(s); total += s.len(); std.sys.Fs.write_all(fd, s)? } }
+        std.sys.Fs.write_all(fd, h.finish())?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if r is .Err(e) { remove_quiet(tmp); fail path_trouble(tmp, e) }
+    std.sys.Fs.rename(tmp, path) catch { e => { remove_quiet(tmp); fail path_trouble(path, e) } }
+    sync_folder(folder_of(path))?
+    total + 32
+}
+fn unpack(all: [u8]) -> Pack fails { Trouble } {
+    let cut = trouble("the file is cut short or damaged")
+    for i in 0..8 { if i >= all.len() || all[i] != PACK_MAGIC[i] { fail trouble("not a save or checkpoint this easel wrote (unsupported format)") } }
+    if all.len() < 52 { fail cut }
+    let body = all.len() - 32
+    let sum = std.crypto.sha256(all[..body])
+    for i in 0..32 { if all[body + i] != sum[i] { fail trouble("checksum mismatch") } }
+    let at: u64 = 16
+    let n = le(all, 8, 8)
+    if n > body - at { fail cut }
+    let p = Pack { facts: all[at..at + n].to_vec(), parts: [] }
+    at += n
+    let sizes: Vec<Vec<u64>> = []
+    if at + 4 > body { fail cut }
+    let parts = le(all, at, 4)
+    at += 4
+    for _i in 0..parts {
+        if at + 4 > body { fail cut }
+        let shares = le(all, at, 4)
+        at += 4
+        let row: Vec<u64> = []
+        for _k in 0..shares { if at + 8 > body { fail cut }; row.push(le(all, at, 8)); at += 8 }
+        sizes.push(move row)
+    }
+    for row in sizes {
+        let part: Vec<Vec<u8>> = []
+        for s in row { if s > body - at { fail cut }; part.push(all[at..at + s].to_vec()); at += s }
+        p.parts.push(move part)
+    }
+    if at != body { fail cut }
+    p
+}
+fn le(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { v |= b[at + i].to_u64() << (8 * i) }; v }
+fn part_of<T: keep.Keep>(mut p: Pack, i: u64) -> T fails { Trouble } {
+    if i >= p.parts.len() { fail trouble("the file is missing a part") }
+    let shares = std.mem.take(mut p.parts[i])
+    keep.from_shares(move shares) catch { keep.Bad { .. } => fail trouble("the file holds a state this easel doesn't have") }
+}
+/// Changes when what a state is made of does.
+fn state_layout() -> u64 { fnv1a_from(fnv1a(keep.bytes(no_canvas_yet())), keep.bytes(Studio.new(16, paint.Palette.named_box("every") ?? paint.Palette.new("none", []), "").p)) }
+
+// ---- the finishable save
+
+@derive(keep.Keep)
+struct SaveFacts { kind: str, layout: u64, head: str, log_fnv: u64, chunks: u64, width: u64 }
+
+/// Writes the painting's state, or removes an old one if there is no canvas. False then.
+pub fn Session.save_state(q: Session, program: str, path: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !q.s.has_canvas { remove_quiet(path); return false }
+    let facts = SaveFacts { kind: "save", layout: state_layout(), head: log_head("save", q.s.tubes, q.s.width, q.s.paper), log_fnv: fnv1a(std.bytes.of_str(program)), chunks: q.log.len(), width: q.s.width }
+    let p = Pack { facts: keep.bytes(facts), parts: [keep.shares(q.s.p, 1), keep.shares(q.s.canvas, SHARES)] }
+    let _ = p.write(path)?
+    true
+}
+pub struct Restored { pub q: Session, pub chunks: u64, pub log_fnv: u64 }
+/// Reads a save, plain, `.zst` or gzipped, into a session that can run a chunk more.
+pub fn read_save(h: House, path: str) -> Restored needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    try { restore_save(h, unzipped(read_file(path)?)?)? } catch { Trouble { msg } => fail trouble(if msg.starts_with(path) { msg } else { "$path: $msg" }) }
+}
+fn unzipped(b: [u8]) -> Vec<u8> fails { Trouble } {
+    if b.len() > 4 && b[0] == 0x28 && b[1] == 0xB5 && b[2] == 0x2F && b[3] == 0xFD { return std.compress.zstd.decompress(b, 1 << 36) catch { _ => fail trouble("the zstd file is damaged") } }
+    if b.len() > 4 && b[0] == 0x1F && b[1] == 0x8B { return std.compress.gzip.decompress(b, 1 << 36) catch { _ => fail trouble("the gzip file is damaged") } }
+    b.to_vec()
+}
+fn restore_save(h: House, all: [u8]) -> Restored needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let p = unpack(all)?
+    let f: SaveFacts = keep.from_bytes(p.facts.clone()) catch { keep.Bad { .. } => fail trouble("not an easel save") }
+    if f.kind != "save" { fail trouble("not an easel save (it is a ${f.kind})") }
+    if f.layout != state_layout() { fail trouble("the save was made by an easel that keeps its state differently: open it with that easel, or replay its log") }
+    let q = Session.new(f.width, h.box_for(.Some(f.head.clone()))?, logged_paper(f.head), "/nonexistent")?
+    q.replay = true
+    q.s.p = part_of(mut p, 0)?
+    q.s.canvas = part_of(mut p, 1)?
+    q.s.has_canvas = true
+    // Its tools and piles were Lua's, and Lua is gone.
+    q.s.p.tools = Studio.new(16, q.s.tubes.clone(), "").p.tools
+    q.s.p.view = 0
+    q.chunks_before = f.chunks
+    Restored { q, chunks: f.chunks, log_fnv: f.log_fnv }
+}
+
+// ---- who may go on from a checkpoint
+
+/// The program, the log, the width and the settings that change what is painted.
+@derive(keep.Keep, std.Json, Eq)
+pub struct Identity { pub build: Vec<u8>, pub source: Vec<u8>, pub width: u64, pub environment: Vec<Vec<Vec<u8>>> }
+
+pub fn sha(b: [u8]) -> Vec<u8> { std.crypto.sha256(b).to_vec() }
+pub fn Identity.new(h: House, source: str, width: u64) -> Identity needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let env: Vec<Vec<Vec<u8>>> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = e.key.to_str() ?? ""
+        if name.starts_with("PAINT_") || name == "EASEL_BOX" || name == "EASEL_WIDTH" { env.push([std.bytes.of_str(name), e.value.view_of().to_vec()]) }
+    }
+    env.sort_by { a, b => std.Ord.cmp(a[0], b[0]) }
+    Identity { build: sha(read_file(h.exe)?), source: sha(std.bytes.of_str(source)), width, environment: env }
+}
+/// The same program and settings with this log.
+pub fn Identity.of(id: Identity, source: str, width: u64) -> Identity { Identity { build: id.build.clone(), source: sha(std.bytes.of_str(source)), width, environment: id.environment.clone() } }
+
+/// The log as it was after `done` chunks.
+pub fn source_prefix(source: str, done: u64) -> str fails { Trouble } {
+    let chunks = parse_program(source)
+    if done == 0 || done > chunks.len() { fail trouble("replay checkpoint: invalid chunk cursor") }
+    let head = std.bytes.Bytes.new()
+    for l in source.lines() { if l.trim_start().starts_with(MARK) { break }; head.push_str(l); head.push_byte('\n') }
+    let out = std.bytes.Bytes.new()
+    out.push_str((head.to_str() ?? "").trim_end())
+    out.push_byte('\n')
+    for i in 0..done { out.push_str("\n$MARK ${i + 1}\n"); out.push_str(chunks[i]); out.push_byte('\n') }
+    out.to_str() ?? ""
+}
+
+// ---- the replay checkpoint: Lua, studio and canvas after some chunks
+
+@derive(keep.Keep)
+struct CheckpointFacts { kind: str, identity: Identity, done: u64, elapsed: f64, digests: Option<Vec<str>>, effects: Vec<u64>, globals: Vec<(str, u64)>, own: Vec<str>, has_canvas: bool }
+
+pub fn Session.write_checkpoint(q: Session, path: str, identity: Identity, digests: Option<Vec<str>>, spent: f64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+    let from = std.perf.now_ns()
+    let effects: Vec<u64> = []
+    for c in q.log { effects.push(c.mark_effects) }
+    let globals: Vec<(str, u64)> = []
+    for g in q.globals { if g.chunk > 0 { globals.push((g.name.clone(), g.chunk)) } }
+    let own: Vec<str> = []
+    for g in q.own { own.push(g.name.clone()) }
+    let facts = CheckpointFacts { kind: "replay checkpoint", identity: identity.clone(), done: q.log.len(), elapsed: spent, digests: digests.clone(), effects, globals, own, has_canvas: q.s.has_canvas }
+    let p = Pack { facts: keep.bytes(facts), parts: [keep.shares(if q.hidden.is_empty() { q.l.to_bytes() } else { q.whole_lua().to_bytes() }, 1), keep.shares(q.s.p, 1), keep.shares(q.s.held, SHARES)] }
+    if q.s.has_canvas { p.parts.push(keep.shares(q.s.canvas, SHARES)) }
+    let bytes = p.write(path)?
+    log_line("replay checkpoint $path: ${q.log.len()} chunks, $bytes bytes, ${fixed(elapsed(from), 3)}s write")
+}
+/// What a checkpoint says about itself.
+pub struct Resumed { pub done: u64, pub elapsed: f64, pub identity: Identity, pub digests: Option<Vec<str>> }
+/// Puts a fresh session where the checkpoint was, if `accept` says it belongs to this painting.
+pub fn Session.resume_from(mut q: Session, path: str, chunks: [str], accept: (Identity, u64) -> bool) -> Resumed needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    try { q.resume_inner(read_file(path)?, chunks, accept)? } catch { Trouble { msg } => fail trouble(if msg.starts_with("replay checkpoint:") { msg } else { "replay checkpoint $path: ${if msg.starts_with("$path: ") { msg[path.len() + 2..].clone() } else { msg }}; refusing resume" }) }
+}
+fn Session.resume_inner(mut q: Session, move all: Vec<u8>, chunks: [str], accept: (Identity, u64) -> bool) -> Resumed needs { std.tasks.Tasks } fails { Trouble } {
+    let p = unpack(all)?
+    all = []
+    let f: CheckpointFacts = keep.from_bytes(p.facts.clone()) catch { keep.Bad { .. } => fail trouble("not a resumable replay checkpoint (unsupported format)") }
+    if f.kind != "replay checkpoint" { fail trouble("not a resumable replay checkpoint (it is a ${f.kind})") }
+    if f.done == 0 || f.done > chunks.len() || !f.elapsed.is_finite() || f.elapsed < 0.0 { fail trouble("replay checkpoint: invalid chunk cursor or elapsed time") }
+    if !accept(f.identity, f.done) { fail trouble("replay checkpoint: source, executable, width or engine environment differs; refusing resume") }
+    let lua_bytes: Vec<u8> = part_of(mut p, 0)?
+    let .Some(l) = lua.Lua.from_bytes(lua_bytes) else { fail trouble("the Lua state doesn't read back") }
+    q.l = move l
+    q.hide_again()
+    q.s.p = part_of(mut p, 1)?
+    q.s.held = part_of(mut p, 2)?
+    q.s.has_canvas = f.has_canvas
+    if f.has_canvas { q.s.canvas = part_of(mut p, 3)? }
+    q.s.optics = []
+    q.log = []
+    for i in 0..f.done { q.log.push(Chunk { src: chunks[i].clone(), mark_effects: f.effects[i] }) }
+    // The globals as they are, with the chunks that set them.
+    let now = q.read_globals()
+    q.globals = now.clone()
+    for g in mut q.globals { for k in f.globals { if k.0 == g.name { g.chunk = k.1; break } } }
+    q.own = []
+    for g in now { if f.own.contains(g.name) { q.own.push(g.clone()) } }
+    Resumed { done: f.done, elapsed: f.elapsed, identity: f.identity.clone(), digests: f.digests.clone() }
+}

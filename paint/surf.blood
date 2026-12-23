@@ -1,0 +1,380 @@
+/// The planes a brush works on, and how paint is laid on and taken from one pixel.
+///
+/// A `Surf` owns its planes. A lone stroke or a serial pass borrows the whole canvas's by moving
+/// them in and back (`Canvas.open_surf`); a tile of a parallel pass gets its own window of them
+/// (`Surf.check_out`), so tiles can run at once without sharing memory.
+namespace paint
+
+pub const TOOTH_UM: f32 = 60.0
+pub const BRUSH_SKIM_COATS: f32 = 0.25
+/// Oil's share of a paint's volume that a ground can draw.
+pub const OIL_SHARE: f32 = 0.4
+
+pub struct Surf {
+    /// The window's size and its place on the whole canvas, `fw` by `fh`.
+    pub w: u64
+    pub h: u64
+    pub ox: u64
+    pub oy: u64
+    pub fw: u64
+    pub fh: u64
+    pub scale: f32
+    /// The canvas's own window. A hair outside it spends its paint unseen; `ox`, `oy`, `w` and `h`
+    /// are all of it, or a tile's part, which its strokes never leave.
+    pub frame: Rect
+    pub vol: Vec<f32>
+    pub lat: Vec<Latent>
+    pub hide: Vec<[f32; 10]>
+    pub stroke: Vec<u32>
+    pub touched: Vec<u32>
+    pub floor: Vec<f32>
+    pub cover: Vec<f32>
+    pub solv: Vec<f32>
+    pub laid: Vec<f32>
+    pub laid_id: Vec<u32>
+    /// Empty when no time has passed.
+    pub dry: Vec<DryPx>
+    /// Empty when the ground drinks nothing.
+    pub absorb: Vec<f32>
+    pub drain: bool
+    /// See `Switches.early_brush`.
+    pub early: bool
+    pub film: Option<FilmPass>
+    pub skim: f32
+    pub below: Vec<Layer>
+    pub top: Vec<Layer>
+    /// What a worker's tiles changed so far.
+    pub dirty: Option<Rect>
+}
+/// A pass that may lay at most `cap` coats, counted since stroke `from`.
+@derive(keep.Keep, Copy)
+pub struct FilmPass { pub cap: f32, pub from: u32 }
+
+/// What strokes only read: the contact level and, on a sheet, how receptive each pixel is.
+pub struct Under {
+    pub w: u64
+    pub ox: u64
+    pub oy: u64
+    pub base: [f32]
+    pub receptive: Option<[f32]>
+}
+@inline(always) pub fn Under.at(u: Under, x: u64, y: u64) -> u64 { (y - u.oy) * u.w + x - u.ox }
+@inline(always) pub fn Under.takes(u: Under, x: u64, y: u64) -> f32 { if u.receptive is .Some(r) { r[(y - u.oy) * u.w + x - u.ox] } else { 1.0 } }
+
+/// The properties of the unpacked part.
+@inline(always) pub fn fluid_of(hd: [f32; 10]) -> [f32; 10] {
+    let h = hd
+    h[7] = 0.0
+    h
+}
+/// The share of paint that stays when its solvent leaves, and its properties without it.
+@inline(always)
+pub fn lean_out(p: Props, drain: bool) -> (f32, Props) {
+    let solvent = p.solvent()
+    let q = if solvent > 0.0 { p.dried() } else { p }
+    (if solvent > 0.0 { 1.0 - fclamp(solvent, 0.0, 0.95) } else { 1.0 }, if drain { q.fluid() } else { q })
+}
+
+/// Lays `v` coats, stirred through what is there.
+@inline
+pub fn Surf.add(mut s: Surf, i: u64, v: f32, lat: Latent, hide: Props, cure: f32) {
+    if v <= 0.0 { return }
+    let (keep, h) = lean_out(hide, s.drain)
+    s.add_prepared(i, v * keep, lat, h, cure)
+}
+@inline
+pub fn Surf.add_prepared(mut s: Surf, i: u64, v: f32, lat: Latent, hide: Props, cure: f32) {
+    if v <= 0.0 { return }
+    let t = s.vol[i] + v
+    let a = v / t
+    px_stir(mut s.lat[i], mut s.hide[i], lat, hide, a)
+    if s.dry.len() > 0 { px_cure(mut s.dry[i], t, cure, a) }
+    if s.absorb.len() > 0 { t = px_drink(mut s.lat[i], mut s.hide[i], mut s.absorb[i], v, t, s.drain) }
+    s.vol[i] = t
+}
+/// Moves a pixel's paint a share `a` of the way to another.
+@inline(always)
+pub fn px_stir(mut l: Latent, mut h: [f32; 10], lat: Latent, hide: Props, a: f32) {
+    l.blend_color(lat, a)
+    l.blend_parts(lat, a)
+    props_blend(mut h, hide, a)
+}
+/// How cured `t` coats are, a share `a` of them being `cure`.
+@inline(always) pub fn px_cure(mut d: DryPx, t: f32, cure: f32, a: f32) { d.cure = if t < 1e-5 { 0.0 } else { d.cure + (cure - d.cure) * a } }
+/// The ground draws oil from `t` coats, `v` of them fresh. Returns what is left.
+@inline
+pub fn px_drink(mut l: Latent, mut h: [f32; 10], mut cap: f32, v: f32, t: f32, drain: bool) -> f32 {
+    let scatter = h[0]
+    let left = if drain { ground_drain(mut cap, t, mut h) } else { ground_draw(mut cap, v, t, mut h) }
+    if scatter > 0.0 && h[0] != scatter { l.concentrate(h[0] / scatter) }
+    left
+}
+
+/// Lays `v` coats on top, stirring no deeper than the skim.
+@inline
+pub fn Surf.lay_prepared(mut s: Surf, i: u64, v: f32, keep: f32, lat: Latent, hide: Props, cure: f32, skim: f32) {
+    if s.drain && v <= 0.0 { return }
+    if skim > 0.0 && s.vol[i] > skim { surf_lay_layers(mut s, i, v * keep, lat, hide, cure, skim) } else { s.add_prepared(i, v * keep, lat, hide, cure) }
+}
+pub fn Surf.lay(mut s: Surf, i: u64, v: f32, lat: Latent, hide: [f32; 10], cure: f32, skim: f32) {
+    let (keep, h) = lean_out(props_of(hide), s.drain)
+    s.lay_prepared(i, v, keep, lat, h, cure, skim)
+}
+/// Copies pixel `i`'s paint onto the films in `below`.
+@inline
+priv fn Surf.push_film(mut s: Surf, i: u64) {
+    let lat = Latent { color: s.lat[i].color, parts: Shares.empty(), layers: [], mask: s.lat[i].mask }
+    lat.parts.copy_from(s.lat[i].parts)
+    films_push(mut s.below, Layer { share: s.vol[i], lat: move lat, hide: s.hide[i] })
+}
+/// Moves pixel `i`'s films to `below`, each as thick as it lies.
+@inline
+priv fn Surf.lift_films(mut s: Surf, i: u64) {
+    s.below.clear()
+    if s.lat[i].layers.len() == 0 {
+        s.push_film(i)
+        return
+    }
+    std.mem.swap(mut s.below, mut s.lat[i].layers)
+    films_open(mut s.below, s.vol[i], s.hide[i][0])
+}
+/// Lays the films in `below` back on pixel `i`.
+priv fn Surf.lower_films(mut s: Surf, i: u64) {
+    s.below.retain { l => l.share > 0.0 }
+    let n = s.below.len()
+    if n == 0 {
+        s.vol[i] = 0.0
+        s.lat[i] = Latent.empty()
+        s.hide[i] = [0.0; 10]
+        return
+    }
+    let vol = films_stir(s.below, mut s.lat[i], mut s.hide[i])
+    s.vol[i] = vol
+    if n > 1 {
+        for k in 0..n { s.below[k].share /= vol }
+        std.mem.swap(mut s.lat[i].layers, mut s.below)
+    }
+    s.below.clear()
+}
+@inline(never)
+priv fn surf_lay_layers(mut s: Surf, i: u64, v: f32, lat: Latent, hide: Props, cure: f32, skim: f32) {
+    if v <= 0.0 { return }
+    s.lift_films(i)
+    if film_skim(mut s.below, skim, s.drain, mut s.lat[i], mut s.hide[i]) {
+        s.vol[i] = skim
+    } else {
+        films_lift(mut s.below, skim, s.drain, mut s.top)
+        let b = layers_mix(mut s.top)
+        s.put(i, move b)
+    }
+    s.add_prepared(i, v, lat, hide, cure)
+    s.push_film(i)
+    s.lower_films(i)
+}
+@inline(always)
+priv fn Surf.put(mut s: Surf, i: u64, move b: Batch) {
+    let Batch { vol, lat, hide } = move b
+    s.vol[i] = vol
+    s.hide[i] = hide
+    s.lat[i] = move lat
+}
+
+/// Takes `v` coats off the top: their properties, and whether their pigment differs from the
+/// pixel's own. If it does, it is put in `lifted`.
+@inline(always)
+pub fn Surf.take(mut s: Surf, i: u64, v: f32, mut lifted: Latent) -> (Props, bool) {
+    s.film_give(i, v)
+    if s.lat[i].layers.len() > 0 { return (surf_take_layers(mut s, i, v, mut lifted), true) }
+    let got = if s.drain { take_props(mut s.hide[i], s.vol[i], v) } else { props_of(s.hide[i]) }
+    s.vol[i] -= v
+    if s.dry.len() > 0 && s.vol[i] < 1e-5 { s.dry[i].cure = 0.0 }
+    (got, false)
+}
+@inline(never)
+priv fn surf_take_layers(mut s: Surf, i: u64, v0: f32, mut lifted: Latent) -> Props {
+    s.lift_films(i)
+    let hide: [f32; 10] = [0.0; 10]
+    let v = fmin(v0, s.vol[i])
+    if v <= 0.0 || !film_skim(mut s.below, v, s.drain, mut lifted, mut hide) {
+        films_lift(mut s.below, v, s.drain, mut s.top)
+        let b = layers_mix(mut s.top)
+        hide = b.hide
+        lifted.copy_from(b.lat)
+    }
+    s.lower_films(i)
+    if s.dry.len() > 0 && s.vol[i] < 1e-5 { s.dry[i].cure = 0.0 }
+    if s.drain { props_of(hide).fluid() } else { props_of(hide) }
+}
+
+/// Paint leaving a pixel frees that much of a capped pass's film.
+@inline
+pub fn Surf.film_give(mut s: Surf, i: u64, coats: f32) {
+    if s.film is .Some(f) { if s.laid_id[i] >= f.from { s.laid[i] = fmax(s.laid[i] - coats, 0.0) } }
+}
+/// The share of `liquid` a capped pass still has room for here, which it then counts as laid.
+pub fn Surf.film_lay(mut s: Surf, k: u64, from: u32, cap: f32, id: u32, liquid: f32) -> f32 {
+    if s.laid_id[k] < from { s.laid[k] = 0.0 }
+    s.laid_id[k] = id
+    let room = fmax(cap - s.laid[k], 0.0)
+    let f: f32 = if liquid > room { room / liquid } else { 1.0 }
+    s.laid[k] += liquid * f
+    f
+}
+/// The same for one stroke of thinned paint, which ploughs `liquid` onto pixel `k`: the share it has room for.
+@inline
+pub fn Surf.stroke_share(mut s: Surf, k: u64, cap: f32, id: u32, liquid: f32) -> f32 {
+    let used: f32 = if s.laid_id[k] == id { s.laid[k] } else { 0.0 }
+    let room = fmax(cap - used, 0.0)
+    let f: f32 = if liquid > room { room / liquid } else { 1.0 }
+    s.laid_id[k] = id
+    s.laid[k] = used + liquid * f
+    f
+}
+/// What one stroke of thinned paint may still lay on pixel `k`, up to `liquid`, which it then counts.
+@inline(always)
+pub fn Surf.stroke_lay(mut s: Surf, k: u64, cap: f32, id: u32, liquid: f32) -> f32 {
+    let used: f32 = if s.laid_id[k] == id { s.laid[k] } else { 0.0 }
+    let d = fmin(liquid, fmax(cap - used, 0.0))
+    s.laid_id[k] = id
+    s.laid[k] = used + d
+    d
+}
+
+/// An undrained ground draws oil from fresh paint.
+pub fn ground_draw(mut cap: f32, v: f32, t: f32, mut hd: [f32; 10]) -> f32 {
+    if cap <= 0.0 { return t }
+    let oil = fmax(hd[4], 0.0)
+    let take = fmin(cap, 0.8 * v * OIL_SHARE * oil)
+    if take <= 0.0 { return t }
+    cap -= take
+    let lean = fmin(take / fmax(t * OIL_SHARE * oil, 1e-9), 0.9)
+    hd[4] *= 1.0 - lean
+    hd[1] = fmin(hd[1] * (1.0 + lean) * (1.0 + lean), 1.0)
+    fmax(t - take, 0.0)
+}
+/// A draining ground takes oil until the pigment packs, from the ground up.
+pub fn ground_drain(mut cap: f32, t: f32, mut hd: [f32; 10]) -> f32 {
+    if cap <= 0.0 || t <= 0.0 { return t }
+    let floor = fmax(hd[6], 0.0)
+    let packed = fclamp(hd[7], 0.0, 1.0)
+    let top = surface_oil(hd)
+    if packed >= 1.0 || top <= floor { return t }
+    let q = fclamp(hd[8], 0.05, 0.95)
+    let r = q * (top - floor) / (1.0 - q + q * top)
+    let fluid = t * (1.0 - packed)
+    let take = fmin(cap, fluid * r)
+    if take <= 0.0 { return t }
+    cap -= take
+    let u = fmin(take / r, fluid)
+    let left = fmax(t - take, 1e-9)
+    let under = packed * t + u - take
+    hd[0] *= t / (t - take)
+    hd[7] = fclamp(under / left, 0.0, 1.0)
+    hd[4] = fmax((under * floor + (fluid - u) * top) / left, 0.0)
+    t - take
+}
+/// Takes `v` of `vol` from the top, leaving `hd` describing the rest.
+@inline pub fn take_from(mut hd: [f32; 10], vol: f32, v0: f32) -> [f32; 10] { take_props(mut hd, vol, v0).list() }
+@inline(always)
+pub fn take_props(mut hd: [f32; 10], vol: f32, v0: f32) -> Props {
+    let got = props_of(hd).fluid()
+    if !(hd[7] > 0.0) || vol <= 0.0 || v0 <= 0.0 { return got }
+    got.oiled(take_packed(mut hd, vol, v0))
+}
+/// The oil in what is taken, when some of the paint is packed.
+priv fn take_packed(mut hd: [f32; 10], vol: f32, v0: f32) -> f32 {
+    let packed = fclamp(hd[7], 0.0, 1.0)
+    let o = fmax(hd[4], 0.0)
+    let floor = fmax(hd[6], 0.0)
+    let top = surface_oil(hd)
+    let v = fmin(v0, vol)
+    let from_top = fmin(v, vol * (1.0 - packed))
+    let from_packed = v - from_top
+    let oil = (top * from_top + fmin(floor, o) * from_packed) / v
+    let left = vol - v
+    if left > 1e-9 {
+        hd[4] = fmax((o * vol - oil * v) / left, 0.0)
+        hd[7] = fclamp((packed * vol - from_packed) / left, 0.0, 1.0)
+    }
+    oil
+}
+/// Oil in the unpacked paint at the surface.
+pub fn surface_oil(hd: [f32; 10]) -> f32 {
+    let o = fmax(hd[4], 0.0)
+    let floor = fmax(hd[6], 0.0)
+    let packed = fclamp(hd[7], 0.0, 1.0)
+    if packed < 1.0 - 1e-4 { fmax((o - packed * floor) / (1.0 - packed), fmin(floor, o)) } else { o }
+}
+
+@inline pub fn Surf.rect(s: Surf) -> Rect { Rect.of(s.ox, s.oy, s.ox + s.w, s.oy + s.h) }
+
+/// An empty window for `check_out` to fill, painting as `like` does.
+pub fn Surf.window_of(like: Surf) -> Surf {
+    Surf {
+        w: 0, h: 0, ox: 0, oy: 0, fw: like.fw, fh: like.fh, scale: like.scale, frame: like.frame, vol: [], lat: [], hide: [], stroke: [], touched: [],
+        floor: [], cover: [], solv: [], laid: [], laid_id: [], dry: [], absorb: [], drain: like.drain, early: like.early, film: like.film, skim: like.skim, below: [], top: [], dirty: .None,
+    }
+}
+/// Whether there is any pigment here to move.
+@inline(always) priv fn Latent.holds(l: Latent) -> bool { l.mask != 0 || !l.parts.is_empty() || l.layers.len() > 0 }
+@inline
+priv fn surf_copy_row<T: std.Copy>(mut to: Vec<T>, at: u64, from: Vec<T>, i: u64, n: u64) {
+    to.items.copy_from_slice(at, from, i, n)
+}
+priv fn surf_fit<T: std.Clone>(mut v: Vec<T>, n: u64, x: T) { while v.len() < n { v.push(x.clone()) } }
+
+/// Moves rectangle `r` of the canvas out of `whole` into this window. Between tiles a window's
+/// pigments are all empty, so a pixel with none needs no move.
+pub fn Surf.check_out(mut s: Surf, mut whole: Surf, r: Rect) {
+    s.set_rect(r, whole.dry.len() > 0, whole.absorb.len() > 0)
+    for y in 0..s.h {
+        let at = y * s.w
+        let i = (y + r.y0 - whole.oy) * whole.w + r.x0 - whole.ox
+        surf_move_row(mut s, at, whole, i, s.w)
+        for x in 0..s.w { if whole.lat[i + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[i + x]) } }
+    }
+}
+/// Puts it back.
+pub fn Surf.check_in(mut s: Surf, mut whole: Surf) {
+    for y in 0..s.h {
+        let at = y * s.w
+        let i = (y + s.oy - whole.oy) * whole.w + s.ox - whole.ox
+        surf_move_row(mut whole, i, s, at, s.w)
+        for x in 0..s.w { if s.lat[at + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[i + x]) } }
+    }
+}
+/// Makes room for `r`, so that `check_out` allocates nothing while others wait for the canvas.
+pub fn Surf.set_rect(mut s: Surf, r: Rect, dry: bool, absorb: bool) {
+    s.ox = r.x0
+    s.oy = r.y0
+    s.w = r.w()
+    s.h = r.h()
+    let n = s.w * s.h
+    surf_fit(mut s.vol, n, 0.0)
+    while s.lat.len() < n { s.lat.push(Latent.empty()) }
+    surf_fit(mut s.hide, n, HIDE_NONE)
+    surf_fit(mut s.stroke, n, 0)
+    surf_fit(mut s.touched, n, 0)
+    surf_fit(mut s.floor, n, 0.0)
+    surf_fit(mut s.cover, n, 0.0)
+    surf_fit(mut s.solv, n, 0.0)
+    surf_fit(mut s.laid, n, 0.0)
+    surf_fit(mut s.laid_id, n, 0)
+    if dry { surf_fit(mut s.dry, n, DRY_FRESH) }
+    if absorb { surf_fit(mut s.absorb, n, 0.0) }
+}
+/// Every plane but the pigments.
+@inline
+priv fn surf_move_row(mut to: Surf, at: u64, from: Surf, i: u64, n: u64) {
+    surf_copy_row(mut to.vol, at, from.vol, i, n)
+    surf_copy_row(mut to.hide, at, from.hide, i, n)
+    surf_copy_row(mut to.stroke, at, from.stroke, i, n)
+    surf_copy_row(mut to.touched, at, from.touched, i, n)
+    surf_copy_row(mut to.floor, at, from.floor, i, n)
+    surf_copy_row(mut to.cover, at, from.cover, i, n)
+    surf_copy_row(mut to.solv, at, from.solv, i, n)
+    surf_copy_row(mut to.laid, at, from.laid, i, n)
+    surf_copy_row(mut to.laid_id, at, from.laid_id, i, n)
+    if from.dry.len() > 0 { surf_copy_row(mut to.dry, at, from.dry, i, n) }
+    if from.absorb.len() > 0 { surf_copy_row(mut to.absorb, at, from.absorb, i, n) }
+}

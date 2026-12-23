@@ -1,0 +1,537 @@
+/// The fast loop: the common cases of the common instructions, over the arenas as plain slices.
+/// Anything else is left to `Lua.step`, so nothing here is needed for the right result.
+namespace lua
+
+/// Gives nil when an operand is no number.
+@inline(always) @overflow(wrap)
+priv fn f_arith(a: Value, b: Value, i: (i64, i64) -> i64, f: (f64, f64) -> f64) -> Value {
+    if a is .Int(x) && b is .Int(y) { return .Int(i(x, y)) }
+    if !(is_num(a) && is_num(b)) { return .Nil }
+    .Num(f(num_of(a), num_of(b)))
+}
+@inline(always) @overflow(wrap)
+priv fn f_float(a: Value, b: Value, f: (f64, f64) -> f64) -> Value {
+    if !(is_num(a) && is_num(b)) { return .Nil }
+    .Num(f(num_of(a), num_of(b)))
+}
+/// Calls of simple mathematical functions on numbers, without a frame.
+@inline(never)
+priv fn f_math(id: u32, n: u64, a: Value, b: Value) -> Value {
+    if a is .Int(i) && n == 1 { if id == N_MATH_FLOOR || id == N_MATH_CEIL { return a } }
+    if n == 1 && is_num(a) {
+        let x = num_of(a)
+        match id {
+            N_MATH_SIN => return .Num(p_sin(x))
+            N_MATH_COS => return .Num(p_cos(x))
+            N_MATH_SQRT => return .Num(x.sqrt())
+            N_MATH_EXP => return .Num(p_exp(x))
+            N_MATH_ABS => if a is .Num(_) { return .Num(x.abs()) }
+            N_MATH_FLOOR => if x.abs() < 4503599627370496.0 { return .Int(x.floor().to_i64()) }
+            N_MATH_CEIL => if x.abs() < 4503599627370496.0 { return .Int(x.ceil().to_i64()) }
+            _ => {}
+        }
+    }
+    if n == 2 && is_num(a) && is_num(b) {
+        if id == N_MATH_MAX { return if num_less(a, b, false) { b } else { a } }
+        if id == N_MATH_MIN { return if num_less(b, a, false) { b } else { a } }
+        if id == N_MATH_ATAN { return .Num(p_atan2(num_of(a), num_of(b))) }
+    }
+    .Nil
+}
+@inline(always)
+priv fn f_field(tabs: [Table], objs: [StrObj], t: u32, s: u32) -> u64 { tabs[t].find_str(s, objs[s].key) }
+
+/// Runs until something needs `step` (false; `cur.pc` is at that instruction) or a function
+/// called from outside the loop has returned (true).
+@inline(never) @overflow(wrap)
+priv fn run(mut st: [Value], code: [u32], ks: [Value], mut tabs: [Table], objs: [StrObj], mut ups: [UpVal], fnups: [u32], fns: [Closure], protos: [Proto], mut frames: Vec<Frame>, mut cur: Frame, mut top: u64, mut budget: i64) -> bool {
+    let base = cur.base.to_u64()
+    let pc = cur.pc.to_u64()
+    let kb = cur.kb.to_u64()
+    let ub = cur.ub.to_u64()
+    let left = budget
+    while true {
+        let i = code[pc]
+        pc += 1
+        let ra = base + i_a(i).to_u64()
+        match i_op(i) {
+            OP_MOVE => st[ra] = st[base + i_b(i).to_u64()]
+            OP_LOADI => st[ra] = .Int(i_sbx(i).to_i64())
+            OP_LOADF => st[ra] = .Num(i_sbx(i).to_f64())
+            OP_LOADK => st[ra] = ks[kb + i_bx(i).to_u64()]
+            OP_LOADFALSE => st[ra] = .Bool(false)
+            OP_LFALSESKIP => {
+                st[ra] = .Bool(false)
+                pc += 1
+            }
+            OP_LOADTRUE => st[ra] = .Bool(true)
+            OP_LOADNIL => for r in ra..ra + i_b(i).to_u64() + 1 { st[r] = .Nil }
+            OP_GETUPVAL => {
+                let u = ups[fnups[ub + i_b(i).to_u64()]]
+                st[ra] = if u.at == CLOSED { u.v } else { st[u.at] }
+            }
+            OP_SETUPVAL => {
+                let n = fnups[ub + i_b(i).to_u64()]
+                let at = ups[n].at
+                if at == CLOSED { ups[n].v = st[ra] } else { st[at] = st[ra] }
+            }
+            OP_GETTABUP | OP_GETFIELD => {
+                let o: Value = .Nil
+                if i_op(i) == OP_GETFIELD { o = st[base + i_b(i).to_u64()] } else {
+                    let u = ups[fnups[ub + i_b(i).to_u64()]]
+                    o = if u.at == CLOSED { u.v } else { st[u.at] }
+                }
+                if o is .Table(t) && ks[kb + i_c(i).to_u64()] is .Str(s) {
+                    let n = f_field(tabs, objs, t, s)
+                    if n < tabs[t].nodes.len() && !(tabs[t].nodes[n].val is .Nil) { st[ra] = tabs[t].nodes[n].val }
+                    else if tabs[t].meta == NONE { st[ra] = .Nil }
+                    else { break }
+                } else { break }
+            }
+            OP_SELF => {
+                let o = st[base + i_b(i).to_u64()]
+                if o is .Table(t) && ks[kb + i_c(i).to_u64()] is .Str(s) {
+                    let n = f_field(tabs, objs, t, s)
+                    if n < tabs[t].nodes.len() && !(tabs[t].nodes[n].val is .Nil) {
+                        st[ra + 1] = o
+                        st[ra] = tabs[t].nodes[n].val
+                    } else { break }
+                } else { break }
+            }
+            OP_GETTABLE => {
+                let k = st[base + i_c(i).to_u64()]
+                if st[base + i_b(i).to_u64()] is .Table(t) {
+                    if k is .Int(x) && (x - 1).to_u64() < tabs[t].arr.len() {
+                        let v = tabs[t].arr[(x - 1).to_u64()]
+                        if v is .Nil && tabs[t].meta != NONE { break }
+                        st[ra] = v
+                    } else if k is .Str(s) && objs[s].hashed {
+                        let n = f_field(tabs, objs, t, s)
+                        if n < tabs[t].nodes.len() && !(tabs[t].nodes[n].val is .Nil) { st[ra] = tabs[t].nodes[n].val }
+                        else if tabs[t].meta == NONE { st[ra] = .Nil }
+                        else { break }
+                    } else { break }
+                } else { break }
+            }
+            OP_GETI => {
+                if st[base + i_b(i).to_u64()] is .Table(t) {
+                    let v = tabs[t].get_int(i_c(i).to_i64())
+                    if v is .Nil && tabs[t].meta != NONE { break }
+                    st[ra] = v
+                } else { break }
+            }
+            OP_SETFIELD => {
+                let v = if i_k(i) { ks[kb + i_c(i).to_u64()] } else { st[base + i_c(i).to_u64()] }
+                if st[ra] is .Table(t) && ks[kb + i_b(i).to_u64()] is .Str(s) {
+                    let n = f_field(tabs, objs, t, s)
+                    if n < tabs[t].nodes.len() && !(tabs[t].nodes[n].val is .Nil) { tabs[t].nodes[n].val = v } else { break }
+                } else { break }
+            }
+            OP_SETTABUP => {
+                let v = if i_k(i) { ks[kb + i_c(i).to_u64()] } else { st[base + i_c(i).to_u64()] }
+                let u = ups[fnups[ub + i_a(i).to_u64()]]
+                let o = if u.at == CLOSED { u.v } else { st[u.at] }
+                if o is .Table(t) && ks[kb + i_b(i).to_u64()] is .Str(s) {
+                    let n = f_field(tabs, objs, t, s)
+                    if n < tabs[t].nodes.len() && !(tabs[t].nodes[n].val is .Nil) { tabs[t].nodes[n].val = v } else { break }
+                } else { break }
+            }
+            OP_SETTABLE => {
+                let v = if i_k(i) { ks[kb + i_c(i).to_u64()] } else { st[base + i_c(i).to_u64()] }
+                let k = st[base + i_b(i).to_u64()]
+                if st[ra] is .Table(t) {
+                    if k is .Int(x) && (x - 1).to_u64() < tabs[t].arr.len() {
+                        let u = (x - 1).to_u64()
+                        if tabs[t].meta != NONE && tabs[t].arr[u] is .Nil { break }
+                        tabs[t].arr[u] = v
+                    } else if k is .Str(s) && objs[s].hashed {
+                        let n = f_field(tabs, objs, t, s)
+                        if n < tabs[t].nodes.len() && !(tabs[t].nodes[n].val is .Nil) { tabs[t].nodes[n].val = v } else { break }
+                    } else { break }
+                } else { break }
+            }
+            OP_SETI => {
+                let v = if i_k(i) { ks[kb + i_c(i).to_u64()] } else { st[base + i_c(i).to_u64()] }
+                let u = (i_b(i).to_i64() - 1).to_u64()
+                if st[ra] is .Table(t) && u < tabs[t].arr.len() && (tabs[t].meta == NONE || !(tabs[t].arr[u] is .Nil)) { tabs[t].arr[u] = v } else { break }
+            }
+            OP_ADDI => {
+                let v = st[base + i_b(i).to_u64()]
+                if v is .Int(x) {
+                    st[ra] = .Int(x + i_sc(i).to_i64())
+                    pc += 1
+                } else if v is .Num(x) {
+                    st[ra] = .Num(x + i_sc(i).to_f64())
+                    pc += 1
+                }
+            }
+            OP_ADD => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                let v = f_arith(b, c, { x, y => x.wrapping_add(y) }, { x, y => x + y })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_SUB => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                let v = f_arith(b, c, { x, y => x.wrapping_sub(y) }, { x, y => x - y })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_MUL => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                let v = f_arith(b, c, { x, y => x.wrapping_mul(y) }, { x, y => x * y })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_DIV => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                let v = f_float(b, c, { x, y => x / y })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_POW => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                let v = f_float(b, c, { x, y => num_pow(x, y) })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_MOD => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    if y == 0 { break }
+                    st[ra] = .Int(int_mod(x, y))
+                    pc += 1
+                } else {
+                    let v = f_float(b, c, { x, y => num_mod(x, y) })
+                    if !(v is .Nil) {
+                        st[ra] = v
+                        pc += 1
+                    }
+                }
+            }
+            OP_IDIV => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    if y == 0 { break }
+                    st[ra] = .Int(int_idiv(x, y))
+                    pc += 1
+                } else {
+                    let v = f_float(b, c, { x, y => (x / y).floor() })
+                    if !(v is .Nil) {
+                        st[ra] = v
+                        pc += 1
+                    }
+                }
+            }
+            OP_BAND => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    st[ra] = .Int(x & y)
+                    pc += 1
+                } else { break }
+            }
+            OP_BOR => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    st[ra] = .Int(x | y)
+                    pc += 1
+                } else { break }
+            }
+            OP_BXOR => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = st[base + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    st[ra] = .Int(x ^ y)
+                    pc += 1
+                } else { break }
+            }
+            OP_ADDK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                let v = f_arith(b, c, { x, y => x.wrapping_add(y) }, { x, y => x + y })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_SUBK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                let v = f_arith(b, c, { x, y => x.wrapping_sub(y) }, { x, y => x - y })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_MULK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                let v = f_arith(b, c, { x, y => x.wrapping_mul(y) }, { x, y => x * y })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_DIVK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                let v = f_float(b, c, { x, y => x / y })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_POWK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                let v = f_float(b, c, { x, y => num_pow(x, y) })
+                if !(v is .Nil) {
+                    st[ra] = v
+                    pc += 1
+                }
+            }
+            OP_MODK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    if y == 0 { break }
+                    st[ra] = .Int(int_mod(x, y))
+                    pc += 1
+                } else {
+                    let v = f_float(b, c, { x, y => num_mod(x, y) })
+                    if !(v is .Nil) {
+                        st[ra] = v
+                        pc += 1
+                    }
+                }
+            }
+            OP_IDIVK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    if y == 0 { break }
+                    st[ra] = .Int(int_idiv(x, y))
+                    pc += 1
+                } else {
+                    let v = f_float(b, c, { x, y => (x / y).floor() })
+                    if !(v is .Nil) {
+                        st[ra] = v
+                        pc += 1
+                    }
+                }
+            }
+            OP_BANDK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    st[ra] = .Int(x & y)
+                    pc += 1
+                } else { break }
+            }
+            OP_BORK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    st[ra] = .Int(x | y)
+                    pc += 1
+                } else { break }
+            }
+            OP_BXORK => {
+                let b = st[base + i_b(i).to_u64()]
+                let c = ks[kb + i_c(i).to_u64()]
+                if b is .Int(x) && c is .Int(y) {
+                    st[ra] = .Int(x ^ y)
+                    pc += 1
+                } else { break }
+            }
+            OP_UNM => {
+                let v = st[base + i_b(i).to_u64()]
+                if v is .Num(x) { st[ra] = .Num(-x) } else if v is .Int(x) { st[ra] = .Int(0 - x) } else { break }
+            }
+            OP_NOT => st[ra] = .Bool(!st[base + i_b(i).to_u64()].truthy())
+            OP_LEN => {
+                let v = st[base + i_b(i).to_u64()]
+                if v is .Table(t) && tabs[t].meta == NONE { st[ra] = .Int(tabs[t].length().to_i64()) }
+                else if v is .Str(s) { st[ra] = .Int(objs[s].len.to_i64()) }
+                else { break }
+            }
+            OP_JMP => {
+                left -= 1
+                if left < 0 { break }
+                pc += i_sj(i).to_i64().to_u64()
+            }
+            OP_EQ => {
+                let a = st[ra]
+                let b = st[base + i_b(i).to_u64()]
+                let cond = raw_equal(a, b)
+                if !cond && ((a is .Table(_) && b is .Table(_)) || (a is .User { .. } && b is .User { .. })) { break }
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_LT => {
+                let a = st[ra]
+                let b = st[base + i_b(i).to_u64()]
+                let cond = false
+                if a is .Num(x) && b is .Num(y) { cond = x < y } else if a is .Int(x) && b is .Int(y) { cond = x < y } else if is_num(a) && is_num(b) { cond = num_less(a, b, false) } else { break }
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_LE => {
+                let a = st[ra]
+                let b = st[base + i_b(i).to_u64()]
+                let cond = false
+                if a is .Num(x) && b is .Num(y) { cond = x <= y } else if a is .Int(x) && b is .Int(y) { cond = x <= y } else if is_num(a) && is_num(b) { cond = num_less(a, b, true) } else { break }
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_EQK => {
+                let cond = raw_equal(st[ra], ks[kb + i_b(i).to_u64()])
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_EQI => {
+                let v = st[ra]
+                let cond = if v is .Int(x) { x == i_sb(i).to_i64() } else if v is .Num(x) { x == i_sb(i).to_f64() } else { false }
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_LTI => {
+                let v = st[ra]
+                let cond = false
+                if v is .Int(x) { cond = x < i_sb(i).to_i64() } else if v is .Num(x) { cond = x < i_sb(i).to_f64() } else { break }
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_LEI => {
+                let v = st[ra]
+                let cond = false
+                if v is .Int(x) { cond = x <= i_sb(i).to_i64() } else if v is .Num(x) { cond = x <= i_sb(i).to_f64() } else { break }
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_GTI => {
+                let v = st[ra]
+                let cond = false
+                if v is .Int(x) { cond = x > i_sb(i).to_i64() } else if v is .Num(x) { cond = x > i_sb(i).to_f64() } else { break }
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_GEI => {
+                let v = st[ra]
+                let cond = false
+                if v is .Int(x) { cond = x >= i_sb(i).to_i64() } else if v is .Num(x) { cond = x >= i_sb(i).to_f64() } else { break }
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_TEST => {
+                let cond = st[ra].truthy()
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_TESTSET => {
+                let v = st[base + i_b(i).to_u64()]
+                let cond = v.truthy()
+                if cond == i_k(i) { st[ra] = v }
+                if cond != i_k(i) { pc += 1 } else { pc += (i_sj(code[pc]) + 1).to_i64().to_u64() }
+            }
+            OP_CALL => {
+                left -= 1
+                if left < 0 { break }
+                let b = i_b(i).to_u64()
+                match st[ra] {
+                    .Fn(f) => {
+                        let c = fns[f]
+                        if c.proto >= PROTO_PAIRS { break }
+                        let end = if b != 0 { ra + b } else { top }
+                        let p = protos[c.proto].entry
+                        let size = p.size.to_u64()
+                        if ra + size + 280 > st.len() || end + 280 > st.len() { break }
+                        let want = ra + 1 + p.params.to_u64()
+                        while end < want {
+                            st[end] = .Nil
+                            end += 1
+                        }
+                        top = end
+                        cur.pc = pc.to_u32()
+                        frames.push(cur)
+                        cur = Frame { func: ra.to_u32(), base: ra.to_u32() + 1, top: (ra + 1 + size).to_u32(), pc: 0, kb: p.k, ub: c.up, proto: c.proto, extra: 0, want: i_c(i).to_i32() - 1, flags: 0 }
+                        base = ra + 1
+                        pc = p.code.to_u64()
+                        kb = cur.kb.to_u64()
+                        ub = c.up.to_u64()
+                    }
+                    .Native(id) => {
+                        if b < 2 || i_c(i) != 2 || id < N_MATH_ABS || id > N_MATH_TAN { break }
+                        let v = f_math(id, b - 1, st[ra + 1], if b > 2 { st[ra + 2] } else { .Nil })
+                        if v is .Nil { break }
+                        st[ra] = v
+                    }
+                    _ => break
+                }
+            }
+            OP_RETURN0 | OP_RETURN1 => {
+                let one = i_op(i) == OP_RETURN1
+                let to = base - 1
+                let v = if one { st[ra] } else { Value.Nil }
+                let n: u64 = if one { 1 } else { 0 }
+                let want = cur.want
+                if want == 1 { st[to] = v } else {
+                    if want < 0 {
+                        if one { st[to] = v }
+                        top = to + n
+                    } else { for j in 0..want.to_u64() { st[to + j] = if j < n { v } else { .Nil } } }
+                }
+                if want >= 0 { top = to + want.to_u64() }
+                let fresh = cur.flags & FR_FRESH != 0
+                let k = frames.len() - 1
+                cur = frames[k]
+                frames.truncate(k)
+                if fresh {
+                    budget = left
+                    return true
+                }
+                base = cur.base.to_u64()
+                pc = cur.pc.to_u64()
+                kb = cur.kb.to_u64()
+                ub = cur.ub.to_u64()
+            }
+            OP_FORLOOP => {
+                left -= 1
+                if left < 0 { break }
+                if st[ra + 1] is .Int(by) {
+                    if st[ra] is .Int(count) && count != 0 && st[ra + 2] is .Int(x) {
+                        st[ra] = .Int(count - 1)
+                        st[ra + 2] = .Int(x + by)
+                        pc -= i_bx(i).to_u64()
+                    }
+                } else { break }
+            }
+            OP_TFORLOOP => if !(st[ra + 3] is .Nil) { pc -= i_bx(i).to_u64() }
+            _ => break
+        }
+    }
+    cur.pc = pc.to_u32() - 1
+    budget = left
+    false
+}
+
+/// Runs the current Lua function until it returns, with the ones it calls.
+pub fn Lua.exec(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    while true {
+        if l.run_fast() { return }
+        let i = l.code[l.cur.pc]
+        l.cur.pc += 1
+        if l.step(i, host)? { return }
+    }
+}
+@inline
+pub fn Lua.run_fast(mut l: Lua) -> bool { run(mut l.stack, l.code, l.consts, mut l.tabs, l.ss.objs, mut l.ups, l.fnups, l.fns, l.protos, mut l.frames, mut l.cur, mut l.top, mut l.budget) }

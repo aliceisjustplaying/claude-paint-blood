@@ -1,0 +1,424 @@
+/// Wet paint lying on the dry picture.
+///
+/// Ten numbers describe paint besides its pigment, in this order: scatter, stiffness, drying
+/// rate, solvent in the medium, oil, packed oil, drained floor, packed share, oil volume, spare.
+namespace paint
+
+pub const PACKED_OIL: f32 = 0.7
+pub const DRAINED_FLOOR: f32 = 0.6
+pub const OIL_VOLUME: f32 = 0.54
+const BEAD_ASPECT: f32 = 0.5
+
+/// Pigment in some paint: its latent, the tubes it came from, and any films stacked in it from
+/// the bottom up. `mask` has a bit for each latent channel that may not be zero.
+pub struct Latent {
+    pub color: [f32; 48]
+    pub parts: Shares
+    pub layers: Vec<Layer>
+    pub mask: u64
+}
+/// One film of a stack; `share` is its part of the volume.
+@derive(keep.Keep)
+pub struct Layer { pub share: f32, pub lat: Latent, pub hide: [f32; 10] }
+/// Volume, pigment and properties of some paint.
+pub struct Batch { pub vol: f32, pub lat: Latent, pub hide: [f32; 10] }
+
+/// Only what there is: a canvas is mostly pixels with no paint, or paint of a few pigments.
+impl keep.Keep for Latent {
+    fn same(a: Latent, b: Latent) -> bool { a.is_nothing() && b.is_nothing() }
+    fn twin(l: Latent) -> Latent fails { keep.Bad } { l.clone() }
+    fn save(l: Latent, mut out: keep.Out) {
+        let has = l.mask
+        let bare = l.parts.is_empty()
+        let tag: u8 = (if has != 0 { 1 } else { 0 }) | (if bare { 0 } else { 2 }) | (if l.layers.len() > 0 { 4 } else { 0 })
+        out.b1(tag)
+        if has != 0 {
+            out.b8(has)
+            let m = has
+            while m != 0 {
+                out.b4(l.color[m.trailing_zeros()].to_bits())
+                m &= m - 1
+            }
+        }
+        if !bare { l.parts.to_vec().save(mut out) }
+        if l.layers.len() > 0 { l.layers.save(mut out) }
+    }
+    fn load(mut r: keep.In) -> Latent fails { keep.Bad } {
+        let l = Latent.empty()
+        let tag = r.b1()?
+        if tag & 1 != 0 {
+            let m = r.b8()?
+            l.mask = m
+            if m >> 48 != 0 { fail keep.Bad { at: 0 } }
+            while m != 0 {
+                l.color[m.trailing_zeros()] = f32.from_bits(r.b4()?)
+                m &= m - 1
+            }
+        }
+        if tag & 2 != 0 {
+            let v: Vec<Share> = keep.Keep.load(mut r)?
+            l.parts = Shares.from_vec(move v)
+        }
+        if tag & 4 != 0 { l.layers = keep.Keep.load(mut r)? }
+        l
+    }
+}
+
+@inline fn Latent.is_nothing(l: Latent) -> bool { l.mask == 0 && l.parts.is_empty() && l.layers.len() == 0 }
+pub fn Latent.empty() -> Latent { Latent { color: [0.0; 48], parts: Shares.empty(), layers: [], mask: 0 } }
+impl std.Default for Latent { fn default() -> Latent { Latent.empty() } }
+
+pub fn latent_mask(color: [f32; 48]) -> u64 {
+    let m: u64 = 0
+    for k in 0..48 { if color[k] != 0.0 { m |= 1 << k } }
+    m
+}
+pub fn Latent.from_color(color: [f32; 48]) -> Latent { Latent { color, parts: Shares.empty(), layers: [], mask: latent_mask(color) } }
+
+/// The groups of four channels that `mask` has any of, a bit at the first of each.
+@inline(always) pub fn latent_groups(mask: u64) -> u64 { (mask | (mask >> 1) | (mask >> 2) | (mask >> 3)) & 0x1111_1111_1111 }
+
+/// Moves this pigment a share `a` of the way to `other`.
+@inline(always)
+@overflow(wrap)
+pub fn Latent.blend_color(mut l: Latent, other: Latent, a: f32) {
+    let m = l.mask | other.mask
+    l.mask = m
+    let w = std.simd.f32x4.splat(a)
+    let g = latent_groups(m)
+    while g != 0 {
+        let k = g.trailing_zeros()
+        g &= g - 1
+        let was = std.simd.f32x4.load_slice(l.color, k)
+        std.simd.f32x4.store_slice(was + (std.simd.f32x4.load_slice(other.color, k) - was) * w, mut l.color, k)
+    }
+}
+@inline(always)
+@overflow(wrap)
+pub fn Latent.add_scaled(mut l: Latent, other: Latent, w: f32) {
+    l.mask |= other.mask
+    let by = std.simd.f32x4.splat(w)
+    let g = latent_groups(other.mask)
+    while g != 0 {
+        let k = g.trailing_zeros()
+        g &= g - 1
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(l.color, k) + std.simd.f32x4.load_slice(other.color, k) * by, mut l.color, k)
+    }
+}
+@inline
+@overflow(wrap)
+pub fn Latent.scale_color(mut l: Latent, factor: f32) {
+    let by = std.simd.f32x4.splat(factor)
+    let g = latent_groups(l.mask)
+    while g != 0 {
+        let k = g.trailing_zeros()
+        g &= g - 1
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(l.color, k) * by, mut l.color, k)
+    }
+}
+/// Becomes a copy of `other`'s pigment without its layers.
+@inline
+@overflow(wrap)
+pub fn Latent.copy_from(mut l: Latent, other: Latent) {
+    l.mask = other.mask
+    l.color = other.color
+    l.parts.copy_from(other.parts)
+    if l.layers.len() > 0 { l.layers.clear() }
+}
+@inline pub fn Latent.add_parts(mut l: Latent, other: Latent, weight: f32) { l.parts.add(other.parts, weight) }
+@inline pub fn Latent.scale_parts(mut l: Latent, weight: f32) { l.parts.scale(weight) }
+/// The same for the tubes. What is stirred has no films any more.
+@inline(always)
+pub fn Latent.blend_parts(mut l: Latent, other: Latent, weight: f32) {
+    if l.layers.len() > 0 { l.layers.clear() }
+    l.parts.blend(other.parts, weight)
+}
+/// Scales how much pigment a volume holds, in every film.
+pub fn Latent.concentrate(mut l: Latent, factor: f32) {
+    l.scale_color(factor)
+    l.scale_parts(factor)
+    for i in 0..l.layers.len() {
+        l.layers[i].lat.concentrate(factor)
+        l.layers[i].hide[0] *= factor
+    }
+}
+
+/// Stirs `v` of a paint into another.
+@inline
+pub fn mix_into(mut rv: f32, mut rl: Latent, mut rh: [f32; 10], v: f32, lat: Latent, hide: [f32; 10]) {
+    if v <= 0.0 { return }
+    let t = rv + v
+    let a = v / t
+    rl.blend_color(lat, a)
+    rl.blend_parts(lat, a)
+    props_blend(mut rh, props_of(hide), a)
+    rv = t
+}
+
+/// All the films stirred into one paint. Empties `layers`.
+pub fn layers_mix(mut layers: Vec<Layer>) -> Batch {
+    if layers.len() == 1 && layers[0].share > 0.0 {
+        if layers.try_pop() is .Some(l) { return layer_batch(l) }
+    }
+    layers_stir(layers)
+}
+priv fn layer_batch(move l: Layer) -> Batch {
+    let Layer { share, lat, hide } = move l
+    Batch { vol: share, lat: move lat, hide }
+}
+priv fn layers_stir(layers: [Layer]) -> Batch {
+    let b = Batch { vol: 0.0, lat: Latent.empty(), hide: [0.0; 10] }
+    for l in layers { if l.share > 0.0 { mix_into(mut b.vol, mut b.lat, mut b.hide, l.share, l.lat, l.hide) } }
+    b
+}
+/// The films as one stacked paint. Empties `layers`.
+pub fn layers_finish(mut layers: Vec<Layer>) -> Batch {
+    layers.retain { l => l.share > 0.0 }
+    if layers.len() == 1 { return layers_mix(mut layers) }
+    let b = layers_stir(layers)
+    if layers.len() > 1 {
+        for i in 0..layers.len() { layers[i].share /= b.vol }
+        std.mem.swap(mut b.lat.layers, mut layers)
+    }
+    layers.clear()
+    b
+}
+
+/// Puts a film on top. A stack takes room for two films at first and then half as much again: most are low, and every
+/// pixel may have one.
+@inline
+pub fn films_push(mut films: Vec<Layer>, move top: Layer) {
+    if films.len() == films.cap() { films_widen(mut films) }
+    films.push(move top)
+}
+@inline(never)
+fn films_widen(mut films: Vec<Layer>) {
+    let n = films.len()
+    let wide: Vec<Layer> = Vec.with_capacity(n + umax(n / 2, 2))
+    if n > 0 { for q in move std.mem.take(mut films) { wide.push(q) } }
+    films = move wide
+}
+/// Films as shares of `volume` with a mean scatter of `scatter`, made as thick and as strong as they lie.
+@inline
+pub fn films_open(mut films: Vec<Layer>, volume: f32, scatter: f32) {
+    let mean: f32 = 0.0
+    for q in films { mean += q.share * q.hide[0] }
+    let scale: f32 = if mean > 0.0 { scatter / mean } else { 1.0 }
+    for q in mut films {
+        q.share *= volume
+        q.hide[0] *= scale
+    }
+}
+/// Takes `amount` off the top film, if it is that thick, into `lat` and `hide`. Says whether it was.
+@inline
+pub fn film_skim(mut films: Vec<Layer>, amount: f32, drain: bool, mut lat: Latent, mut hide: [f32; 10]) -> bool {
+    let n = films.len()
+    if n == 0 { return false }
+    if !(films[n - 1].share >= amount) { return false }
+    lat.copy_from(films[n - 1].lat)
+    let share = films[n - 1].share
+    hide = if drain { take_from(mut films[n - 1].hide, share, amount) } else { films[n - 1].hide }
+    films[n - 1].share = share - amount
+    if !(amount < share) { films.truncate(n - 1) }
+    true
+}
+/// Takes `take` off the top of the films in `below` into `top`, the lowest first.
+pub fn films_lift(mut below: Vec<Layer>, take: f32, drain: bool, mut top: Vec<Layer>) {
+    top.clear()
+    let left = fmax(take, 0.0)
+    while left > 0.0 {
+        let .Some(layer) = below.try_pop() else { break }
+        let amount = fmin(left, layer.share)
+        left -= amount
+        let remaining = layer.hide
+        if drain { layer.hide = take_from(mut remaining, layer.share, amount) }
+        if amount < layer.share { below.push(Layer { share: layer.share - amount, lat: layer.lat.clone(), hide: remaining }) }
+        layer.share = amount
+        top.push(move layer)
+    }
+    top.reverse()
+}
+/// What the films make when stirred together, in `lat` and `hide`; returns its volume. There is at least one.
+pub fn films_stir(films: [Layer], mut lat: Latent, mut hide: [f32; 10]) -> f32 {
+    let vol = films[0].share
+    lat.copy_from(films[0].lat)
+    if films.len() > 1 { lat.parts.drop_spent() }
+    hide = films[0].hide
+    for k in 1..films.len() { mix_into(mut vol, mut lat, mut hide, films[k].share, films[k].lat, films[k].hide) }
+    vol
+}
+/// Takes this pigment apart: `take` of the volume off the top into `top`, the rest into `below`.
+pub fn Latent.split_top(mut l: Latent, volume: f32, hide: [f32; 10], take: f32, drain: bool, mut below: Vec<Layer>, mut top: Vec<Layer>) {
+    below.clear()
+    if l.layers.len() == 0 {
+        films_push(mut below, Layer { share: volume, lat: std.mem.replace(mut l, Latent.empty()), hide })
+    } else {
+        std.mem.swap(mut below, mut l.layers)
+        films_open(mut below, volume, hide[0])
+    }
+    films_lift(mut below, fmin(take, volume), drain, mut top)
+}
+
+/// Paint as mixed on the palette.
+@derive(keep.Keep)
+pub struct Paint {
+    pub pigment_latent: Option<[f32; 48]>
+    pub spectral_films: bool
+    pub parts: Vec<Share>
+    pub color: [f32; 3]
+    pub scatter: f32
+    pub stiff: f32
+    pub drying: f32
+    pub thinner: f32
+    pub solvent: f32
+    pub oil: f32
+    pub packed: f32
+    pub floor: f32
+    pub oil_volume: f32
+}
+
+pub fn Paint.km(color: [f32; 3], scatter: f32, stiff: f32) -> Paint {
+    Paint {
+        pigment_latent: .None, spectral_films: false, parts: [], color, scatter, stiff, drying: 1.0, thinner: 0.0,
+        solvent: 0.0, oil: 1.0, packed: PACKED_OIL, floor: DRAINED_FLOOR, oil_volume: OIL_VOLUME,
+    }
+}
+pub fn Paint.new(color: [f32; 3], hiding: f32, stiff: f32) -> Paint { Paint.km(color, scatter_for(luminance(color), hiding), stiff) }
+pub fn Paint.body(color: [f32; 3]) -> Paint { Paint.new(color, 0.92, 1.0) }
+pub fn Paint.scumble(color: [f32; 3]) -> Paint { Paint.new(color, 0.5, 0.6) }
+pub fn Paint.with_hiding(move p: Paint, hiding: f32) -> Paint {
+    p.scatter = scatter_for(luminance(p.color), hiding)
+    p
+}
+pub fn Paint.with_drying(move p: Paint, rate: f32) -> Paint {
+    p.drying = rate
+    p
+}
+pub fn Paint.with_thinner(move p: Paint, t: f32) -> Paint {
+    p.thinner = if t.is_nan() { 0.0 } else { fclamp(t, 0.0, 0.95) }
+    p
+}
+pub fn Paint.prop(p: Paint) -> [f32; 10] { [p.scatter, p.stiff, p.drying, p.solvent, p.oil, p.packed, p.floor, 0.0, p.oil_volume, 0.0] }
+pub fn Paint.hiding(p: Paint) -> f32 { hiding_of(luminance(p.color), p.scatter) }
+pub fn Paint.pigment(p: Paint) -> Pigment { Pigment.masstone(p.color, p.scatter) }
+pub fn Paint.latent(p: Paint) -> Latent {
+    let l = Latent.from_color(if p.pigment_latent is .Some(c) { c } else { mixer_encode9(p.color) })
+    l.parts = Shares.from_vec(p.parts.clone())
+    l
+}
+/// `coats` of this paint, dry, over a colour.
+pub fn Paint.over(p: Paint, under: [f32; 3], coats: f32) -> [f32; 3] {
+    if p.spectral_films { mixer_over9(p.latent().color, p.scatter, under, coats) } else { p.pigment().over(under, coats) }
+}
+
+/// The wet film over the canvas, a plane per property. `lat` stays empty until paint is laid, and
+/// `dry` until time first passes.
+@derive(keep.Keep)
+pub struct Wet {
+    pub vol: Vec<f32>
+    pub lat: Vec<Latent>
+    pub hide: Vec<[f32; 10]>
+    pub stroke: Vec<u32>
+    pub touched: Vec<u32>
+    pub floor: Vec<f32>
+    pub cover: Vec<f32>
+    pub solv: Vec<f32>
+    pub laid: Vec<f32>
+    pub laid_id: Vec<u32>
+    pub dry: Vec<DryPx>
+    pub now: f64
+    pub mark: u32
+    pub tacky: Option<Rect>
+    pub current: u32
+    pub dirty: Option<Rect>
+}
+
+pub const HIDE_NONE: [f32; 10] = [0.0, 0.5, 1.0, 0.0, 1.0, PACKED_OIL, DRAINED_FLOOR, 0.0, OIL_VOLUME, 0.0]
+
+pub fn Wet.new(n: u64) -> Wet {
+    Wet {
+        vol: Vec.filled(n, 0.0), lat: [], hide: Vec.filled(n, HIDE_NONE), stroke: Vec.filled(n, 0), touched: Vec.filled(n, 0),
+        floor: Vec.filled(n, 0.0), cover: Vec.filled(n, 1.0), solv: Vec.filled(n, 0.0), laid: Vec.filled(n, 0.0),
+        laid_id: Vec.filled(n, 0), dry: [], now: 0.0, mark: 0, tacky: .None, current: 0, dirty: .None,
+    }
+}
+pub fn Wet.forget_laid(mut w: Wet) {
+    for i in 0..w.laid.len() {
+        w.laid[i] = 0.0
+        w.laid_id[i] = 0
+    }
+}
+pub fn Wet.touch(mut w: Wet, r: Rect) { bounds_grow(mut w.dirty, r) }
+pub fn Wet.has_solvent(wet: Wet, w: u64) -> bool {
+    let .Some(d) = wet.dirty else { return false }
+    let h = wet.solv.len() / umax(w, 1)
+    for y in d.y0..umin(d.y1, h) { for x in d.x0..umin(d.x1, w) { if wet.solv[y * w + x] > 0.0 { return true } } }
+    false
+}
+
+/// Cover widened to what `coats` of wet paint must spread to at a bead's steepest.
+@inline
+pub fn bead_cover(cover: f32, coats: f32, px_um: f32) -> f32 {
+    if cover >= 1.0 || !(coats > 0.0) || !(px_um > 0.0) { return cover }
+    fmin(fmax(cover, coats * COAT_UM / (BEAD_ASPECT * px_um)), 1.0)
+}
+priv fn wet_over_share(pig: Pigment, under: [f32; 3], coats: f32, cover: f32) -> [f32; 3] {
+    if cover >= 1.0 { return pig.over(under, coats) }
+    if !(cover > 0.0) { return under }
+    lerp3(under, pig.over(under, fmin(coats / cover, 1e4)), cover)
+}
+/// A wet film's look over a colour, without a spectral backing.
+pub fn over_latent(lat: Latent, scatter: f32, under: [f32; 3], coats: f32, cover0: f32, spectral: bool) -> [f32; 3] {
+    if !spectral && lat.layers.len() == 0 { return wet_over_share(Pigment.masstone(mixer_decode9(lat.color), scatter), under, coats, cover0) }
+    if !(cover0 > 0.0) { return under }
+    let cover = fmin(cover0, 1.0)
+    let over = under
+    if lat.layers.len() == 0 {
+        over = mixer_over9(lat.color, scatter, under, fmin(coats / cover, 1e4))
+    } else {
+        let mean: f32 = 0.0
+        for l in lat.layers { mean += l.share * l.hide[0] }
+        let scale: f32 = if mean > 0.0 { scatter / mean } else { 1.0 }
+        for l in lat.layers {
+            let t = fmin(coats * l.share / cover, 1e4)
+            over = if spectral { mixer_over9(l.lat.color, l.hide[0] * scale, over, t) } else { Pigment.masstone(mixer_decode9(l.lat.color), l.hide[0] * scale).over(over, t) }
+        }
+    }
+    lerp3(under, over, cover)
+}
+
+/// Films in no more room than they need.
+@inline
+fn Latent.trim(mut l: Latent) {
+    let n = l.layers.len()
+    let room = l.layers.cap()
+    if room == 0 || (n > 0 && room <= n + n / 2) { return }
+    let films = std.mem.take(mut l.layers)
+    if n == 0 { return }
+    let fit: Vec<Layer> = Vec.with_capacity(n)
+    for q in move films { fit.push(q) }
+    l.layers = move fit
+}
+/// Gives back the room of films that are gone. A pixel's stack otherwise keeps what its tallest ever took, which on a
+/// painting worked all over is more than everything else.
+pub fn Wet.trim(mut w: Wet, row: u64) needs { std.tasks.Tasks } {
+    let d = w.dirty ?? Rect.of(0, 0, row, w.lat.len() / row)
+    if w.lat.len() < d.y1 * row { return }
+    let (x0, x1) = (d.x0, d.x1)
+    std.tasks.par_for_chunks_mut(mut w.lat[d.y0 * row..d.y1 * row], row) { _y, part =>
+        for x in x0..umin(x1, part.len()) { part[x].trim() }
+    }
+}
+test "trimming a canvas's films changes none of them" {
+    provide { std.tasks.PoolTasks } {
+        let w = Wet.new(12)
+        w.lat = Vec.from_fn(12) { _ => Latent.empty() }
+        let film = Layer { share: 0.5, lat: Latent.from_color([0.25; 48]), hide: HIDE_NONE }
+        for i in 0..12 { for _k in 0..i * 3 { w.lat[i].layers.push(film.clone()) }; if i % 2 == 0 { while w.lat[i].layers.len() > i / 2 { let _ = w.lat[i].layers.try_pop() } } }
+        w.dirty = .Some(Rect.of(0, 0, 4, 3))
+        let was = keep.bytes(w)
+        w.trim(4)
+        assert keep.bytes(w) == was && w.lat[2].layers.cap() < 5 && w.lat[0].layers.cap() == 0
+        assert w.lat[10].layers.len() == 5 && w.lat[10].layers.cap() < 10
+    }
+}

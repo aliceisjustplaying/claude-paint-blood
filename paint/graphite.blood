@@ -1,0 +1,769 @@
+/// Drawing on the ground: graphite pencils, black chalk, and the cells pencil and pastel share.
+namespace paint
+
+@derive(Copy, Eq)
+pub enum Medium { Graphite, Chalk }
+
+@derive(Copy)
+pub struct Lead {
+    pub medium: Medium
+    pub soft: f32
+    pub flake: f32
+    pub rate: f32
+    pub cap: f32
+    pub point_mm: f32
+    pub blunt_mm: f32
+    pub bite_um: f32
+    pub crumble: f32
+}
+
+/// A grade's softness: "HB" is 0, "2B" 2, "4H" -4.
+pub fn softness(grade: str) -> Option<f32> {
+    let g = std.text.ascii_upper_str(grade.trim())
+    if g == "HB" { return .Some(0.0) }
+    if g == "F" { return .Some(-0.5) }
+    let n = g.len()
+    if n == 0 { return .None }
+    let last = g.byte(n - 1)
+    if last != 'H' && last != 'B' { return .None }
+    let v: f32 = 0.0
+    for i in 0..n - 1 {
+        let d = g.byte(i)
+        if d < '0' || d > '9' { return .None }
+        v = fmin(v * 10.0 + (d - '0').to_f32(), 1e6)
+    }
+    if n == 1 { v = 1.0 }
+    if v < 1.0 || v > 9.0 { return .None }
+    .Some(if last == 'H' { -v } else { v })
+}
+
+pub fn Lead.graphite(soft: f32) -> Lead {
+    let s = fclamp(soft, -9.0, 9.0)
+    let t = (s + 9.0) / 18.0
+    let e: f32 = 1.1
+    let b: f32 = 0.72
+    Lead {
+        medium: .Graphite, soft: s, flake: 0.30 - 0.25 * t.pow(0.8), rate: fmin(0.8 * e.pow(s), 1.0), cap: fclamp(0.64 + 0.035 * s, 0.35, 0.92),
+        point_mm: 0.32 + 0.04 * fmax(s, 0.0), blunt_mm: 4000.0 * b.pow(s), bite_um: 90.0 * e.pow(s), crumble: 0.2 + 0.03 * fmax(s, 0.0),
+    }
+}
+pub fn Lead.pencil(grade: str) -> Option<Lead> { if softness(grade) is .Some(s) { .Some(Lead.graphite(s)) } else { .None } }
+pub fn Lead.chalk() -> Lead {
+    Lead { medium: .Chalk, soft: 6.0, flake: 0.022, rate: 1.0, cap: 0.93, point_mm: 0.9, blunt_mm: 350.0, bite_um: 150.0, crumble: 0.5 }
+}
+/// The point's width after drawing `worn_mm`.
+pub fn Lead.width_mm(l: Lead, worn_mm: f32) -> f32 { l.point_mm * (1.0 + 2.0 * (1.0 - exact_exp(-fmax(worn_mm, 0.0) / l.blunt_mm))) }
+priv fn Lead.lift(l: Lead) -> f32 { if l.medium == .Graphite { 0.9 } else { 0.72 } }
+
+/// What lies dry on one pixel: covered share `a` in colour `r`, how easily it lifts, the fixed
+/// share, the paint film it was drawn on, and pastel's loose and bound depth in um.
+@derive(keep.Keep, Copy)
+pub struct DrawCell {
+    pub a: f32 = 0.0
+    pub r: [f32; 3] = [0.0; 3]
+    pub lift: f32 = 0.0
+    pub floor: f32 = 0.0
+    pub film: f32 = 0.0
+    pub loose: f32 = 0.0
+    pub bound: f32 = 0.0
+    pub non_pastel: f32 = 0.0
+    pub non_pastel_floor: f32 = 0.0
+    pub optics: Option<CellOptics> = .None
+}
+/// Each part's own colour, and the picture beneath them.
+@derive(keep.Keep, Copy)
+pub struct CellOptics { pub fixed: f32 = 0.0, pub graphite: f32 = 0.0, pub bound: [f32; 3] = [0.0; 3], pub under: [f32; 3] = [0.0; 3] }
+
+/// A colour as resin wets it.
+@inline
+pub fn resin_darken(rgb: [f32; 3], wet: f32) -> [f32; 3] {
+    if wet == 0.0 { return rgb }
+    let s_k = 1.0 - wet + wet / 5.0
+    let out = rgb
+    for k in 0..3 {
+        let r = fclamp(rgb[k], 1e-4, 0.9999)
+        let ks = (1.0 - r) * (1.0 - r) / (2.0 * r) / s_k
+        out[k] = 1.0 + ks - (ks * ks + 2.0 * ks).sqrt()
+    }
+    out
+}
+@inline
+pub fn blend_into(mut acc_w: f32, mut acc_c: [f32; 3], w: f32, c: [f32; 3]) {
+    let tot = acc_w + w
+    let den = fmax(tot, 1e-9)
+    for k in 0..3 { acc_c[k] = (acc_c[k] * acc_w + c[k] * w) / den }
+    acc_w = tot
+}
+@inline
+pub fn uncover(p: [f32; 3], a: f32, r: [f32; 3]) -> [f32; 3] {
+    if a <= 0.0 { return p }
+    let k = 1.0 / fmax(1.0 - a, 1e-3)
+    [fmax((p[0] - a * r[0]) * k, 0.0), fmax((p[1] - a * r[1]) * k, 0.0), fmax((p[2] - a * r[2]) * k, 0.0)]
+}
+@inline
+pub fn cover_over(under: [f32; 3], a: f32, r: [f32; 3]) -> [f32; 3] {
+    [under[0] * (1.0 - a) + a * r[0], under[1] * (1.0 - a) + a * r[1], under[2] * (1.0 - a) + a * r[2]]
+}
+
+/// Whether paint has covered this drawing since it was made.
+@inline pub fn DrawCell.is_sealed(c: DrawCell, film: f32) -> bool { c.film < 0.0 || film > c.film + 1e-4 }
+@inline pub fn DrawCell.ensure_open(mut c: DrawCell, film: f32, pixel: [f32; 3]) { if c.is_sealed(film) { c.restart(film, pixel) } }
+pub fn DrawCell.restart(mut c: DrawCell, film: f32, pixel: [f32; 3]) {
+    let optics: Option<CellOptics> = if c.optics is .Some(_) { .Some(CellOptics { under: pixel }) } else { .None }
+    c = DrawCell { film, optics }
+}
+/// The pixel's colour after a change; `a0` and `r0` are the cover and colour before it.
+@inline
+pub fn DrawCell.repaint(c: DrawCell, pixel: [f32; 3], a0: f32, r0: [f32; 3]) -> [f32; 3] {
+    cover_over(if c.optics is .Some(o) { o.under } else { uncover(pixel, a0, r0) }, c.a, c.reflectance())
+}
+pub fn DrawCell.reflectance(c: DrawCell) -> [f32; 3] {
+    let .Some(o) = c.optics else { return c.r }
+    let g = fmax(c.non_pastel - c.non_pastel_floor, 0.0)
+    let b: f32 = if c.bound > 0.0 { 1.0 - exact_exp(-c.bound / PARTICLE_UM) } else { 0.0 }
+    let l: f32 = if c.loose != 0.0 { 1.0 - exact_exp(-c.loose / PARTICLE_UM) } else { 0.0 }
+    let base = (1.0 - b) * (1.0 - l)
+    let total = c.non_pastel * base + b * (1.0 - l) + l
+    let out: [f32; 3] = [0.0; 3]
+    if total <= 0.0 { return out }
+    for k in 0..3 { out[k] = ((o.fixed * c.non_pastel_floor + o.graphite * g) * base + o.bound[k] * b * (1.0 - l) + c.r[k] * l) / total }
+    out
+}
+pub fn DrawCell.add_pastel(mut c: DrawCell, q: f32, color: [f32; 3], volume: f32) {
+    let a1 = fmin(c.a + (1.0 - c.a) * q, 0.995)
+    let split = c.optics is .Some(_)
+    let old = if split { c.loose } else { c.a * (1.0 - q) }
+    let added = if split { volume } else { q }
+    let w = old + added
+    if w > 0.0 || !split {
+        let d = if split { w } else { fmax(w, 1e-6) }
+        for k in 0..3 { c.r[k] = fclamp((old * c.r[k] + added * color[k]) / d, 0.0, 1.0) }
+    }
+    c.lift = (c.a * (1.0 - q) * c.lift + q * 0.55) / fmax(c.a * (1.0 - q) + q, 1e-6)
+    c.a = a1
+}
+/// Drops `dv` um of pastel, covering a share `q`.
+@inline
+pub fn DrawCell.deposit_pastel(mut c: DrawCell, mut px: [f32; 3], film: f32, dv: f32, q: f32, color: [f32; 3]) {
+    c.ensure_open(film, px)
+    let a0 = c.a
+    let r0: [f32; 3] = if c.optics is .Some(_) { [0.0; 3] } else { c.r }
+    c.add_pastel(q, color, dv)
+    c.loose += dv
+    px = c.repaint(px, a0, r0)
+}
+/// Fixes everything here, in a resin `wet`.
+pub fn DrawCell.bind(mut c: DrawCell, wet: f32) {
+    let .Some(o) = c.optics else { return }
+    let g = fmax(c.non_pastel - c.non_pastel_floor, 0.0)
+    let b = c.bound
+    let l = c.loose
+    let dark = resin_darken(c.r, wet)
+    if c.non_pastel > 0.0 { o.fixed = (o.fixed * c.non_pastel_floor + o.graphite * g) / c.non_pastel }
+    if b + l > 0.0 { for k in 0..3 { o.bound[k] = (o.bound[k] * b + dark[k] * l) / (b + l) } }
+    c.optics = .Some(o)
+    c.floor = c.a
+    c.non_pastel_floor = c.non_pastel
+    c.bound += c.loose
+    c.loose = 0.0
+}
+/// Loosens `freed` um of bound pastel.
+pub fn DrawCell.free_bound(mut c: DrawCell, floor: f32, freed: f32) {
+    if c.optics is .Some(o) {
+        let l = c.loose
+        if l + freed > 0.0 { for k in 0..3 { c.r[k] = (c.r[k] * l + o.bound[k] * freed) / (l + freed) } }
+    }
+    c.floor = floor
+}
+
+/// The dry drawing on a canvas's window, and the painter's guide over the whole canvas.
+@derive(keep.Keep)
+pub struct Drawing {
+    pub cells: Vec<DrawCell>
+    pub guide: Vec<f32>
+    pub guide_floor: Option<Vec<f32>>
+    pub sticks: bool
+    pub optics: bool
+}
+pub fn Drawing.new(n: u64, whole: u64, optics: bool) -> Drawing {
+    let o: Option<CellOptics> = if optics { .Some(CellOptics {}) } else { .None }
+    Drawing { cells: Vec.filled(n, DrawCell { film: -1.0, optics: o }), guide: Vec.filled(whole, 0.0), guide_floor: .None, sticks: false, optics }
+}
+/// How the cells are written down: 4 with optics, 3 with pastel, 1 for pencil alone.
+pub fn Drawing.layout(d: Drawing) -> u64 { if d.optics { 4 } else if d.sticks { 3 } else { 1 } }
+pub fn Drawing.to_f32s(d: Drawing) -> Vec<f32> {
+    let sticks = d.sticks || d.optics
+    let out: Vec<f32> = Vec.with_capacity(d.cells.len() * (if d.optics { 19 } else if sticks { 11 } else { 5 }) + 2 * d.guide.len() + 1)
+    for c in d.cells {
+        if !sticks {
+            for v in [c.a, c.r[0], c.lift, c.floor, c.film] { out.push(v) }
+            continue
+        }
+        for v in [c.a, c.r[0], c.r[1], c.r[2], c.lift, c.floor, c.film, c.loose, c.bound, c.non_pastel, c.non_pastel_floor] { out.push(v) }
+        if d.optics {
+            let o = c.optics ?? CellOptics {}
+            for v in [o.fixed, o.graphite, o.bound[0], o.bound[1], o.bound[2], o.under[0], o.under[1], o.under[2]] { out.push(v) }
+        }
+    }
+    for v in d.guide { out.push(v) }
+    if d.guide_floor is .Some(fl) {
+        out.push(1.0)
+        for v in fl { out.push(v) }
+    } else { out.push(0.0) }
+    out
+}
+const LOOSE_RESIDUE_UM: f32 = 1e-3
+@inline priv fn drawing_unit(v: f32) -> bool { v >= 0.0 && v <= 1.0 }
+@inline priv fn drawing_unit3(c: [f32; 3]) -> bool { drawing_unit(c[0]) && drawing_unit(c[1]) && drawing_unit(c[2]) }
+priv fn drawing_cell_ok(c: DrawCell) -> bool {
+    if !(drawing_unit(c.a) && drawing_unit3(c.r) && drawing_unit(c.lift) && drawing_unit(c.floor) && drawing_unit(c.non_pastel) && drawing_unit(c.non_pastel_floor)) { return false }
+    if !(c.film.is_finite() && c.loose.is_finite() && c.loose > -LOOSE_RESIDUE_UM && c.bound.is_finite() && c.bound >= 0.0) { return false }
+    let .Some(o) = c.optics else { return true }
+    drawing_unit(o.fixed) && drawing_unit(o.graphite) && drawing_unit3(o.bound) && o.under[0].is_finite() && o.under[1].is_finite() && o.under[2].is_finite()
+        && c.non_pastel_floor <= c.non_pastel && c.non_pastel_floor <= c.floor && c.floor + c.non_pastel - c.non_pastel_floor <= c.a + 1e-5
+}
+/// Reads back `to_f32s`; none when the numbers can't be a drawing.
+pub fn Drawing.from_f32s(n: u64, whole: u64, layout: u64, q: [f32]) -> Option<Drawing> {
+    let k: u64 = if layout == 4 { 19 } else if layout == 3 { 11 } else { 5 }
+    let at = n * k
+    if q.len() < at + whole + 1 { return .None }
+    let has_floor = q[at + whole]
+    if !(has_floor == 0.0 || has_floor == 1.0) { return .None }
+    if q.len() != at + whole + 1 + (if has_floor == 1.0 { whole } else { 0 }) { return .None }
+    let d = Drawing.new(n, 0, layout == 4)
+    d.sticks = layout >= 2
+    for i in 0..n {
+        let j = i * k
+        let c = if k == 5 {
+            DrawCell { a: q[j], r: [q[j + 1]; 3], lift: q[j + 2], floor: q[j + 3], film: q[j + 4], non_pastel: q[j], non_pastel_floor: q[j + 3] }
+        } else {
+            DrawCell {
+                a: q[j], r: [q[j + 1], q[j + 2], q[j + 3]], lift: q[j + 4], floor: q[j + 5], film: q[j + 6], loose: q[j + 7], bound: q[j + 8],
+                non_pastel: q[j + 9], non_pastel_floor: q[j + 10],
+            }
+        }
+        if k == 19 {
+            c.optics = .Some(CellOptics { fixed: q[j + 11], graphite: q[j + 12], bound: [q[j + 13], q[j + 14], q[j + 15]], under: [q[j + 16], q[j + 17], q[j + 18]] })
+        }
+        if !drawing_cell_ok(c) { return .None }
+        d.cells[i] = c
+    }
+    for i in 0..whole {
+        if !drawing_unit(q[at + i]) { return .None }
+        d.guide.push(q[at + i])
+    }
+    if has_floor == 1.0 {
+        let fl: Vec<f32> = Vec.with_capacity(whole)
+        for i in at + whole + 1..q.len() {
+            if !drawing_unit(q[i]) { return .None }
+            fl.push(q[i])
+        }
+        d.guide_floor = .Some(move fl)
+    }
+    .Some(move d)
+}
+
+/// How much of the point meets the paper at pressure `p`.
+@inline
+pub fn graphite_touch(p: f32) -> f32 {
+    let t = fclamp(p / 0.12, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+const GUIDE_LIFT: f32 = 0.85
+
+/// A line drawn: its points and the pressure at each.
+pub struct GraphiteMark { pub pts: Vec<Pt>, pub pressure: Vec<f32> }
+pub fn GraphiteMark.length(m: GraphiteMark) -> f32 { path_length(m.pts) }
+
+/// Points about `step` units apart along a line or the curve through `pts`.
+pub fn resample(pts: [Pt], smooth: bool, step0: f32) -> Vec<Pt> {
+    if pts.len() < 2 { return pts.to_vec() }
+    let step = fmax(step0, 0.01)
+    let n = pts.len()
+    let out: Vec<Pt> = [pts[0]]
+    for i in 0..n - 1 {
+        let p0 = pts[i.saturating_sub(1)]
+        let p1 = pts[i]
+        let p2 = pts[i + 1]
+        let p3 = pts[umin(i + 2, n - 1)]
+        let k = umax((dist(p1, p2) / step).ceil().to_u64(), 1)
+        for j in 1..=k {
+            let t = j.to_f32() / k.to_f32()
+            out.push(if smooth { pt(path_cr(p0.x, p1.x, p2.x, p3.x, t), path_cr(p0.y, p1.y, p2.y, p3.y, t)) } else { pt(p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t) })
+        }
+    }
+    out
+}
+priv fn graphite_normal(p: [Pt], i: u64) -> Pt {
+    let a = p[i.saturating_sub(1)]
+    let b = p[umin(i + 1, p.len() - 1)]
+    let l = fmax(dist(a, b), 1e-6)
+    pt(-(b.y - a.y) / l, (b.x - a.x) / l)
+}
+/// A pressure profile spread evenly over a line whose points lie at `s`.
+pub fn pressure_along(profile: [f32], s: [f32]) -> Vec<f32> {
+    let m = profile.len()
+    let total = fmax(if s.len() > 0 { s[s.len() - 1] } else { 0.0 }, 1e-6)
+    let out: Vec<f32> = Vec.with_capacity(s.len())
+    for si in s {
+        let v: f32 = 0.5
+        if m == 1 { v = profile[0] } else if m > 1 {
+            let u = fclamp(si / total, 0.0, 1.0) * (m - 1).to_f32()
+            let k = umin(u.floor().to_u64(), m - 2)
+            v = profile[k] + (profile[k + 1] - profile[k]) * (u - k.to_f32())
+        }
+        out.push(fclamp(v, 0.0, 1.0))
+    }
+    out
+}
+/// A line as a hand draws it, or along a ruler.
+pub fn hand_line(pts: [Pt], profile: [f32], smooth: bool, ruler: bool, tremor: f32, seed: u64) -> GraphiteMark {
+    let p = resample(pts, smooth && !ruler, 0.25)
+    if !ruler && tremor > 0.0 {
+        let s = arclen(p)
+        let q = p.clone()
+        for i in 0..p.len() {
+            let n = graphite_normal(q, i)
+            let w = tremor * (1.4 * (vnoise(s[i] / 30.0, 0.5, seed) - 0.5) + 0.6 * (vnoise(s[i] / 4.0, 3.5, seed + 1) - 0.5))
+            p[i] = pt(q[i].x + n.x * w, q[i].y + n.y * w)
+        }
+    }
+    let pressure = pressure_along(profile, arclen(p))
+    GraphiteMark { pts: move p, pressure: move pressure }
+}
+/// A line felt for with several loose passes.
+@overflow(wrap)
+pub fn sketch_marks(pts: [Pt], pressure: f32, passes: u64, wander: f32, smooth: bool, tremor: f32, seed: u64) -> Vec<GraphiteMark> {
+    let base = resample(pts, smooth, 0.25)
+    let s = arclen(base)
+    let out: Vec<GraphiteMark> = []
+    let total: f32 = if s.len() > 0 { s[s.len() - 1] } else { 0.0 }
+    if total <= 0.0 { return out }
+    let rng = Rng.new(seed)
+    for k in 0..umax(passes, 1) {
+        let ps = seed + k * 7919
+        let amp = wander * rng.range(0.6, 1.2)
+        let side = wander * rng.range(-0.6, 0.6)
+        let press = pressure * (if k == 0 { 0.75 } else { rng.range(0.85, 1.15) })
+        let a0 = rng.range(-0.04, 0.06) * total
+        let a1 = total + rng.range(-0.06, 0.05) * total
+        let pieces = 1 + (total / 120.0 * rng.range(0.3, 1.2)).to_u64()
+        let cuts: Vec<f32> = [a0]
+        for j in 1..pieces { cuts.push(a0 + (a1 - a0) * (j.to_f32() + rng.range(-0.25, 0.25)) / pieces.to_f32()) }
+        cuts.push(a1)
+        for c in 0..cuts.len() - 1 {
+            let lo = cuts[c] + rng.range(0.0, 0.015) * total
+            let hi = cuts[c + 1]
+            if hi - lo < 0.5 { continue }
+            let n = ((hi - lo) / 0.25).ceil().to_u64() + 1
+            let p: Vec<Pt> = Vec.with_capacity(n)
+            for j in 0..n {
+                let a = lo + (hi - lo) * j.to_f32() / (n - 1).to_f32()
+                let (at, nm) = graphite_point_at(base, s, a)
+                let d = side + amp * (2.0 * vnoise(a / 45.0, k.to_f32() * 3.1, ps) - 1.0) + tremor * (vnoise(a / 4.0, 1.7, ps + 1) - 0.5)
+                p.push(pt(at.x + nm.x * d, at.y + nm.y * d))
+            }
+            let pr = pressure_along([press * 0.5, press, press * rng.range(0.8, 1.1), press * 0.4], arclen(p))
+            out.push(GraphiteMark { pts: move p, pressure: move pr })
+        }
+    }
+    out
+}
+priv fn graphite_point_at(p: [Pt], s: [f32], a: f32) -> (Pt, Pt) {
+    let k = uclamp(partition_below(s, a), 1, p.len() - 1)
+    let t = (a - s[k - 1]) / fmax(s[k] - s[k - 1], 1e-6)
+    (pt(p[k - 1].x + (p[k].x - p[k - 1].x) * t, p[k - 1].y + (p[k].y - p[k - 1].y) * t), graphite_normal(p, k))
+}
+/// How many of a rising run of values are below `v`.
+@inline
+pub fn partition_below(s: [f32], v: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if s[m] < v { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+
+/// A box in units: x0, y0, x1, y1.
+@derive(Copy)
+pub struct Span4 { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+pub const SPAN4_NONE: Span4 = Span4 { x0: std.f32.MAX, y0: std.f32.MAX, x1: std.f32.MIN, y1: std.f32.MIN }
+
+/// The box around a mask's values over `level`, grown by `pad`.
+pub fn mask_bounds(m: Mask, level: f32, pad: f32) -> Option<Span4> {
+    let f = m.f
+    let b = SPAN4_NONE
+    for y in 0..f.h {
+        for x in 0..f.w {
+            if m.data[y * f.w + x] > level {
+                let ux = f.ux(x)
+                let uy = f.uy(y)
+                b = Span4 { x0: fmin(b.x0, ux - pad), y0: fmin(b.y0, uy - pad), x1: fmax(b.x1, ux + pad), y1: fmax(b.y1, uy + pad) }
+            }
+        }
+    }
+    if b.x0 <= b.x1 { .Some(b) } else { .None }
+}
+/// A box's extent along and across a direction, as x0..x1 and y0..y1.
+pub fn project_rect(b: Span4, ca: f32, sa: f32) -> Span4 {
+    let r = SPAN4_NONE
+    for k in 0..4 {
+        let x = if k % 2 == 0 { b.x0 } else { b.x1 }
+        let y = if k < 2 { b.y0 } else { b.y1 }
+        let u = x * ca + y * sa
+        let v = -x * sa + y * ca
+        r = Span4 { x0: fmin(r.x0, u), y0: fmin(r.y0, v), x1: fmax(r.x1, u), y1: fmax(r.y1, v) }
+    }
+    r
+}
+
+/// Hatching over a mask; `graded` lets the mask's values set the pressure.
+pub fn hatch_marks_graded(m: Mask, angle: f32, spacing0: f32, length0: f32, pressure: f32, graded: bool, seed: u64) -> Vec<GraphiteMark> {
+    let level: f32 = if graded { 0.04 } else { 0.5 }
+    let out: Vec<GraphiteMark> = []
+    let .Some(bb) = mask_bounds(m, level, 0.0) else { return out }
+    let f = m.f
+    let (sa, ca) = exact_sin_cos(angle)
+    let w = f.width()
+    let h = f.height()
+    let e = project_rect(bb, ca, sa)
+    let spacing = fmax(spacing0, 0.2)
+    let step = fmax(0.5 / f.scale, 0.2)
+    let rng = Rng.new(seed)
+    let length = fmax(length0, spacing)
+    let runs: Vec<Pt> = []
+    let v = e.y0 + rng.range(0.0, spacing)
+    while v <= e.y1 {
+        let vv = v + rng.range(-0.18, 0.18) * spacing
+        let u = e.x0
+        let run: Option<f32> = .None
+        runs.clear()
+        while u <= e.x1 + step {
+            let x = u * ca - vv * sa
+            let y = u * sa + vv * ca
+            let inside = u <= e.x1 && x >= 0.0 && y >= 0.0 && x < w && y < h && m.sample(x, y) > level
+            if run is .Some(a) {
+                if !inside {
+                    runs.push(pt(a, u - step))
+                    run = .None
+                }
+            } else if inside { run = .Some(u) }
+            u += step
+        }
+        for r in runs {
+            let a = r.x
+            let b = r.y
+            let n = fmax(((b - a) / length).ceil(), 1.0).to_u64()
+            for j in 0..n {
+                let s0 = fmax(a + (b - a) * j.to_f32() / n.to_f32() + rng.range(-0.08, 0.1) * length, a - 0.3 * spacing)
+                let s1 = fmin(a + (b - a) * (j + 1).to_f32() / n.to_f32() + rng.range(-0.1, 0.06) * length, b + 0.3 * spacing)
+                if s1 - s0 < 0.4 * spacing { continue }
+                let bow = rng.range(-0.06, 0.06) * (s1 - s0)
+                let k = ((s1 - s0) / 0.25).ceil().to_u64() + 1
+                let pts: Vec<Pt> = Vec.with_capacity(k)
+                for i in 0..k {
+                    let t = i.to_f32() / (k - 1).to_f32()
+                    let uu = s0 + (s1 - s0) * t
+                    let off = vv + bow * 4.0 * t * (1.0 - t)
+                    pts.push(pt(uu * ca - off * sa, uu * sa + off * ca))
+                }
+                let p = pressure * rng.range(0.85, 1.12)
+                let pr = pressure_along([p * 0.8, p, p * 0.8, p * 0.25], arclen(pts))
+                if graded {
+                    let most: f32 = 0.0
+                    for i in 0..pr.len() {
+                        pr[i] *= fclamp(m.sample(fclamp(pts[i].x, 0.0, w - 1e-3), fclamp(pts[i].y, 0.0, h - 1e-3)), 0.0, 1.0)
+                        most = fmax(most, pr[i])
+                    }
+                    if most < 0.03 { continue }
+                }
+                out.push(GraphiteMark { pts: move pts, pressure: move pr })
+            }
+        }
+        v += spacing
+    }
+    out
+}
+
+/// A pixel a line passes: its share covered and the pressure there.
+@derive(Copy)
+priv struct GraphiteHit { i: u64, cov: f32, p: f32, n: f32 }
+
+@inline priv fn graphite_px(u: f32, scale: f32, o: u64, n: u64) -> u64 { umin((u * scale).floor().to_u64().saturating_sub(o), n) }
+
+/// The pixels under a line, each once with the most any segment covers and, where several cover it
+/// alike, their mean pressure. `slot` over the line's box finds a pixel's hit.
+priv fn raster_segments(f: Frame, pts: [Pt], wid: [f32], pressure: [f32], guide: bool) -> Vec<GraphiteHit> {
+    let pxu = 1.0 / f.scale
+    let hits: Vec<GraphiteHit> = []
+    let b = SPAN4_NONE
+    let most = if guide { 2.0 * pxu } else { pxu }
+    for i in 0..pts.len() {
+        b = Span4 { x0: fmin(b.x0, pts[i].x), y0: fmin(b.y0, pts[i].y), x1: fmax(b.x1, pts[i].x), y1: fmax(b.y1, pts[i].y) }
+        most = fmax(most, wid[i])
+    }
+    let pad = 0.5 * most + pxu
+    let x0 = graphite_px(b.x0 - pad, f.scale, f.x0, f.w)
+    let y0 = graphite_px(b.y0 - pad, f.scale, f.y0, f.h)
+    let bw = umin(graphite_px(b.x1 + pad, f.scale, f.x0, f.w) + 1, f.w) - x0
+    let bh = umin(graphite_px(b.y1 + pad, f.scale, f.y0, f.h) + 1, f.h) - y0
+    let slot: Vec<u32> = Vec.filled(bw * bh, 0)
+    for i in 0..pts.len() - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        if guide && graphite_touch(pressure[i]) <= 0.0 && graphite_touch(pressure[i + 1]) <= 0.0 { continue }
+        let hw = 0.5 * fmax(fmax(wid[i], wid[i + 1]), if guide { 2.0 * pxu } else { pxu }) + pxu
+        let px0 = graphite_px(fmin(a.x, b.x) - hw, f.scale, f.x0, f.w)
+        let px1 = umin(graphite_px(fmax(a.x, b.x) + hw, f.scale, f.x0, f.w) + 1, f.w)
+        let py0 = graphite_px(fmin(a.y, b.y) - hw, f.scale, f.y0, f.h)
+        let py1 = umin(graphite_px(fmax(a.y, b.y) + hw, f.scale, f.y0, f.h) + 1, f.h)
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l2 = fmax(dx * dx + dy * dy, 1e-12)
+        for y in py0..py1 {
+            let yu = f.uy(y)
+            for x in px0..px1 {
+                let xu = f.ux(x)
+                let t = fclamp(((xu - a.x) * dx + (yu - a.y) * dy) / l2, 0.0, 1.0)
+                let d = (sq(xu - a.x - t * dx) + sq(yu - a.y - t * dy)).sqrt()
+                let w = wid[i] + (wid[i + 1] - wid[i]) * t
+                let cov = if guide { fclamp(0.5 - (d - 0.5 * fmax(w, 2.0 * pxu)) / pxu, 0.0, 1.0) } else { fclamp(0.5 - (d - fmax(0.5 * w, 0.5 * pxu)) / pxu, 0.0, 1.0) * fmin(w / pxu, 1.0) }
+                if cov <= 0.0 { continue }
+                let at = (y - y0) * bw + x - x0
+                let hit = GraphiteHit { i: y * f.w + x, cov, p: pressure[i] + (pressure[i + 1] - pressure[i]) * t, n: 1.0 }
+                let k = slot[at].to_u64()
+                if k == 0 {
+                    hits.push(hit)
+                    slot[at] = hits.len().to_u32()
+                } else if cov > hits[k - 1].cov { hits[k - 1] = hit } else if cov == hits[k - 1].cov {
+                    let n = hits[k - 1].n + 1.0
+                    hits[k - 1].p += (hit.p - hits[k - 1].p) / n
+                    hits[k - 1].n = n
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// The highest point within `rt` pixels.
+@inline
+priv fn graphite_top(height: [f32], w: u64, h: u64, i: u64, rt: u64) -> f32 {
+    let x = i % w
+    let y = i / w
+    let m = std.f32.MIN
+    for j in y.saturating_sub(rt)..umin(y + rt + 1, h) {
+        for k in x.saturating_sub(rt)..umin(x + rt + 1, w) { m = fmax(m, height[j * w + k]) }
+    }
+    m
+}
+
+pub fn Canvas.has_drawing(c: Canvas) -> bool { c.drawing.is_some() }
+/// Moves the drawing out, started if there is none. Put it back when done.
+pub fn Canvas.take_drawing(mut c: Canvas) -> Drawing {
+    if std.mem.replace(mut c.drawing, .None) is .Some(d) { return move d }
+    Drawing.new(c.px.len(), c.f.full_w * c.f.full_h, c.on.drawing_optics)
+}
+
+/// Draws a line with a lead worn by `worn_mm`, and returns its length in mm.
+pub fn Canvas.draw(mut c: Canvas, lead: Lead, mark: GraphiteMark, worn_mm: f32, seed: u64) -> f32 {
+    let n = mark.pts.len()
+    if n < 2 { return 0.0 }
+    let f = c.f
+    let mmu = c.mm_per_unit
+    let s = arclen(mark.pts)
+    let wid: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { wid.push(lead.width_mm(worn_mm + s[i] * mmu) * (0.8 + 0.4 * mark.pressure[i]) / mmu) }
+    let hits = raster_segments(f, mark.pts, wid, mark.pressure, false)
+    let guide_hits = raster_segments(f.whole(), mark.pts, wid, mark.pressure, true)
+    let rt = fmax((0.35 / c.px_mm()).round(), 1.0).to_u64()
+    let sub = fmin(0.15 / c.px_mm(), 1.0)
+    let depth_k = exact_pow(sub, 0.6)
+    let crumble = lead.crumble * sub.sqrt()
+    let lift = lead.lift()
+    let d = c.take_drawing()
+    for h in guide_hits {
+        let dep = fclamp(lead.rate * h.cov * graphite_touch(h.p), 0.0, 1.0)
+        d.guide[h.i] += fmax(lead.cap * (0.55 + 0.45 * h.p) - d.guide[h.i], 0.0) * dep
+    }
+    for h in hits {
+        let i = h.i
+        if c.wet.vol[i] > 1e-5 { continue }
+        let q = d.cells[i]
+        q.ensure_open(c.film[i], c.px[i])
+        let depth = (graphite_top(c.height, f.w, f.h, i, rt) - c.height[i]) * depth_k
+        let contact = exact_exp(-fmax(depth, 0.0) / (lead.bite_um * h.p.pow(1.2) + 3.0))
+        let grain = 1.0 - crumble * hash2((i % f.w + f.x0).to_i64(), (i / f.w + f.y0).to_i64(), seed)
+        let da = fmax(lead.cap * (0.55 + 0.45 * h.p) - q.a, 0.0) * fclamp(lead.rate * contact * h.cov * grain * graphite_touch(h.p), 0.0, 1.0)
+        if da > 0.0 {
+            let a0 = q.a
+            let a1 = a0 + da
+            let r0 = q.reflectance()
+            if q.optics is .Some(o) {
+                let g = q.non_pastel - q.non_pastel_floor
+                o.graphite = (g * o.graphite + da * lead.flake) / (g + da)
+                q.optics = .Some(o)
+            } else { for k in 0..3 { q.r[k] = (a0 * q.r[k] + da * lead.flake) / a1 } }
+            q.lift = (a0 * q.lift + da * lift) / a1
+            q.a = a1
+            q.non_pastel = fmin(q.non_pastel + da, a1)
+            c.px[i] = q.repaint(c.px[i], a0, r0)
+        }
+        d.cells[i] = q
+    }
+    c.drawing = .Some(move d)
+    s[n - 1] * mmu
+}
+
+/// Rubs out what isn't fixed or painted over.
+pub fn Canvas.erase(mut c: Canvas, m: Mask, strength: f32) fails { PaintError } {
+    c.check_mask(m)?
+    if !c.has_drawing() { return }
+    let f = c.f
+    let st = fclamp(strength, 0.0, 1.0)
+    let rt = fmax((0.35 / c.px_mm()).round(), 1.0).to_u64()
+    let d = c.take_drawing()
+    let has_floor = d.guide_floor.is_some()
+    let fl: Vec<f32> = if std.mem.replace(mut d.guide_floor, .None) is .Some(v) { move v } else { [] }
+    for k in 0..d.guide.len() {
+        let mv = fmin(m.data[k], 1.0)
+        let g = d.guide[k]
+        if mv <= 0.0 || g <= 0.0 { continue }
+        let x = k % f.full_w
+        let y = k / f.full_w
+        if x >= f.x0 && x < f.x0 + f.w && y >= f.y0 && y < f.y0 + f.h {
+            let i = (y - f.y0) * f.w + x - f.x0
+            if c.sheet_over(i) { continue }
+            if c.on.sealed_drawing_guide && (c.film[i] > fmax(d.cells[i].film, 0.0) + 1e-4 || c.wet.vol[i] > 1e-5) { continue }
+        }
+        let floor: f32 = if has_floor { fl[k] } else { 0.0 }
+        d.guide[k] = fmax(g * (1.0 - fmin(st * mv * GUIDE_LIFT, 0.97)), fmin(floor, g))
+    }
+    if has_floor { d.guide_floor = .Some(move fl) }
+    let wide = rt > 1 && c.px.len() > 256
+    let tops: Vec<f32> = if wide { rag_local_max(c.height, f.w, f.h, rt) } else { [] }
+    for i in 0..c.px.len() {
+        let mv = m.data[f.whole_index(i)]
+        if mv <= 0.0 || d.cells[i].a <= 0.0 || c.film[i] > d.cells[i].film + 1e-4 || c.wet.vol[i] > 1e-5 || c.sheet_over(i) { continue }
+        let q = d.cells[i]
+        let top = if wide { tops[i] } else { graphite_top(c.height, f.w, f.h, i, rt) }
+        let reach = 1.0 - fclamp((top - c.height[i]) / 10.0, 0.0, 1.0)
+        let take = fmin(st * fmin(mv, 1.0) * q.lift * (0.55 + 0.4 * reach), 0.97)
+        let a0 = q.a
+        let r0 = q.reflectance()
+        let a1 = fmax(a0 * (1.0 - take), fmin(q.floor, a0))
+        if q.loose > 0.0 && take > 0.0 {
+            let rem = a0 - q.floor
+            q.loose *= if rem > 0.0 { fmax(a1 - q.floor, 0.0) / rem } else { 0.0 }
+        }
+        q.non_pastel = if q.optics is .Some(_) {
+            q.non_pastel_floor + (q.non_pastel - q.non_pastel_floor) * (if a0 > q.floor { (a1 - q.floor) / (a0 - q.floor) } else { 0.0 })
+        } else { fmax(q.non_pastel * (1.0 - take), fmin(q.non_pastel_floor, q.non_pastel)) }
+        q.a = a1
+        c.px[i] = q.repaint(c.px[i], a0, r0)
+        d.cells[i] = q
+    }
+    c.drawing = .Some(move d)
+}
+
+/// Fixes the drawing where the mask is over a half, or all of it.
+pub fn Canvas.fix_drawing(mut c: Canvas, m: Option<view Mask>) fails { PaintError } {
+    if m is .Some(k) { c.check_mask(k)? }
+    if !c.has_drawing() { return }
+    let f = c.f
+    let d = c.take_drawing()
+    for i in 0..d.cells.len() {
+        let on = if m is .Some(k) { k.data[f.whole_index(i)] > 0.5 } else { true }
+        if !on || c.sheet_over(i) { continue }
+        let q = d.cells[i]
+        if q.optics is .Some(_) {
+            let a0 = q.a
+            let r0 = q.reflectance()
+            q.bind(0.0)
+            if c.film[i] <= q.film + 1e-4 && c.wet.vol[i] <= 1e-5 { c.px[i] = q.repaint(c.px[i], a0, r0) }
+        }
+        q.floor = q.a
+        q.non_pastel_floor = q.non_pastel
+        d.cells[i] = q
+    }
+    let fl: Vec<f32> = if std.mem.replace(mut d.guide_floor, .None) is .Some(v) { move v } else { Vec.filled(d.guide.len(), 0.0) }
+    for k in 0..fl.len() {
+        let on = if m is .Some(q) { q.data[k] > 0.5 } else { true }
+        if on && !c.sheet_over_whole(k) { fl[k] = d.guide[k] }
+    }
+    d.guide_floor = .Some(move fl)
+    c.drawing = .Some(move d)
+}
+
+/// Where the drawing lies, full at half cover.
+pub fn Canvas.drawing_mask(c: Canvas) -> Mask {
+    let f = c.f.whole()
+    let data: Vec<f32> = Vec.filled(f.w * f.h, 0.0)
+    if c.drawing is .Some(d) { for i in 0..d.cells.len() { data[c.f.whole_index(i)] = fmin(d.cells[i].a / 0.5, 1.0) } }
+    Mask { f, data: move data }
+}
+/// Where the hand has drawn, whatever took, over the whole canvas.
+pub fn Canvas.drawing_guide(c: Canvas) -> Mask {
+    let f = c.f.whole()
+    let data: Vec<f32> = Vec.filled(f.w * f.h, 0.0)
+    if c.drawing is .Some(d) { for i in 0..d.guide.len() { data[i] = fmin(d.guide[i] / 0.5, 1.0) } }
+    Mask { f, data: move data }
+}
+
+test "softness reads pencil grades" {
+    assert softness("HB") == Option.Some(0.0)
+    assert softness(" 2b ") == Option.Some(2.0)
+    assert softness("4H") == Option.Some(-4.0)
+    assert softness("F") == Option.Some(-0.5)
+    assert softness("10B").is_none() && softness("0B").is_none() && softness("X").is_none() && softness("").is_none()
+}
+test "erase leaves the guide where paint has sealed the drawing" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(160, 1.5, [0.8; 3], .None, Switches {})
+        c.set_size_mm(440.0)
+        let lead = Lead.pencil("2B") ?? Lead.chalk()
+        assert (c.draw(lead, hand_line([pt(100.0, 100.0), pt(900.0, 100.0)], [0.6], false, true, 0.0, 5), 0.0, 9) - 352.0).abs() < 0.1
+        let f = c.f
+        for i in 0..c.px.len() { if f.ux(i % f.w) < 500.0 { c.film[i] += 1.0 } }
+        let before = c.drawing_guide()
+        c.erase(Mask.full(f), 1.0)?
+        let after = c.drawing_guide()
+        let drawn: u64 = 0
+        let wrong: u64 = 0
+        for i in 0..before.data.len() {
+            let g = before.data[i]
+            if g > 0.0 { drawn += 1 }
+            let want = if f.ux(i % f.w) < 500.0 { g } else { g * (1.0 - GUIDE_LIFT) }
+            if g < 1.0 && (after.data[i] - want).abs() > 1e-5 { wrong += 1 }
+        }
+        assert drawn > 100
+        assert wrong == 0
+    }
+}
+test "pastel laid over fixed pastel comes off without a trace" {
+    let cell = DrawCell { optics: .Some(CellOptics {}) }
+    cell.add_pastel(1.0, [0.1; 3], 20.0)
+    cell.loose = 20.0
+    cell.bind(0.0)
+    let was = cell.reflectance()
+    cell.add_pastel(0.9, [0.7, 0.06, 0.02], 8.0)
+    cell.loose += 8.0
+    assert (cell.reflectance()[0] - was[0]).abs() > 0.1
+    cell.loose = 0.0
+    assert cell.reflectance() == was
+}
+test "a drawing survives its numbers" {
+    let c = Canvas.new(60, 1.0, [0.8; 3], .None, Switches {})
+    let _ = c.draw(Lead.graphite(4.0), hand_line([pt(100.0, 100.0), pt(900.0, 800.0)], [0.9], false, true, 0.0, 5), 0.0, 9)
+    c.fix_drawing(.None)?
+    let d = c.take_drawing()
+    let v = d.to_f32s()
+    let .Some(q) = Drawing.from_f32s(3600, 3600, d.layout(), v) else { fail PaintError { msg: "refused its own numbers" } }
+    assert q.to_f32s() == v && q.guide_floor.is_some()
+    v[0] = 1.5
+    assert Drawing.from_f32s(3600, 3600, 4, v).is_none()
+    assert Drawing.from_f32s(3600, 3601, 4, v).is_none()
+}

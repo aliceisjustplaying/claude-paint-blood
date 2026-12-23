@@ -1,0 +1,656 @@
+/// Drawing in Lua: pencils and chalk, the eraser and fixative, and, on paper, pastel sticks and what moves their dust.
+///
+/// A pencil or a stick is a plain table with a metatable: painters read and write its fields. A pencil has `grade`,
+/// `kind` and `worn` (mm drawn since it was sharp). A stick has `kind = "stick"`, `section`, `size`, `length` (mm),
+/// `facets` (its worn faces, four numbers each), `hardness`, `wear`, `r`, `g`, `b`, `name`, and `turned` (degrees).
+namespace easel
+
+pub const PENCIL_NAMES: [Native; 5] = [
+    Native { name: "pencil", id: DRY + 0 }
+    Native { name: "chalk", id: DRY + 1 }
+    Native { name: "erase", id: DRY + 2 }
+    Native { name: "fix", id: DRY + 3 }
+    Native { name: "drawing_guide", id: DRY + 4 }
+]
+/// With the paper-and-pastel switch.
+pub const PASTEL_NAMES: [Native; 7] = [
+    Native { name: "pastel", id: DRY + 10 }
+    Native { name: "smudge", id: DRY + 11 }
+    Native { name: "feel", id: DRY + 12 }
+    Native { name: "lay_sheet", id: DRY + 13 }
+    Native { name: "lift_sheet", id: DRY + 14 }
+    Native { name: "blow", id: DRY + 15 }
+    Native { name: "tap", id: DRY + 16 }
+]
+const PENCIL_METHODS: [Native; 6] = [
+    Native { name: "line", id: DRY + 30 }
+    Native { name: "rule", id: DRY + 31 }
+    Native { name: "sketch", id: DRY + 32 }
+    Native { name: "hatch", id: DRY + 33 }
+    Native { name: "sharpen", id: DRY + 34 }
+    Native { name: "width", id: DRY + 35 }
+]
+const STICK_METHODS: [Native; 4] = [
+    Native { name: "side", id: DRY + 40 }
+    Native { name: "stroke", id: DRY + 41 }
+    Native { name: "roll", id: DRY + 42 }
+    Native { name: "snap", id: DRY + 43 }
+]
+
+/// Newtons at pressure 1.
+const FORCE_AT_FULL: f32 = 5.0
+const PASTEL_RESAMPLING: str = "pastel path: too much resampling; draw a shorter path or use fewer points"
+const NO_CANVAS_CALL: str = "no canvas yet: call canvas{} first"
+
+/// Puts the drawing commands into a fresh Lua.
+pub fn Studio.install_dry(mut s: Studio, mut l: lua.Lua) fails { lua.LuaError } {
+    install_names(mut l, PENCIL_NAMES)?
+    install_names(mut l, RAG_NAMES)?
+    let methods = l.table(0, 10)
+    for m in PENCIL_METHODS { l.set_str(methods, m.name, .Native(m.id)) }
+    if s.paper {
+        install_names(mut l, PASTEL_NAMES)?
+        for m in STICK_METHODS { l.set_str(methods, m.name, .Native(m.id)) }
+    }
+    let meta = l.table(0, 3)
+    l.set_str(meta, "__index", methods)
+    l.set_str(meta, "__metatable", .Bool(false))
+    l.set_str(meta, "__tostring", .Native(DRY + 36))
+    l.pin(meta)
+    if meta is .Table(h) { s.p.pencil_meta = h }
+}
+
+/// Pencils, sticks, rags and what goes with them.
+fn Studio.dry_media(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } { if n >= 60 { s.rags(mut l, n)? } else { s.pencils(mut l, n)? } }
+fn Studio.pencils(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    match n {
+        0 => { let v = s.new_pencil(mut l)?; l.ret(v) }
+        1 => {
+            let p = l.table(0, 2)
+            let kind = l.str("chalk")
+            l.set_str(p, "kind", kind)
+            l.set_str(p, "worn", .Num(0.0))
+            l.set_metatable(p, .Table(s.p.pencil_meta))
+            l.ret(p)
+        }
+        2 => s.erase_command(l)?
+        3 => {
+            let m: Option<paint.Mask> = if l.arg(0) is .Nil { .None } else { .Some(s.paint_mask_of(l.arg(0))?) }
+            s.edit()?
+            let on: Option<view paint.Mask> = if m is .Some(k) { .Some(k) } else { .None }
+            let optics = s.canvas.on.drawing_optics
+            if !optics { s.canvas.fix_drawing(on)? }
+            if s.paper { s.canvas.fix_pastel(on, 0.15) }
+            if optics { s.canvas.fix_drawing(on)? }
+            s.mark_effects += 1
+        }
+        4 => {
+            s.need_canvas_call()?
+            let v = s.give_mask(mut l, s.canvas.drawing_guide())
+            l.ret(v)
+        }
+        10 => { let v = s.new_stick(mut l)?; l.ret(v) }
+        11 => { s.smudge_command(l)?; l.ret(.Int(0)) }
+        12 => {
+            let x = arg_f32(l, 0)?
+            let y = arg_f32(l, 1)?
+            s.verb_begin(.Query)?
+            s.need_canvas_call()?
+            let said = s.canvas.feel(x, y)
+            s.verb_end(.Query)?
+            let v = l.str(said)
+            l.ret(v)
+        }
+        13 => {
+            let o = opt_table(l, 1)? ?? .Nil
+            check_keys(l, o, ["grammage", "tone"], "lay_sheet")?
+            let m = s.paint_mask_of(l.arg(0))?
+            let grammage = num_in(l, o, "grammage", 120.0, 40.0, 400.0, "lay_sheet: grammage is g/m² (40 to 400; a mask is usually 80–160)")?
+            let tv = field(l, o, "tone")
+            let tone = if tv is .Nil { paint.hex_rgb(0xece6d8) } else if tv is .Table(_) { s.tubes.dry_color(s.parts_of(l, tv, "lay_sheet tone")?.0) }
+                else { fail bad("lay_sheet: tone is parts of tubes, {{\"lead white\", 3}, ...}, not a ${tv.kind_name()}") }
+            s.edit()?
+            let sheet = paint.Paper { grammage, ..paint.Paper.drawing(0) }
+            let mu = s.canvas.mean_micro_um() ?? 8.0
+            s.canvas.lay_sheet(m, sheet.caliper_um(), mu, tone)?
+            s.canvas.tally.secs += 4.0
+        }
+        14 => {
+            s.edit()?
+            if !s.canvas.lift_sheet() { fail bad("lift_sheet: no sheet lies on the picture") }
+            s.canvas.tally.secs += 2.0
+        }
+        15 => {
+            let x = arg_f32(l, 0)?
+            let y = arg_f32(l, 1)?
+            let o = opt_table(l, 2)? ?? .Nil
+            check_keys(l, o, ["distance", "speed", "nozzle"], "blow")?
+            let h = num_or(l, o, "distance", 50.0)?
+            let u = num_or(l, o, "speed", 12.0)?
+            let d = num_or(l, o, "nozzle", 8.0)?
+            if !(h >= 5.0 && h <= 500.0 && u >= 1.0 && u <= 80.0 && d >= 1.0 && d <= 40.0) {
+                fail bad("blow: distance 5–500 mm, speed 1–80 m/s (a hard blow 12, peaks to 64; a bulb 20–60), nozzle 1–40 mm (lips about 8)")
+            }
+            s.dry_begin()?
+            let v = s.canvas.blow_pastel(x, y, h, u, d)
+            s.dry_end(1.5)?
+            ret_f32(mut l, v)
+        }
+        16 => {
+            let o = opt_table(l, 0)? ?? .Nil
+            check_keys(l, o, ["g"], "tap")?
+            let g = num_in(l, o, "g", 100.0, 0.1, 1000.0, "tap: g, the board's acceleration in gravities (a tapped edge 50–400; an upright sheet 1)")?
+            s.dry_begin()?
+            let v = s.canvas.tap_pastel(g)
+            s.dry_end(3.0)?
+            ret_f32(mut l, v)
+        }
+        30 | 31 | 32 | 33 => { let v = s.draw_marks(mut l, n)?; ret_f32(mut l, v) }
+        34 => {
+            let p = arg_table(l, 0)?
+            if s.tubes.calls_agree && s.is_stick(l, p)? { fail bad("sharpen: a pastel stick has no point to sharpen; its end wears into facets as it draws (p.facets)") }
+            l.set_str(p, "worn", .Num(0.0))
+        }
+        35 => {
+            let p = arg_table(l, 0)?
+            if s.tubes.calls_agree && s.is_stick(l, p)? { fail bad("width: a pastel stick draws no line of one width; a look with hold and at shows where it would touch") }
+            let v = lead_of(l, p)?.width_mm(opt_field_f32(l, p, "worn")? ?? 0.0) / s.units_mm()?
+            ret_f32(mut l, v)
+        }
+        36 => { let v = l.str(s.show_pencil(l, arg_table(l, 0)?)?); l.ret(v) }
+        40 | 41 => { let v = s.stick_command(mut l, n == 40)?; ret_f32(mut l, v) }
+        42 => {
+            let p = arg_table(l, 0)?
+            let d = arg_f32(l, 1)?
+            s.need_stick(l, p, "roll: a pastel stick turns in the fingers")?
+            if !d.is_finite() { fail bad("roll: degrees, a number") }
+            l.set_str(p, "turned", .Num((stick_turned(l, p)? + d).rem_euclid(360.0).to_f64()))
+        }
+        43 => {
+            let p = arg_table(l, 0)?
+            let mm = arg_f32(l, 1)?
+            s.need_stick(l, p, "snap: a pastel stick breaks")?
+            let long = field_f32(l, p, "length")?
+            if !(mm > 2.0 && mm < long) { fail bad("snap: keep a piece between 2 mm and its length (${fixed(long.to_f64(), 0)} mm)") }
+            l.set_str(p, "length", .Num(mm.to_f64()))
+        }
+        _ => fail bad("no such command")
+    }
+}
+
+// ---- helpers
+
+fn Studio.need_canvas_call(s: Studio) fails { lua.LuaError } { if !s.has_canvas { fail bad(NO_CANVAS_CALL) } }
+/// Millimetres in a canvas unit.
+fn units_of(c: paint.Canvas) -> f32 { c.px_mm() * c.f.scale }
+fn Studio.units_mm(s: Studio) -> f32 fails { lua.LuaError } {
+    s.need_canvas_call()?
+    units_of(s.canvas)
+}
+/// The seed given, or the next of the chunk's own.
+pub fn Studio.seed_of(mut s: Studio, l: lua.Lua, o: lua.Value) -> u64 fails { lua.LuaError } { opt_whole(l, o, "seed", "u64")? ?? s.auto_seed() }
+/// A pass with a tool that works beside a laid sheet: `dry_begin`, the canvas's change, `dry_end` with its seconds.
+fn Studio.dry_begin(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.dry = true
+    s.verb_begin(.Pass)?
+    s.edit()?
+}
+fn Studio.dry_end(mut s: Studio, secs: f64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.canvas.tally.secs += secs
+    s.verb_end(.Pass)?
+}
+fn Studio.is_stick(s: Studio, l: lua.Lua, p: lua.Value) -> bool fails { lua.LuaError } { if s.paper { (opt_text(l, p, "kind")? ?? "") == "stick" } else { false } }
+fn Studio.need_stick(s: Studio, l: lua.Lua, p: lua.Value, msg: str) fails { lua.LuaError } { if !s.is_stick(l, p)? { fail bad(msg) } }
+/// A field that must be a number, or may be missing.
+fn field_f32(l: lua.Lua, t: lua.Value, k: str) -> f32 fails { lua.LuaError } {
+    let v = field(l, t, k)
+    let .Some(n) = l.to_num(v) else { fail unfit(l, v, "f32") }
+    n.to_f32()
+}
+fn opt_field_f32(l: lua.Lua, t: lua.Value, k: str) -> Option<f32> fails { lua.LuaError } { if field(l, t, k) is .Nil { .None } else { .Some(field_f32(l, t, k)?) } }
+fn stick_turned(l: lua.Lua, p: lua.Value) -> f32 fails { lua.LuaError } {
+    let v = l.get_str(p, "turned")
+    if v is .Nil { return 0.0 }
+    let .Some(n) = l.to_num(v) else { fail unfit(l, v, "f32") }
+    n.to_f32()
+}
+/// The numbers of a list.
+fn list_f32(l: lua.Lua, t: lua.Value) -> Vec<f32> fails { lua.LuaError } {
+    let out: Vec<f32> = []
+    let i: i64 = 1
+    while !(l.get_int(t, i) is .Nil) {
+        let v = l.get_int(t, i)
+        let .Some(n) = l.to_num(v) else { fail unfit(l, v, "f32") }
+        out.push(n.to_f32())
+        i += 1
+    }
+    out
+}
+/// A number, or a list of them.
+fn num_or_list(l: lua.Lua, o: lua.Value, k: str, d: f32, empty: str) -> Vec<f32> fails { lua.LuaError } {
+    let v = field(l, o, k)
+    match v {
+        .Nil => [d]
+        .Int(n) => [n.to_f32()]
+        .Num(n) => [n.to_f32()]
+        .Table(_) => {
+            let q = list_f32(l, v)?
+            if q.is_empty() { fail bad(empty) }
+            q
+        }
+        _ => fail bad("$k: want a number or a list, got ${v.kind_name()}")
+    }
+}
+fn pressure_profile(l: lua.Lua, o: lua.Value, d: f32) -> Vec<f32> fails { lua.LuaError } { num_or_list(l, o, "pressure", d, "pressure: a number 0..1 or a list of them along the line")? }
+/// The option at each of `n` points, a list spread evenly over them.
+fn along(l: lua.Lua, o: lua.Value, k: str, n: u64, d: f32) -> Vec<f32> fails { lua.LuaError } {
+    let v = num_or_list(l, o, k, d, "$k: a number, or a list of them along the stroke")?
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if v.len() == 1 || n == 1 { out.push(v[0]); continue }
+        let u = i.to_f32() / (n - 1).to_f32() * (v.len() - 1).to_f32()
+        let q = paint.umin(u.floor().to_u64(), v.len() - 2)
+        out.push(v[q] + (v[q + 1] - v[q]) * (u - q.to_f32()))
+    }
+    out
+}
+fn draw_points(l: lua.Lua, v: lua.Value, o: lua.Value, keys: [str], what: str) -> Vec<paint.Pt> fails { lua.LuaError } {
+    check_keys(l, o, keys, what)?
+    let pts = points(l, v)?
+    if pts.len() < 2 { fail bad("$what: needs at least two points") }
+    pts
+}
+
+// ---- pencils
+
+fn Studio.new_pencil(mut s: Studio, mut l: lua.Lua) -> lua.Value fails { lua.LuaError } {
+    let a = l.arg(0)
+    let p = l.table(0, 3)
+    match a {
+        .Nil => { let v = l.str("HB"); l.set_str(p, "grade", v) }
+        .Str(_) => l.set_str(p, "grade", a)
+        .Table(_) => {
+            check_keys(l, a, ["grade", "kind"], "pencil")?
+            let g = l.str(opt_text(l, a, "grade")? ?? "HB")
+            l.set_str(p, "grade", g)
+            if opt_text(l, a, "kind")? is .Some(k) { let v = l.str(k); l.set_str(p, "kind", v) }
+        }
+        _ => fail bad("pencil: want {grade=\"2B\"} or \"2B\", got ${a.kind_name()}")
+    }
+    if l.get_str(p, "kind") is .Nil { let v = l.str("graphite"); l.set_str(p, "kind", v) }
+    l.set_str(p, "worn", .Num(0.0))
+    let _ = lead_of(l, p)?
+    l.set_metatable(p, .Table(s.p.pencil_meta))
+    p
+}
+fn lead_of(l: lua.Lua, p: lua.Value) -> paint.Lead fails { lua.LuaError } {
+    let kind = opt_text(l, p, "kind")? ?? "graphite"
+    if kind == "chalk" { return paint.Lead.chalk() }
+    if kind != "graphite" { fail bad("pencil kind ${quoted(kind)}: graphite or chalk") }
+    let g = opt_text(l, p, "grade")? ?? "HB"
+    paint.Lead.pencil(g) ?? fail bad("pencil grade ${quoted(g)}: 9H..H, F, HB, B..9B (e.g. \"2H\", \"HB\", \"2B\", \"4B\")")
+}
+fn Studio.show_pencil(s: Studio, l: lua.Lua, p: lua.Value) -> str fails { lua.LuaError } {
+    let kind = opt_text(l, p, "kind")? ?? "graphite"
+    let worn = fixed((opt_field_f32(l, p, "worn")? ?? 0.0).to_f64(), 0)
+    if kind == "chalk" { return "black chalk (worn $worn mm)" }
+    if !s.is_stick(l, p)? { return "pencil ${opt_text(l, p, "grade")? ?? "HB"} (worn $worn mm)" }
+    let q = stick_of(l, p)?
+    "pastel ${text_from(l, field(l, p, "section"))?} ${opt_text(l, p, "name")? ?? ""} (${rust_f32((q.hardness * 10.0).round() / 10.0)} MPa, ${fixed(q.length_mm.to_f64(), 1)} mm long, ${q.facets.len()} facets)"
+}
+fn Studio.tremor_units(s: Studio, l: lua.Lua, o: lua.Value) -> f32 fails { lua.LuaError } { if num(l, o, "tremor")? is .Some(t) { paint.fmax(t, 0.0) } else { 0.15 / s.units_mm()? } }
+
+/// `p:line`, `p:rule`, `p:sketch` and `p:hatch`. Gives the mm drawn, or a stick's mm3 laid.
+fn Studio.draw_marks(mut s: Studio, mut l: lua.Lua, n: u32) -> f32 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let p = arg_table(l, 0)?
+    let o = opt_table(l, if n == 31 { 3 } else { 2 })? ?? .Nil
+    match n {
+        30 => {
+            let pts = draw_points(l, l.arg(1), o, ["pressure", "smooth", "ruler", "tremor", "seed"], "line")?
+            let prof = pressure_profile(l, o, 0.5)?
+            let smooth = opt_flag(l, o, "smooth") ?? true
+            let ruler = opt_flag(l, o, "ruler") ?? false
+            let tremor = s.tremor_units(l, o)?
+            let seed = s.seed_of(l, o)?
+            let stick = s.is_stick(l, p)?
+            if stick { s.check_pastel_marks(pts, true, 0)? }
+            s.emit_marks(mut l, p, [paint.hand_line(pts, prof, smooth, ruler, tremor, seed)], seed, stick)?
+        }
+        31 => {
+            check_keys(l, o, ["pressure", "seed"], "rule")?
+            let a = points(l, l.arg(1))?
+            let b = points(l, l.arg(2))?
+            if a.len() != 1 || b.len() != 1 { fail bad("rule(a, b): two points {x, y}") }
+            let prof = pressure_profile(l, o, 0.5)?
+            let seed = s.seed_of(l, o)?
+            let stick = s.is_stick(l, p)?
+            let ends: [paint.Pt; 2] = [a[0], b[0]]
+            if stick { s.check_pastel_marks(ends, true, 0)? }
+            s.emit_marks(mut l, p, [paint.hand_line(ends, prof, false, true, 0.0, seed)], seed, stick)?
+        }
+        32 => {
+            let pts = draw_points(l, l.arg(1), o, ["pressure", "passes", "wander", "smooth", "tremor", "seed"], "sketch")?
+            let pressure = num_or(l, o, "pressure", 0.3)?
+            let passes = paint.fclamp(num_or(l, o, "passes", 3.0)?, 1.0, 12.0).to_u64()
+            let loose = 2.0 / s.units_mm()?
+            let wander = paint.fmax(num_or(l, o, "wander", loose)?, 0.0)
+            let smooth = opt_flag(l, o, "smooth") ?? true
+            let tremor = s.tremor_units(l, o)?
+            let seed = s.seed_of(l, o)?
+            let stick = s.is_stick(l, p)?
+            if stick { s.check_pastel_marks(pts, smooth, passes)? }
+            s.emit_marks(mut l, p, paint.sketch_marks(pts, pressure, passes, wander, smooth, tremor, seed), seed, stick)?
+        }
+        _ => {
+            if s.paper { check_keys(l, o, ["angle", "spacing", "length", "pressure", "graded", "seed"], "hatch")? } else { check_keys(l, o, ["angle", "spacing", "length", "pressure", "seed"], "hatch")? }
+            let m = s.paint_mask_of(l.arg(1))?
+            let mmu = s.units_mm()?
+            let angle = num_or(l, o, "angle", -0.9)?
+            let spacing = num_or(l, o, "spacing", paint.fmax(1.5 / mmu, 2.5))?
+            let length = num_or(l, o, "length", 12.0 / mmu)?
+            let pressure = num_or(l, o, "pressure", 0.45)?
+            if !(spacing > 0.0 && length > 0.0) { fail bad("hatch: spacing and length want > 0 (units)") }
+            let seed = s.seed_of(l, o)?
+            let graded = s.paper && (opt_flag(l, o, "graded") ?? false)
+            let marks = paint.hatch_marks_graded(m, angle, spacing, length, pressure, graded, seed)
+            let stick = s.is_stick(l, p)?
+            s.emit_marks(mut l, p, marks, seed, stick)?
+        }
+    }
+}
+@overflow(wrap) fn mark_seed(seed: u64, k: u64) -> u64 { seed + k * 0x9E37 }
+fn Studio.emit_marks(mut s: Studio, mut l: lua.Lua, p: lua.Value, marks: [paint.GraphiteMark], seed: u64, stick: bool) -> f32 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    if stick {
+        let v: f32 = 0.0
+        for m in marks {
+            // Every eighth point, and the last.
+            let pts: Vec<paint.Pt> = []
+            let force: Vec<f32> = []
+            let i: u64 = 0
+            while i < m.pts.len() { pts.push(m.pts[i]); force.push(m.pressure[i] * FORCE_AT_FULL); i += 8 }
+            pts.push(m.pts[m.pts.len() - 1])
+            force.push(m.pressure[m.pts.len() - 1] * FORCE_AT_FULL)
+            let n = pts.len()
+            v += s.stick_stroke(mut l, p, pts, force, Vec.filled(n, 60.0f32), Vec.filled(n, 45.0f32), Vec.filled(n, 0.0f32), Vec.filled(n, 80.0f32))?
+        }
+        return v
+    }
+    let lead = lead_of(l, p)?
+    let worn = opt_field_f32(l, p, "worn")? ?? 0.0
+    let drawn: f32 = 0.0
+    s.verb_begin(.Pass)?
+    s.edit()?
+    for k in 0..marks.len() {
+        let d = s.canvas.draw(lead, marks[k], worn, mark_seed(seed, k))
+        worn += d
+        drawn += d
+    }
+    s.canvas.tally.draw(marks.len(), drawn.to_f64())
+    s.verb_end(.Pass)?
+    l.set_str(p, "worn", .Num(worn.to_f64()))
+    drawn
+}
+
+// ---- pastel sticks
+
+/// Refuses a path too long or too finely cut to lay. `pad` is the radius of what rubs along it, mm.
+fn check_pastel_path(c: paint.Canvas, pts: [paint.Pt], pad: Option<f32>) fails { lua.LuaError } {
+    if pts.len() > 4096 { fail bad("pastel path: a path holds at most 4096 points") }
+    let mmu = units_of(c)
+    for p in pts { if !p.x.is_finite() || !p.y.is_finite() || !(p.x * mmu).is_finite() || !(p.y * mmu).is_finite() { fail bad("pastel path: point coordinates are finite numbers") } }
+    let total: f32 = 0.0
+    let samples: f64 = 0.0
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        if pad is .Some(r) {
+            let len = (paint.sq(b.x * mmu - a.x * mmu) + paint.sq(b.y * mmu - a.y * mmu)).sqrt()
+            total += len
+            samples += paint.fmax((len / (r * 0.5)).ceil(), 1.0).to_f64()
+        } else { total += (paint.sq(b.x - a.x) + paint.sq(b.y - a.y)).sqrt() * mmu }
+    }
+    if pad is .None { samples = paint.fmax((total / c.px_mm()).ceil(), 1.0).to_f64() + 1.0 }
+    if !total.is_finite() || !samples.is_finite() || samples > 100000.0 || (pad is .None && samples * pts.len().to_f64() > 10000000.0) { fail bad(PASTEL_RESAMPLING) }
+}
+/// The same for a line drawn by hand; `passes` is a sketch's, or 0.
+fn Studio.check_pastel_marks(s: Studio, pts: [paint.Pt], smooth: bool, passes: u64) fails { lua.LuaError } {
+    s.need_canvas_call()?
+    check_pastel_path(s.canvas, pts, .None)?
+    let samples: f64 = 0.0
+    for i in 1..pts.len() { samples += paint.fmax((paint.dist(pts[i - 1], pts[i]) / 0.25).ceil(), 1.0).to_f64() }
+    samples += 1.0
+    if !samples.is_finite() || samples > 100000.0 { fail bad(PASTEL_RESAMPLING) }
+    if passes == 0 { return }
+    let along = paint.arclen(paint.resample(pts, smooth, 0.25))
+    let total = if along.is_empty() { 0.0 } else { along[along.len() - 1].to_f64() }
+    let made = passes.to_f64() * (1.1 * total / 0.25 + 2.0 * (1.0 + total / 100.0))
+    if !total.is_finite() || made > 100000.0 || samples * made > 10000000.0 { fail bad(PASTEL_RESAMPLING) }
+}
+/// The stick a table describes.
+pub fn stick_of(l: lua.Lua, p: lua.Value) -> paint.Stick fails { lua.LuaError } {
+    let size = field_f32(l, p, "size")?
+    let section: paint.Section = if text_from(l, field(l, p, "section"))? == "square" { .Square { side_mm: size } } else { .Round { d_mm: size } }
+    let fv = field(l, p, "facets")
+    if !(fv is .Table(_)) { fail unfit(l, fv, "table") }
+    let v = list_f32(l, fv)?
+    let facets: Vec<[f32; 4]> = []
+    for k in 0..v.len() / 4 { facets.push([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]) }
+    let length_mm = field_f32(l, p, "length")?
+    let hardness = field_f32(l, p, "hardness")?
+    let wear = field_f32(l, p, "wear")?
+    paint.Stick { section, length_mm, facets, hardness, wear, color: [field_f32(l, p, "r")?, field_f32(l, p, "g")?, field_f32(l, p, "b")?] }
+}
+fn store_stick(mut l: lua.Lua, p: lua.Value, q: paint.Stick) {
+    let t = l.table(q.facets.len() * 4, 0)
+    let i: i64 = 1
+    for f in q.facets { for v in f { l.set_int(t, i, .Num(v.to_f64())); i += 1 } }
+    l.set_str(p, "facets", t)
+    l.set_str(p, "length", .Num(q.length_mm.to_f64()))
+}
+fn Studio.stick_stroke(mut s: Studio, mut l: lua.Lua, p: lua.Value, pts: [paint.Pt], force: [f32], alt: [f32], az: [f32], roll: [f32], speed: [f32]) -> f32 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    s.need_canvas_call()?
+    check_pastel_path(s.canvas, pts, .None)?
+    let stick = stick_of(l, p)?
+    let turned = stick_turned(l, p)?
+    let ok = turned.is_finite()
+    for list in [alt, az, roll, force, speed] { for v in list { if !v.is_finite() { ok = false } } }
+    if !ok { fail bad("a pastel stick's force, alt, azimuth, roll and speed are numbers") }
+    let way: Vec<paint.StrokePoint> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        let pose = paint.Pose { force: paint.fmax(force[i], 0.0), alt: paint.fclamp(alt[i], 0.0, 90.0) * paint.PER_DEG, az: az[i] * paint.PER_DEG, roll: (turned + roll[i]) * paint.PER_DEG }
+        way.push(paint.StrokePoint { x: pts[i].x, y: pts[i].y, pose, speed: paint.fmax(speed[i], 1.0) })
+    }
+    s.dry_begin()?
+    let laid = s.canvas.stick_stroke(mut stick, way)
+    s.dry_end(laid.secs.to_f64() + 0.25)?
+    store_stick(mut l, p, stick)
+    laid.volume_mm3
+}
+/// `p:side` and `p:stroke`.
+fn Studio.stick_command(mut s: Studio, mut l: lua.Lua, side: bool) -> f32 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let p = arg_table(l, 0)?
+    let o = opt_table(l, 2)? ?? .Nil
+    s.need_stick(l, p, if side { "side: only a pastel stick is laid on its side (pastel(pile))" } else { "stroke: a stroke of a pastel stick; a pencil draws with line" })?
+    if !side {
+        let pts = draw_points(l, l.arg(1), o, ["force", "alt", "azimuth", "roll", "speed"], "stroke")?
+        let n = pts.len()
+        let force = along(l, o, "force", n, 1.5)?
+        let alt = along(l, o, "alt", n, 60.0)?
+        let az = along(l, o, "azimuth", n, 45.0)?
+        let roll = along(l, o, "roll", n, 0.0)?
+        let speed = along(l, o, "speed", n, 80.0)?
+        for f in force { if !(f >= 0.0 && f <= 20.0) { fail bad("stroke: force is newtons, 0 to 20 (light 0.1–0.5, normal 0.5–2, heavy 2–5)") } }
+        for v in speed { if !(v >= 1.0 && v <= 2000.0) { fail bad("stroke: speed is mm/s, 1 to 2000 (hatching 60–400)") } }
+        return s.stick_stroke(mut l, p, pts, force, alt, az, roll, speed)?
+    }
+    let pts = draw_points(l, l.arg(1), o, ["force", "pressure", "speed", "roll"], "side")?
+    let n = pts.len()
+    let given: Vec<f32> = []
+    if field(l, o, "force") is .Nil { for q in pressure_profile(l, o, 0.4)? { given.push(q * FORCE_AT_FULL) } } else { given = along(l, o, "force", n, 2.0)? }
+    let force: Vec<f32> = if given.len() == n { given } else { Vec.from_fn(n) { i => given[paint.umin(i * given.len() / n, given.len() - 1)] } }
+    // Across the way it goes.
+    let az: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = pts[i.saturating_sub(1)]
+        let b = pts[paint.umin(i + 1, n - 1)]
+        az.push((b.y - a.y).atan2(b.x - a.x) * DEGREES + 90.0)
+    }
+    let speed = along(l, o, "speed", n, 60.0)?
+    let roll = along(l, o, "roll", n, 0.0)?
+    if s.tubes.calls_agree {
+        for f in force { if f > 20.0 { fail bad("side: force is newtons, 0 to 20 (light 0.1–0.5, normal 0.5–2, heavy 2–5)") } }
+        for v in speed { if v > 2000.0 { fail bad("side: speed is mm/s, 1 to 2000 (hatching 60–400)") } }
+    }
+    s.stick_stroke(mut l, p, pts, force, Vec.filled(n, 0.0f32), az, roll, speed)?
+}
+/// Degrees in a radian.
+const DEGREES: f32 = 57.29577951308232
+
+/// `pastel(pile, {...})`.
+fn Studio.new_stick(mut s: Studio, mut l: lua.Lua) -> lua.Value fails { lua.LuaError } {
+    let o = opt_table(l, 1)? ?? .Nil
+    let pile = s.held.piles.at[s.pile_at(l.arg(0), "pastel")?].v.clone()
+    if s.tubes.pastel_current_heap { pile = s.projected(pile, s.p.board) }
+    check_keys(l, o, ["kind", "soft", "diameter", "length"], "pastel")?
+    let kind = opt_text(l, o, "kind")? ?? "soft"
+    let soft = num(l, o, "soft")?
+    let dia = num(l, o, "diameter")?
+    if dia is .Some(d) { if !d.is_finite() { fail bad("pastel: diameter is the stick's width in mm, a number") } }
+    let color = s.tubes.dry_color(pile.mix.parts)
+    let q = if kind == "soft" { paint.Stick.round(color, soft ?? 0.75, paint.fclamp(dia ?? 12.0, 4.0, 25.0)) }
+        else if kind == "hard" { paint.Stick.square(color, soft ?? 0.25, paint.fclamp(dia ?? 6.35, 3.0, 15.0)) }
+        else if kind == "pencil" { paint.Stick.pencil(color, soft ?? 0.35, paint.fclamp(dia ?? 4.5, 2.0, 8.0)) }
+        else { fail bad("pastel: kind ${quoted(kind)}: soft (a round stick), hard (a square one) or pencil") }
+    if soft is .Some(v) { let _ = check_range(v, 0.0, 1.0, "pastel: soft is 0 (hard) to 1 (very soft)")? }
+    if num(l, o, "length")? is .Some(v) { q.length_mm = check_range(v, 5.0, 200.0, "pastel: length is the stick's length in mm, 5 to 200")? }
+    let p = l.table(0, 13)
+    let size: f32 = 0.0
+    let section: str = "round"
+    match q.section { .Square { side_mm } => { size = side_mm; section = "square" }, .Round { d_mm } => size = d_mm }
+    if kind == "pencil" { section = "pencil" }
+    let kv = l.str("stick")
+    l.set_str(p, "kind", kv)
+    let sv = l.str(section)
+    l.set_str(p, "section", sv)
+    l.set_str(p, "size", .Num(size.to_f64()))
+    l.set_str(p, "hardness", .Num(q.hardness.to_f64()))
+    l.set_str(p, "wear", .Num(q.wear.to_f64()))
+    l.set_str(p, "r", .Num(q.color[0].to_f64()))
+    l.set_str(p, "g", .Num(q.color[1].to_f64()))
+    l.set_str(p, "b", .Num(q.color[2].to_f64()))
+    l.set_str(p, "worn", .Num(0.0))
+    let nv = l.str(pile.recipe())
+    l.set_str(p, "name", nv)
+    store_stick(mut l, p, q)
+    l.set_metatable(p, .Table(s.p.pencil_meta))
+    p
+}
+
+// ---- rubbing out and rubbing in
+
+fn Studio.erase_command(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let o = opt_table(l, 1)? ?? .Nil
+    check_keys(l, o, ["strength", "width"], "erase")?
+    let strength = num_or(l, o, "strength", 0.9)?
+    s.need_canvas()?
+    let a = l.arg(0)
+    let m = match a {
+        .User { .. } => s.paint_mask_of(a)?
+        .Table(_) => {
+            let pts = points(l, a)?
+            let w = paint.fmax(num_or(l, o, "width", 4.0 / s.units_mm()?)?, 0.1)
+            if pts.len() == 1 { pts.push(paint.pt(pts[0].x + 0.01, pts[0].y)) }
+            let shape = paint.Shape.new()
+            shape.ribbon(pts, Vec.filled(pts.len(), w))
+            paint.Mask.from_shape(s.canvas.f, move shape).blur(0.12 * w)
+        }
+        _ => fail bad("erase: want a mask or points, got ${a.kind_name()}")
+    }
+    s.edit()?
+    s.canvas.erase(m, strength)?
+    s.mark_effects += 1
+}
+/// `smudge(pts, {...})` or `smudge(mask, {...})`.
+fn Studio.smudge_command(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let o = opt_table(l, 1)? ?? .Nil
+    check_keys(l, o, ["force", "pad", "speed", "angle", "passes", "pattern"], "smudge")?
+    let force = num(l, o, "force")?
+    let pad = num(l, o, "pad")?
+    let speed = num(l, o, "speed")?
+    let angle = num(l, o, "angle")?
+    let passes = num(l, o, "passes")?
+    let pattern = opt_text(l, o, "pattern")?
+    if speed is .Some(v) { if !(v.is_finite() && v > 0.0) { fail bad("smudge: speed is mm/s, a number above 0") } }
+    let ok = true
+    if force is .Some(f) { if !(f >= paint.SMUDGE_MIN_FORCE && f <= 10.0) { ok = false } }
+    if pad is .Some(q) { if !(q >= 0.5 && q <= 400.0) { ok = false } }
+    if !ok { fail bad("smudge: force is newtons (0.05 to 10); pad, the contact in mm² (a stump: 2–10; a fingertip: about 135 at 1 N)") }
+    let a = l.arg(0)
+    match a {
+        .Table(_) => {
+            if angle.is_some() || passes.is_some() || pattern.is_some() { fail bad("smudge: angle=, passes= and pattern= are for an area (a mask); along a path the finger follows the points") }
+            let pts = points(l, a)?
+            if pts.len() < 2 { fail bad("smudge: needs at least two points") }
+            let f = force ?? paint.SMUDGE_PATH_FORCE
+            s.dry_begin()?
+            check_pastel_path(s.canvas, pts, .Some((paint.pad_area(f, pad) / std.f32.PI).sqrt()))?
+            let secs = s.canvas.rub(pts, f, pad, speed ?? paint.SMUDGE_PATH_SPEED)
+            s.dry_end(secs.to_f64() + 0.5)?
+        }
+        .User { .. } => {
+            let m = s.paint_mask_of(a)?
+            if angle is .Some(v) { let _ = check_range(v, -360.0, 360.0, "smudge: angle is the lanes' direction in degrees, -360 to 360")? }
+            let rub = paint.AreaRub { force, pad_mm2: pad, speed, angle_deg: angle }
+            if passes is .Some(q) {
+                if !(q >= 1.0 && q <= paint.SMUDGE_MAX_PASSES.to_f32() && q == q.floor()) { fail bad("smudge: passes is a whole number, 1 to ${paint.SMUDGE_MAX_PASSES}") }
+                rub.passes = .Some(q.to_u32())
+            }
+            if pattern is .Some(q) {
+                rub.pattern = if q == "circles" { .Some(.Circles) } else if q == "strokes" { .Some(.Strokes) }
+                    else { fail bad("smudge: pattern ${quoted(q)}: \"circles\" (loose circles, a fingertip's way) or \"strokes\" (straight, back and forth: a stump's)") }
+            }
+            s.dry_begin()?
+            let secs = s.canvas.rub_area(m, rub)?.secs
+            s.dry_end(secs.to_f64() + 0.5)?
+        }
+        _ => fail bad("smudge: a finger is drawn along a path or worked over an area, smudge(pts, {force=, pad=, speed=}) or smudge(mask, {force=, pad=, speed=, angle=, passes=, pattern=})")
+    }
+}
+
+fn dry_test_session(first: str) -> Session needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let .Some(tubes) = paint.Palette.named_box(paint.DEFAULT_BOX) else { fail trouble("no box") }
+    let q = Session.new(160, move tubes, true, "/nonexistent")?
+    q.replay = true
+    let _ = q.run(first)?
+    q
+}
+fn refusal(mut q: Session, src: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } { let r: Result<Ran, Trouble> = try q.run(src); if r is .Err(e) { e.msg.clone() } else { "" } }
+
+test "sticks, smudges, a sheet, dust and breath replay the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let paper: str = "canvas{size=64, aspect=1.25, seed=3, paper={grammage=200, tone={{\"lead white\", 4}, {\"raw umber\", 0.3}}}}"
+        let strokes: str = "p = pastel(pile{{\"vermilion\", 1}, {\"lead white\", 2}}, {kind=\"soft\"})
+            p:stroke({{200, 300}, {800, 320}}, {force=2.5, alt=55})
+            p:roll(40); p:side({{200, 500}, {800, 500}}, {force=1.5}); p:snap(30)
+            p:line({{200, 650}, {800, 600}}, {pressure=0.6}); smudge({{150, 310}, {900, 310}}, {force=1.5})
+            b = brush(\"filbert\", 40); assert(b:dust({{120, 400}, {900, 400}}) > 0); b:wipe(1)
+            lay_sheet(everywhere()) b:dust({{550, 350}, {850, 350}}) blow(700, 400) tap({g=1}) lift_sheet() fix()"
+        let a = dry_test_session(paper)?
+        assert a.run("print(feel(500, 400))")?.out.starts_with("paper: the tooth open")
+        let _ = a.run(strokes)?
+        let b = dry_test_session(paper)?
+        let _ = b.run("print(feel(500, 400))")?
+        let _ = b.run(strokes)?
+        assert keep.bytes(a.s.canvas) == keep.bytes(b.s.canvas)
+        assert a.log[2].mark_effects == 9
+        assert refusal(mut a, "p:stroke({{-3e38, 100}, {3e38, 100}})").contains(PASTEL_RESAMPLING)
+    }
+}
+test "a pencil wears as it draws and sharpens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = dry_test_session("canvas{size=100, aspect=1, paper={}}")?
+        let out = q.run("p = pencil(\"2B\") w = p:width() p:rule({100, 100}, {900, 100}) print(p, p:width() > w, getmetatable(p)) p:sharpen() print(p, p:width() == w, chalk())")?.out
+        assert out == "pencil 2B (worn 80 mm)\ttrue\tfalse\npencil 2B (worn 0 mm)\ttrue\tblack chalk (worn 0 mm)\n"
+        assert refusal(mut q, "pencil(\"12B\")").contains("pencil grade \"12B\": 9H..H")
+    }
+}

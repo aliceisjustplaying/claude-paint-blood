@@ -1,0 +1,445 @@
+/// Brushes in Lua: `brush()`, loading, and the marks a hand makes one at a time.
+namespace easel
+
+pub const TOOL_NAMES: [Native; 2] = [Native { name: "brush", id: TOOLS + 0 }, Native { name: "knife", id: TOOLS + 1 }]
+pub const BRUSH_METHODS: [Native; 11] = [
+    Native { name: "load", id: TOOLS + 20 }
+    Native { name: "reload", id: TOOLS + 21 }
+    Native { name: "wipe", id: TOOLS + 22 }
+    Native { name: "fullness", id: TOOLS + 23 }
+    Native { name: "stroke", id: TOOLS + 24 }
+    Native { name: "touch", id: TOOLS + 25 }
+    Native { name: "mark_width", id: TOOLS + 26 }
+    Native { name: "pressure_for", id: TOOLS + 27 }
+    Native { name: "gesture", id: TOOLS + 28 }
+    Native { name: "spatter", id: TOOLS + 29 }
+    Native { name: "dust", id: BRUSH_DUST }
+]
+/// Only where there is pastel to brush off (`Studio.paper`).
+const BRUSH_DUST: u32 = TOOLS + 30
+const TOOL_KINDS: str = "round, flat, filbert, fan, rigger, badger, stippler"
+const TOOL_KEYS: [str; 13] = ["kind", "width", "length", "stiffness", "hair", "run", "lay", "pickup", "push", "splay", "ragged", "point", "bristles"]
+/// How far from the canvas's corner a gesture may go.
+const GESTURE_REACH: f32 = 20000.0
+
+fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    if n == 0 {
+        let w = opt_f32(l, 1)?
+        let a = l.arg(0)
+        let t = if a is .Str(_) && w is .Some(v) { tool_named(l.text_of(a), v)? } else { s.tool_of(l, a)? }
+        let seed = s.auto_seed()
+        let v = s.p.tools.brushes.give(mut l, BRUSH, paint.Held.new(t, seed))
+        l.ret(v)
+        return
+    }
+    if n == 1 || n >= 40 { s.knives(mut l, n)?; return }
+    let i = s.p.tools.brushes.find(self_id(l, BRUSH)?)?
+    match n {
+        20 => s.brush_load(l, i, false)?
+        21 => s.brush_load(l, i, true)?
+        22 => {
+            let share = opt_f32(l, 1)? ?? 0.85
+            s.p.tools.brushes.at[i].v.wipe(share)
+            s.count_wipe()?
+        }
+        23 => { let v = s.p.tools.brushes.at[i].v.fullness(); ret_f32(mut l, v) }
+        24 => {
+            let pts = points(l, l.arg(1))?
+            if pts.len() < 2 { fail bad("stroke: needs at least two points") }
+            let g = paint.Gesture.new(move pts)
+            let clip: Option<paint.Mask> = .None
+            if opt_table(l, 2)? is .Some(o) {
+                check_keys(l, o, ["pressure", "ramps", "orient", "shake", "swell", "clip"], "stroke")?
+                if pair(l, o, "pressure")? is .Some(p) { g.p0 = p.0; g.p1 = p.1 }
+                if pair(l, o, "ramps")? is .Some(p) { g.attack = p.0; g.release = p.1 }
+                if orient_of(l, field(l, o, "orient"))? is .Some(a) { g.orient = a }
+                if num(l, o, "shake")? is .Some(v) { g.shake = v }
+                if opt_nums(l, o, "swell")? is .Some(v) { g.swell = v.clone() }
+                clip = s.clip_mask(field(l, o, "clip"))?
+            }
+            s.drag_brush(i, g, clip)?
+        }
+        25 => {
+            let t = paint.Touch { at: pt_args(l)? }
+            let clip: Option<paint.Mask> = .None
+            if opt_table(l, 3)? is .Some(o) {
+                check_keys(l, o, ["pressure", "drag", "twist", "angle", "clip"], "touch")?
+                if num(l, o, "pressure")? is .Some(p) { t.pressure = p }
+                if pair(l, o, "drag")? is .Some(d) { t.drag = paint.pt(d.0, d.1) }
+                if num(l, o, "twist")? is .Some(v) { t.twist = v }
+                if num(l, o, "angle")? is .Some(v) { t.angle = v }
+                clip = s.clip_mask(field(l, o, "clip"))?
+            }
+            s.verb_begin(.Marks)?
+            s.edit()?
+            s.canvas.press(mut s.p.tools.brushes.at[i].v, t, clip_through(clip))?
+            s.verb_end(.Marks)?
+        }
+        26 => { let v = s.p.tools.brushes.at[i].v.tool.mark_width(arg_f32(l, 1)?); ret_f32(mut l, v) }
+        27 => { let v = s.p.tools.brushes.at[i].v.tool.pressure_for(arg_f32(l, 1)?); ret_f32(mut l, v) }
+        28 => s.brush_gesture(l, i)?
+        29 => {
+            let o = arg_table(l, 1)?
+            check_keys(l, o, ["at", "toward", "spread", "force", "clip"], "spatter")?
+            let .Some(at) = pair(l, o, "at")? else { fail bad("spatter: at={x, y}, where the brush is flicked") }
+            let .Some(to) = pair(l, o, "toward")? else { fail bad("spatter: toward={dx, dy}, the flick's direction and how far the paint carries (units)") }
+            if !(at.0.is_finite() && at.1.is_finite() && to.0.is_finite() && to.1.is_finite()) { fail bad("spatter: at and toward are numbers (units), not {${rust_f32(at.0)}, ${rust_f32(at.1)}} and {${rust_f32(to.0)}, ${rust_f32(to.1)}}") }
+            let spread = num_in(l, o, "spread", 0.45, 0.0, 1.5, "spatter: spread is half the cone's angle in radians, 0 to 1.5")?
+            let force = num_in(l, o, "force", 0.6, 0.0, 1.0, "spatter: force is how hard the flick is, 0 to 1")?
+            let clip = s.clip_mask(field(l, o, "clip"))?
+            let sp = paint.Spatter { at: paint.pt(at.0, at.1), toward: paint.pt(to.0, to.1), spread, force, seed: s.next_u64() }
+            s.verb_begin(.Marks)?
+            s.edit()?
+            let landed = s.canvas.spatter(mut s.p.tools.brushes.at[i].v, sp, clip_through(clip))?
+            s.verb_end(.Marks)?
+            l.ret(.Int(landed.to_i64()))
+        }
+        30 => s.brush_dust(mut l, i)?
+        _ => fail bad("no such command")
+    }
+}
+/// A tool was wiped clean, which takes a moment.
+fn Studio.count_wipe(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if !s.has_canvas { return }
+    s.put_aside()?
+    s.canvas.tally.wipe()
+}
+/// `clip=`: a mask, or nil for none.
+pub fn Studio.clip_mask(s: Studio, v: lua.Value) -> Option<paint.Mask> fails { lua.LuaError } { if v is .Nil { .None } else { .Some(s.paint_mask_of(v)?) } }
+pub fn clip_through(m: Option<paint.Mask>) -> paint.Clip { if m is .Some(q) { .Mask(q.data) } else { .Open } }
+fn Studio.drag_brush(mut s: Studio, i: u64, g: paint.Gesture, clip: Option<paint.Mask>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    s.verb_begin(.Marks)?
+    s.edit()?
+    s.canvas.drag(mut s.p.tools.brushes.at[i].v, g, clip_through(clip))?
+    s.verb_end(.Marks)?
+}
+
+// ---- loading
+
+/// The share of a full load asked for. `finite` and `unit` are the checks a log may be older than.
+fn check_load(given: Option<f32>, usual: f32, finite: bool, unit: bool, what: str) -> f32 fails { lua.LuaError } {
+    let a = given ?? usual
+    if finite && !a.is_finite() { fail bad("$what: the amount is a share of a full load (0..1), not ${rust_f32(a)}") }
+    if unit && !(a >= 0.0 && a <= 1.0) { fail bad("$what: amount is a share of a full load (0..1)") }
+    a
+}
+/// Which part of the brush goes into the pile, without its seed.
+fn brush_part(l: lua.Lua, t: lua.Value, what: str) -> paint.Part fails { lua.LuaError } {
+    let side = num_or(l, t, "side", 0.0)?
+    let streak = num_or(l, t, "streak", 0.0)?
+    let share = num_or(l, t, "share", if side != 0.0 { 0.5 } else { 1.0 })?
+    if !(side >= -1.0 && side <= 1.0 && share >= 0.0 && share <= 1.0 && streak >= 0.0 && streak <= 1.0) {
+        fail bad("$what: side is -1..1 (which edge of the brush goes in), share 0..1 (how much of its width), streak 0..1 (how unevenly)")
+    }
+    paint.Part { side, share, streak, seed: 0 }
+}
+/// Paint for a tool from the pile a value holds, and the pile's colour. The tool leaves there some of what it carries.
+fn Studio.take_paint(mut s: Studio, v: lua.Value, what: str, carry: f32, carried: [paint.Share]) -> (paint.Paint, [f32; 3]) fails { lua.LuaError } {
+    let p = s.visit_pile(v, what, carry, carried)?
+    s.need_canvas()?
+    let rng = paint.Rng.new(s.next_u64())
+    (thinned(s.tubes.remix(p.mix, s.style.mix_jitter, mut rng).laid(p.medium), p.thinner ?? 0.0), p.mix.color)
+}
+fn Studio.brush_load(mut s: Studio, l: lua.Lua, i: u64, again: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let what: str = if again { "b:reload" } else { "b:load" }
+    let amount = check_load(opt_f32(l, 2)?, 0.8, !again || s.tubes.reload_finite, s.tubes.calls_agree, what)?
+    let carry = paint.fmin(s.p.tools.brushes.at[i].v.fullness(), 1.0) * if again { 0.15 } else { 1.0 }
+    let carried = s.p.tools.brushes.at[i].v.carried_parts()
+    let how = l.arg(3)
+    let part: Option<paint.Part> = .None
+    if !again && how is .Table(_) {
+        check_keys(l, how, ["side", "share", "streak"], "b:load")?
+        part = .Some(brush_part(l, how, "b:load")?)
+    } else if !(how is .Nil) { fail bad("$what(pile, amount): a pile carries its own medium; mix another pile for other paint") }
+    let (load, color) = s.take_paint(l.arg(1), what, carry, carried)?
+    if part is .Some(p) {
+        let seed = s.next_u64()
+        s.p.tools.brushes.at[i].v.load_part(load, amount, paint.Part { seed, ..p })
+    } else if again { s.p.tools.brushes.at[i].v.reload(load, amount) } else { s.p.tools.brushes.at[i].v.load(load, amount) }
+    s.trip(color)?
+}
+
+// ---- a gesture: one stroke through many points, each with its pressure
+
+/// Where a brush is and how hard it presses.
+@derive(Copy)
+struct Knot { x: f32, y: f32, p: f32 }
+@inline fn span(x: f32, y: f32) -> f32 { let a = x.to_f64(); let b = y.to_f64(); (a * a + b * b).sqrt().to_f32() }
+/// Between `b` and `c` on the curve through all four.
+@inline fn through4(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t * t * t
+    0.5 * (2.0 * b + (-a + c) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (-a + 3.0 * b - 3.0 * c + d) * t3)
+}
+/// The points asked for. A point without a pressure takes it from those about it that have one.
+fn gesture_points(l: lua.Lua, v: lua.Value) -> Vec<Knot> fails { lua.LuaError } {
+    if !(v is .Table(_)) { fail bad("gesture: want {{x, y, p}, ...}") }
+    let ks: Vec<Knot> = []
+    let given: Vec<bool> = []
+    let k: i64 = 1
+    while !(l.get_int(v, k) is .Nil) {
+        let q = l.get_int(v, k)
+        k += 1
+        if !(q is .Table(_)) { fail unfit(l, q, "table") }
+        let pv = item(l, q, 3)
+        let p: f32 = if pv is .Nil { 0.0 } else { item_f32(l, q, 3)? }
+        if !(p >= 0.0 && p <= 1.0) { fail bad("gesture: a point's pressure p is 0..1") }
+        let x = item_f32(l, q, 1)?
+        let y = item_f32(l, q, 2)?
+        if !(x.is_finite() && y.is_finite() && x.abs() <= GESTURE_REACH && y.abs() <= GESTURE_REACH) { fail bad("gesture: the point {${rust_f32(x)}, ${rust_f32(y)}} is not on or near the canvas (units, within ${rust_f32(GESTURE_REACH)} of its corner)") }
+        ks.push(Knot { x, y, p })
+        given.push(!(pv is .Nil))
+    }
+    let n = ks.len()
+    if n < 2 { fail bad("gesture: needs at least two points") }
+    if n > 2000 { fail bad("gesture: one stroke, of at most 2000 points") }
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if given[i] { last = .Some(i); i += 1; continue }
+        let to = i
+        while to < n && !given[to] { to += 1 }
+        for j in i..to {
+            ks[j].p = if last is .Some(a) {
+                if to < n { ks[a].p + (ks[to].p - ks[a].p) * (j - a).to_f32() / (to - a).to_f32() } else { ks[a].p }
+            } else if to < n { ks[to].p } else { 0.8 }
+        }
+        i = to
+    }
+    ks
+}
+fn Studio.brush_gesture(mut s: Studio, l: lua.Lua, i: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let o = opt_table(l, 2)?
+    let ks = gesture_points(l, l.arg(1))?
+    let wobble: f32 = 0.0
+    let orient: Option<paint.Orient> = .None
+    let ramps: Option<(f32, f32)> = .None
+    let shake: Option<f32> = .None
+    let clip: Option<paint.Mask> = .None
+    if o is .Some(t) {
+        check_keys(l, t, ["wobble", "orient", "ramps", "shake", "clip"], "gesture")?
+        wobble = num_in(l, t, "wobble", 0.0, 0.0, 100.0, "gesture: wobble must be 0 to 100 units")?
+        orient = orient_of(l, field(l, t, "orient"))?
+        ramps = pair(l, t, "ramps")?
+        shake = num(l, t, "shake")?
+        clip = s.clip_mask(field(l, t, "clip"))?
+    }
+    let n = ks.len()
+    let steps: Vec<u64> = Vec.with_capacity(n - 1)
+    let total_steps: u64 = 0
+    for k in 0..n - 1 {
+        let m = paint.fmax((span(ks[k + 1].x - ks[k].x, ks[k + 1].y - ks[k].y) / 1.5).ceil(), 2.0).to_u64()
+        steps.push(m)
+        total_steps += m
+    }
+    if total_steps > 100000 { fail bad("gesture: the sampled stroke is too long (at most 100000 samples)") }
+    // The path, and where on it each point asked for is.
+    let path: Vec<Knot> = Vec.with_capacity(total_steps + 1)
+    let at: Vec<u64> = Vec.with_capacity(n)
+    for k in 0..n - 1 {
+        at.push(path.len())
+        let a = ks[k.saturating_sub(1)]
+        let b = ks[k]
+        let c = ks[k + 1]
+        let d = ks[paint.umin(k + 2, n - 1)]
+        for j in 0..steps[k] {
+            let t = j.to_f32() / steps[k].to_f32()
+            path.push(Knot { x: through4(a.x, b.x, c.x, d.x, t), y: through4(a.y, b.y, c.y, d.y, t), p: b.p + (c.p - b.p) * t })
+        }
+    }
+    at.push(path.len())
+    path.push(ks[n - 1])
+    if wobble > 0.0 { path = wobbled(path, wobble, paint.Fbm.new(low_u32(s.next_u64()), 2, 40.0)) }
+    let arc: Vec<f32> = Vec.with_capacity(path.len())
+    arc.push(0.0)
+    for k in 1..path.len() { arc.push(arc[k - 1] + span(path[k].x - path[k - 1].x, path[k].y - path[k - 1].y)) }
+    let (ra, rz) = ramps ?? (0.02, 0.0)
+    let g = paint.Gesture { pts: Vec.from_fn(path.len()) { k => paint.pt(path[k].x, path[k].y) }, p0: 1.0, p1: 1.0, swell: gesture_pressures(ks, path, at, arc), attack: ra, release: rz }
+    if orient is .Some(a) { g.orient = a }
+    if shake is .Some(v) { g.shake = v }
+    s.drag_brush(i, g, clip)?
+}
+fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFF).to_u32() }
+/// The path swaying to either side as it goes.
+fn wobbled(path: [Knot], by: f32, nz: paint.Fbm) -> Vec<Knot> {
+    let out = path.to_vec()
+    let far: f32 = 0.0
+    for i in 1..path.len() - 1 {
+        let dx = path[i + 1].x - path[i - 1].x
+        let dy = path[i + 1].y - path[i - 1].y
+        let m = paint.fmax(span(dx, dy), 1e-6)
+        far += span(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y)
+        let w = by * nz.get(far, 0.0)
+        out[i].x -= dy / m * w
+        out[i].y += dx / m * w
+    }
+    out
+}
+/// The pressures at even steps along the stroke. The points' own peaks and dips are kept.
+fn gesture_pressures(ks: [Knot], path: [Knot], at: [u64], arc: [f32]) -> Vec<f32> {
+    let n = ks.len()
+    let total = paint.fmax(arc[arc.len() - 1], 1e-6)
+    let closest = std.f32.MAX
+    for k in 0..n - 1 { let d = arc[at[k + 1]] - arc[at[k]]; if d > 1e-3 { closest = paint.fmin(closest, d) } }
+    let spans: u64 = if closest == std.f32.MAX { 16 } else { paint.uclamp((2.0 * total / closest).ceil().to_u64(), 16, 512) }
+    let out: Vec<f32> = Vec.with_capacity(spans + 1)
+    for q in 0..=spans {
+        let d = total * q.to_f32() / spans.to_f32()
+        let lo: u64 = 0
+        let hi = arc.len()
+        while lo < hi { let mid = (lo + hi) / 2; if arc[mid] < d { lo = mid + 1 } else { hi = mid } }
+        let j = paint.uclamp(lo, 1, arc.len() - 1)
+        let a0 = arc[j - 1]
+        let a1 = arc[j]
+        out.push(paint.fmax(path[j - 1].p + (path[j].p - path[j - 1].p) * (if a1 > a0 { (d - a0) / (a1 - a0) } else { 0.0 }), 0.0))
+    }
+    for i in 0..n {
+        let p = ks[i].p
+        let before = ks[i.saturating_sub(1)].p
+        let after = ks[paint.umin(i + 1, n - 1)].p
+        let q = paint.umin((arc[at[i]] / total * spans.to_f32()).round().to_u64(), spans)
+        if p >= before && p >= after { out[q] = paint.fmax(out[q], p) } else if p <= before && p <= after { out[q] = paint.fmin(out[q], p) }
+    }
+    out
+}
+
+// ---- a dry brush on pastel
+
+fn Studio.brush_dust(mut s: Studio, mut l: lua.Lua, i: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let o = opt_table(l, 2)?
+    let pts = points(l, l.arg(1))?
+    if pts.len() < 2 { fail bad("b:dust: needs at least two points") }
+    let press: f32 = 0.6
+    let tip = paint.HOG_TIP_UM
+    if o is .Some(t) {
+        check_keys(l, t, ["pressure", "tip"], "b:dust")?
+        if num(l, t, "pressure")? is .Some(v) {
+            if !v.is_finite() { fail bad("b:dust: pressure is a number, 0 to 1") }
+            press = paint.fclamp(v, 0.0, 1.0)
+        }
+        if num(l, t, "tip")? is .Some(v) { tip = check_range(v, 2.0, 200.0, "b:dust: tip is the bristles' tip radius, µm (2 to 200; a hog bristle's about 50)")? }
+    }
+    let tool = s.p.tools.brushes.at[i].v.tool
+    if s.p.tools.brushes.at[i].v.fullness() > 0.02 { fail bad("b:dust: the brush has paint on it; a dry brush brushes pastel off (b:wipe(1) first)") }
+    s.dry = true
+    s.verb_begin(.Pass)?
+    s.edit()?
+    paint.knife_check_path(pts, s.canvas.f.scale) catch { paint.PaintError { msg } => fail bad("b:dust: $msg") }
+    let w_mm = tool.width * s.canvas.mm_per_unit
+    let (v, secs) = s.canvas.dust_pastel(tool.mark_width(press), tip, pts, mut s.p.tools.brushes.at[i].v.pastel_mg, paint.BRUSH_HOLDS_MG_MM3 * w_mm * 2.0 * 0.3 * w_mm)
+    s.canvas.tally.secs += secs.to_f64()
+    s.verb_end(.Pass)?
+    ret_f32(mut l, v)
+}
+
+// ---- what a brush is
+
+fn Studio.brush_field(mut s: Studio, mut l: lua.Lua, id: u32, key: str) -> lua.Value fails { lua.LuaError } {
+    let i = s.p.tools.brushes.find(id)?
+    if key == "width" { return .Num(s.p.tools.brushes.at[i].v.tool.width.to_f64()) }
+    if key == "kind" { return l.str(kind_text(s.p.tools.brushes.at[i].v.tool.kind)) }
+    .Nil
+}
+fn kind_text(k: paint.Kind) -> str { match k { .Round => "round", .Flat => "flat", .Filbert => "filbert", .Fan => "fan", .Rigger => "rigger", .Blender => "blender" } }
+fn Studio.show_brush(s: Studio, id: u32) -> str fails { lua.LuaError } {
+    let h = s.p.tools.brushes.at[s.p.tools.brushes.find(id)?].v
+    "brush(${kind_text(h.tool.kind)} ${rust_f32(h.tool.width)}, ${fixed((100.0 * h.fullness()).to_f64(), 0)}% full)"
+}
+fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=s.len() {
+        if i < s.len() && s.byte(i) != ' ' && (s.byte(i) < 9 || s.byte(i) > 13) { continue }
+        if i > from { out.push(s[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+/// A tool as painters name one: a brush, "filbert 8", or a table.
+pub fn Studio.tool_of(s: Studio, l: lua.Lua, v: lua.Value) -> paint.Tool fails { lua.LuaError } {
+    match v {
+        .User { kind, id } => {
+            if kind != BRUSH { fail plain("userdata is not expected type") }
+            s.p.tools.brushes.at[s.p.tools.brushes.find(id)?].v.tool
+        }
+        .Str(_) => {
+            let text = l.text_of(v)
+            let words = words_of(text)
+            if words.len() > 1 { if parse_num(words[1]) is .Some(w) { return tool_named(words[0], w.to_f32())? } }
+            fail bad("tool ${quoted(text)}: want \"kind width\", e.g. \"filbert 8\"")
+        }
+        .Table(_) => {
+            if s.tubes.calls_agree { check_keys(l, v, TOOL_KEYS, "brush")? }
+            let first = item(l, v, 1)
+            let kind = opt_text(l, v, "kind")? ?? (if first is .Nil { "round" } else { text_from(l, first)? })
+            let w = num(l, v, "width")? ?? (if item(l, v, 2) is .Nil { fail bad("tool: needs a width") } else { item_f32(l, v, 2)? })
+            let t = tool_named(kind, w)?
+            t.length = num_or(l, v, "length", t.length)?
+            t.stiffness = num_or(l, v, "stiffness", t.stiffness)?
+            t.hair = num_or(l, v, "hair", t.hair)?
+            t.run = num_or(l, v, "run", t.run)?
+            t.lay = num_or(l, v, "lay", t.lay)?
+            t.pickup = num_or(l, v, "pickup", t.pickup)?
+            t.push = num_or(l, v, "push", t.push)?
+            t.splay = num_or(l, v, "splay", t.splay)?
+            t.ragged = num_or(l, v, "ragged", t.ragged)?
+            t.point = num_or(l, v, "point", t.point)?
+            t.bristles = opt_whole(l, v, "bristles", "usize")? ?? t.bristles
+            check_tool(t)?
+            t
+        }
+        _ => fail bad("tool: want a brush, \"kind width\" or {kind=, width=}, got ${v.kind_name()}")
+    }
+}
+/// Fails if no brush could be made so.
+fn check_tool(t: paint.Tool) fails { lua.LuaError } {
+    t.validate() catch { paint.PaintError { msg } => fail bad(if msg.starts_with("invalid tool") { "$msg (${tool_text(t)})" } else { msg }) }
+}
+fn tool_text(t: paint.Tool) -> str {
+    let kind = match t.kind { .Round => "Round", .Flat => "Flat", .Filbert => "Filbert", .Fan => "Fan", .Rigger => "Rigger", .Blender => "Blender" }
+    let s = "Tool { kind: $kind, width: ${debug_f32(t.width)}, bristles: ${t.bristles}"
+    for q in [("length", t.length), ("stiffness", t.stiffness), ("hair", t.hair), ("run", t.run), ("lay", t.lay), ("pickup", t.pickup), ("push", t.push), ("splay", t.splay), ("ragged", t.ragged), ("point", t.point)] { s.push(", ${q.0}: ${debug_f32(q.1)}") }
+    "$s }"
+}
+fn tool_named(kind: str, w: f32) -> paint.Tool fails { lua.LuaError } {
+    if !(w > 0.0 && w.is_finite()) { fail bad("brush width ${rust_f32(w)}: want > 0 (canvas units; the canvas is 1000 wide)") }
+    if kind == "round" || kind == "sable" { paint.Tool.round_sable(w) }
+    else if kind == "flat" || kind == "hog" { paint.Tool.hog_flat(w) }
+    else if kind == "filbert" { paint.Tool.filbert(w) }
+    else if kind == "fan" { paint.Tool.fan(w) }
+    else if kind == "rigger" || kind == "liner" { paint.Tool.rigger(w) }
+    else if kind == "badger" || kind == "blender" { paint.Tool.badger(w) }
+    else if kind == "stippler" { paint.Tool.stippler(w) }
+    else { fail bad("brush kind ${quoted(kind)}: use one of $TOOL_KINDS") }
+}
+/// How a brush faces along its stroke, if a script says.
+pub fn orient_of(l: lua.Lua, v: lua.Value) -> Option<paint.Orient> fails { lua.LuaError } {
+    match v {
+        .Nil => .None
+        .Str(_) => {
+            let w = l.text_of(v)
+            if w == "across" { .Some(.Across) } else if w == "along" { .Some(.Along) } else { fail bad("orient ${quoted(w)}: \"across\", \"along\" or an angle") }
+        }
+        .Num(n) => .Some(.Fixed(n.to_f32()))
+        .Int(n) => .Some(.Fixed(n.to_f32()))
+        _ => fail bad("orient: got ${v.kind_name()}")
+    }
+}
+/// A list of numbers.
+fn opt_nums(l: lua.Lua, t: lua.Value, k: str) -> Option<Vec<f32>> fails { lua.LuaError } {
+    let v = field(l, t, k)
+    if v is .Nil { return .None }
+    if !(v is .Table(_)) { fail plain("error converting Lua ${v.kind_name()} to Vec<f32> (expected table)") }
+    let out: Vec<f32> = []
+    let i: i64 = 1
+    while !(l.get_int(v, i) is .Nil) { out.push(item_f32(l, v, i)?); i += 1 }
+    .Some(out)
+}
+test "a gesture's pressures" {
+    let ks: [Knot; 3] = [Knot { x: 0.0, y: 0.0, p: 0.2 }, Knot { x: 100.0, y: 0.0, p: 0.9 }, Knot { x: 200.0, y: 0.0, p: 0.1 }]
+    let path: Vec<Knot> = []
+    for i in 0..=200 { let t = i.to_f32(); path.push(Knot { x: t, y: 0.0, p: if i <= 100 { 0.2 + 0.7 * t / 100.0 } else { 0.9 - 0.8 * (t - 100.0) / 100.0 } }) }
+    let arc: Vec<f32> = Vec.from_fn(201) { i => i.to_f32() }
+    let g = gesture_pressures(ks, path, [0, 100, 200], arc)
+    assert g.len() == 17 && g[8] == 0.9 && (g[0] - 0.2).abs() < 1e-6 && (g[16] - 0.1).abs() < 1e-6
+}

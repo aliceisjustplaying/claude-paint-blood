@@ -1,0 +1,73 @@
+/// Finishing a dry painting in Lua: varnish, cracks and relief over the whole of it. Not a painter's: scripts call these.
+namespace easel
+
+const MASTIC: u32 = 0xe6d3a4
+
+/// Fails while any paint is still open, setting or tacky.
+fn Studio.needs_dry(s: Studio, what: str) fails { lua.LuaError } {
+    s.need_canvas()?
+    let sh = s.canvas.stage_shares()
+    let w = sh[0] + sh[1] + sh[2]
+    if w > 0.0 { fail bad("$what: the paint is not all dry yet (${if w < 0.005 { "under 1%" } else { "${fixed(100.0 * w, 0)}%" }} of the canvas is still open, setting or tacky; drying(x, y) tells where): wait first") }
+}
+@overflow(wrap)
+fn varnish_noise(painting: u64, seed: u32) -> paint.Fbm { paint.Fbm.new(low_u32(painting) + seed, 3, 400.0) }
+fn Studio.varnish(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let coats: f32 = 0.4
+    let vary: f32 = 0.12
+    let seed: u32 = 98
+    if opt_table(l, 0)? is .Some(o) {
+        check_keys(l, o, ["coats", "vary", "seed"], "varnish")?
+        coats = num_or(l, o, "coats", coats)?
+        vary = num_or(l, o, "vary", vary)?
+        if opt_whole(l, o, "seed", "u32")? is .Some(v) { seed = v.to_u32() }
+    }
+    if !(coats.is_finite() && vary.is_finite() && coats >= 0.0 && vary >= 0.0) { fail bad("varnish: coats and vary must be nonnegative and finite") }
+    s.needs_dry("varnish")?
+    s.verb_begin(.Pass)?
+    s.edit()?
+    let n = varnish_noise(s.p.seed, seed)
+    s.canvas.glaze(paint.Pigment.varnish(paint.hex_rgb(MASTIC)), .None) { x, y => coats + vary * n.get(x, y) }?
+    if coats > 0.0 || vary > 0.0 {
+        s.canvas.varnished()
+        let mm = s.canvas.mm_per_unit.to_f64()
+        s.canvas.tally.glaze((s.canvas.f.width() * s.canvas.f.height()).to_f64() * (mm * mm))
+    }
+    s.verb_end(.Pass)?
+}
+fn Studio.cracks(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let k = paint.Cracks.aged(s.p.seed)
+    if opt_table(l, 0)? is .Some(o) {
+        check_keys(l, o, ["island_mm", "ground_um", "width_um", "depth_um", "cupping_um", "dirt", "corners", "vary", "veil", "hierarchy", "patchy", "grain", "grime", "seed"], "cracks")?
+        if num(l, o, "island_mm")? is .Some(v) { k.island_mm = .Some(v) }
+        if num(l, o, "ground_um")? is .Some(v) { k.ground_um = .Some(v) }
+        if num(l, o, "width_um")? is .Some(v) { k.width_um = .Some(v) }
+        k.depth_um = num_or(l, o, "depth_um", k.depth_um)?
+        k.cupping_um = num_or(l, o, "cupping_um", k.cupping_um)?
+        k.dirt = num_or(l, o, "dirt", k.dirt)?
+        k.vary = num_or(l, o, "vary", k.vary)?
+        k.veil = num_or(l, o, "veil", k.veil)?
+        k.hierarchy = num_or(l, o, "hierarchy", k.hierarchy)?
+        k.patchy = num_or(l, o, "patchy", k.patchy)?
+        k.grain = num_or(l, o, "grain", k.grain)?
+        k.grime = num_or(l, o, "grime", k.grime)?
+        k.corners = opt_flag(l, o, "corners") ?? k.corners
+        k.seed = opt_whole(l, o, "seed", "u64")? ?? k.seed
+    }
+    s.needs_dry("cracks")?
+    s.verb_begin(.Query)?
+    s.edit()?
+    s.canvas.crack(k)
+    s.verb_end(.Query)?
+    s.mark_effects += 1
+}
+fn Studio.relief(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let strength = opt_f32(l, 0)? ?? s.style.relief.0
+    let gloss = opt_f32(l, 1)? ?? s.style.relief.1
+    s.needs_dry("relief")?
+    s.verb_begin(.Query)?
+    s.edit()?
+    s.canvas.relief(strength, gloss)
+    s.verb_end(.Query)?
+    s.mark_effects += 1
+}

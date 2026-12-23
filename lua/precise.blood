@@ -1,0 +1,181 @@
+/// The mathematical functions of the system's library, near enough to give the same double: worked
+/// out in pairs of doubles and rounded once. (`std`'s are faster but differ in the last bit in about
+/// one result of five.)
+namespace lua
+
+priv const PIO2_1: f64 = 1.5707963267948966
+priv const PIO2_2: f64 = 6.123233995736766e-17
+priv const PIO2_3: f64 = -1.4973849048591698e-33
+priv const INV_PIO2: f64 = 0.6366197723675814
+priv const LN2_HI: f64 = 0.6931471803691238
+priv const LN2_LO: f64 = 1.9082149292705877e-10
+priv const LN2_LO2: f64 = 1.1612227229362532e-26
+priv const INV_LN2: f64 = 1.4426950408889634
+priv const INV_LN2_LO: f64 = 2.0355273740931033e-17
+priv const INV_LN10: f64 = 0.4342944819032518
+priv const INV_LN10_LO: f64 = 1.098319650216765e-17
+priv const LOG10_2: f64 = 0.3010299955494702
+priv const LOG10_2_LO: f64 = 1.1451100898021838e-10
+priv const SIXTH_LO: f64 = 9.25185853854297e-18
+priv const THIRD_LO: f64 = 3.700743415417188e-17
+
+/// A number as the sum of two doubles.
+@derive(Copy)
+pub struct Pair { pub hi: f64, pub lo: f64 }
+@inline(always)
+priv fn pair_sum(a: f64, b: f64) -> Pair {
+    let s = a + b
+    let t = s - a
+    Pair { hi: s, lo: (a - (s - t)) + (b - t) }
+}
+@inline(always)
+priv fn pair_mul(a: Pair, b: Pair) -> Pair {
+    let p = a.hi * b.hi
+    pair_sum(p, a.hi.fma(b.hi, -p) + a.hi * b.lo + a.lo * b.hi)
+}
+/// x less the nearest multiple of pi/2, and which multiple. For |x| below 1e8.
+@inline(always)
+priv fn pio2_rest(x: f64) -> (Pair, i64) {
+    let n = (x * INV_PIO2).round_ties_even()
+    if n == 0.0 { return (Pair { hi: x, lo: 0.0 }, 0) }
+    let p = n * PIO2_1
+    let a = pair_sum(x - p, -(n.fma(PIO2_1, -p)))
+    let q = n * PIO2_2
+    let b = pair_sum(a.hi, -q)
+    let r = pair_sum(b.hi, b.lo + (a.lo - n.fma(PIO2_2, -q) - n * PIO2_3))
+    (r, n.to_i64())
+}
+@inline(always)
+priv fn kernel_sin(r: Pair) -> Pair {
+    let z = r.hi * r.hi
+    let zl = r.hi.fma(r.hi, -z) + 2.0 * r.hi * r.lo
+    let t = z * z * (z.fma(z.fma(z.fma(z.fma(z.fma(z.fma(2.8114572543455206e-15, -7.647163731819816e-13), 1.6059043836821613e-10), -2.505210838544172e-08), 2.7557319223985893e-06), -0.0001984126984126984), 0.008333333333333333))
+    // -z/6 + t, then times r, plus r
+    let m = z * -0.16666666666666666
+    let ml = z.fma(-0.16666666666666666, -m) - z * SIXTH_LO - zl * 0.16666666666666666
+    let p = pair_sum(m, t)
+    let q = r.hi * p.hi
+    let ql = r.hi.fma(p.hi, -q) + r.hi * (p.lo + ml) + r.lo * p.hi
+    let s = pair_sum(r.hi, q)
+    Pair { hi: s.hi, lo: s.lo + (ql + r.lo) }
+}
+@inline(always)
+priv fn kernel_cos(r: Pair) -> Pair {
+    let z = r.hi * r.hi
+    let zl = r.hi.fma(r.hi, -z) + 2.0 * r.hi * r.lo
+    let t = z * z * (z.fma(z.fma(z.fma(z.fma(z.fma(z.fma(4.779477332387385e-14, -1.1470745597729725e-11), 2.08767569878681e-09), -2.755731922398589e-07), 2.48015873015873e-05), -0.001388888888888889), 0.041666666666666664))
+    let s = pair_sum(1.0, -0.5 * z)
+    Pair { hi: s.hi, lo: s.lo + (t - 0.5 * zl) }
+}
+@inline(always)
+pub fn p_sin(x: f64) -> f64 {
+    if !(x.abs() < 100000000.0) { return x.sin() }
+    if x == 0.0 { return x }
+    let (r, n) = pio2_rest(x)
+    let k = if n & 1 == 0 { kernel_sin(r) } else { kernel_cos(r) }
+    let v = k.hi + k.lo
+    if n & 2 == 0 { v } else { -v }
+}
+@inline(always)
+pub fn p_cos(x: f64) -> f64 {
+    if !(x.abs() < 100000000.0) { return x.cos() }
+    let (r, n) = pio2_rest(x)
+    let k = if n & 1 == 0 { kernel_cos(r) } else { kernel_sin(r) }
+    let v = k.hi + k.lo
+    if (n + 1) & 2 == 0 { v } else { -v }
+}
+pub fn p_tan(x: f64) -> f64 { p_sin(x) / p_cos(x) }
+@inline
+pub fn p_exp(x: f64) -> f64 {
+    if !(x.abs() < 700.0) { return x.exp() }
+    let n = (x * INV_LN2).round_ties_even()
+    // n * LN2_HI is exact, and so is the difference
+    let a = x - n * LN2_HI
+    let q = n * LN2_LO
+    let r = pair_sum(a, -q)
+    let rl = r.lo - n.fma(LN2_LO, -q) - n * LN2_LO2
+    let z = r.hi * r.hi
+    let zl = r.hi.fma(r.hi, -z) + 2.0 * r.hi * rl
+    let t = z * r.hi * (r.hi.fma(r.hi.fma(r.hi.fma(r.hi.fma(r.hi.fma(r.hi.fma(r.hi.fma(r.hi.fma(r.hi.fma(r.hi.fma(r.hi.fma(1.1470745597729725e-11, 1.6059043836821613e-10), 2.08767569878681e-09), 2.505210838544172e-08), 2.755731922398589e-07), 2.7557319223985893e-06), 2.48015873015873e-05), 0.0001984126984126984), 0.001388888888888889), 0.008333333333333333), 0.041666666666666664), 0.16666666666666666))
+    let s = pair_sum(1.0, r.hi)
+    let u = pair_sum(s.hi, 0.5 * z)
+    let v = u.hi + (u.lo + (s.lo + (rl + 0.5 * zl + t)))
+    std.f64.from_bits((v.to_bits().to_i64() + (n.to_i64() << 52)).to_u64())
+}
+/// ln of a positive normal number: the power of two apart, and ln of the rest.
+@inline(always)
+priv fn log_parts(x: f64) -> (f64, Pair) {
+    let b = x.to_bits()
+    let e = ((b >> 52) & 2047).to_i64() - 1023
+    let m = std.f64.from_bits(b & 0xfffffffffffff | 0x3ff0000000000000)
+    if m > 1.4142135623730951 {
+        m *= 0.5
+        e += 1
+    }
+    let f = m - 1.0
+    let d = pair_sum(2.0, f)
+    let s = f / d.hi
+    let sl = (-(s.fma(d.hi, -f)) - s * d.lo) / d.hi
+    let z = s * s
+    // 2s + 2/3 s^3 + ...
+    let c = z * s
+    let cl = z.fma(s, -c) + s.fma(s, -z) * s + 3.0 * z * sl
+    let t = c * 0.6666666666666666
+    let tl = c.fma(0.6666666666666666, -t) + c * THIRD_LO + cl * 0.6666666666666666 + c * z * (z.fma(z.fma(z.fma(z.fma(z.fma(z.fma(z.fma(z.fma(z.fma(0.08695652173913043, 0.09523809523809523), 0.10526315789473684), 0.11764705882352941), 0.13333333333333333), 0.15384615384615385), 0.18181818181818182), 0.2222222222222222), 0.2857142857142857), 0.4))
+    let r = pair_sum(2.0 * s, t)
+    (e.to_f64(), Pair { hi: r.hi, lo: r.lo + (2.0 * sl + tl) })
+}
+@inline(always)
+priv fn log_plain(x: f64) -> bool { x >= 2.2250738585072014e-308 && x.is_finite() }
+@inline
+pub fn p_ln(x: f64) -> f64 {
+    if !log_plain(x) { return x.ln() }
+    let (e, m) = log_parts(x)
+    let s = pair_sum(e * LN2_HI, m.hi)
+    s.hi + (s.lo + (m.lo + e * LN2_LO))
+}
+pub fn p_log2(x: f64) -> f64 {
+    if !log_plain(x) { return x.log2() }
+    let (e, m) = log_parts(x)
+    let q = pair_mul(m, Pair { hi: INV_LN2, lo: INV_LN2_LO })
+    let s = pair_sum(e, q.hi)
+    s.hi + (s.lo + q.lo)
+}
+pub fn p_log10(x: f64) -> f64 {
+    if !log_plain(x) { return x.log10() }
+    let (e, m) = log_parts(x)
+    let q = pair_mul(m, Pair { hi: INV_LN10, lo: INV_LN10_LO })
+    let s = pair_sum(e * LOG10_2, q.hi)
+    s.hi + (s.lo + (q.lo + e * LOG10_2_LO))
+}
+/// sin and cos of a small double, as pairs.
+priv fn sin_cos_pair(t: f64) -> (Pair, Pair) {
+    let (r, n) = pio2_rest(t)
+    let s = kernel_sin(r)
+    let c = kernel_cos(r)
+    match n & 3 { 0 => (s, c), 1 => (c, pair_neg(s)), 2 => (pair_neg(s), pair_neg(c)), _ => (pair_neg(c), s) }
+}
+@inline(always) priv fn pair_neg(p: Pair) -> Pair { Pair { hi: -p.hi, lo: -p.lo } }
+/// a near angle `t` of the point (x, y), made exact
+pub fn p_atan2(y: f64, x: f64) -> f64 {
+    let t = y.atan2(x)
+    let big = y.abs() + x.abs()
+    if !(big < 1e150 && big > 1e-150) || y == 0.0 || t.abs() < 1e-150 { return t }
+    let (s, c) = sin_cos_pair(t)
+    let a = pair_mul(s, Pair { hi: x, lo: 0.0 })
+    let b = pair_mul(c, Pair { hi: y, lo: 0.0 })
+    let d = ((b.hi - a.hi) + (b.lo - a.lo)) / (x * c.hi + y * s.hi)
+    t + d
+}
+pub fn p_asin(x: f64) -> f64 {
+    let t = x.asin()
+    if !(x.abs() < 0.99999999) || x.abs() < 1e-8 { return t }
+    let (s, c) = sin_cos_pair(t)
+    t + ((x - s.hi) - s.lo) / c.hi
+}
+pub fn p_acos(x: f64) -> f64 {
+    let t = x.acos()
+    if !(x.abs() < 0.99999999) { return t }
+    let (s, c) = sin_cos_pair(t)
+    t + ((c.hi - x) + c.lo) / s.hi
+}

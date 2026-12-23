@@ -1,0 +1,45 @@
+namespace paint
+
+priv fn palette_named(name: str) -> Palette fails { NotFound } {
+    let .Some(p) = Palette.named_box(name) else { fail NotFound {} }
+    p
+}
+test "boxes hold their tubes, and blotting stops at the drained floor" {
+    let every = palette_named("every")?
+    assert every.tubes.len() == 54
+    assert palette_every_source("smalt") == Option.Some("friedrich")
+    assert palette_every_source("permanent alizarin") == Option.Some("tonn")
+    let p = palette_named("sargent")?
+    let z = p.find("zinc white") ?? 99
+    assert (p.pile([Share { i: z, f: 1.0 }]).paint(-0.5).oil - p.mix[z].pack[1]).abs() < 1e-6
+    p.drain = false
+    assert (p.pile([Share { i: z, f: 1.0 }]).paint(-0.5).oil - 0.5).abs() < 1e-6
+    assert Palette.named_box("no such box").is_none()
+    assert (try p.only(["zinc white"]))?.tubes.len() == 1
+}
+priv fn palette_ratio(p: Paint, coats: f32) -> f32 { luminance(p.over([0.01; 3], coats)) / luminance(p.over([0.85; 3], coats)) }
+test "a tube's hiding controls its opacity, and a changed tube is mixed anew" {
+    let p = Palette.new("opacity", catalog())
+    let red = p.pile([Share { i: p.find("cadmium red") ?? 0, f: 1.0 }]).paint(0.0)
+    let green = p.pile([Share { i: p.find("green earth") ?? 0, f: 1.0 }]).paint(0.0)
+    assert palette_ratio(red, 4.0) > 0.8
+    assert palette_ratio(green, 1.0) < 0.5
+    let q = p.only(["yellow ochre"])?
+    let ratios: [f32; 2] = [0.01, 0.99]
+    for i in 0..2 {
+        q.tubes[0].hiding = ratios[i]
+        q.refresh()
+        ratios[i] = palette_ratio(q.pile([Share { i: 0, f: 1.0 }]).paint(0.0), 1.0)
+    }
+    assert ratios[1] > ratios[0] + 0.5
+}
+test "the stored proxy latents are what the encoder finds" {
+    let t = catalog_tube("magenta") ?? catalog_tube("lead white") ?? palette_tube_at(0)
+    let a = mixer_encode_tube9(t.color, t.hiding)
+    let b = palette_latent(t)
+    for k in 0..48 { assert (a[k] - b[k]).abs() < 1e-5 }
+}
+test "recipes read as the painter mixed them" {
+    let p = Palette.cobalt_box()
+    assert p.recipe(p.pile([Share { i: 0, f: 0.625 }, Share { i: 5, f: 0.4 }])) == "lead white 0.62 + raw umber 0.40"
+}

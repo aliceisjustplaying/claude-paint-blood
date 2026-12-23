@@ -1,0 +1,111 @@
+/// `easel check`: paints the log again from its first chunk, in a process of its own, and compares with the live canvas.
+namespace easel
+
+/// What the live canvas looked like when the check was asked for.
+@derive(keep.Keep)
+struct CheckInput { log: str, seen: Vec<[f32; 3]>, height: Vec<f32>, has_canvas: bool }
+
+fn Worker.check_input(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+    w.ready()?
+    for sc in mut w.scratch { sc.q.rest()? }
+    w.q.wake()?
+    let c = CheckInput { log: w.q.program(w.name), seen: if w.q.s.has_canvas { w.q.s.canvas.seen() } else { [] }, height: if w.q.s.has_canvas { w.q.s.canvas.height.clone() } else { [] }, has_canvas: w.q.s.has_canvas }
+    let _ = (Pack { facts: std.bytes.of_str("check"), parts: [keep.shares(c, SHARES)] }).write("${w.dir()}/check.input")?
+}
+
+/// A check under way for a client.
+pub struct CheckJob { pid: u32, conn: i32, out: str, from: u64 }
+fn CheckJob.start(h: House, name: str, conn: i32) -> Option<CheckJob> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let dir = h.session_dir(name)
+    let cmd = std.sys.command(h.exe)
+    cmd.args = ["check-log", "$dir/check.input"]
+    let out = "$dir/check.reply"
+    remove_quiet(out)
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: out.clone() }, stderr: .Inherit, own_group: true, reset_sigpipe: true })
+    match move r {
+        .Err(e) => { reply_to(conn, false, "could not start the check: ${os_text(e)}"); close_raw(conn); .None }
+        .Ok(c) => {
+            let pid = c.pid()
+            let_go(move c)
+            .Some(CheckJob { pid, conn, out, from: std.perf.now_ns() })
+        }
+    }
+}
+/// Stops it: a newer check, or the end of the session.
+fn CheckJob.stop(j: CheckJob) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let _: Result<(), std.os.Errno> = try std.sys.Process.kill(j.pid.to_u64(), 9)
+    reply_to(j.conn, false, "check stopped")
+    close_raw(j.conn)
+    remove_quiet(j.out)
+    log_line("check ${secs_since(j.from)}s stopped (a newer check, or close)")
+}
+/// Passes its answer on once it has one. True then, and when nobody waits any more.
+fn CheckJob.finished(j: CheckJob, h: House) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+    if client_gone(j.conn) {
+        let _: Result<(), std.os.Errno> = try std.sys.Process.kill(j.pid.to_u64(), 9)
+        close_raw(j.conn)
+        remove_quiet(j.out)
+        log_line("check ${secs_since(j.from)}s abandoned (the client went away)")
+        return true
+    }
+    let ended = reaped(j.pid)
+    if !ended { return false }
+    let said: Vec<u8> = std.sys.Fs.read(j.out) ?? []
+    if said.is_empty() { reply_to(j.conn, false, "the check stopped without an answer") } else { let _ = write_all_raw(j.conn, said, 5_000_000_000) }
+    close_raw(j.conn)
+    remove_quiet(j.out)
+    log_line("check ${secs_since(j.from)}s ${if said.len() > 1 && said[0] == 'o' { "ok" } else { "err" }}")
+    true
+}
+/// Leaves a child running on its own.
+fn let_go(move c: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.sys.IoChild.detach(move c) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) }
+    }
+}
+/// Whether a child has ended; it is gone from the system then.
+fn reaped(pid: u32) -> bool needs { std.sys.ProcSys } {
+    let st = std.sys.SpawnStatus { value: 0 }
+    let r: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(pid.to_i32(), mut st, std.sys.WNOHANG)
+    r != Result<i32, std.os.Errno>.Ok(0)
+}
+
+/// `easel check-log <file>`: the process itself. Its answer goes to standard output.
+pub fn check_log(h: House, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let from = std.perf.now_ns()
+    let p = unpack(read_file(path)?)?
+    let want: CheckInput = part_of(mut p, 0)?
+    remove_quiet(path)
+    let chunks = parse_program(want.log)
+    let r: Result<bool, Trouble> = try {
+        let q = Session.new(h.width_for("", .Some(want.log.clone()))?, h.box_for(.Some(want.log.clone()))?, logged_paper(want.log), "/nonexistent")?
+        q.replay = true
+        for i in 0..chunks.len() { let _ = q.run(chunks[i]) catch { Trouble { msg } => fail trouble("replay failed at chunk ${i + 1}: $msg") } }
+        if want.has_canvas != q.s.has_canvas { false } else if !want.has_canvas { true } else { canvases_match(want.seen, want.height, q.s.canvas.seen(), q.s.canvas.height) }
+    }
+    let said = match r {
+        .Ok(same) => if same { "ok\nreplay matches the live canvas within tolerance (${chunks.len()} chunks, ${fixed(elapsed(from), 1)}s)\n" } else { "err\nreplay DIFFERS from the live canvas beyond tolerance; the log is the painting, so close and reopen to continue from it\n" }
+        .Err(e) => "err\n${e.msg}\n"
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(said)) catch { e => fail trouble(os_text(e)) }
+}
+/// Within two levels of sRGB a channel, and a millionth of the relief.
+fn canvases_match(a: [[f32; 3]], ha: [f32], b: [[f32; 3]], hb: [f32]) -> bool {
+    if a.len() != b.len() || ha.len() != hb.len() || a.len() != ha.len() { return false }
+    for i in 0..a.len() {
+        for q in 0..3 {
+            if !a[i][q].is_finite() || !b[i][q].is_finite() { return false }
+            let x = srgb8(a[i][q]).to_i32() - srgb8(b[i][q]).to_i32()
+            if x > 2 || x < -2 { return false }
+        }
+        if !ha[i].is_finite() || !hb[i].is_finite() || (ha[i] - hb[i]).abs() > 1e-6 + 1e-5 * ha[i].abs() { return false }
+    }
+    true
+}
+test "a check allows two levels of colour and a trace of relief" {
+    assert canvases_match([grey(100)], [50.0], [grey(102)], [50.0]) && !canvases_match([grey(100)], [50.0], [grey(103)], [50.0]) && !canvases_match([grey(100)], [50.0], [grey(97)], [50.0])
+    assert canvases_match([grey(9)], [100.0], [grey(9)], [100.0009]) && !canvases_match([grey(9)], [100.0], [grey(9)], [100.002])
+    assert !canvases_match([grey(9)], [std.f32.NAN], [grey(9)], [std.f32.NAN]) && !canvases_match([grey(9)], [0.0], [grey(9), grey(9)], [0.0, 0.0])
+}
+fn grey(n: u8) -> [f32; 3] { let v = paint.srgb_to_linear(n.to_f32() / 255.0); [v, v, v] }

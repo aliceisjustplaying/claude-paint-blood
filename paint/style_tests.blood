@@ -1,0 +1,60 @@
+namespace paint
+
+test "a primed ground's paint shows its own colour at its own thickness" {
+    provide { std.tasks.PoolTasks } {
+        let p = Palette.new("ground optics", catalog())
+        let paint = p.pile([Share { i: p.find("Prussian blue") ?? 0, f: 1.0 }]).paint(0.0)
+        let c = Canvas.new(8, 1.0, [0.85; 3], .None, Switches {})
+        c.prime_paint(paint, 100.0, 0.0, 7)
+        let want = paint.over([0.85; 3], 100.0 / COAT_UM)
+        for q in c.px { for k in 0..3 { assert (q[k] - want[k]).abs() < 2e-6 } }
+    }
+}
+test "a style's ground is laid, dry, as absorbent as its last layer, with the palette's switches" {
+    provide { std.tasks.PoolTasks } {
+        let st = Style.oil()
+        st.ground.truncate(2)
+        st.ground[1].absorbent = 0.5
+        st.palette.rag_lift = false
+        let c = st.prepare(60, 1.5, 3, .None)?
+        assert c.f.h == 40
+        assert c.wet.dirty.is_none()
+        assert c.ground_um == 180.0
+        assert (c.absorb[100] - 0.3).abs() < 1e-6
+        assert c.on == st.palette.switches()
+        assert !c.on.rag_lift && !c.on.early_brush
+        st.ground.clear()
+        let bare = st.prepare(60, 1.5, 3, .None)?
+        assert bare.px[5][0] == st.raw[0]
+    }
+}
+test "a brushed ground is kept for the next time, and a damaged file is laid anew" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let st = Style.oil()
+        for i in 0..3 { st.ground[i].um = if i == 2 { 60.0 } else { 0.0 } }
+        let a = st.prepare_cached(40, 1.0, 3, .None, "/grounds", "b1")?
+        assert a.film[20 * 40 + 20] > 0.5
+        let names = std.sys.Fs.list("/grounds/b1")?
+        assert names.len() == 1
+        let path = "/grounds/b1/${names[0].name}"
+        let b = st.prepare_cached(40, 1.0, 3, .None, "/grounds", "b1")?
+        assert keep.bytes(a) == keep.bytes(b)
+        let raw = std.sys.Fs.read(path)?
+        raw[40] = raw[40] ^ 1
+        std.sys.Fs.write(path, raw)?
+        let c = st.prepare_cached(40, 1.0, 3, .None, "/grounds", "b1")?
+        assert keep.bytes(a) == keep.bytes(c)
+        let _ = st.prepare_cached(40, 1.0, 4, .None, "/grounds", "b1")?
+        assert std.sys.Fs.list("/grounds/b1")?.len() == 2
+    }
+}
+test "a style's hands are its brushes" {
+    let st = Style.oil()
+    assert st.broad().tool.width == 22.0
+    assert st.scumble().scrub == 3
+    assert (st.hatch().tool.width - 2.64).abs() < 1e-6
+    let .Some(h) = st.blend() else { return }
+    assert h.blender && h.load == 0.0
+    st.blender = .None
+    assert st.blend().is_none()
+}

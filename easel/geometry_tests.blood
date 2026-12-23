@@ -1,0 +1,72 @@
+/// Worlds, forms, masks and outlines in a session: undone with their chunk, kept in a checkpoint, let go when out of reach.
+namespace easel
+
+const TEST_CANVAS: str = "canvas{size=400, aspect=1.25, linen=15, seed=7, ground={{pile={{\"lead white\",1}}, um=120, apply=\"knife\"}}}"
+const TEST_SCENE: str = "w = world{horizon=300}; a = w:spot_at(-1, 8); w1, id = w:place(a, body.block(a:p(0, 0.75), a:size(1, 1.5, 1), 1)); w1 = w1:layer('grass', rect(0, 500, 1000, 100), 'ground')
+v = w1:view(); f = v.form; d = f:field('fall'); g = form{body.ellipsoid({500, 400, 0}, {200, 150, 100}), light={}}; e = g:field('edge', 4)
+o = outline{{200, 200}, {400, 150}, {600, 250, 'c'}, {500, 500}}; n = noise{period=50, warp={80, 20}}; m = v:visible(1)"
+const TEST_READ: str = "local s = {id, w1.bodies, w1.horizon, v:what(a.x, a.y - a:m(0.5)), f:sample(a.x, a.y - a:m(0.5)).z, tostring(d), tostring(e), g:value(450, 380), o:length(), n(3, 4), m:area(), v:behind(1):area(), v:seen(a.x, a.y)[1].what, table.concat(v:layers())}
+for i = 1, #s do s[i] = tostring(s[i]) end; print(table.concat(s, ' '))"
+
+fn test_session(live: bool, dir: str) -> Session needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let q = Session.new(96, paint.Palette.cobalt_box(), false, dir)?
+    q.replay = !live
+    let _ = q.run(TEST_CANVAS)?
+    q
+}
+
+test "a failed chunk takes back its worlds, forms and masks and leaves the ones before" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("geometry")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run(TEST_SCENE)?
+        let was = q.run(TEST_READ)?.out
+        let worlds = q.s.held.worlds.at.len()
+        let view = q.s.p.view
+        assert refusal(mut q, "w1 = w:view(); v = w:view(); g = form{}; m = everywhere(); o = o:offset(5); d = nil; for i = 1, 5 do rect(1, 2, 3, 4) end; error('no')").contains("no")
+        assert q.s.held.worlds.at.len() == worlds && q.s.p.view == view
+        assert q.run(TEST_READ)?.out == was
+    }
+}
+test "what a field, a form or visible= is made of stays while it does, and goes after" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(false, "/nonexistent")?
+        let _ = q.run(TEST_SCENE)?
+        let _ = q.run("w1 = nil; v = nil; f = nil; g = nil; w:view()")?
+        // The first view by `d`, the last by being the last.
+        assert q.s.held.views.at.len() == 2 && q.s.held.forms.at.len() == 2 && q.s.held.worlds.at.len() == 1
+        let _ = q.run("d = nil; e = nil")?
+        assert q.s.held.views.at.len() == 1 && q.s.held.forms.at.len() == 0 && q.s.held.fields.at.len() == 0
+        // Within a chunk too, once enough has been made.
+        q.s.fresh_bytes = HOT_BYTES - 1000
+        let made = q.run("for i = 1, 50 do rect(1, 2, 3, 4) end; keep = rect(0, 0, 500, 500); rect(1, 2, 3, 4)")?
+        assert made.out == "" && q.s.fresh_bytes < HOT_BYTES / 2 && q.run("print(keep)")?.out == "mask(250000 sq units)\n"
+    }
+}
+test "worlds, forms and outlines come back from a checkpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(false, "/nonexistent")?
+        let _ = q.run(TEST_SCENE)?
+        let was = q.run(TEST_READ)?.out
+        let held: Things = keep.from_shares(keep.shares(q.s.held, 3))?
+        q.s.held = move held
+        assert q.run(TEST_READ)?.out == was
+    }
+}
+test "no whole mask is made for every pixel, and an expired limit stops a function of a place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("geometry")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("m = rect(200, 200, 400, 400)")?
+        let e = refusal(mut q, "m:times(function(x, y) return m:blur(4):at(x, y) end)")
+        assert e.contains("mask:blur") && e.contains("m:at(x, y)")
+        e = refusal(mut q, "mask(function(x, y) return rect(0, 0, 100, 100):at(x, y) end)")
+        assert e.contains("rect: cannot build")
+        // The way is clear again after an error.
+        let _ = q.run("g = m:grow(12); k = mask(function(x, y) return g:at(x, y) end)")?
+        q.limit_min = 0
+        assert refusal(mut q, "mask(function(x, y) return 1 end)").contains("ran longer than")
+    }
+}

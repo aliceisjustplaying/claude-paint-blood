@@ -1,0 +1,326 @@
+/// `work{}` and `blend{}`: covering an area with many strokes. `stipple_cmd` shares what every pass does here.
+namespace easel
+
+pub const WORK_NAMES: [Native; 6] = [
+    Native { name: "work", id: WORK + 0 }
+    Native { name: "blend", id: WORK + 1 }
+    Native { name: "stipple", id: WORK + 2 }
+    Native { name: "varnish", id: WORK + 3 }
+    Native { name: "cracks", id: WORK + 4 }
+    Native { name: "relief", id: WORK + 5 }
+]
+const WORK_KEYS: [str; 41] = [
+    "hand", "pile", "tool", "length", "coverage", "angle", "angle_jitter", "load_at", "cut_in", "pressure", "orient", "dips", "blender", "scrub", "clip", "threshold", "ramps", "shake", "curve", "cross", "drift"
+    "tail", "broken", "swell", "clump", "order", "mix_jitter", "seed", "ruler", "load", "hug", "fill", "visible", "behind", "at", "view", "edge", "streak", "second", "scale_at", "piles"
+]
+
+fn Studio.passes(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    match n {
+        0 => {
+            let o = arg_table(l, 1)?
+            let m = s.paint_mask_of(l.arg(0))?
+            s.work(mut l, m, o, "")?
+        }
+        1 => {
+            let o = opt_table(l, 1)? ?? l.table(0, 0)
+            let m = s.paint_mask_of(l.arg(0))?
+            s.work(mut l, m, o, "blend")?
+        }
+        2 => {
+            let o = arg_table(l, 1)?
+            let m = s.paint_mask_of(l.arg(0))?
+            s.stipple(mut l, m, o)?
+        }
+        3 => s.varnish(l)?
+        4 => s.cracks(l)?
+        5 => s.relief(l)?
+        _ => fail bad("no such command")
+    }
+}
+
+// ---- what every pass does
+
+/// A pass's paint as the palette board has it at each dip: the brush leaves some of what it carries in the pile it goes to.
+struct BoardDips { on: bool, board: Board, tubes: paint.Palette, sources: Vec<Pile>, jitter: f32 }
+impl paint.Dipper for BoardDips {
+    fn takes(me: BoardDips) -> bool { me.on }
+    fn dip(mut me: BoardDips, held: paint.Held, sources: [paint.Share], seed: u64) -> paint.Paint {
+        let full = paint.fmin(held.fullness(), 1.0)
+        let carried = held.carried_parts()
+        let rng = paint.Rng.new(seed)
+        let one = sources.len() == 1
+        let parts: Vec<paint.Share> = []
+        let (medium, thinner, solvent, oil): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+        for q in sources {
+            // The pass's heaps were put back on the board before it began.
+            me.board.visit(me.sources[q.i].heap, full, carried) catch { Full {} => {} }
+            let p = pile_on(me.tubes, me.sources[q.i], me.board)
+            let th = p.thinner ?? 0.0
+            if one { return thinned(me.tubes.remix(p.mix, me.jitter, mut rng).laid(p.medium), th) }
+            let sum: f32 = 0.0
+            for r in p.mix.parts { sum += r.f }
+            for r in p.mix.parts { add_part(mut parts, r.i, q.f * r.f / paint.fmax(sum, 1e-9)) }
+            medium += q.f * p.medium
+            thinner += q.f * th
+            solvent += q.f * p.mix.solvent
+            oil += q.f * p.mix.oil_rate
+        }
+        let mix = me.tubes.pile(move parts)
+        mix.solvent = solvent
+        mix.oil_rate = oil
+        thinned(me.tubes.remix(mix, me.jitter, mut rng).laid(medium), thinner)
+    }
+}
+/// `sources` in the order the pass numbers them; none for a pass that takes no paint.
+fn Studio.board_dips(s: Studio, move sources: Vec<Pile>, jitter: f32) -> BoardDips {
+    let on = s.tubes.carried_paint && s.p.board.dirty > 0.0 && !sources.is_empty()
+    BoardDips { on, board: if on { s.p.board.clone() } else { Board {} }, tubes: s.tubes.clone(), sources, jitter }
+}
+/// The pile a pass dips into, back on the board if it was scraped off.
+fn Studio.pass_pile(mut s: Studio, v: lua.Value, what: str) -> Pile fails { lua.LuaError } {
+    if !s.tubes.carried_paint { return s.visit_pile(v, what, 0.5, [])? }
+    let p = s.held.piles.at[s.pile_at(v, what)?].v.clone()
+    if p.heap != 0 { s.p.board.reknife(p.heap) catch { Full {} => fail bad(s.p.board.full(s.tubes, "$what: that pile was scraped off, and knifing it again needs room")) } }
+    s.projected(p, s.p.board)
+}
+/// What feedback needs from before the pass.
+struct PassNote { options: str, clip: Option<paint.Mask>, marks: u64 }
+fn Studio.pass_begin(mut s: Studio, l: lua.Lua, o: lua.Value, mask: paint.Mask, bounds: paint.Rect, verb: str) -> PassNote needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let names: Vec<str> = []
+    let clip: Option<paint.Mask> = .None
+    for k in ["visible", "behind", "at", "clip"] {
+        let v = l.get_str(o, k)
+        if v is .Nil || (k == "clip" && !(v is .User { .. })) { continue }
+        names.push("$k=")
+        if k == "clip" { clip = .Some(s.mask_of(v)?) }
+    }
+    s.verb_begin(.Pass)?
+    s.drying_pass(mask, clip, bounds, verb)
+    s.edit()?
+    PassNote { options: std.text.join(names, "/"), clip, marks: s.canvas.tally.strokes + s.canvas.tally.touches }
+}
+fn Studio.pass_end(mut s: Studio, note: PassNote, whole: paint.Mask, mask: paint.Mask, verb: str, dips: BoardDips) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.pass_feedback(whole, mask, note.clip, note.options, verb, s.canvas.tally.strokes + s.canvas.tally.touches - note.marks)
+    if dips.on { s.p.board = dips.board.clone() }
+    s.verb_end(.Pass)?
+}
+/// `clip=`: whether to keep paint inside the mask, if it says, and the mask paint may not leave, if there is one.
+fn Studio.pass_clip(s: Studio, l: lua.Lua, o: lua.Value, move limit: Option<paint.Mask>) -> (Option<bool>, Option<paint.Mask>) fails { lua.LuaError } {
+    let v = field(l, o, "clip")
+    match v {
+        .Nil => (.None, limit)
+        .Bool(b) => (.Some(b), limit)
+        .User { kind: MASK, .. } => {
+            let m = s.paint_mask_of(v)?
+            (.Some(false), .Some(if limit is .Some(q) { m.mul(q) } else { m }))
+        }
+        _ => fail bad("clip= is true, false or a mask, got ${v.kind_name()}")
+    }
+}
+/// `dips={every, load, wipe}`, each as it was if left out.
+fn dips_of(l: lua.Lua, o: lua.Value, every: u64, load: f32, wipe: f32) -> Option<(u64, f32, f32)> fails { lua.LuaError } {
+    let .Some(d) = opt_part(l, o, "dips")? else { return .None }
+    let first = item(l, d, 1)
+    .Some((if first is .Nil { every } else { whole_from(l, first, "usize")? }, opt_item(l, d, 2)? ?? load, opt_item(l, d, 3)? ?? wipe))
+}
+fn opt_item(l: lua.Lua, t: lua.Value, i: i64) -> Option<f32> fails { lua.LuaError } { if item(l, t, i) is .Nil { .None } else { .Some(item_f32(l, t, i)?) } }
+/// A number, or `{a, b}` where `b` may be missing.
+fn num_or_two(l: lua.Lua, t: lua.Value, k: str) -> Option<(f32, Option<f32>)> fails { lua.LuaError } {
+    let v = field(l, t, k)
+    match v {
+        .Nil => .None
+        .Table(_) => .Some((item_f32(l, v, 1)?, opt_item(l, v, 2)?))
+        _ => .Some((plain_f32(v)?, .None))
+    }
+}
+/// A number, and not text that reads as one.
+fn plain_f32(v: lua.Value) -> f32 fails { lua.LuaError } {
+    match v {
+        .Num(n) => n.to_f32()
+        .Int(n) => n.to_f32()
+        _ => fail bad("want a number, got ${v.kind_name()}")
+    }
+}
+
+// ---- work
+
+fn hand_named(st: paint.Style, name: str) -> paint.Handling from {} fails { lua.LuaError } {
+    if name == "body" { st.body() } else if name == "broad" { st.broad() } else if name == "detail" { st.detail() } else if name == "hatch" { st.hatch() }
+    else if name == "glaze" { st.glaze() } else if name == "scumble" { st.scumble() }
+    else if name == "blend" { st.blend() ?? fail bad("this style has no blender") }
+    else { fail bad("hand ${quoted(name)}: broad, body, detail, hatch, glaze, scumble or blend") }
+}
+fn lend<T>(v: Option<T>) -> Option<view T> from { v } { if v is .Some(q) { .Some(q) } else { .None } }
+const EDGE_KEYS: [str; 8] = ["found", "soft", "lost", "period", "seed", "quality", "waver", "reach"]
+/// How lost the edge of `whole` is at each place: 0 found, 1 lost. `b` is where a function is asked.
+pub fn Studio.edge_quality(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: paint.Mask, b: [f32; 4], seed: u64) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let f = whole.f
+    match v {
+        .Str(_) => {
+            let w = l.text_of(v)
+            let q: f32 = if w == "found" || w == "crisp" || w == "hard" { 0.0 } else if w == "firm" { 0.25 } else if w == "soft" { 0.5 } else if w == "loose" { 0.75 } else if w == "lost" { 1.0 }
+                else { fail bad("edge ${quoted(w)}: \"found\", \"firm\", \"soft\", \"loose\" or \"lost\" (or a number 0..1, a function, a mask or a table)") }
+            paint.Mask { f, data: Vec.filled(f.w * f.h, q) }
+        }
+        .User { kind: MASK, .. } => s.paint_mask_of(v)?
+        .Table(_) => {
+            check_keys(l, v, EDGE_KEYS, "edge")?
+            let own = field(l, v, "quality")
+            if !(own is .Nil) { return s.edge_quality(mut l, own, whole, b, seed)? }
+            let found = num_or(l, v, "found", 0.0)?
+            let soft = num_or(l, v, "soft", 0.0)?
+            let lost = num_or(l, v, "lost", 0.0)?
+            if !(found >= 0.0 && soft >= 0.0 && lost >= 0.0) || found + soft + lost <= 0.0 { fail bad("edge={found=, soft=, lost=}: shares of the contour, at least one above 0") }
+            let period = num_or(l, v, "period", 40.0)?
+            paint.stretches(whole, (found, soft, lost), period, 6.0, opt_whole(l, v, "seed", "u64")? ?? seed)
+        }
+        _ => {
+            let g = s.scalar_field(mut l, v, b, "edge")?
+            paint.Mask.from_fn(f) { x, y => paint.fclamp(g.at(x, y), 0.0, 1.0) }
+        }
+    }
+}
+/// Works `whole` as `o` says. `preset` is the hand when `o` names none: "" or "blend".
+fn Studio.work(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, o: lua.Value, preset: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    check_keys(l, o, WORK_KEYS, "work")?
+    let (narrowed, limit) = s.restrict_mask(mut l, o, whole)?
+    if narrowed is .Some(m) { s.work_over(mut l, whole, m, move limit, o, preset)? } else { s.work_over(mut l, whole, whole, move limit, o, preset)? }
+}
+/// The same, where `mask` is what depth leaves of `whole`, and paint may not leave `limit0`.
+fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: paint.Mask, move limit0: Option<paint.Mask>, o: lua.Value, preset: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let f = s.frame()?
+    let hand = opt_text(l, o, "hand")? ?? (if preset == "" { "body" } else { preset.clone() })
+    let blending = hand == "blend" || (opt_flag(l, o, "blender") ?? false)
+    // The piles, and with `piles=` how much of each goes where.
+    let graded: Vec<Pile> = []
+    let weights: Vec<lua.Value> = []
+    let has_piles = false
+    if opt_part(l, o, "piles")? is .Some(list) {
+        has_piles = true
+        let i: i64 = 1
+        while !(l.get_int(list, i) is .Nil) {
+            let e = l.get_int(list, i)
+            i += 1
+            if !(e is .Table(_)) { fail unfit(l, e, "table") }
+            let w = item(l, e, 2)
+            if w is .Num(n) { if !n.is_finite() { fail bad("work piles: a weight is a number or function(x, y), not ${rust_f64(n)}") } }
+            graded.push(s.pass_pile(item(l, e, 1), "work piles")?)
+            weights.push(w)
+        }
+        if graded.is_empty() { fail bad("work: piles={{pile, weight}, ...} needs at least one pile") }
+    }
+    let pv = field(l, o, "pile")
+    let pile: Option<Pile> = if pv is .Nil && has_piles { .Some(graded[0].clone()) } else if pv is .Nil && blending { .None } else { .Some(s.pass_pile(pv, "work")?) }
+
+    // The handling looks at the palette while the studio changes.
+    let style = s.style.clone()
+    let h = hand_named(style, hand)?
+    if s.canvas.on.glaze_film {
+        if hand == "glaze" { h.film = .Some(paint.Style.GLAZE_FILM) } else if hand == "scumble" { h.film = .Some(paint.Style.SCUMBLE_FILM) }
+    }
+    let tv = field(l, o, "tool")
+    if !(tv is .Nil) { h.tool = s.tool_of(l, tv)? }
+    let longest = paint.fmax(h.length[1], h.length[0])
+    if pair(l, o, "length")? is .Some(p) { h.length = [p.0, p.1] }
+    let (b, bounds) = support(mask, paint.fmax(h.length[1], longest) + h.tool.width * 2.0)
+    if num(l, o, "coverage")? is .Some(v) {
+        if !(v.is_finite() && v >= 0.0) { fail plain("engine panic: Handling::coverage must be finite and ≥ 0, got ${rust_f32(v)}") }
+        h.coverage = v
+    }
+    let av = field(l, o, "angle")
+    if !(av is .Nil) { h.angle = s.angle_field(mut l, av, b)? }
+    if num(l, o, "angle_jitter")? is .Some(v) { h.angle_jitter = v }
+    if opt_flag(l, o, "hug") is .Some(v) { h.hug = v }
+    if pile is .Some(p) {
+        h.pile = .Some(paint.Piled { palette: style.palette, pile: p.mix.clone(), medium: paint.fclamp(p.medium, -0.5, 1.0) })
+        h.thinner = p.thinner ?? 0.0
+    }
+    if num(l, o, "streak")? is .Some(v) { h.part = paint.Part { streak: check_range(v, 0.0, 1.0, "work: streak is 0..1 (how unevenly each dip loads the brush)")?, ..paint.PART_ALL } }
+    let after: Option<Pile> = .None
+    if opt_part(l, o, "second")? is .Some(t) {
+        check_keys(l, t, ["pile", "load", "side", "share", "streak"], "work second")?
+        if pile is .None { fail bad("work: second= is a second dip after the pile's; give pile= too") }
+        let p2 = s.pass_pile(field(l, t, "pile"), "work second")?
+        let part = brush_part(l, t, "work second")?
+        let load = check_load(num(l, t, "load")?, 0.4, true, false, "work second")?
+        h.second = .Some(paint.Second { palette: style.palette, pile: p2.mix.clone(), medium: p2.medium, thinner: p2.thinner ?? 0.0, load, part })
+        after = .Some(move p2)
+    }
+    if opt_flag(l, o, "fill") is .Some(v) { h.fill = v }
+    let lv = field(l, o, "load_at")
+    if !(lv is .Nil) { h.load_at = .Some(s.scalar_field(mut l, lv, b, "load_at")?) }
+    if graded.len() >= 2 {
+        let at: Vec<paint.PileAt> = []
+        for i in 0..graded.len() {
+            if weights[i] is .Nil { fail bad("work piles: each entry is {pile, weight} (a number or function(x, y))") }
+            let weight = s.scalar_field(mut l, weights[i], b, "work piles weight")?
+            at.push(paint.PileAt { pile: graded[i].mix.clone(), medium: graded[i].medium, thinner: graded[i].thinner ?? 0.0, weight })
+        }
+        h.piles_at = .Some(move at)
+    }
+    let sv = field(l, o, "scale_at")
+    if !(sv is .Nil) { h.scale_at = .Some(s.scalar_field(mut l, sv, b, "scale_at")?) }
+    let cv = field(l, o, "cut_in")
+    if !(cv is .Nil) { h.cut_in = .Some(s.tool_of(l, cv)?) }
+    if pair(l, o, "pressure")? is .Some(p) { h.pressure = [p.0, p.1] }
+    if orient_of(l, field(l, o, "orient"))? is .Some(a) { h.orient = a }
+    if dips_of(l, o, h.dip_every, h.load, h.wipe)? is .Some(d) { h.set_dips(d.0, d.1, d.2) }
+    if num(l, o, "load")? is .Some(v) { h.load = v }
+    if opt_flag(l, o, "blender") ?? false { h.blender = true }
+    if opt_whole(l, o, "scrub", "usize")? is .Some(n) { h.scrub = n }
+    let (clips, limit) = s.pass_clip(l, o, move limit0)?
+    if clips is .Some(c) { h.clip = c }
+    if num(l, o, "threshold")? is .Some(v) { h.threshold = v }
+    if pair(l, o, "ramps")? is .Some(p) { h.ramps = [p.0, p.1] }
+    if num(l, o, "shake")? is .Some(v) { h.shake = v }
+    let seed = s.seed_of(l, o)?
+    let ev = field(l, o, "edge")
+    let fence: Option<paint.Fence> = .None
+    if !(ev is .Nil) {
+        if h.cut_in.is_some() { fail bad("work: edge= and cut_in= both say how the edge is made; give one") }
+        let es = seed ^ 0xED6E_F00D
+        let q = s.edge_quality(mut l, ev, mask, b, es)?
+        let (waver, reach): (f32, f32) = if ev is .Table(_) { (num_or(l, ev, "waver", 1.0)?, num_or(l, ev, "reach", 1.0)?) } else { (1.0, 1.0) }
+        fence = .Some(paint.Fence.new(mask, q, h.tool.width, waver, reach, es)?)
+        h.clip = true
+    }
+    h.fence = lend(fence)
+    if opt_flag(l, o, "ruler") ?? false { h.set_ruler() }
+    if num_or_two(l, o, "curve")? is .Some(c) { h.curve = c.0; h.wave = c.1 ?? h.wave }
+    if num(l, o, "cross")? is .Some(v) { h.cross = v }
+    if pair(l, o, "drift")? is .Some(p) { h.drift = [p.0, paint.fmax(p.1, 1.0)] }
+    if num(l, o, "tail")? is .Some(v) { h.tail = paint.fclamp(v, 0.0, 1.0) }
+    if num(l, o, "broken")? is .Some(v) { h.broken = paint.fclamp(v, 0.0, 1.0) }
+    if num(l, o, "swell")? is .Some(v) { h.swell = v }
+    if num(l, o, "clump")? is .Some(v) { h.clump = paint.fclamp(v, 0.0, 1.0) }
+    if num(l, o, "mix_jitter")? is .Some(v) { h.mix_jitter = v }
+    let ov = field(l, o, "order")
+    if ov is .Str(_) {
+        let w = l.text_of(ov)
+        h.order = .Some(if w == "passages" { .Passages } else if w == "scatter" { .Scatter } else if w == "down" { .Sweep(std.f32.HALF_PI) } else if w == "across" { .Sweep(0.0) }
+            else { fail bad("order ${quoted(w)}: \"passages\", \"scatter\", \"down\", \"across\" or a sweep angle") })
+    } else if !(ov is .Nil) { h.order = .Some(.Sweep(plain_f32(ov)?)) }
+    // A blender or a glaze goes no further past the mask than half its own width.
+    if s.tubes.blend_at_masks && !h.clip && (blending || hand == "glaze") && !(field(l, o, "clip") is .User { .. }) {
+        let half = h.tool.width * 0.5
+        let near = whole.reach { x, y => half * h.scale_here(f, x, y) }
+        limit = .Some(if limit is .Some(q) { near.mul(q) } else { near })
+    }
+    h.limit = lend(limit)
+    check_tool(h.tool)?
+    let sources: Vec<Pile> = []
+    if !h.blender && pile is .Some(p) {
+        for g in graded { sources.push(g.clone()) }
+        sources.push(p.clone())
+        if after is .Some(p2) { sources.push(p2.clone()) }
+    }
+    let dips = s.board_dips(move sources, h.mix_jitter)
+    let verb: str = if preset == "blend" { "blend" } else { "work" }
+    let note = s.pass_begin(l, o, mask, bounds, verb)?
+    // The recorders come out of the studio while the canvas is lent.
+    let rec = std.mem.take(mut s.frames)
+    let r: Result<(), paint.PaintError> = try s.canvas.work_with(mut s.p.piles, mask, h, seed, mut dips) { c => frames_passed(mut rec, c) }
+    s.frames = move rec
+    if r is .Err(e) { fail bad(e.msg) }
+    s.pass_end(note, whole, mask, verb, dips)?
+}

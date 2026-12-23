@@ -1,0 +1,441 @@
+/// The interpreter's loop (lvm.c). `Lua.step` does any instruction in full.
+namespace lua
+
+@inline(always) priv fn Lua.reg(l: Lua, r: u32) -> Value { l.stack[l.cur.base + r] }
+@inline(always) priv fn Lua.set_reg(mut l: Lua, r: u32, v: Value) { l.stack[l.cur.base + r] = v }
+@inline(always) priv fn Lua.k(l: Lua, n: u32) -> Value { l.consts[l.cur.kb + n] }
+@inline(always) priv fn Lua.rk_c(l: Lua, i: u32) -> Value { if i_k(i) { l.k(i_c(i)) } else { l.reg(i_c(i)) } }
+/// After a test: takes the jump that follows, or skips it.
+@inline(always)
+priv fn Lua.branch(mut l: Lua, i: u32, cond: bool) {
+    if cond != i_k(i) { l.cur.pc += 1 } else { l.cur.pc = (l.cur.pc.to_i32() + i_sj(l.code[l.cur.pc]) + 1).to_u32() }
+}
+
+@cold
+priv fn Lua.tick(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    if l.limits.tick_every == 0 {
+        l.budget = std.i64.MAX
+        return
+    }
+    l.budget = l.limits.tick_every.to_i64()
+    // the line of the outermost chunk
+    let line: u32 = 0
+    let n: u64 = 0
+    while l.frame_at(n) is .Some(f) {
+        if f.is_lua() && l.ss.get(l.protos[f.proto].source).starts_with(b"chunk ") { line = l.frame_line(f) }
+        n += 1
+    }
+    // an open list of results may be waiting below `top`
+    let top = l.top
+    l.top = umax(top, l.cur.top.to_u64())
+    match move host(mut l, .Tick(line.to_u64())) {
+        .Ok(_) => l.top = top
+        .Err(e) => {
+            e.kind = .Stopped
+            fail l.host_error(e)
+        }
+    }
+}
+@inline(always)
+priv fn Lua.spend(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    l.budget -= 1
+    if l.budget < 0 { l.tick(host)? }
+}
+/// Back from a Lua function whose results are the top `n` values. True if the loop is to end.
+@inline
+priv fn Lua.return_from(mut l: Lua, n: u64) -> bool {
+    let fresh = l.cur.flags & FR_FRESH != 0
+    l.finish_call(n)
+    fresh
+}
+/// Copies the `n`th extra argument and on; `want` < 0 for all.
+priv fn Lua.varargs(mut l: Lua, i: u32) fails { LuaError } {
+    let to = l.cur.base.to_u64() + i_a(i).to_u64()
+    let want = i_c(i).to_i64() - 1
+    let have = l.cur.extra.to_u64()
+    let tab: u32 = NONE
+    if i_k(i) {
+        if l.reg(i_b(i)) is .Table(t) { tab = t }
+        let n = l.tabs[tab].get_str(l.ss, l.names.n)
+        let ok = false
+        if n is .Int(x) && x >= 0 && x <= 1073741823 {
+            have = x.to_u64()
+            ok = true
+        }
+        if !ok { fail l.rt("vararg table has no proper 'n'") }
+    }
+    let wanted = if want < 0 { have } else { want.to_u64() }
+    if want < 0 {
+        l.top = to
+        l.need(have)?
+        l.top = to + have
+    }
+    for j in 0..wanted {
+        l.stack[to + j] = if j >= have { .Nil } else if tab != NONE { l.tabs[tab].get_int(j.to_i64() + 1) } else { l.stack[l.cur.func.to_u64() - have + j] }
+    }
+}
+/// At the start of a vararg function: puts the extra arguments out of the way, or in a table.
+priv fn Lua.prep_varargs(mut l: Lua) fails { LuaError } {
+    let func = l.cur.func.to_u64()
+    let total = l.top - func - 1
+    let params = l.protos[l.cur.proto].params.to_u64()
+    let extra = total - params
+    if l.protos[l.cur.proto].flag & PF_VARARG_TABLE != 0 {
+        let t = l.sized_table(extra.to_u32(), 1)
+        l.used += l.tabs[t].set(mut l.ss, .Str(l.names.n), .Int(extra.to_i64()))
+        for i in 0..extra { l.used += l.tabs[t].set(mut l.ss, .Int(i.to_i64() + 1), l.stack[func + 1 + params + i]) }
+        l.stack[func + 1 + params] = .Table(t)
+        return
+    }
+    l.need(l.protos[l.cur.proto].max_stack.to_u64() + 1 + params)?
+    let to = l.top
+    for i in 0..params + 1 {
+        l.stack[to + i] = l.stack[func + i]
+        if i > 0 { l.stack[func + i] = .Nil }
+    }
+    l.stack[to + params + 1] = .Nil
+    let up = (total + 1).to_u32()
+    l.cur.func += up
+    l.cur.base += up
+    l.cur.top += up
+    l.cur.extra = extra.to_u32()
+    l.top = to + params + 1
+}
+/// Sets up a numeric loop; false if it doesn't run.
+@overflow(wrap)
+priv fn Lua.for_prep(mut l: Lua, a: u32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> bool fails { LuaError } {
+    let init = l.reg(a)
+    let limit = l.reg(a + 1)
+    let step = l.reg(a + 2)
+    if init is .Int(from) && step is .Int(by) {
+        if by == 0 { fail l.rt("'for' step is zero") }
+        let to: i64 = 0
+        let v = limit
+        if v is .Str(s) { v = num_parse(l.ss.get(s)) }
+        match v {
+            .Int(x) => to = x
+            .Num(x) => {
+                let r = if by < 0 { x.ceil() } else { x.floor() }
+                if exact_int(r) is .Some(n) { to = n } else if x > 0.0 {
+                    if by < 0 { return false }
+                    to = std.i64.MAX
+                } else {
+                    if by > 0 { return false }
+                    to = std.i64.MIN
+                }
+            }
+            _ => fail l.for_error(limit, "limit", host)
+        }
+        if if by > 0 { from > to } else { from < to } { return false }
+        let count: u64 = 0
+        if by > 0 {
+            count = to.to_u64() - from.to_u64()
+            if by != 1 { count /= by.to_u64() }
+        } else {
+            count = from.to_u64() - to.to_u64()
+            count /= (0 - (by + 1)).to_u64() + 1
+        }
+        l.set_reg(a, .Int(count.to_i64()))
+        l.set_reg(a + 1, .Int(by))
+        l.set_reg(a + 2, .Int(from))
+        return true
+    }
+    let .Some(to) = l.to_num(limit) else { fail l.for_error(limit, "limit", host) }
+    let .Some(by) = l.to_num(step) else { fail l.for_error(step, "step", host) }
+    let .Some(from) = l.to_num(init) else { fail l.for_error(init, "initial value", host) }
+    if by == 0.0 { fail l.rt("'for' step is zero") }
+    if if by > 0.0 { to < from } else { from < to } { return false }
+    l.set_reg(a, .Num(to))
+    l.set_reg(a + 1, .Num(by))
+    l.set_reg(a + 2, .Num(from))
+    true
+}
+@cold
+priv fn Lua.for_error(mut l: Lua, v: Value, what: str, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
+    let t = l.shown_type(v, host)
+    l.rt("bad 'for' $what (number expected, got $t)")
+}
+
+@inline(always)
+priv fn Lua.back_to(mut l: Lua, i: u32) { l.cur.pc -= i_bx(i) }
+
+/// Does one instruction. True when a function called from outside the loop has returned.
+@inline(never) @overflow(wrap)
+pub fn Lua.step(mut l: Lua, i: u32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> bool fails { LuaError } {
+    let a = i_a(i)
+    let op = i_op(i)
+    if op != OP_CALL && op != OP_TAILCALL && op != OP_RETURN && op != OP_SETLIST && op != OP_VARARGPREP { l.top = l.cur.top.to_u64() }
+    match op {
+        OP_MOVE => l.set_reg(a, l.reg(i_b(i)))
+        OP_LOADI => l.set_reg(a, .Int(i_sbx(i).to_i64()))
+        OP_LOADF => l.set_reg(a, .Num(i_sbx(i).to_f64()))
+        OP_LOADK => l.set_reg(a, l.k(i_bx(i)))
+        OP_LOADKX => {
+            l.set_reg(a, l.k(i_ax(l.code[l.cur.pc])))
+            l.cur.pc += 1
+        }
+        OP_LOADFALSE => l.set_reg(a, .Bool(false))
+        OP_LFALSESKIP => {
+            l.set_reg(a, .Bool(false))
+            l.cur.pc += 1
+        }
+        OP_LOADTRUE => l.set_reg(a, .Bool(true))
+        OP_LOADNIL => for r in a..a + i_b(i) + 1 { l.set_reg(r, .Nil) }
+        OP_GETUPVAL => l.set_reg(a, l.up_get(i_b(i)))
+        OP_SETUPVAL => l.up_set(i_b(i), l.reg(a))
+        OP_GETTABUP => {
+            let v = l.index(l.up_get(i_b(i)), l.k(i_c(i)), LOC_UP - i_b(i).to_i32(), host)?
+            l.set_reg(a, v)
+        }
+        OP_GETTABLE => {
+            let v = l.index(l.reg(i_b(i)), l.reg(i_c(i)), i_b(i).to_i32(), host)?
+            l.set_reg(a, v)
+        }
+        OP_GETI => {
+            let v = l.index(l.reg(i_b(i)), .Int(i_c(i).to_i64()), i_b(i).to_i32(), host)?
+            l.set_reg(a, v)
+        }
+        OP_GETFIELD => {
+            let v = l.index(l.reg(i_b(i)), l.k(i_c(i)), i_b(i).to_i32(), host)?
+            l.set_reg(a, v)
+        }
+        OP_SETTABUP => l.set_index(l.up_get(a), l.k(i_b(i)), l.rk_c(i), LOC_UP - a.to_i32(), host)?
+        OP_SETTABLE => l.set_index(l.reg(a), l.reg(i_b(i)), l.rk_c(i), a.to_i32(), host)?
+        OP_SETI => l.set_index(l.reg(a), .Int(i_b(i).to_i64()), l.rk_c(i), a.to_i32(), host)?
+        OP_SETFIELD => l.set_index(l.reg(a), l.k(i_b(i)), l.rk_c(i), a.to_i32(), host)?
+        OP_NEWTABLE => {
+            let h = i_vb(i)
+            if h > 0 { h = 1u32 << (h - 1) }
+            let n = i_vc(i)
+            if i_k(i) { n += i_ax(l.code[l.cur.pc]) * 1024 }
+            l.cur.pc += 1
+            let t = l.sized_table(n, h)
+            l.set_reg(a, .Table(t))
+            l.maybe_gc()?
+        }
+        OP_SELF => {
+            let o = l.reg(i_b(i))
+            l.set_reg(a + 1, o)
+            let v = l.index(o, l.k(i_c(i)), i_b(i).to_i32(), host)?
+            l.set_reg(a, v)
+        }
+        OP_ADDI => {
+            let b = l.reg(i_b(i))
+            if raw_arith(TM_ADD, b, .Int(i_sc(i).to_i64())) is .Some(v) {
+                l.set_reg(a, v)
+                l.cur.pc += 1
+            }
+        }
+        OP_SHLI => {
+            if raw_arith(TM_SHL, .Int(i_sc(i).to_i64()), l.reg(i_b(i))) is .Some(v) {
+                l.set_reg(a, v)
+                l.cur.pc += 1
+            }
+        }
+        OP_SHRI => {
+            if raw_arith(TM_SHR, l.reg(i_b(i)), .Int(i_sc(i).to_i64())) is .Some(v) {
+                l.set_reg(a, v)
+                l.cur.pc += 1
+            }
+        }
+        OP_ADDK | OP_SUBK | OP_MULK | OP_MODK | OP_POWK | OP_DIVK | OP_IDIVK | OP_BANDK | OP_BORK | OP_BXORK => l.bin_op(i, op - OP_ADDK + TM_ADD, l.reg(i_b(i)), l.k(i_c(i)))?
+        OP_ADD | OP_SUB | OP_MUL | OP_MOD | OP_POW | OP_DIV | OP_IDIV | OP_BAND | OP_BOR | OP_BXOR | OP_SHL | OP_SHR => l.bin_op(i, op - OP_ADD + TM_ADD, l.reg(i_b(i)), l.reg(i_c(i)))?
+        OP_MMBIN => {
+            let v = l.arith_tm(l.reg(a), l.reg(i_b(i)), i_c(i), a.to_i32(), i_b(i).to_i32(), host)?
+            l.set_reg(i_a(l.code[l.cur.pc - 2]), v)
+        }
+        OP_MMBINI | OP_MMBINK => {
+            let x = l.reg(a)
+            let y = if op == OP_MMBINI { Value.Int(i_sb(i).to_i64()) } else { l.k(i_b(i)) }
+            let v = if i_k(i) { l.arith_tm(y, x, i_c(i), LOC_NONE, a.to_i32(), host)? } else { l.arith_tm(x, y, i_c(i), a.to_i32(), LOC_NONE, host)? }
+            l.set_reg(i_a(l.code[l.cur.pc - 2]), v)
+        }
+        OP_UNM | OP_BNOT => {
+            let b = l.reg(i_b(i))
+            let r = i_b(i).to_i32()
+            let tm = if op == OP_UNM { TM_UNM } else { TM_BNOT }
+            let v: Value = .Nil
+            if raw_arith(tm, b, b) is .Some(x) { v = x } else { v = l.arith_tm(b, b, tm, r, r, host)? }
+            l.set_reg(a, v)
+        }
+        OP_NOT => l.set_reg(a, .Bool(!l.reg(i_b(i)).truthy()))
+        OP_LEN => {
+            let v = l.length_of(l.reg(i_b(i)), i_b(i).to_i32(), host)?
+            l.set_reg(a, v)
+        }
+        OP_CONCAT => {
+            l.top = l.cur.base.to_u64() + a.to_u64() + i_b(i).to_u64()
+            l.concat(i_b(i).to_u64(), host)?
+            l.maybe_gc()?
+        }
+        OP_CLOSE => l.close_all(l.cur.base.to_u64() + a.to_u64(), false, host)?
+        OP_TBC => l.mark_tbc(l.cur.base.to_u64() + a.to_u64(), host)?
+        OP_JMP => {
+            l.cur.pc = (l.cur.pc.to_i32() + i_sj(i)).to_u32()
+            l.spend(host)?
+        }
+        OP_EQ => {
+            let c = l.equal(l.reg(a), l.reg(i_b(i)), host)?
+            l.branch(i, c)
+        }
+        OP_LT | OP_LE => {
+            let c = l.less(l.reg(a), l.reg(i_b(i)), op == OP_LE, host)?
+            l.branch(i, c)
+        }
+        OP_EQK => l.branch(i, raw_equal(l.reg(a), l.k(i_b(i))))
+        OP_EQI => l.branch(i, raw_equal(l.reg(a), .Int(i_sb(i).to_i64())))
+        OP_LTI | OP_LEI | OP_GTI | OP_GEI => {
+            let im: Value = if i_c(i) != 0 { .Num(i_sb(i).to_f64()) } else { .Int(i_sb(i).to_i64()) }
+            let c = if op <= OP_LEI { l.less(l.reg(a), im, op == OP_LEI, host)? } else { l.less(im, l.reg(a), op == OP_GEI, host)? }
+            l.branch(i, c)
+        }
+        OP_TEST => l.branch(i, l.reg(a).truthy())
+        OP_TESTSET => {
+            let b = l.reg(i_b(i))
+            if b.truthy() != i_k(i) { l.cur.pc += 1 } else {
+                l.set_reg(a, b)
+                l.branch(i, i_k(i))
+            }
+        }
+        OP_CALL => {
+            let func = l.cur.base.to_u64() + a.to_u64()
+            let b = i_b(i)
+            if b != 0 { l.top = func + b.to_u64() }
+            let _ = l.pre_call(func, i_c(i).to_i32() - 1, host)?
+            l.spend(host)?
+            l.maybe_gc()?
+        }
+        OP_TAILCALL => {
+            let func = l.cur.base.to_u64() + a.to_u64()
+            let b = i_b(i)
+            if b != 0 { l.top = func + b.to_u64() }
+            if i_k(i) { l.close_ups(l.cur.base.to_u64()) }
+            let delta = if i_c(i) != 0 { l.cur.extra + i_c(i) } else { 0 }
+            let up = l.cur
+            let lua = l.pre_call(func, -1, host)?
+            if lua {
+                // take the caller's place
+                let to = (up.func - delta).to_u64()
+                let n = l.top - func
+                for j in 0..n { l.stack[to + j] = l.stack[func + j] }
+                let shift = (func - to).to_u32()
+                l.cur.func -= shift
+                l.cur.base -= shift
+                l.cur.top -= shift
+                l.cur.want = up.want
+                l.cur.flags = up.flags & FR_FRESH | FR_TAIL
+                l.top = to + n
+                l.frames.truncate(l.frames.len() - 1)
+                l.spend(host)?
+            } else {
+                let n = l.top - func
+                l.cur.func -= delta
+                l.maybe_gc()?
+                return l.return_from(n)
+            }
+        }
+        OP_RETURN => {
+            let from = l.cur.base.to_u64() + a.to_u64()
+            let n = if i_b(i) == 0 { l.top - from } else { i_b(i).to_u64() - 1 }
+            if i_k(i) {
+                l.top = umax(from + n, l.cur.top.to_u64())
+                l.close_all(l.cur.base.to_u64(), true, host)?
+            }
+            if i_c(i) != 0 { l.cur.func -= l.cur.extra + i_c(i) }
+            l.top = from + n
+            return l.return_from(n)
+        }
+        OP_RETURN0 => return l.return_from(0)
+        OP_RETURN1 => {
+            l.top = l.cur.base.to_u64() + a.to_u64() + 1
+            return l.return_from(1)
+        }
+        OP_FORLOOP => {
+            if l.reg(a + 1) is .Int(by) {
+                if l.reg(a) is .Int(count) && count != 0 && l.reg(a + 2) is .Int(x) {
+                    l.set_reg(a, .Int(count - 1))
+                    l.set_reg(a + 2, .Int(x + by))
+                    l.back_to(i)
+                }
+            } else {
+                let by = num_of(l.reg(a + 1))
+                let limit = num_of(l.reg(a))
+                let x = num_of(l.reg(a + 2)) + by
+                if if by > 0.0 { x <= limit } else { limit <= x } {
+                    l.set_reg(a + 2, .Num(x))
+                    l.back_to(i)
+                }
+            }
+            l.spend(host)?
+        }
+        OP_FORPREP => if !l.for_prep(a, host)? { l.cur.pc += i_bx(i) + 1 }
+        OP_TFORPREP => {
+            let t = l.reg(a + 3)
+            l.set_reg(a + 3, l.reg(a + 2))
+            l.set_reg(a + 2, t)
+            l.mark_tbc((l.cur.base + a + 2).to_u64(), host)?
+            l.cur.pc += i_bx(i)
+        }
+        OP_TFORCALL => {
+            l.set_reg(a + 5, l.reg(a + 3))
+            l.set_reg(a + 4, l.reg(a + 1))
+            l.set_reg(a + 3, l.reg(a))
+            let func = l.cur.base.to_u64() + a.to_u64() + 3
+            l.top = func + 3
+            let _ = l.pre_call(func, i_c(i).to_i32(), host)?
+            l.spend(host)?
+            l.maybe_gc()?
+        }
+        OP_TFORLOOP => if !(l.reg(a + 3) is .Nil) { l.back_to(i) }
+        OP_SETLIST => {
+            let at = l.cur.base.to_u64() + a.to_u64()
+            let n = i_vb(i).to_u64()
+            let last = i_vc(i).to_u64()
+            if n == 0 { n = l.top - at - 1 }
+            if i_k(i) {
+                last += i_ax(l.code[l.cur.pc]).to_u64() * 1024
+                l.cur.pc += 1
+            }
+            last += n
+            if l.stack[at] is .Table(t) {
+                if last > l.tabs[t].arr.len() { l.used += l.tabs[t].resize_array(l.ss, last.to_u32()) }
+                for j in 1..n + 1 { l.tabs[t].arr[last - n + j - 1] = l.stack[at + j] }
+            }
+            l.top = l.cur.top.to_u64()
+        }
+        OP_CLOSURE => {
+            let f = l.closure(l.protos[l.cur.proto].protos[i_bx(i)])
+            l.set_reg(a, f)
+            l.maybe_gc()?
+        }
+        OP_VARARG => l.varargs(i)?
+        OP_GETVARG => {
+            let k = l.reg(i_c(i))
+            let v: Value = .Nil
+            if int_of(k) is .Some(n) { if n >= 1 && n <= l.cur.extra.to_i64() { v = l.stack[l.cur.func.to_u64() - l.cur.extra.to_u64() + n.to_u64() - 1] } }
+            else if k is .Str(s) && s == l.names.n { v = .Int(l.cur.extra.to_i64()) }
+            l.set_reg(a, v)
+        }
+        OP_ERRNNIL => if !(l.reg(a) is .Nil) {
+            let name = "?"
+            if i_bx(i) > 0 && l.k(i_bx(i) - 1) is .Str(s) { name = l.lossy(s) }
+            fail l.rt("global '$name' already defined")
+        }
+        OP_VARARGPREP => l.prep_varargs()?
+        _ => {}
+    }
+    false
+}
+/// An operator on two operands: does it and skips the metamethod instruction that follows, or
+/// leaves it to that.
+@inline
+priv fn Lua.bin_op(mut l: Lua, i: u32, tm: u32, b: Value, c: Value) fails { LuaError } {
+    if raw_arith(tm, b, c) is .Some(v) {
+        l.set_reg(i_a(i), v)
+        l.cur.pc += 1
+        return
+    }
+    if (tm == TM_IDIV || tm == TM_MOD) && b is .Int(_) && c is .Int(_) {
+        fail l.rt(if tm == TM_IDIV { "attempt to divide by zero" } else { "attempt to perform 'n%0'" })
+    }
+}

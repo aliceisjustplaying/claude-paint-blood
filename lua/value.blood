@@ -1,0 +1,18 @@
+/// A Lua 5.5 interpreter whose whole state is plain owned data: cloning a `Lua` is a snapshot.
+namespace lua
+
+/// A Lua value. Heap values are handles into the `Lua` that made them.
+@derive(Copy, Eq, bind.Pack)
+pub enum Value {
+    Nil
+    Bool(bool)
+    Int(i64)
+    Num(f64)
+    Str(u32)
+    Table(u32)
+    Fn(u32)
+    /// A function the host runs, by the host's own number.
+    Native(u32)
+    /// Something the host owns: what kind, and which.
+    User { kind: u32, id: u32 }
+}

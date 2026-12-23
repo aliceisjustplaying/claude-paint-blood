@@ -1,0 +1,71 @@
+/// Values that vary over the canvas. Blood closures can't be stored, and every field a painter
+/// gives ends up as one of these.
+namespace paint
+
+/// Values sampled on a grid of `step` units from `x0`, `y0`, read back bilinearly. `N` numbers a
+/// sample, `n` apart in `v`.
+@derive(keep.Keep)
+pub struct FieldGrid { pub x0: f32, pub y0: f32, pub step: f32, pub nx: u64, pub ny: u64, pub n: u64, pub v: Vec<f32> }
+pub fn FieldGrid.get(g: FieldGrid, x: f32, y: f32, k: u64) -> f32 {
+    let fx = fclamp((x - g.x0) / g.step, 0.0, (g.nx - 1).to_f32())
+    let fy = fclamp((y - g.y0) / g.step, 0.0, (g.ny - 1).to_f32())
+    let i = umin(fx.to_u64(), g.nx.saturating_sub(2))
+    let j = umin(fy.to_u64(), g.ny.saturating_sub(2))
+    let tx = fx - i.to_f32()
+    let ty = fy - j.to_f32()
+    let i1 = umin(i + 1, g.nx - 1)
+    let j1 = umin(j + 1, g.ny - 1)
+    let a = g.v[(j * g.nx + i) * g.n + k]
+    let b = g.v[(j * g.nx + i1) * g.n + k]
+    let c = g.v[(j1 * g.nx + i) * g.n + k]
+    let d = g.v[(j1 * g.nx + i1) * g.n + k]
+    (a * (1.0 - tx) + b * tx) * (1.0 - ty) + (c * (1.0 - tx) + d * tx) * ty
+}
+
+/// A slow wandering of `amount` either way (after a value noise `scale` units wide).
+@derive(keep.Keep, Copy)
+pub struct FieldTurn { pub scale: f32, pub amount: f32, pub seed: u64 }
+
+/// Which way a form's surface runs: down its slope, across that, or along its edges.
+@derive(keep.Keep, Copy, Eq)
+pub enum FormWay { Fall, Across, Edge }
+/// Angles read from a form, an edge's from samples `span` apart; 0 where the form shows nothing.
+@derive(keep.Keep)
+pub struct FormAngles { pub form: Form, pub way: FormWay, pub span: f32 }
+pub fn FormAngles.at(a: FormAngles, x: f32, y: f32) -> f32 {
+    let .Some(s) = a.form.sample(x, y) else { return 0.0 }
+    match a.way {
+        .Fall => s.fall()
+        .Across => s.across()
+        .Edge => a.form.edge_angle(x, y, a.span)
+    }
+}
+
+/// A number at each point. `Angle` grids hold cosine and sine; `Noise` reads 0..1.
+@derive(keep.Keep)
+pub enum Field {
+    Const(f32)
+    Grid(FieldGrid)
+    Angle(FieldGrid)
+    Noise(NoiseSource)
+    Turn(FieldTurn)
+    Form(FormAngles)
+}
+pub fn Field.at(f: Field, x: f32, y: f32) -> f32 {
+    match f {
+        .Const(v) => v
+        .Grid(g) => g.get(x, y, 0)
+        .Angle(g) => g.get(x, y, 1).atan2(g.get(x, y, 0))
+        .Noise(n) => n.get01(x, y)
+        .Turn(t) => t.amount * (vnoise(x / t.scale, y / t.scale, t.seed) - 0.5)
+        .Form(a) => a.at(x, y)
+    }
+}
+/// A colour at each point.
+pub enum ColorField { Const([f32; 3]), Grid(FieldGrid) }
+pub fn ColorField.at(f: ColorField, x: f32, y: f32) -> [f32; 3] {
+    match f {
+        .Const(c) => c
+        .Grid(g) => [g.get(x, y, 0), g.get(x, y, 1), g.get(x, y, 2)]
+    }
+}

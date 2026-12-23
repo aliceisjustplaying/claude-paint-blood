@@ -1,0 +1,228 @@
+/// Which pixels a stroke can reach, closely enough to run tiles side by side.
+namespace paint
+
+const FOOTPRINT_NORMAL_MAX: f32 = 3.464
+const FOOTPRINT_LAG: f32 = 0.6
+
+/// A box in f32 pixels.
+@derive(Copy)
+priv struct Fbox { x0: f32, y0: f32, x1: f32, y1: f32 }
+const FBOX_NONE: Fbox = Fbox { x0: std.f32.MAX, y0: std.f32.MAX, x1: std.f32.MIN, y1: std.f32.MIN }
+/// One place along a path.
+@derive(Copy)
+priv struct Along { d: f32, total: f32, at: Pt, dir: Pt }
+
+/// Any stroke along these points with this tool, whatever its pressure.
+pub fn footprint_planned(tool: Tool, pts: [Pt], shake: f32, orient: Orient, scale: f32, w: u64, h: u64) -> Option<Rect> fails { PaintError } {
+    let .Some(r) = footprint_bound(tool, pts, shake, orient, .None, scale, w, h) else { return .None }
+    let .Some(c) = footprint_conservative(tool, pts, shake, scale, w, h)? else { return .None }
+    r.meet(c)
+}
+/// This very stroke with this very brush.
+pub fn footprint_exact(held: Held, g: Gesture, id: u32, scale: f32, w: u64, h: u64) -> Option<Rect> fails { PaintError } {
+    let near = if held.tool.point > 0.0 { footprint_bound(held.tool, g.pts, g.shake, g.orient, .Some(g), scale, w, h) } else { footprint_hairs(held, g, id, scale, w, h) }
+    let .Some(r) = near else { return .None }
+    let .Some(c) = footprint_conservative(held.tool, g.pts, g.shake, scale, w, h)? else { return .None }
+    r.meet(c)
+}
+pub fn footprint_conservative(tool: Tool, pts: [Pt], shake: f32, scale: f32, w: u64, h: u64) -> Option<Rect> fails { PaintError } {
+    let .Some(r) = stroke_footprint(tool, pts, shake, scale, w, h) else { fail PaintError { msg: "non-finite brush footprint (gesture or tool parameters)" } }
+    r
+}
+/// How far any stroke reaches from its centre, in units.
+pub fn footprint_most_reach(at: [Pt], rects: [Rect], scale: f32) -> (f32, f32) {
+    let ex: f32 = 0.0
+    let ey: f32 = 0.0
+    for i in 0..at.len() {
+        let x = at[i].x * scale
+        let y = at[i].y * scale
+        ex = fmax(ex, fmax(x - rects[i].x0.to_f32(), rects[i].x1.to_f32() - x) / scale)
+        ey = fmax(ey, fmax(y - rects[i].y0.to_f32(), rects[i].y1.to_f32() - y) / scale)
+    }
+    (ex, ey)
+}
+/// How far nine tenths of the strokes reach from their centres, in units.
+pub fn footprint_tile_reach(at: [Pt], rects: [Rect], scale: f32) -> (f32, f32) {
+    let rx: Vec<f32> = Vec.with_capacity(at.len())
+    let ry: Vec<f32> = Vec.with_capacity(at.len())
+    for i in 0..at.len() {
+        let x = at[i].x * scale
+        let y = at[i].y * scale
+        rx.push(fmax(x - rects[i].x0.to_f32(), rects[i].x1.to_f32() - x) / scale)
+        ry.push(fmax(y - rects[i].y0.to_f32(), rects[i].y1.to_f32() - y) / scale)
+    }
+    (footprint_ninth(mut rx), footprint_ninth(mut ry))
+}
+priv fn footprint_ninth(mut v: Vec<f32>) -> f32 {
+    if v.len() == 0 { return 0.0 }
+    v.sort_by { a, b => total_cmp(a, b) }
+    v[umin((v.len().to_f32() * 0.9).to_u64(), v.len() - 1)]
+}
+
+/// How far out hairs are rooted: across, along, and in any direction.
+priv fn footprint_roots(kind: Kind) -> (f32, f32, f32) {
+    let j = 0.02 * FOOTPRINT_NORMAL_MAX
+    let rx: f32 = 1.0
+    let ry: f32 = 1.0
+    let r: f32 = 1.0
+    match kind {
+        .Round | .Rigger | .Blender => {}
+        .Filbert => { ry = 0.3 }
+        .Flat => {
+            ry = 0.18
+            r = (1.0f32).hypot(0.18)
+        }
+        .Fan => {
+            rx = exact_sin_cos(0.95).0
+            ry = 0.35 * (1.0 - exact_sin_cos(0.95).1) + 0.04
+            r = rx.hypot(ry)
+        }
+    }
+    (fmin(rx + j, ROOT_MAX), fmin(ry + j, ROOT_MAX), fmin(r + j * 1.414_213_6, ROOT_MAX * 1.414_213_6))
+}
+/// The places a stroke's contacts are made from, as `drag_on` steps them.
+priv fn footprint_walk(pts: [Pt], s: f32, step: f32) -> Vec<Along> {
+    let path = stroke_path(pts, s)
+    let arc = arclen(path)
+    let last = path.len() - 1
+    let total = arc[last]
+    let n = umax((total / step).ceil().to_u64(), 1)
+    let out: Vec<Along> = Vec.with_capacity(n + 1)
+    let seg: u64 = 0
+    let last_dir = pt(1.0, 0.0)
+    for k in 0..=n {
+        let d = fmin(k.to_f32() * step, total)
+        while seg + 1 < last && arc[seg + 1] < d { seg += 1 }
+        let len = fmax(arc[seg + 1] - arc[seg], 1e-6)
+        let f = fclamp((d - arc[seg]) / len, 0.0, 1.0)
+        let a = path[seg]
+        let b = path[seg + 1]
+        let dir = if len > 1e-3 { pt((b.x - a.x) / len, (b.y - a.y) / len) } else { last_dir }
+        last_dir = dir
+        out.push(Along { d, total, at: pt(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f), dir })
+    }
+    out
+}
+priv fn footprint_rb(tool: Tool, s: f32) -> f32 { fmax(tool.hair_radius() * s, if tool.point > 0.0 { FINE_RB } else { 0.55 }) }
+priv fn footprint_bend_rate(tool: Tool, step: f32, s: f32) -> f32 {
+    fclamp(1.0 - exact_exp(-(step / s) / (tool.length * fmax(0.25 + 0.75 * (1.0 - tool.stiffness), 0.0) + 1e-3)), 0.0, 1.0)
+}
+/// The pixels hairs in `b` touch and plough into.
+priv fn footprint_reach(tool: Tool, b: Fbox, rk: f32, off: f32, w: u64, h: u64) -> Option<Rect> {
+    let pad = (if tool.push > 0.0 { fmax(rk + 1.0, rk + 0.707_106_77 + 0.875 * off + 0.5) } else { rk + 1.0 }) + 1.0
+    if b.x0 > b.x1 || b.y0 > b.y1 { return .None }
+    bristle_box(b.x0, b.y0, b.x1, b.y1, pad, w, h) ?? .None
+}
+
+priv fn footprint_hairs(held: Held, g: Gesture, id: u32, s: f32, w: u64, h: u64) -> Option<Rect> {
+    if g.pts.len() == 0 { return .None }
+    let tool = held.tool
+    let rb = footprint_rb(tool, s)
+    let step = fmax(rb, 1.25)
+    let nb = held.bristles.len()
+    let tip: u64 = 0
+    for i in 0..nb { if held.bristles[i].thresh < held.bristles[tip].thresh { tip = i } }
+    let rate = footprint_bend_rate(tool, step, s)
+    let lw = (tool.width * 2.5 + 6.0) * s
+    let hs = id.to_u64() * 7919
+    let bends: Vec<Pt> = Vec.filled(nb, pt(0.0, 0.0))
+    let b = FBOX_NONE
+    for q in footprint_walk(g.pts, s, step) {
+        let off = g.shake * (0.05 * tool.width + 0.12) * s * (wander(q.d / lw, hs + 1) + 0.5 * wander(q.d / (lw * 0.37), hs + 2))
+        let hx = q.at.x - q.dir.y * off
+        let hy = q.at.y + q.dir.x * off
+        let p = fclamp(g.pressure_at(if q.total > 0.0 { q.d / q.total } else { 0.5 }) * (1.0 + g.shake * 0.14 * wander(q.d / (lw * 0.8), hs + 3)), 0.0, 1.0)
+        let (st, ct) = exact_sin_cos(g.orient.angle(q.dir))
+        let half = tool.width * 0.5 * s * (0.45 + 0.55 * p) * (1.0 + tool.splay * (p - 0.5))
+        let spread = tool.splay * p * 0.3
+        // The last step's hairs don't trail.
+        let lag: f32 = if q.d >= q.total { 0.0 } else { FOOTPRINT_LAG }
+        for i in 0..nb {
+            let thresh = held.bristles[i].thresh
+            if (p - thresh) / fmax(1.0 - thresh, 1e-3) <= 0.0 && !(i == tip && p > 0.0) { continue }
+            let wv = wander(q.d / s / fmax(tool.width, 2.0) * 1.3, held.bristles[i].seed) * tool.ragged
+            let ox = (held.bristles[i].rx + wv * 0.12) * half
+            let oy = (held.bristles[i].ry + wv * 0.05) * half
+            let rx = ox * ct - oy * st
+            let ry = ox * st + oy * ct
+            let trail = tool.length * s * held.bristles[i].len * p
+            bends[i].x += (-q.dir.x * trail + rx * spread - bends[i].x) * rate
+            bends[i].y += (-q.dir.y * trail + ry * spread - bends[i].y) * rate
+            for k in 0..2 {
+                let l: f32 = if k == 0 { FOOTPRINT_LAG } else { lag }
+                let x = hx + rx + bends[i].x * l
+                let y = hy + ry + bends[i].y * l
+                b = Fbox { x0: fmin(b.x0, x), y0: fmin(b.y0, y), x1: fmax(b.x1, x), y1: fmax(b.y1, y) }
+            }
+        }
+    }
+    footprint_reach(tool, b, rb, fmax(2.0 * fmin(tool.hair_radius() * s, rb), 3.0), w, h)
+}
+
+/// The widest half-width between two pressures.
+priv fn footprint_half_max(tool: Tool, s: f32, lo: f32, hi: f32) -> f32 {
+    let m = fmax(footprint_half(tool, s, lo), footprint_half(tool, s, hi))
+    if tool.splay > 0.0 {
+        let v = -(0.45 * tool.splay + 0.55 * (1.0 - 0.5 * tool.splay)) / (1.1 * tool.splay)
+        if v > lo && v < hi { m = fmax(m, footprint_half(tool, s, v)) }
+    }
+    m
+}
+priv fn footprint_half(tool: Tool, s: f32, p: f32) -> f32 { (tool.width * 0.5 * s * (0.45 + 0.55 * p) * (1.0 + tool.splay * (p - 0.5))).abs() }
+
+priv fn footprint_bound(tool: Tool, pts: [Pt], shake: f32, orient: Orient, g: Option<view Gesture>, s: f32, w: u64, h: u64) -> Option<Rect> {
+    if pts.len() == 0 { return .None }
+    let pointed = tool.point > 0.0
+    let rb = footprint_rb(tool, s)
+    let step = fmax(rb, 1.25)
+    let (rx, ry, rr) = footprint_roots(tool.kind)
+    let rag = tool.ragged
+    let rate = footprint_bend_rate(tool, step, s)
+    let ox = rx + 0.12 * rag
+    let oy = ry + 0.05 * rag
+    let far = rr + 0.13 * rag
+    let lmin = fclamp(1.0 - 0.15 * rag * FOOTPRINT_NORMAL_MAX, 0.4, LEN_MAX)
+    let lmax = fclamp(1.0 + 0.15 * rag * FOOTPRINT_NORMAL_MAX, 0.4, LEN_MAX)
+    let trail = tool.length * s
+    let drift = shake.abs() * (0.05 * tool.width + 0.12) * s * 1.5
+    let breathe = (shake * 0.14).abs()
+    let b = FBOX_NONE
+    // The least and most any hair can be bent, each way.
+    let bend = Fbox { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    for q in footprint_walk(pts, s, step) {
+        let plo: f32 = 0.0
+        let phi: f32 = 1.0
+        if g is .Some(v) {
+            let p = v.pressure_at(if q.total > 0.0 { q.d / q.total } else { 0.5 })
+            let pa = p * (1.0 - breathe)
+            let pb = p * (1.0 + breathe)
+            plo = fclamp(fmin(pa, pb), 0.0, 1.0)
+            phi = fclamp(fmax(pa, pb), 0.0, 1.0)
+        }
+        if phi <= 0.0 { continue }
+        let half = footprint_half_max(tool, s, plo, phi)
+        let (st, ct) = exact_sin_cos(orient.angle(q.dir))
+        let rot_x = fmin(ox * ct.abs() + oy * st.abs(), far) * half
+        let rot_y = fmin(ox * st.abs() + oy * ct.abs(), far) * half
+        let spread = tool.splay * phi * 0.3
+        let ta = -trail * lmin * plo
+        let tb = -trail * lmax * phi
+        bend.x0 += rate * fmin(fmin(q.dir.x * ta, q.dir.x * tb) - spread * rot_x - bend.x0, 0.0)
+        bend.x1 += rate * fmax(fmax(q.dir.x * ta, q.dir.x * tb) + spread * rot_x - bend.x1, 0.0)
+        bend.y0 += rate * fmin(fmin(q.dir.y * ta, q.dir.y * tb) - spread * rot_y - bend.y0, 0.0)
+        bend.y1 += rate * fmax(fmax(q.dir.y * ta, q.dir.y * tb) + spread * rot_y - bend.y1, 0.0)
+        let sx = q.dir.y.abs() * drift
+        let sy = q.dir.x.abs() * drift
+        b = Fbox {
+            x0: fmin(b.x0, q.at.x - sx - rot_x + FOOTPRINT_LAG * bend.x0), y0: fmin(b.y0, q.at.y - sy - rot_y + FOOTPRINT_LAG * bend.y0),
+            x1: fmax(b.x1, q.at.x + sx + rot_x + FOOTPRINT_LAG * bend.x1), y1: fmax(b.y1, q.at.y + sy + rot_y + FOOTPRINT_LAG * bend.y1),
+        }
+    }
+    let widest = tool.width * 0.5 * s * (1.0 + tool.splay * 0.5)
+    if pointed {
+        let extra = widest + step
+        let rk = fmax(widest, rb)
+        return footprint_reach(tool, Fbox { x0: b.x0 - extra, y0: b.y0 - extra, x1: b.x1 + extra, y1: b.y1 + extra }, rk, 2.0 * rk, w, h)
+    }
+    footprint_reach(tool, b, rb, fmax(2.0 * rb, 3.0), w, h)
+}

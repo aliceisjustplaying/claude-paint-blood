@@ -1,0 +1,88 @@
+/// A JPEG of the painting after every chunk, for whoever watches it being made: `frames/000012.jpg` and
+/// `frames/index.tsv` (chunk, hand seconds, whether anything is painted yet).
+namespace easel
+
+/// What the bare ground looks like, to tell when the first paint is on it.
+pub fn ground_signature(c: paint.Canvas) -> u64 {
+    let h = FNV
+    for p in c.px { for v in p { h = fnv_word(h, v.to_bits()) } }
+    for v in c.height { h = fnv_word(h, v.to_bits()) }
+    h
+}
+@overflow(wrap) @inline fn fnv_word(h: u64, v: u32) -> u64 { (h ^ v.to_u64()) * 0x100000001b3 }
+
+/// Writes chunk `n`'s frame from its picture in gallery light, once.
+pub fn write_live_frame(c: paint.Canvas, ground: u64, dir: str, n: u64, picture: Picture) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let path = "$dir/${pad0(n, 6)}.jpg"
+    make_dirs(dir)?
+    let exists = there(path)
+    if exists { for row in recover_index(dir)?.lines() { if row.starts_with("$n\t") { return } } }
+    // The row waits beside the frame until both are down.
+    let pending = "$dir/${pad0(n, 6)}.index-pending"
+    if !there(pending) {
+        let painted = c.drawing.is_some() || c.wet_total() > 0.0 || ground_signature(c) != ground
+        write_atomic(pending, std.bytes.of_str("$n\t${rust_f64(c.tally.secs)}\t${if painted { "1" } else { "0" }}\n"))?
+    }
+    if exists { let _ = recover_index(dir)?; return }
+    let from = std.perf.now_ns()
+    let k = 1920.0 / paint.umax(picture.w, picture.h).to_f64()
+    let small = picture.thumbnail(paint.umax((picture.w.to_f64() * k).round().to_u64(), 1), paint.umax((picture.h.to_f64() * k).round().to_u64(), 1))?
+    let jpeg = small.jpeg(90)?
+    write_atomic(path, jpeg)?
+    let _ = recover_index(dir)?
+    log_line("timelapse: chunk $n, ${fixed(elapsed(from), 3)}s, ${jpeg.len()} bytes, ${small.w}x${small.h}")
+}
+/// The index with every waiting row whose frame is there put in, by chunk.
+fn recover_index(dir: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let index = "$dir/index.tsv"
+    let text = if there(index) { read_file_text(index)? } else { "chunk\thand_s\tpainted\n" }
+    let rows: Vec<(u64, str)> = []
+    let lines = text.lines()
+    for i in 1..lines.len() { rows.push((row_chunk(lines[i]), lines[i].clone())) }
+    let used: Vec<str> = []
+    let changed = false
+    for e in std.sys.Fs.list(dir) catch { e => fail path_trouble(dir, e) } {
+        if !e.name.ends_with(".index-pending") { continue }
+        let n = std.num.parse_u64(e.name[..e.name.len() - 14]) ?? 0
+        if n == 0 || !there("$dir/${pad0(n, 6)}.jpg") { continue }
+        let row = read_file_text(join(dir, e.name))?.trim_end()
+        used.push(join(dir, e.name))
+        let same: u64 = 0
+        let other = false
+        for r in rows { if r.0 == n { same += 1; if r.1 != row { other = true } } }
+        if same == 1 && !other { continue }
+        rows.retain { r => r.0 != n }
+        rows.push((n, row))
+        changed = true
+    }
+    if !changed { for p in used { remove_quiet(p) }; return text }
+    rows.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let out = "${lines[0]}\n"
+    for r in rows { out.push("${r.1}\n") }
+    write_atomic(index, std.bytes.of_str(out))?
+    for p in used { remove_quiet(p) }
+    out
+}
+fn row_chunk(row: str) -> u64 { std.num.parse_u64(row[..row.find("\t") ?? row.len()]) ?? 0 }
+
+test "a frame an interruption left out of the index goes in with the next, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("easel-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = join(t.path(), "frames")
+        let c = paint.Canvas.new(16, 0.2, [0.5; 3], .None, paint.Switches {})
+        let g = ground_signature(c)
+        let p = picture_of(c.seen(), 16)
+        write_live_frame(c, g, dir, 1, p)?
+        let shot = read_picture(read_file("$dir/000001.jpg")?)?
+        assert shot.w == 384 && shot.h == 1920
+        c.tally.secs = 3.0
+        write_atomic("$dir/000002.jpg", b"kept")?
+        write_atomic("$dir/000002.index-pending", b"2\t3\t0\n")?
+        c.tally.secs = 9.0
+        write_live_frame(c, g ^ 1, dir, 3, p)?
+        assert read_file_text("$dir/index.tsv")? == "chunk\thand_s\tpainted\n1\t0\t0\n2\t3\t0\n3\t9\t1\n"
+        write_live_frame(c, g, dir, 2, p)?
+        assert read_file("$dir/000002.jpg")? == b"kept" && !there("$dir/000002.index-pending")
+    }
+}

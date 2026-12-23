@@ -1,0 +1,703 @@
+/// Simulated bristle brushes: tools, held brushes, gestures and touches.
+namespace paint
+
+const WET_REACH: f32 = 0.5
+const P_FULL: f32 = 0.85
+const FEED_WIDTHS: f32 = 2.0
+pub const ROOT_MAX: f32 = 1.2
+pub const LEN_MAX: f32 = 1.6
+const GHOST_TOUCH: f32 = 0.8
+pub const FINE_RB: f32 = 0.02
+const TOUCH_STEPS: u64 = 4
+
+@derive(Copy, Eq, keep.Keep)
+pub enum Kind { Round, Flat, Filbert, Fan, Rigger, Blender }
+
+@derive(Copy, Eq, keep.Keep)
+pub struct Tool {
+    pub kind: Kind
+    pub width: f32
+    pub bristles: u64 = 80
+    pub length: f32
+    pub stiffness: f32 = 0.4
+    pub hair: f32 = 1.3
+    pub run: f32
+    pub lay: f32 = 1.0
+    pub pickup: f32 = 0.12
+    pub push: f32 = 0.1
+    pub splay: f32 = 0.3
+    pub ragged: f32 = 0.25
+    pub point: f32 = 0.0
+}
+
+priv fn tool_base(kind: Kind, width: f32) -> Tool { Tool { kind, width, length: width * 0.7, run: 40.0 + 6.0 * width } }
+pub fn Tool.round_sable(width: f32) -> Tool { Tool { stiffness: 0.2, pickup: 0.1, push: 0.05, splay: 0.45, ragged: 0.15, ..tool_base(.Round, width) } }
+pub fn Tool.hog_flat(width: f32) -> Tool {
+    Tool { bristles: 140, length: width * 0.5, stiffness: 0.85, hair: 1.1, run: 25.0 + 4.0 * width, lay: 1.4, pickup: 0.2, push: 0.3, splay: 0.12, ragged: 0.45, ..tool_base(.Flat, width) }
+}
+pub fn Tool.filbert(width: f32) -> Tool { Tool { bristles: 120, stiffness: 0.6, lay: 1.2, pickup: 0.18, push: 0.18, ragged: 0.3, ..tool_base(.Filbert, width) } }
+pub fn Tool.fan(width: f32) -> Tool { Tool { bristles: 36, hair: 0.6, stiffness: 0.5, lay: 0.7, pickup: 0.1, push: 0.08, splay: 0.2, ragged: 0.5, ..tool_base(.Fan, width) } }
+pub fn Tool.rigger(width: f32) -> Tool {
+    Tool { bristles: 14, length: width * 5.0, stiffness: 0.08, hair: 1.4, run: 250.0, lay: 1.0, pickup: 0.04, push: 0.02, splay: 0.6, ragged: 0.1, ..tool_base(.Rigger, width) }
+}
+pub fn Tool.badger(width: f32) -> Tool {
+    Tool { bristles: 160, length: width * 0.6, stiffness: 0.15, lay: 0.0, run: 30.0, pickup: 0.3, push: 0.04, splay: 0.5, ragged: 0.2, ..tool_base(.Blender, width) }
+}
+pub fn Tool.stippler(width: f32) -> Tool {
+    Tool { bristles: 36, length: width * 0.8, stiffness: 0.3, hair: 1.2, lay: 0.9, pickup: 0.12, push: 0.02, splay: 0.4, ragged: 0.2, ..tool_base(.Round, width) }
+}
+
+pub fn Tool.validate(t: Tool) fails { PaintError } {
+    let named: [(str, f32); 11] = [
+        ("width", t.width), ("length", t.length), ("stiffness", t.stiffness), ("hair", t.hair), ("run", t.run), ("lay", t.lay),
+        ("pickup", t.pickup), ("push", t.push), ("splay", t.splay), ("ragged", t.ragged), ("point", t.point),
+    ]
+    for i in 0..11 {
+        let v = named[i].1
+        if !v.is_finite() { fail PaintError { msg: "tool ${named[i].0} = $v is not finite" } }
+    }
+    let rule = if !(t.width > 0.0) { "width > 0" }
+        else if t.bristles < 1 { "bristles >= 1" }
+        else if t.length < 0.0 { "length >= 0" }
+        else if t.stiffness < 0.0 || t.stiffness > 1.0 { "stiffness in 0..=1" }
+        else if !(t.hair > 0.0) { "hair > 0" }
+        else if !(t.run > 0.0) { "run > 0" }
+        else if t.lay < 0.0 { "lay >= 0" }
+        else if t.pickup < 0.0 || t.pickup > 1.0 { "pickup in 0..=1" }
+        else if t.push < 0.0 || t.push > 1.0 { "push in 0..=1" }
+        else if t.splay < 0.0 { "splay >= 0" }
+        else if t.ragged < 0.0 { "ragged >= 0" }
+        else if t.point < 0.0 || t.point > 1.0 { "point in 0..=1" }
+        else { return }
+    fail PaintError { msg: "invalid tool: want $rule" }
+}
+
+/// The mark a pressure leaves, in units.
+pub fn Tool.mark_width(t: Tool, pressure: f32) -> f32 {
+    let p = fclamp(pressure, 0.0, 1.0)
+    let half = t.width * 0.5 * (0.45 + 0.55 * p) * (1.0 + t.splay * (p - 0.5)) * tool_cone(t, p, 1.0)
+    let rho: f32 = if t.point > 0.0 { lerp(1.0, fmin(p / P_FULL, 1.0).sqrt(), t.point) } else { 1.0 }
+    fmax(2.0 * half * rho, 2.0 * t.hair_radius())
+}
+pub fn Tool.pressure_for(t: Tool, width: f32) -> f32 {
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..30 {
+        let m = 0.5 * (lo + hi)
+        if t.mark_width(m) < width { lo = m } else { hi = m }
+    }
+    0.5 * (lo + hi)
+}
+pub fn Tool.hair_radius(t: Tool) -> f32 {
+    let across: f32 = match t.kind {
+        .Flat => 0.36
+        .Filbert => 0.6
+        .Fan => 0.12
+        _ => 1.0
+    }
+    let area = t.width * 0.5 * t.width * 0.5 * across * std.f32.PI
+    (area / (t.bristles.to_f32() * std.f32.PI)).sqrt() * t.hair
+}
+/// How a pointed brush narrows at this pressure.
+@inline pub fn tool_cone(t: Tool, p: f32, coh: f32) -> f32 { if t.point <= 0.0 { 1.0 } else { lerp(1.0, fmin(fmax(p, 0.0) / P_FULL, 1.0).sqrt(), t.point * coh) } }
+
+/// One hair, or a clump of them, and the paint it holds.
+@derive(keep.Keep)
+pub struct Bristle {
+    pub rx: f32
+    pub ry: f32
+    pub len: f32
+    pub thresh: f32
+    pub bend: Pt
+    pub seed: u64
+    pub prev: Option<Pt>
+    pub vol: f32
+    pub lat: Latent
+    pub hide: [f32; 10]
+    pub cure: f32
+    pub solvent: f32
+}
+/// A brush in the hand.
+@derive(keep.Keep)
+pub struct Held { pub tool: Tool, pub bristles: Vec<Bristle>, pub pastel_mg: f32 }
+
+pub fn Held.new(tool: Tool, seed: u64) -> Held {
+    let rng = Rng.new(seed)
+    let n = umax(tool.bristles, 1)
+    let golden = std.f32.PI * (3.0 - (5.0f32).sqrt())
+    let bristles: Vec<Bristle> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = (i.to_f32() + 0.5) / n.to_f32()
+        let r = t.sqrt()
+        let a = i.to_f32() * golden
+        let rx: f32 = 0.0
+        let ry: f32 = 0.0
+        match tool.kind {
+            .Round | .Rigger | .Blender => {
+                let (sa, ca) = exact_sin_cos(a)
+                rx = r * ca
+                ry = r * sa
+            }
+            .Filbert => {
+                let (sa, ca) = exact_sin_cos(a)
+                rx = r * ca
+                ry = r * sa * 0.3
+            }
+            .Flat => {
+                rx = rng.range(-1.0, 1.0)
+                ry = rng.range(-0.18, 0.18)
+            }
+            .Fan => {
+                let b = rng.range(-0.95, 0.95)
+                let (sb, cb) = exact_sin_cos(b)
+                rx = sb
+                ry = (cb - 1.0) * 0.35 + rng.range(-0.04, 0.04)
+            }
+        }
+        rx = fclamp(rx + rng.normal() * 0.02, -ROOT_MAX, ROOT_MAX)
+        ry = fclamp(ry + rng.normal() * 0.02, -ROOT_MAX, ROOT_MAX)
+        let len = fclamp(1.0 + rng.normal() * 0.15 * tool.ragged, 0.4, LEN_MAX)
+        let noise = tool.ragged * rng.f().pow(1.5) * 0.55
+        let r2 = rx * rx + ry * ry
+        let blunt = noise + match tool.kind {
+            .Round | .Rigger => 0.6 * r2
+            .Filbert => 0.3 * (rx * rx + ry * ry / 0.09)
+            _ => 0.0
+        }
+        let thresh = if tool.point > 0.0 { lerp(blunt, P_FULL * r2 + noise * r2.sqrt() * 0.5, tool.point) } else { blunt }
+        bristles.push(Bristle {
+            rx, ry, len, thresh, bend: pt(0.0, 0.0), seed: i * 7919 + seed, prev: .None, vol: 0.0, lat: Latent.empty(),
+            hide: [0.5, 0.5, 1.0, 0.0, 1.0, PACKED_OIL, DRAINED_FLOOR, 0.0, OIL_VOLUME, 0.0], cure: 0.0, solvent: 0.0,
+        })
+    }
+    Held { tool, bristles, pastel_mg: 0.0 }
+}
+
+/// What one fully loaded bristle holds.
+pub fn Held.full(h: Held) -> f32 { fmax(h.tool.lay, 0.3) * 2.0 * h.tool.hair_radius() * h.tool.run / (h.tool.hair * h.tool.hair) }
+pub fn Held.holds_solvent(h: Held) -> bool {
+    for b in h.bristles { if b.solvent > 0.0 { return true } }
+    false
+}
+pub fn Held.load(mut h: Held, paint: Paint, amount: f32) { h.load_part(paint, amount, PART_ALL) }
+pub fn Held.load_part(mut h: Held, paint: Paint, amount: f32, part: Part) {
+    let lat = paint.latent()
+    let full = h.full()
+    let prop = paint.prop()
+    let t = paint.thinner
+    for i in 0..h.bristles.len() {
+        let w = part.weight(h.bristles[i].rx, i)
+        if w <= 0.0 { continue }
+        let v = amount * full * ((0.75 + 0.5 * hash2(i.to_i64(), 17, 3)) * w)
+        let vp = if t > 0.0 { v * (1.0 - t) } else { v }
+        bristle_mix(mut h.bristles[i], vp, lat, prop, 0.0)
+        if t > 0.0 { h.bristles[i].solvent += v * t }
+    }
+}
+/// Stirs `v` of a paint into what a hair holds.
+@inline
+priv fn bristle_mix(mut b: Bristle, v: f32, lat: Latent, hide: [f32; 10], cure: f32) {
+    b.cure = mix_cure(b.cure, b.vol, cure, v)
+    mix_into(mut b.vol, mut b.lat, mut b.hide, v, lat, hide)
+}
+pub fn Held.wipe(mut h: Held, frac: f32) {
+    let keep = 1.0 - fclamp(frac, 0.0, 1.0)
+    h.pastel_mg *= keep
+    for i in 0..h.bristles.len() {
+        h.bristles[i].vol *= keep
+        h.bristles[i].solvent *= keep
+    }
+}
+pub fn Held.reload(mut h: Held, paint: Paint, amount: f32) {
+    h.wipe(0.85)
+    h.load(paint, amount)
+}
+priv fn held_liquid(h: Held) -> f32 {
+    let s: f32 = 0.0
+    for b in h.bristles { s += b.vol + b.solvent }
+    s
+}
+pub fn Held.fullness(h: Held) -> f32 { held_liquid(h) / (h.full() * h.bristles.len().to_f32()) }
+/// Paint and solvent held, over all hairs.
+pub fn Held.carried(h: Held) -> (f64, f64) {
+    let p: f64 = 0.0
+    let s: f64 = 0.0
+    for b in h.bristles {
+        p += b.vol.to_f64()
+        s += b.solvent.to_f64()
+    }
+    (p, s)
+}
+pub fn Held.carried_parts(h: Held) -> Vec<Share> {
+    let l = Latent.empty()
+    let vol: f32 = 0.0
+    for b in h.bristles {
+        if b.vol > 0.0 {
+            l.add_parts(b.lat, b.vol)
+            vol += b.vol
+        }
+    }
+    l.scale_parts(1.0 / fmax(vol, 1e-9))
+    l.parts.to_vec()
+}
+
+/// Which hairs a load reaches: one side of the brush, streaks across it, or all.
+@derive(Copy)
+pub struct Part { pub side: f32, pub share: f32, pub streak: f32, pub seed: u64 }
+pub const PART_ALL: Part = Part { side: 0.0, share: 1.0, streak: 0.0, seed: 0 }
+pub fn Part.weight(p: Part, rx: f32, i: u64) -> f32 {
+    let w: f32 = 1.0
+    if p.side != 0.0 && p.share < 1.0 {
+        let lo = 1.0 - fclamp(p.share, 0.0, 1.0)
+        let sign: f32 = if p.side > 0.0 { 1.0 } else { -1.0 }
+        w *= smoothstep(lo - 0.08, lo + 0.08, (rx * sign + 1.0) * 0.5)
+    }
+    if p.streak > 0.0 {
+        let u = (rx + 1.0) * 3.5
+        let b0 = u.floor()
+        let a = hash2(b0.to_i64(), 91, p.seed)
+        let band = a + (hash2(b0.to_i64() + 1, 91, p.seed) - a) * smoothstep(0.0, 1.0, u - b0)
+        let n = 0.75 * band + 0.25 * hash2(i.to_i64(), 92, p.seed)
+        let st = fclamp(p.streak, 0.0, 1.0)
+        w *= (1.0 - st) + st * (3.3 * n * n)
+    }
+    fmax(w, 0.0)
+}
+
+/// How a flat brush faces along its path.
+@derive(Copy)
+pub enum Orient { Across, Along, Fixed(f32) }
+@inline
+pub fn Orient.angle(o: Orient, dir: Pt) -> f32 {
+    match o {
+        .Across => dir.y.atan2(dir.x) + std.f32.HALF_PI
+        .Along => dir.y.atan2(dir.x)
+        .Fixed(a) => a
+    }
+}
+
+/// A stroke of the hand.
+pub struct Gesture {
+    pub pts: Vec<Pt>
+    pub p0: f32 = 0.8
+    pub p1: f32 = 0.8
+    pub orient: Orient = .Across
+    pub attack: f32 = 0.08
+    pub release: f32 = 0.15
+    pub shake: f32 = 1.0
+    pub swell: Vec<f32>
+}
+pub fn Gesture.new(move pts: Vec<Pt>) -> Gesture { Gesture { pts, swell: [] } }
+pub fn Gesture.line(a: Pt, b: Pt) -> Gesture { Gesture { pts: [a, b], swell: [] } }
+pub fn Gesture.pressure_at(g: Gesture, u: f32) -> f32 {
+    let n = g.swell.len()
+    let swell: f32 = 1.0
+    if n == 1 { swell = g.swell[0] }
+    if n > 1 {
+        let t = fclamp(u, 0.0, 1.0) * (n - 1).to_f32()
+        let i = umin(t.to_u64(), n - 2)
+        swell = g.swell[i] + (g.swell[i + 1] - g.swell[i]) * smoothstep(0.0, 1.0, t - i.to_f32())
+    }
+    let a: f32 = if g.attack > 0.0 { 0.08 + 0.92 * smoothstep(0.0, g.attack, u) } else { 1.0 }
+    let r: f32 = if g.release > 0.0 { 0.05 + 0.95 * smoothstep(0.0, g.release, 1.0 - u) } else { 1.0 }
+    (g.p0 + (g.p1 - g.p0) * u) * swell * a * r
+}
+pub fn Gesture.validate(g: Gesture) fails { PaintError } {
+    for i in 0..g.pts.len() {
+        let p = g.pts[i]
+        if !(p.x.is_finite() && p.y.is_finite()) { fail PaintError { msg: "Gesture point $i is not finite: (${p.x}, ${p.y})" } }
+    }
+    let named: [(str, f32); 5] = [("pressure.0", g.p0), ("pressure.1", g.p1), ("attack", g.attack), ("release", g.release), ("shake", g.shake)]
+    for i in 0..5 { if !named[i].1.is_finite() { fail PaintError { msg: "Gesture ${named[i].0} is not finite: ${named[i].1}" } } }
+    for i in 0..g.swell.len() { if !g.swell[i].is_finite() { fail PaintError { msg: "Gesture swell knot $i is not finite: ${g.swell[i]}" } } }
+}
+
+@inline pub fn mix_cure(cure: f32, vol: f32, c: f32, v: f32) -> f32 { if v <= 0.0 { cure } else { cure + (c - cure) * v / (vol + v) } }
+/// Wet hairs of a pointed brush hold together.
+pub fn held_cohesion(h: Held, full: f32) -> f32 {
+    if h.tool.point <= 0.0 { return 1.0 }
+    smoothstep(0.02, 0.2, held_liquid(h) / (full * umax(h.bristles.len(), 1).to_f32()))
+}
+/// Paint runs between the hairs of a pointed brush.
+pub fn bristles_feed(mut bs: Vec<Bristle>, k: f32) {
+    if k <= 0.0 || bs.len() == 0 { return }
+    let tv: f32 = 0.0
+    let ts: f32 = 0.0
+    let cure: f32 = 0.0
+    let lat = Latent.empty()
+    let hide: [f32; 10] = [0.0; 10]
+    for b in bs {
+        tv += b.vol
+        ts += b.solvent
+        cure += b.cure * b.vol
+        lat.add_parts(b.lat, b.vol)
+        lat.add_scaled(b.lat, b.vol)
+        for q in 0..10 { hide[q] += b.hide[q] * b.vol }
+    }
+    if tv <= 1e-12 { return }
+    lat.scale_color(1.0 / tv)
+    lat.scale_parts(1.0 / tv)
+    for q in 0..10 { hide[q] /= tv }
+    cure /= tv
+    let n = bs.len().to_f32()
+    for i in 0..bs.len() {
+        if ts > 0.0 { bs[i].solvent = bs[i].solvent * (1.0 - k) + k * ts / n }
+        bs[i].vol *= 1.0 - k
+        bristle_mix(mut bs[i], k * tv / n, lat, hide, cure)
+    }
+}
+
+/// Slow noise in [-1, 1) along a path.
+@inline
+pub fn wander(t: f32, seed: u64) -> f32 {
+    let i = t.floor()
+    let f = t - i
+    let a = hash2(i.to_i64(), 0, seed)
+    (a + (hash2(i.to_i64() + 1, 0, seed) - a) * f * f * (3.0 - 2.0 * f)) * 2.0 - 1.0
+}
+
+/// A box in pixels rounded out and clipped to `w` by `h`; none if it isn't finite.
+priv fn bristle_box(x0: f32, y0: f32, x1: f32, y1: f32, pad: f32, w: u64, h: u64) -> Option<Option<Rect>> {
+    if !(pad.is_finite() && x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) { return .None }
+    let r = Rect {
+        x0: umin((x0 - pad).floor().to_u64(), w), y0: umin((y0 - pad).floor().to_u64(), h),
+        x1: umin(((x1 + pad).ceil() + 1.0).to_u64(), w), y1: umin(((y1 + pad).ceil() + 1.0).to_u64(), h),
+    }
+    .Some(if r.is_empty() { Option.None } else { Option.Some(r) })
+}
+/// Pixels a stroke could reach. The outer `None` means the numbers were not finite.
+pub fn stroke_footprint(tool: Tool, pts: [Pt], shake: f32, scale: f32, w: u64, h: u64) -> Option<Option<Rect>> {
+    if pts.len() == 0 { return .Some(.None) }
+    path_footprint(tool, stroke_path(pts, scale), shake, scale, w, h)
+}
+/// The path in pixels, resampled.
+pub fn stroke_path(pts: [Pt], s: f32) -> Vec<Pt> {
+    let px: Vec<Pt> = Vec.with_capacity(pts.len())
+    for p in pts { px.push(pt(p.x * s, p.y * s)) }
+    if px.len() >= 2 { densify(px) } else { [px[0], px[0]] }
+}
+priv fn path_footprint(tool: Tool, path: [Pt], shake: f32, s: f32, w: u64, h: u64) -> Option<Option<Rect>> {
+    let x0 = std.f32.MAX
+    let y0 = std.f32.MAX
+    let x1 = std.f32.MIN
+    let y1 = std.f32.MIN
+    for p in path {
+        x0 = fmin(x0, p.x)
+        y0 = fmin(y0, p.y)
+        x1 = fmax(x1, p.x)
+        y1 = fmax(y1, p.y)
+    }
+    let half = tool.width * 0.5 * s * (1.0 + tool.splay.abs() * 0.5)
+    let root = (ROOT_MAX + 0.12 * tool.ragged.abs()) * 1.414_213_6 * half
+    let bend = tool.length * s * LEN_MAX + root * tool.splay.abs() * 0.3
+    let rb = fmax(tool.hair_radius() * s, 0.55)
+    let extra: f32 = if tool.point > 0.0 { 3.0 * half } else { 0.0 }
+    let pad = shake.abs() * (0.05 * tool.width + 0.12) * s * 1.5 + root + bend * 0.6 + 3.0 * (rb + 1.0) + extra + 4.0
+    bristle_box(x0, y0, x1, y1, pad, w, h)
+}
+
+/// What moves a hair's paint, for one contact of a stroke or touch.
+@derive(Copy)
+pub struct Contact {
+    pub a: Pt
+    pub b: Pt
+    pub rb: f32
+    pub reach: f32
+    pub full: f32
+    /// Coats to lay, for a touch; a stroke lays by how far it travels.
+    pub dep: Option<f32>
+    pub id: u32
+    pub lim: Rect
+}
+@derive(Copy)
+priv struct Hair { at: Pt, reach: f32, down: bool }
+@derive(Copy)
+priv struct Across { q: f32, i: u64 }
+
+/// Drags a held brush along a gesture. Returns the window pixels it may have changed.
+pub fn drag_on(mut sf: Surf, un: Under, mut held: Held, g: Gesture, clip: Clip, id: u32, mut win: Window) -> Option<Rect> {
+    let bounds: Option<Rect> = .None
+    if g.pts.len() == 0 { return bounds }
+    let s = sf.scale
+    let path = stroke_path(g.pts, s)
+    let arc = arclen(path)
+    let last = path.len() - 1
+    let total = arc[last]
+    let tool = held.tool
+    let pointed = tool.point > 0.0
+    let rb = fmax(tool.hair_radius() * s, if pointed { FINE_RB } else { 0.55 })
+    let full = held.full()
+    let step = fmax(rb, 1.25)
+    let nsteps = umax((total / step).ceil().to_u64(), 1)
+    let bend_len = tool.length * (0.25 + 0.75 * (1.0 - tool.stiffness))
+    let lim = Rect.of(0, 0, 0, 0)
+    if path_footprint(tool, path, g.shake, s, sf.fw, sf.fh) is .Some(.Some(r)) { lim = r }
+    let nb = held.bristles.len()
+    let tip: u64 = 0
+    for i in 0..nb {
+        held.bristles[i].prev = .None
+        held.bristles[i].bend = pt(0.0, 0.0)
+        if held.bristles[i].thresh < held.bristles[tip].thresh { tip = i }
+    }
+    let half_max = tool.width * 0.5 * s * (1.0 + tool.splay * 0.5)
+    let hairs: Vec<Hair> = Vec.filled(nb, Hair { at: pt(0.0, 0.0), reach: 0.0, down: false })
+    let excl: Vec<f32> = if pointed { Vec.filled(nb, rb) } else { [] }
+    let shift: Vec<f32> = if pointed { Vec.filled(nb, 0.0) } else { [] }
+    let order: Vec<Across> = []
+    let feed_k = tool.point * (1.0 - exact_exp(-(step / s) / fmax(FEED_WIDTHS * tool.width, 0.3)))
+    let lw = (tool.width * 2.5 + 6.0) * s
+    let hs = id.to_u64() * 7919
+    let rate = fclamp(1.0 - exact_exp(-(step / s) / (fmax(bend_len, 0.0) + 1e-3)), 0.0, 1.0)
+    let seg: u64 = 0
+    let last_dir = pt(1.0, 0.0)
+    for k in 0..=nsteps {
+        let d = fmin(k.to_f32() * step, total)
+        while seg + 1 < last && arc[seg + 1] < d { seg += 1 }
+        let seg_len = fmax(arc[seg + 1] - arc[seg], 1e-6)
+        let f = fclamp((d - arc[seg]) / seg_len, 0.0, 1.0)
+        let p0 = path[seg]
+        let p1 = path[seg + 1]
+        let dir = if seg_len > 1e-3 { pt((p1.x - p0.x) / seg_len, (p1.y - p0.y) / seg_len) } else { last_dir }
+        last_dir = dir
+        let off = g.shake * (0.05 * tool.width + 0.12) * s * (wander(d / lw, hs + 1) + 0.5 * wander(d / (lw * 0.37), hs + 2))
+        let hx = p0.x + (p1.x - p0.x) * f - dir.y * off
+        let hy = p0.y + (p1.y - p0.y) * f + dir.x * off
+        let p = fclamp(g.pressure_at(if total > 0.0 { d / total } else { 0.5 }) * (1.0 + g.shake * 0.14 * wander(d / (lw * 0.8), hs + 3)), 0.0, 1.0)
+        let (st, ct) = exact_sin_cos(g.orient.angle(dir))
+        let coh = held_cohesion(held, full)
+        let half = tool.width * 0.5 * s * (0.45 + 0.55 * p) * (1.0 + tool.splay * (p - 0.5)) * tool_cone(tool, p, coh)
+        let spread = tool.splay * p * 0.3
+        let lag: f32 = if k == nsteps && !sf.early { 0.0 } else { 0.6 }
+        for bi in 0..nb {
+            let thresh = held.bristles[bi].thresh
+            let reach = (p - thresh) / fmax(1.0 - thresh, 1e-3)
+            if reach <= 0.0 && !(bi == tip && p > 0.0) {
+                held.bristles[bi].prev = .None
+                hairs[bi].down = false
+                continue
+            }
+            let wv = wander(d / s / fmax(tool.width, 2.0) * 1.3, held.bristles[bi].seed) * tool.ragged
+            let ox = (held.bristles[bi].rx + wv * 0.12) * half
+            let oy = (held.bristles[bi].ry + wv * 0.05) * half
+            let trail = tool.length * s * held.bristles[bi].len * p
+            let bend = held.bristles[bi].bend
+            bend.x += (-dir.x * trail + (ox * ct - oy * st) * spread - bend.x) * rate
+            bend.y += (-dir.y * trail + (ox * st + oy * ct) * spread - bend.y) * rate
+            held.bristles[bi].bend = bend
+            hairs[bi] = Hair { at: pt(hx + ox * ct - oy * st + bend.x * lag, hy + ox * st + oy * ct + bend.y * lag), reach: fmax(reach, 0.0), down: true }
+        }
+        if pointed { hairs_share(hairs, mut order, mut excl, mut shift, hx, hy, dir, rb, coh, half_max) }
+        for bi in 0..nb {
+            if !hairs[bi].down { continue }
+            let cur = hairs[bi].at
+            let prev = held.bristles[bi].prev ?? (if pointed && k > 0 { pt(cur.x - dir.x * step, cur.y - dir.y * step) } else { cur })
+            let sh: f32 = if pointed { shift[bi] } else { 0.0 }
+            let c = Contact {
+                a: pt(prev.x - dir.y * sh, prev.y + dir.x * sh), b: pt(cur.x - dir.y * sh, cur.y + dir.x * sh),
+                rb: if pointed { excl[bi] } else { rb }, reach: hairs[bi].reach, full, dep: .None, id, lim,
+            }
+            exchange(mut sf, un, mut held.bristles[bi], tool, c, clip, mut bounds, mut win)
+            held.bristles[bi].prev = .Some(cur)
+        }
+        if feed_k > 0.0 { bristles_feed(mut held.bristles, feed_k) }
+    }
+    bounds
+}
+/// Splits the width of a pointed brush between the hairs that touch.
+priv fn hairs_share(hairs: [Hair], mut order: Vec<Across>, mut excl: Vec<f32>, mut shift: Vec<f32>, hx: f32, hy: f32, dir: Pt, rb: f32, coh: f32, half_max: f32) {
+    order.clear()
+    for i in 0..hairs.len() {
+        excl[i] = rb
+        shift[i] = 0.0
+        if hairs[i].down { order.push(Across { q: (hairs[i].at.x - hx) * -dir.y + (hairs[i].at.y - hy) * dir.x, i }) }
+    }
+    order.sort_by { a, b => total_cmp(a.q, b.q) }
+    let n = order.len()
+    for m in 0..n {
+        let lo = hair_bridge(if m > 0 { 0.5 * (order[m].q - order[m - 1].q) } else { rb }, rb, coh)
+        let hi = hair_bridge(if m + 1 < n { 0.5 * (order[m + 1].q - order[m].q) } else { rb }, rb, coh)
+        excl[order[m].i] = fclamp(0.5 * (lo + hi), fmax(0.01 * rb, 1e-4), fmax(half_max, rb))
+        shift[order[m].i] = fclamp(0.5 * (hi - lo), -half_max, half_max)
+    }
+}
+@inline priv fn hair_bridge(g: f32, rb: f32, coh: f32) -> f32 { fmin(g, rb) + (g - fmin(g, rb)) * coh }
+
+/// One press of the brush.
+@derive(Copy)
+pub struct Touch { pub at: Pt, pub pressure: f32 = 0.6, pub drag: Pt = Pt { x: 0.0, y: 0.0 }, pub twist: f32 = 0.0, pub angle: f32 = 0.0 }
+pub fn Touch.validate(t: Touch) fails { PaintError } {
+    let named: [(str, f32); 7] = [("at.x", t.at.x), ("at.y", t.at.y), ("pressure", t.pressure), ("drag.x", t.drag.x), ("drag.y", t.drag.y), ("twist", t.twist), ("angle", t.angle)]
+    for i in 0..7 { if !named[i].1.is_finite() { fail PaintError { msg: "Touch ${named[i].0} is not finite: ${named[i].1}" } } }
+}
+priv fn root_area(kind: Kind) -> f32 {
+    match kind {
+        .Round | .Rigger | .Blender => std.f32.PI
+        .Filbert => std.f32.PI * 0.3
+        .Flat => 0.72
+        .Fan => 0.4
+    }
+}
+priv fn touch_half(t: Tool, p: f32, s: f32) -> f32 { t.width * 0.5 * s * (0.45 + 0.55 * p) * (1.0 + t.splay * (p - 0.5)) * tool_cone(t, p, 1.0) }
+priv fn touch_rb(t: Tool, p: f32, s: f32) -> f32 {
+    let spacing = touch_half(t, p, s) * (root_area(t.kind) / umax(t.bristles, 1).to_f32()).sqrt()
+    fmax(fmax(t.hair_radius() * s, 1.4 * spacing), 0.75)
+}
+/// Pixels a touch could reach. The outer `None` means the numbers were not finite.
+pub fn touch_footprint(tool: Tool, t: Touch, s: f32, w: u64, h: u64) -> Option<Option<Rect>> {
+    let p = fclamp(t.pressure, 0.0, 1.0)
+    let half = tool.width * 0.5 * s * (1.0 + tool.splay.abs() * 0.5)
+    let reach = half * ROOT_MAX * 1.414_213_6 * (1.0 + 0.3 * tool.splay.abs()) * (1.0 + 0.5 * (LEN_MAX - 1.0))
+    let pad = reach + 3.0 * (touch_rb(tool, p, s) + 1.0) + 4.0
+    bristle_box(
+        t.at.x * s + fmin(t.drag.x, 0.0) * s, t.at.y * s + fmin(t.drag.y, 0.0) * s,
+        t.at.x * s + fmax(t.drag.x, 0.0) * s, t.at.y * s + fmax(t.drag.y, 0.0) * s, pad, w, h,
+    )
+}
+@inline priv fn touch_press(p: f32, u: f32) -> f32 { p * fmax(exact_sin_cos(std.f32.PI * u).0, 0.0).sqrt() }
+@inline priv fn touch_reach(thresh: f32, pk: f32) -> f32 { (pk - thresh) / fmax(1.0 - thresh, 1e-3) }
+
+pub fn touch_on(mut sf: Surf, un: Under, mut held: Held, t: Touch, clip: Clip, id: u32, mut win: Window) -> Option<Rect> {
+    let bounds: Option<Rect> = .None
+    let s = sf.scale
+    let tool = held.tool
+    let full = held.full()
+    let p = fclamp(t.pressure, 0.0, 1.0)
+    let dx = t.drag.x * s
+    let dy = t.drag.y * s
+    let rb = touch_rb(tool, p, s)
+    let lim = Rect.of(0, 0, 0, 0)
+    if touch_footprint(tool, t, s, sf.fw, sf.fh) is .Some(.Some(r)) { lim = r }
+    let steps = umin(TOUCH_STEPS + ((dx * dx + dy * dy).sqrt() / fmax(rb, 1.0)).ceil().to_u64(), 64)
+    let nb = held.bristles.len()
+    let spacing = touch_half(tool, p, s) / s * (root_area(tool.kind) / umax(nb, 1).to_f32()).sqrt()
+    let film = tool.lay * spacing * spacing * (0.4 + 0.6 * p)
+    let sums: Vec<f32> = Vec.with_capacity(nb)
+    for i in 0..nb {
+        let sum: f32 = 0.0
+        for k in 0..steps { sum += fmax(touch_reach(held.bristles[i].thresh, touch_press(p, (k.to_f32() + 0.5) / steps.to_f32())), 0.0) }
+        sums.push(sum)
+        held.bristles[i].prev = .None
+    }
+    for k in 0..steps {
+        let u = (k.to_f32() + 0.5) / steps.to_f32()
+        let pk = touch_press(p, u)
+        let half = touch_half(tool, pk, s)
+        let (st, ct) = exact_sin_cos(t.angle + t.twist * u)
+        let hx = t.at.x * s + dx * u
+        let hy = t.at.y * s + dy * u
+        for bi in 0..nb {
+            let reach = touch_reach(held.bristles[bi].thresh, pk)
+            if reach <= 0.0 {
+                held.bristles[bi].prev = .None
+                continue
+            }
+            let spread = (1.0 + tool.splay * pk * 0.3) * (1.0 + 0.5 * (held.bristles[bi].len - 1.0))
+            let ox = held.bristles[bi].rx * half * spread
+            let oy = held.bristles[bi].ry * half * spread
+            let cur = pt(hx + ox * ct - oy * st, hy + ox * st + oy * ct)
+            let v = film * fmin((held.bristles[bi].vol + held.bristles[bi].solvent) / full, 1.0) * reach / fmax(sums[bi], 1e-6)
+            let c = Contact { a: held.bristles[bi].prev ?? cur, b: cur, rb, reach, full, dep: .Some(v), id, lim }
+            exchange(mut sf, un, mut held.bristles[bi], tool, c, clip, mut bounds, mut win)
+            held.bristles[bi].prev = .Some(cur)
+        }
+    }
+    bounds
+}
+
+/// A hair passing outside the window still spends its paint.
+pub fn ghost_step(mut br: Bristle, tool: Tool, seg: f32, s: f32, rb: f32, dep: Option<f32>) {
+    let l = br.vol + br.solvent
+    let left = if dep is .Some(v) { fmax(l - fmin(v, l * 0.5) * GHOST_TOUCH, 0.0) } else { l * (1.0 - (1.0 - exact_exp(-fmax(seg / s, rb / s * 0.5) / tool.run)) * GHOST_TOUCH) }
+    if br.solvent > 0.0 {
+        let f: f32 = if l > 0.0 { left / l } else { 0.0 }
+        br.vol *= f
+        br.solvent *= f
+    } else {
+        br.vol = left
+    }
+}
+/// The whole coverage of a hair's contact, for one cut by the window.
+pub fn capsule_cover(a: Pt, b: Pt, rb: f32, fine: bool, r: Rect) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let seg2 = dx * dx + dy * dy
+    let sum: f32 = 0.0
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 {
+            let px = x.to_f32() + 0.5
+            let py = y.to_f32() + 0.5
+            if fine {
+                sum += fine_cover(a, b, rb, px, py)
+                continue
+            }
+            let t: f32 = if seg2 > 1e-8 { fclamp(((px - a.x) * dx + (py - a.y) * dy) / seg2, 0.0, 1.0) } else { 0.0 }
+            let d = (sq(a.x + dx * t - px) + sq(a.y + dy * t - py)).sqrt()
+            if d <= rb + 0.5 { sum += 1.0 - smoothstep(rb * 0.5, rb + 0.5, d) }
+        }
+    }
+    sum
+}
+/// The share of a pixel an exact strip `2 rb` wide covers.
+pub fn fine_cover(a: Pt, b: Pt, rb: f32, px: f32, py: f32) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let seg = (dx * dx + dy * dy).sqrt()
+    let ux: f32 = 1.0
+    let uy: f32 = 0.0
+    let lo = -rb
+    let hi = rb
+    if seg > 1e-4 {
+        ux = dx / seg
+        uy = dy / seg
+        lo = 0.0
+        hi = seg
+    }
+    let rx = px - a.x
+    let ry = py - a.y
+    let t = rx * ux + ry * uy
+    let q = ry * ux - rx * uy
+    let r: f32 = 0.707_106_77
+    if q.abs() > rb + r || t < lo - r || t > hi + r { return 0.0 }
+    if ux.abs() < 1e-6 || uy.abs() < 1e-6 {
+        let across = fclamp(fmin(q.abs() + 0.5, rb) - fmax(q.abs() - 0.5, -rb), 0.0, 1.0)
+        return across * fclamp(fmin(t + 0.5, hi) - fmax(t - 0.5, lo), 0.0, 1.0)
+    }
+    let x0 = a.x - px
+    let y0 = a.y - py
+    let poly: [Pt; 8] = [pt(0.0, 0.0); 8]
+    poly[0] = pt(x0 + ux * lo + uy * rb, y0 + uy * lo - ux * rb)
+    poly[1] = pt(x0 + ux * hi + uy * rb, y0 + uy * hi - ux * rb)
+    poly[2] = pt(x0 + ux * hi - uy * rb, y0 + uy * hi + ux * rb)
+    poly[3] = pt(x0 + ux * lo - uy * rb, y0 + uy * lo + ux * rb)
+    let n: u64 = 4
+    for side in 0..4 {
+        let sign: f32 = if side % 2 == 0 { 1.0 } else { -1.0 }
+        let out: [Pt; 8] = [pt(0.0, 0.0); 8]
+        let m: u64 = 0
+        for k in 0..n {
+            let p = poly[k]
+            let w = poly[(k + 1) % n]
+            let dp = sign * (if side < 2 { p.x } else { p.y }) - 0.5
+            let dq = sign * (if side < 2 { w.x } else { w.y }) - 0.5
+            if dp <= 0.0 {
+                out[m] = p
+                m += 1
+            }
+            if (dp <= 0.0) != (dq <= 0.0) && m < 8 {
+                let s = dp / (dp - dq)
+                out[m] = pt(p.x + (w.x - p.x) * s, p.y + (w.y - p.y) * s)
+                m += 1
+            }
+        }
+        if m < 3 { return 0.0 }
+        poly = out
+        n = m
+    }
+    let area: f32 = 0.0
+    for k in 0..n {
+        let p = poly[k]
+        let w = poly[(k + 1) % n]
+        area += p.x * w.y - w.x * p.y
+    }
+    fclamp((0.5 * area).abs(), 0.0, 1.0)
+}

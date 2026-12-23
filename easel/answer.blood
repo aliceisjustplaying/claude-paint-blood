@@ -1,0 +1,433 @@
+/// Answers Lua: which name runs which code.
+///
+/// To add a command: give it a number in its area's file, a row in that file's table (`NAMES` for globals,
+/// one per kind for methods), and an arm in the area's `match`. An area is 256 numbers; a new area also needs
+/// a line in `install`, one in `method_of` for each kind with methods, and an arm in `native`.
+///
+/// A command reads its arguments with `l.arg(i)` (a method's object is argument 0), or with the `arg_*` and
+/// `opt_*` helpers below, which word a wrong type as the reference does, and answers with `l.ret(v)`. It fails
+/// with `bad("...")`. Nothing it changed needs undoing: a failed chunk is put back whole.
+namespace easel
+
+pub struct Native { pub name: str, pub id: u32 }
+
+/// The first number of each area.
+pub const BASE: u32 = 0
+pub const MASKS: u32 = 256
+pub const PILES: u32 = 512
+pub const TOOLS: u32 = 768
+pub const FORMS: u32 = 1024
+pub const WORLDS: u32 = 1280
+pub const OUTLINES: u32 = 1536
+/// Passes, knives and finishing.
+pub const WORK: u32 = 2048
+/// Pencils, pastel sticks and rags.
+pub const DRY: u32 = 3072
+
+/// Runs `f` with this studio behind it.
+pub fn Studio.call(mut s: Studio, mut l: lua.Lua, f: lua.Value, args: [lua.Value]) -> lua.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    l.call(f, args) { k, ask => s.reply(mut k, ask) }?
+}
+/// Runs a whole chunk of the painting.
+pub fn Studio.run_chunk(mut s: Studio, mut l: lua.Lua, f: lua.Value) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    l.run_chunk(f) { k, ask => s.reply(mut k, ask) }?
+}
+/// The same for a function of a place that gives a number, as masks and fields use. `what` names it in the error.
+pub fn Studio.call_num(mut s: Studio, mut l: lua.Lua, f: lua.Value, args: [lua.Value], what: str) -> f32 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let v = s.call(mut l, f, args)?
+    let .Some(n) = l.to_num(v) else { fail bad("$what function returned ${v.kind_name()}, want a number") }
+    n.to_f32()
+}
+pub fn Studio.text(mut s: Studio, mut l: lua.Lua, v: lua.Value) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    l.to_text(v) { k, ask => s.reply(mut k, ask) }?
+}
+fn Studio.reply(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) -> Result<(), lua.LuaError> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    try s.answer(mut l, ask)
+}
+
+pub fn Studio.answer(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    match ask {
+        .Call(id) => s.native(mut l, id)?
+        .Index => s.index(mut l)?
+        .SetIndex => s.set_index(mut l)?
+        .CallUser => s.call_user(mut l)?
+        .ToString => s.show_user(mut l)?
+        .Op(op) => s.operate(mut l, op)?
+        .Name => if l.arg(0) is .User { kind, .. } { let v = l.str(KINDS[kind.to_u64()]); l.ret(v) } else { l.decline() }
+        .Tick(line) => {
+            s.check_deadline()?
+            if s.live { s.report_line(line) }
+        }
+    }
+}
+
+fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    try {
+        match id >> 8 {
+            0 => s.base(mut l, id)?
+            1 => s.masks(mut l, id - MASKS)?
+            2 => s.piles(mut l, id - PILES)?
+            3 => s.tools(mut l, id - TOOLS)?
+            4 => s.forms(mut l, id - FORMS)?
+            5 => s.worlds(mut l, id - WORLDS)?
+            6 => s.outlines(mut l, id - OUTLINES)?
+            8 => s.passes(mut l, id - WORK)?
+            12 => s.dry_media(mut l, id - DRY)?
+            _ => fail bad("no such command")
+        }
+    } catch {
+        lua.LuaError { value, message, traceback, kind } => {
+            s.dry = false
+            // A method's bad argument names the method.
+            if kind is .Plain && message.starts_with("bad argument ") {
+                if method_name(id) is .Some(name) {
+                    let at = message.find(": ") ?? message.len()
+                    fail lua.LuaError { value, message: "${message[..at]} to `$name`${message[at..]}", traceback, kind }
+                }
+            }
+            fail lua.LuaError { value, message, traceback, kind }
+        }
+        paint.PaintError { msg } => { s.dry = false; fail bad(msg) }
+    }
+}
+
+/// The command a kind of thing runs for a method's name.
+fn method_of(kind: u32, name: str) -> Option<u32> {
+    match kind {
+        MASK => find_name(MASK_METHODS, name)
+        NOISE => find_name(NOISE_METHODS, name)
+        WORLEY => find_name(WORLEY_METHODS, name)
+        PILE => find_name(PILE_METHODS, name)
+        BRUSH => find_name(BRUSH_METHODS, name)
+        KNIFE => find_name(KNIFE_METHODS, name)
+        SOLID => find_name(SOLID_METHODS, name)
+        FORM => find_name(FORM_METHODS, name)
+        WORLD => find_name(WORLD_METHODS, name)
+        SPOT => find_name(SPOT_METHODS, name)
+        VIEW => find_name(VIEW_METHODS, name)
+        OUTLINE => find_name(OUTLINE_METHODS, name)
+        RAG => find_name(RAG_METHODS, name)
+        _ => .None
+    }
+}
+/// "Brush.load", for errors.
+fn method_name(id: u32) -> Option<str> {
+    for k in 1..KINDS.len() {
+        let kind = k.to_u32()
+        let name = match kind {
+            MASK => native_name(MASK_METHODS, id)
+            NOISE => native_name(NOISE_METHODS, id)
+            WORLEY => native_name(WORLEY_METHODS, id)
+            PILE => native_name(PILE_METHODS, id)
+            BRUSH => native_name(BRUSH_METHODS, id)
+            KNIFE => native_name(KNIFE_METHODS, id)
+            SOLID => native_name(SOLID_METHODS, id)
+            FORM => native_name(FORM_METHODS, id)
+            WORLD => native_name(WORLD_METHODS, id)
+            SPOT => native_name(SPOT_METHODS, id)
+            VIEW => native_name(VIEW_METHODS, id)
+            OUTLINE => native_name(OUTLINE_METHODS, id)
+            RAG => native_name(RAG_METHODS, id)
+            _ => ""
+        }
+        if name != "" { return .Some("${KINDS[k]}.$name") }
+    }
+    .None
+}
+fn native_name(names: [Native], id: u32) -> str {
+    for m in names { if m.id == id { return m.name.clone() } }
+    ""
+}
+fn find_name(names: [Native], name: str) -> Option<u32> {
+    for m in names { if m.name == name { return .Some(m.id) } }
+    .None
+}
+
+fn Studio.index(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
+    let .User { kind, id } = l.arg(0) else { l.decline(); return }
+    let key = l.text_of(l.arg(1))
+    if kind == BRUSH && key == "dust" && !s.paper { l.ret(.Nil); return }
+    if method_of(kind, key) is .Some(m) { l.ret(.Native(m)); return }
+    // Fields.
+    let v: lua.Value = match kind {
+        BRUSH => s.brush_field(mut l, id, key)?
+        KNIFE => if key == "width" { .Num(s.p.tools.knives.at[s.p.tools.knives.find(id)?].v.width.to_f64()) } else { .Nil }
+        PILE => s.pile_field(mut l, id, key)?
+        FORM => if key == "parts" { .Int(s.held.form(id)?.parts.to_i64()) } else { .Nil }
+        WORLD => s.held.world_field(id, key)?
+        SPOT => s.held.spot_field(mut l, id, key)?
+        VIEW => if key == "form" { s.held.forms.give(mut l, FORM, .OfView(id)) } else { .Nil }
+        OUTLINE => s.held.outline_field(mut l, id, key)?
+        RAG => s.rag_field(id, key)?
+        _ => .Nil
+    }
+    l.ret(v)
+}
+fn Studio.set_index(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if l.arg(0) is .User { kind: RAG, .. } { s.refuse_rag_field(mut l)? }
+    l.decline()
+}
+fn Studio.call_user(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
+    let .User { kind, id } = l.arg(0) else { l.decline(); return }
+    if kind != NOISE && kind != WORLEY { l.decline(); return }
+    let at = pt_args(l) catch { lua.LuaError { message, .. } => fail plain(about_op(message, kind, "__call")) }
+    ret_f32(mut l, if kind == NOISE { s.held.noises.at[s.held.noises.find(id)?].v.get(at.x, at.y) } else { s.held.worleys.at[s.held.worleys.find(id)?].v.get(at.x, at.y).f1 })
+}
+/// Names the operator whose argument was wrong.
+fn about_op(message: str, kind: u32, op: str) -> str {
+    let at = message.find(": ") ?? message.len()
+    "${message[..at]} to `${KINDS[kind.to_u64()]}.$op`${message[at..]}"
+}
+/// Fails for `3 + mask`: what is on an operator's left must be such a thing too.
+fn left_is(l: lua.Lua, kind: u32, op: str) fails { lua.LuaError } { let _ = self_id(l, kind) catch { lua.LuaError { message, .. } => fail plain(about_op(message, kind, op)) } }
+fn Studio.show_user(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
+    let .User { kind, id } = l.arg(0) else { l.decline(); return }
+    let text = s.describe_user(kind, id)?
+    if text == "" { l.decline(); return }
+    let v = l.str(text)
+    l.ret(v)
+}
+/// A thing's `tostring`, or "" if it has none of its own.
+pub fn Studio.describe_user(s: Studio, kind: u32, id: u32) -> str fails { lua.LuaError } {
+    match kind {
+        MASK => "mask(${fixed(s.held.masks.at[s.held.masks.find(id)?].v.area(), 0)} sq units)"
+        PILE => s.pile_now(id)?.recipe()
+        BRUSH => s.show_brush(id)?
+        SOLID => s.held.show_solid(id)?
+        FORM => "form(${s.held.form(id)?.parts} parts)"
+        FIELD => s.held.show_field(id)?
+        WORLD => s.held.show_world(id)?
+        SPOT => s.held.show_spot(id)?
+        OUTLINE => s.held.show_outline(id)?
+        RAG => s.show_rag(id)?
+        _ => ""
+    }
+}
+fn Studio.operate(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.tasks.Tasks } fails { lua.LuaError } {
+    let mine: u32 = if l.arg(0) is .User { kind, .. } { kind } else if l.arg(1) is .User { kind, .. } { kind } else { 0 }
+    match mine {
+        MASK => s.mask_op(mut l, op)?
+        SOLID => s.solid_op(mut l, op)?
+        OUTLINE => if op is .Add | .Sub | .Mul { fail bad("outline arithmetic needs masks: use o:mask() - other:mask() for closed outlines; open outlines use o:below(), o:above() or o:band(10)") } else { l.decline() }
+        _ => l.decline()
+    }
+}
+
+/// Puts the commands into a fresh Lua. A name with a dot goes into that table.
+pub fn install(mut l: lua.Lua) fails { lua.LuaError } {
+    install_names(mut l, BASE_NAMES)?
+    install_names(mut l, MASK_NAMES)?
+    install_names(mut l, PILE_NAMES)?
+    install_names(mut l, TOOL_NAMES)?
+    install_names(mut l, WORK_NAMES)?
+    let body = l.table(0, 3)
+    l.set_global("body", body)
+    install_names(mut l, FORM_NAMES)?
+    install_names(mut l, WORLD_NAMES)?
+    install_names(mut l, OUTLINE_NAMES)?
+}
+fn install_names(mut l: lua.Lua, names: [Native]) fails { lua.LuaError } {
+    for n in names {
+        let dot = n.name.find(".") ?? 0
+        if dot == 0 { l.set_global(n.name, .Native(n.id)); continue }
+        let at = l.get_global(n.name[..dot])
+        l.set_str(at, n.name[dot + 1..], .Native(n.id))
+    }
+}
+
+// ---- arguments
+
+/// An error that says itself what kind it is: Lua shows no "runtime error: " before it.
+pub fn plain(msg: str) -> lua.LuaError { lua.LuaError { value: .Nil, message: msg.clone(), traceback: "", kind: .Plain } }
+/// `v` can't be what is wanted: "f32", "u64", "usize", "String", "table" or "function".
+pub fn unfit(l: lua.Lua, v: lua.Value, to: str) -> lua.LuaError { plain(unfit_text(l, v, to)) }
+fn unfit_text(l: lua.Lua, v: lua.Value, to: str) -> str {
+    let whole = to == "u64" || to == "u32" || to == "usize" || to == "u16"
+    let from = if whole && v is .Num(_) && l.to_int(v).is_some() { "integer" } else { v.kind_name() }
+    let why = if to == "table" || to == "function" || to == "userdata" { "" } else if to == "Vec<f32>" { " (expected table)" } else if to == "String" { " (expected string or number)" } else if whole && l.to_num(v).is_some() { " (out of range)" } else { " (expected number or string coercible to number)" }
+    "error converting Lua $from to $to$why"
+}
+pub fn wrong_arg(l: lua.Lua, i: u64, want: str) -> lua.LuaError { plain("bad argument #${i + 1}: ${unfit_text(l, l.arg(i), want)}") }
+pub fn arg_f32(l: lua.Lua, i: u64) -> f32 fails { lua.LuaError } {
+    let .Some(v) = l.to_num(l.arg(i)) else { fail wrong_arg(l, i, "f32") }
+    v.to_f32()
+}
+pub fn opt_f32(l: lua.Lua, i: u64) -> Option<f32> fails { lua.LuaError } { if l.arg(i) is .Nil { .None } else { .Some(arg_f32(l, i)?) } }
+pub fn arg_f64(l: lua.Lua, i: u64) -> f64 fails { lua.LuaError } {
+    let .Some(v) = l.to_num(l.arg(i)) else { fail wrong_arg(l, i, "f64") }
+    v
+}
+/// A number from 0 up as `to` ("u64", "u32", "usize"), its fraction cut off; `None` if it can't be one.
+fn whole_of(l: lua.Lua, v: lua.Value, to: str) -> Option<u64> {
+    let top: f64 = if to == "u32" { 4294967296.0 } else if to == "u16" { 65536.0 } else { 18446744073709551616.0 }
+    if l.to_int(v) is .Some(i) { return if i >= 0 && i.to_f64() < top { .Some(i.to_u64()) } else { .None } }
+    if l.to_num(v) is .Some(x) { if x > -1.0 && x < top { return .Some(x.to_u64()) } }
+    .None
+}
+pub fn arg_whole(l: lua.Lua, i: u64, to: str) -> u64 fails { lua.LuaError } { whole_of(l, l.arg(i), to) ?? fail wrong_arg(l, i, to) }
+pub fn arg_u64(l: lua.Lua, i: u64) -> u64 fails { lua.LuaError } { arg_whole(l, i, "u64")? }
+pub fn opt_u64(l: lua.Lua, i: u64) -> Option<u64> fails { lua.LuaError } { if l.arg(i) is .Nil { .None } else { .Some(arg_u64(l, i)?) } }
+pub fn opt_arg_whole(l: lua.Lua, i: u64, to: str) -> Option<u64> fails { lua.LuaError } { if l.arg(i) is .Nil { .None } else { .Some(arg_whole(l, i, to)?) } }
+pub fn is_fn(v: lua.Value) -> bool { v is .Fn(_) | .Native(_) }
+pub fn arg_fn(l: lua.Lua, i: u64) -> lua.Value fails { lua.LuaError } { if is_fn(l.arg(i)) { l.arg(i) } else { fail wrong_arg(l, i, "function") } }
+/// What a function gave back, or a part of a table, as a number.
+pub fn as_f32(l: lua.Lua, v: lua.Value) -> f32 fails { lua.LuaError } {
+    let .Some(n) = l.to_num(v) else { fail unfit(l, v, "f32") }
+    n.to_f32()
+}
+/// Lua's own truth: anything but nil and false.
+pub fn arg_bool(l: lua.Lua, i: u64) -> bool { l.arg(i).truthy() }
+/// `nil` stands for an empty one with `opt_table`.
+pub fn arg_table(l: lua.Lua, i: u64) -> lua.Value fails { lua.LuaError } {
+    if l.arg(i) is .Table(_) { l.arg(i) } else { fail wrong_arg(l, i, "table") }
+}
+pub fn opt_table(l: lua.Lua, i: u64) -> Option<lua.Value> fails { lua.LuaError } { if l.arg(i) is .Nil { .None } else { .Some(arg_table(l, i)?) } }
+/// The object a method was called on.
+pub fn self_id(l: lua.Lua, want: u32) -> u32 fails { lua.LuaError } {
+    if l.arg(0) is .User { kind, id } { if kind == want { return id } }
+    let v = l.arg(0)
+    if v is .User { .. } { fail plain("bad argument `self`: userdata is not expected type") }
+    if l.nargs() == 0 { fail plain("bad argument `self`: error converting Lua missing argument to userdata") }
+    fail plain("bad argument `self`: error converting Lua ${v.type_name()} to userdata (expected userdata of type '${KINDS[want.to_u64()]}')")
+}
+/// `x, y` after the object.
+pub fn pt_args(l: lua.Lua) -> paint.Pt fails { lua.LuaError } { paint.pt(arg_f32(l, 1)?, arg_f32(l, 2)?) }
+
+// ---- options in a table; `None` for a missing one
+
+/// `t[k]`, also from the table its metatable's `__index` names.
+pub fn field(l: lua.Lua, t: lua.Value, k: str) -> lua.Value {
+    let at = t
+    for _i in 0..100 {
+        let v = l.get_str(at, k)
+        if !(v is .Nil) { return v }
+        at = l.get_str(l.metatable(at), "__index")
+        if !(at is .Table(_)) { break }
+    }
+    .Nil
+}
+/// `t[i]`, the same.
+pub fn item(l: lua.Lua, t: lua.Value, i: i64) -> lua.Value {
+    let at = t
+    for _i in 0..100 {
+        let v = l.get_int(at, i)
+        if !(v is .Nil) { return v }
+        at = l.get_str(l.metatable(at), "__index")
+        if !(at is .Table(_)) { break }
+    }
+    .Nil
+}
+
+pub fn num(l: lua.Lua, t: lua.Value, k: str) -> Option<f32> fails { lua.LuaError } {
+    let v = field(l, t, k)
+    if v is .Nil { return .None }
+    let .Some(n) = l.to_num(v) else { fail bad("$k: want a number, got ${v.kind_name()}") }
+    .Some(n.to_f32())
+}
+pub fn num_or(l: lua.Lua, t: lua.Value, k: str, d: f32) -> f32 fails { lua.LuaError } { num(l, t, k)? ?? d }
+/// A number from `lo` to `hi`; `msg` says what it is.
+pub fn num_in(l: lua.Lua, t: lua.Value, k: str, d: f32, lo: f32, hi: f32, msg: str) -> f32 fails { lua.LuaError } { check_range(num_or(l, t, k, d)?, lo, hi, msg)? }
+pub fn check_range(v: f32, lo: f32, hi: f32, msg: str) -> f32 fails { lua.LuaError } { if v >= lo && v <= hi { v } else { fail bad(msg) } }
+/// A number (twice) or `{a, b}`.
+pub fn pair(l: lua.Lua, t: lua.Value, k: str) -> Option<(f32, f32)> fails { lua.LuaError } {
+    let v = field(l, t, k)
+    match v {
+        .Nil => .None
+        .Int(n) => .Some((n.to_f32(), n.to_f32()))
+        .Num(n) => .Some((n.to_f32(), n.to_f32()))
+        .Table(_) => .Some((item_f32(l, v, 1)?, item_f32(l, v, 2)?))
+        _ => fail bad("$k: want a number or {a, b}, got ${v.kind_name()}")
+    }
+}
+pub fn item_f32(l: lua.Lua, t: lua.Value, i: i64) -> f32 fails { lua.LuaError } {
+    let v = item(l, t, i)
+    let .Some(n) = l.to_num(v) else { fail unfit(l, v, "f32") }
+    n.to_f32()
+}
+pub fn opt_item_f32(l: lua.Lua, t: lua.Value, i: i64) -> Option<f32> fails { lua.LuaError } { if item(l, t, i) is .Nil { .None } else { .Some(item_f32(l, t, i)?) } }
+/// A list of numbers.
+pub fn f32s_of(l: lua.Lua, v: lua.Value) -> Vec<f32> fails { lua.LuaError } {
+    if !(v is .Table(_)) { fail unfit(l, v, "Vec<f32>") }
+    let out: Vec<f32> = []
+    let i: i64 = 1
+    while !(l.get_int(v, i) is .Nil) { out.push(as_f32(l, l.get_int(v, i))?); i += 1 }
+    out
+}
+/// A list of whole numbers.
+pub fn wholes_of(l: lua.Lua, v: lua.Value, to: str) -> Vec<u64> fails { lua.LuaError } {
+    let out: Vec<u64> = []
+    let i: i64 = 1
+    while !(l.get_int(v, i) is .Nil) { out.push(whole_of(l, l.get_int(v, i), to) ?? fail unfit(l, l.get_int(v, i), to)); i += 1 }
+    out
+}
+/// An option that is a table, a whole number, or a yes or no.
+pub fn opt_part(l: lua.Lua, t: lua.Value, k: str) -> Option<lua.Value> fails { lua.LuaError } {
+    let v = field(l, t, k)
+    if v is .Nil { return .None }
+    if v is .Table(_) { .Some(v) } else { fail unfit(l, v, "table") }
+}
+pub fn opt_whole(l: lua.Lua, t: lua.Value, k: str, to: str) -> Option<u64> fails { lua.LuaError } {
+    let v = field(l, t, k)
+    if v is .Nil { .None } else { .Some(whole_from(l, v, to)?) }
+}
+pub fn whole_from(l: lua.Lua, v: lua.Value, to: str) -> u64 fails { lua.LuaError } { whole_of(l, v, to) ?? fail unfit(l, v, to) }
+pub fn opt_flag(l: lua.Lua, t: lua.Value, k: str) -> Option<bool> {
+    let v = field(l, t, k)
+    if v is .Nil { .None } else { .Some(v.truthy()) }
+}
+/// Text, or a number as text.
+pub fn opt_text(l: lua.Lua, t: lua.Value, k: str) -> Option<str> fails { lua.LuaError } {
+    let v = field(l, t, k)
+    if v is .Nil { return .None }
+    .Some(text_from(l, v)?)
+}
+pub fn text_from(l: lua.Lua, v: lua.Value) -> str fails { lua.LuaError } {
+    match v {
+        .Str(_) => l.text_of(v)
+        .Int(n) => "$n"
+        .Num(_) => { let b: Vec<u8> = []; let _ = l.append_text(mut b, v); std.text.from_utf8(b) ?? "" }
+        _ => fail unfit(l, v, "String")
+    }
+}
+/// Refuses an option nobody reads.
+pub fn check_keys(l: lua.Lua, t: lua.Value, allowed: [str], what: str) fails { lua.LuaError } {
+    for k in l.keys(t) {
+        if !(k is .Str(_)) { continue }
+        let name = l.text_of(k)
+        let known = false
+        for a in allowed { if a == name { known = true; break } }
+        if !known {
+            let all: Vec<str> = []
+            for a in allowed { all.push(a.clone()) }
+            fail bad("$what: unknown option ${quoted(name)} (options: ${std.text.join(all, ", ")})")
+        }
+    }
+}
+/// `{{x, y}, ...}` or `{x1, y1, x2, y2, ...}`.
+pub fn points(l: lua.Lua, v: lua.Value) -> Vec<paint.Pt> fails { lua.LuaError } {
+    if !(v is .Table(_)) { fail bad("points: want {{x, y}, ...} or {x1, y1, x2, y2, ...}, got ${v.kind_name()}") }
+    let out: Vec<paint.Pt> = []
+    let i: i64 = 1
+    if l.get_int(v, 1) is .Table(_) {
+        loop {
+            let p = l.get_int(v, i)
+            if p is .Nil { break }
+            let x = l.to_num(item(l, p, 1))
+            let y = l.to_num(item(l, p, 2))
+            if x is .Some(a) { if y is .Some(b) { out.push(paint.pt(a.to_f32(), b.to_f32())); i += 1; continue } }
+            fail bad("points: point $i: want {x, y}, two numbers")
+        }
+        return out
+    }
+    let flat: Vec<f32> = []
+    loop {
+        let q = l.get_int(v, i)
+        if q is .Nil { break }
+        let .Some(n) = l.to_num(q) else { fail bad("points: entry $i: want a number") }
+        flat.push(n.to_f32())
+        i += 1
+    }
+    if flat.len() % 2 != 0 { fail bad("points: a flat list needs an even count (x1, y1, x2, y2, ...)") }
+    for k in 0..flat.len() / 2 { out.push(paint.pt(flat[2 * k], flat[2 * k + 1])) }
+    out
+}

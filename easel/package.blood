@@ -1,0 +1,12 @@
+Package {
+    name: "easel"
+    version: "0.1.0"
+    entry: "easel.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "paint", source: .Path { path: "../paint" } }
+        Dep { name: "lua", source: .Path { path: "../lua" } }
+        Dep { name: "keep", source: .Path { path: "../keep" } }
+        Dep { name: "image", source: .Path { path: "../vendor/image" } }
+    ]
+}

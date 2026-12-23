@@ -1,0 +1,279 @@
+/// A painting knife: it lays paint on what stands below its blade, and scrapes off what stands above.
+namespace paint
+
+const KNIFE_PRESS_IN_UM: f32 = 60.0
+const KNIFE_FLEX_MM: f32 = 4.0
+const KNIFE_SKIM_COATS: f32 = 0.25
+
+@derive(keep.Keep)
+pub struct Knife {
+    pub width: f32
+    pub vol: f32
+    pub solvent: f32
+    pub lat: Latent
+    pub hide: [f32; 10]
+    pub cure: f32
+    pub spectral_films: bool
+}
+
+/// Whether a blade can follow these points at this scale.
+pub fn knife_check_path(pts: [Pt], scale: f32) fails { PaintError } {
+    let ok = pts.len() > 0 && pts.len() <= 2000 && scale.is_finite() && scale > 0.0
+    for p in pts { if !p.x.is_finite() || !p.y.is_finite() || p.x.abs() > 20_000.0 || p.y.abs() > 20_000.0 { ok = false } }
+    if !ok { fail PaintError { msg: "points must be finite and on or near the canvas (at most 2000)" } }
+    let length = path_length(pts) * scale
+    if !length.is_finite() || length > 70_000.0 { fail PaintError { msg: "path is too long to sample" } }
+}
+priv fn knife_can_follow(pts: [Pt], scale: f32) -> bool {
+    try {
+        knife_check_path(pts, scale)?
+        true
+    } catch { PaintError { .. } => false }
+}
+
+pub fn Knife.new(width: f32) -> Knife {
+    Knife { width: if width.is_finite() { fclamp(width, 1.0, 1000.0) } else { 1.0 }, vol: 0.0, solvent: 0.0, lat: Latent.empty(), hide: [0.0; 10], cure: 0.0, spectral_films: false }
+}
+priv fn Knife.width_ok(k: Knife) -> bool { k.width.is_finite() && k.width >= 1.0 && k.width <= 1000.0 }
+pub fn Knife.full(k: Knife) -> f32 { k.width * k.width * 24.0 }
+pub fn Knife.load(mut k: Knife, paint: Paint, amount: f32) {
+    if !(amount >= 0.0 && amount <= 1.0) || !k.width_ok() { return }
+    let liquid = amount * k.full()
+    let v = liquid * (1.0 - paint.thinner)
+    if v > 0.0 { k.spectral_films = (k.vol > 1e-9 && k.spectral_films) || paint.spectral_films }
+    k.solvent += liquid * paint.thinner
+    k.take_up(v, paint.latent(), paint.prop(), 0.0)
+}
+@inline
+priv fn Knife.take_up(mut k: Knife, v: f32, lat: Latent, hide: [f32; 10], cure: f32) {
+    k.cure = mix_cure(k.cure, k.vol, cure, v)
+    mix_into(mut k.vol, mut k.lat, mut k.hide, v, lat, hide)
+}
+/// The paint on the blade, if there is any.
+pub fn Knife.paint(k: Knife) -> Option<Paint> {
+    if k.vol <= 1e-9 { return .None }
+    let p = Paint.km(mixer_decode9(k.lat.color), k.hide[0], fclamp(k.hide[1], 0.0, 1.0))
+    p.drying = k.hide[2]
+    p.pigment_latent = .Some(k.lat.color)
+    p.spectral_films = k.spectral_films
+    p.parts = k.lat.parts.to_vec()
+    p.solvent = k.hide[3]
+    p.oil = k.hide[4]
+    p.packed = k.hide[5]
+    p.floor = k.hide[6]
+    p.oil_volume = k.hide[8]
+    p.thinner = k.solvent / (k.vol + k.solvent)
+    .Some(p)
+}
+pub fn Knife.wipe(mut k: Knife) {
+    k.vol = 0.0
+    k.solvent = 0.0
+    k.spectral_films = false
+}
+pub fn Knife.fullness(k: Knife) -> f32 { (k.vol + k.solvent) / k.full() }
+pub fn Knife.carried_parts(k: Knife) -> Vec<Share> { if k.vol > 0.0 { k.lat.parts.to_vec() } else { [] } }
+
+/// A pull of the knife. The blade lies across the path, or at `angle`. `lay` lets it put paint down;
+/// `lift` is the share of what it holds that it leaves at the end.
+@derive(Copy)
+pub struct KnifePull { pub p0: f32, pub p1: f32, pub angle: Option<f32> = .None, pub lay: bool = true, pub lift: f32 = 0.0 }
+
+/// A pixel under the blade: which, how far along it from the middle (-1 to 1), and where.
+@derive(Copy)
+priv struct BladePx { i: u64, u: f32, at: Pt }
+
+@inline
+priv fn knife_px(sf: Surf, p: Pt) -> Option<u64> {
+    let x = p.x.floor()
+    let y = p.y.floor()
+    if x < sf.ox.to_f32() || y < sf.oy.to_f32() || x >= (sf.ox + sf.w).to_f32() || y >= (sf.oy + sf.h).to_f32() { return .None }
+    .Some((y.to_u64() - sf.oy) * sf.w + x.to_u64() - sf.ox)
+}
+@inline priv fn knife_mark(mut b: Option<Rect>, p: Pt) { bounds_grow(mut b, Rect.of(p.x.to_u64(), p.y.to_u64(), p.x.to_u64() + 1, p.y.to_u64() + 1)) }
+/// The highest of `hs` within `r` places of each: where a springy blade rests.
+priv fn knife_rest(hs: [f32], r: u64, mut deq: Vec<u64>, mut rest: Vec<f32>) {
+    rest.clear()
+    deq.clear()
+    let head: u64 = 0
+    for i in 0..hs.len() + r {
+        if i < hs.len() {
+            while deq.len() > head && hs[deq[deq.len() - 1]] <= hs[i] { deq.truncate(deq.len() - 1) }
+            deq.push(i)
+        }
+        if i >= r {
+            while deq[head] + r < i - r { head += 1 }
+            rest.push(hs[deq[head]])
+        }
+    }
+}
+@inline
+priv fn knife_lay(mut sf: Surf, i: u64, v: f32, k: Knife, skim: bool) { if skim { sf.lay(i, v, k.lat, k.hide, k.cure, KNIFE_SKIM_COATS) } else { sf.add(i, v, k.lat, props_of(k.hide), k.cure) } }
+
+/// Pulls the knife along `pts`. Does nothing if the path or the blade makes no sense.
+pub fn Canvas.knife(mut c: Canvas, mut k: Knife, pts: [Pt], pull: KnifePull) needs { std.tasks.Tasks } {
+    let turn = pull.angle ?? 0.0
+    if !knife_can_follow(pts, c.f.scale) || !pull.p0.is_finite() || !pull.p1.is_finite() || !turn.is_finite() || !pull.lift.is_finite() || !k.width_ok() { return }
+    k.spectral_films = c.on.glaze_film
+    c.tally.stroke(Tool.hog_flat(k.width), pts, c.mm_per_unit)
+    let id = c.next_stroke_ids(1)
+    let sf = c.open_surf()
+    let changed = knife_on(mut sf, c.height, mut k, pts, pull, id, c.px_mm(), c.on.knife_skim)
+    c.close_surf(move sf, changed)
+}
+@overflow(wrap)
+priv fn knife_seed(id: u32) -> u64 { (id.to_u64() * 0x9E37_79B9_7F4A_7C15) ^ 0x7EA2 }
+priv fn knife_on(mut sf: Surf, height: [f32], mut k: Knife, pts: [Pt], pull: KnifePull, id: u32, s_mm: f32, skim: bool) -> Option<Rect> {
+    let changed: Option<Rect> = .None
+    let seed = knife_seed(id)
+    let s = sf.scale
+    let px_area = 1.0 / (s * s)
+    let path = stroke_path(pts, s)
+    let arc = arclen(path)
+    let total = fmax(arc[arc.len() - 1], 1e-6)
+    let half = k.width * s * 0.5
+    // How often paint tears from the blade, along the pull and across it.
+    let tear_d0 = fmin(0.9 * s_mm, 1.0 / 3.0)
+    let tear_d1 = fmin(2.7 * s_mm, 0.5)
+    let tear_u0 = fmax(fmin(4.0, half * 0.5), 1.0)
+    let tear_u1 = fmax(fmin(11.0, half * 0.5), 1.0)
+    let n = umax((total / 0.7).ceil().to_u64(), 1)
+    let nb = umax((2.0 * half / 0.7).ceil().to_u64(), 2)
+    let reach = umax((KNIFE_FLEX_MM / (s_mm * 0.7)).ceil().to_u64(), 1)
+    let blade: Vec<BladePx> = Vec.with_capacity(nb + 1)
+    let hs: Vec<f32> = Vec.with_capacity(nb + 1)
+    let rest: Vec<f32> = Vec.with_capacity(nb + 1)
+    let deq: Vec<u64> = Vec.with_capacity(nb + 1)
+    let held: f32 = 0.0
+    let held_solvent: f32 = 0.0
+    let j: u64 = 0
+    let at = path[0]
+    let dir = pt(1.0, 0.0)
+    let taken = Latent.empty()
+    for t in 0..=n {
+        let d = total * t.to_f32() / n.to_f32()
+        while j + 1 < path.len() - 1 && arc[j + 1] < d { j += 1 }
+        let a = path[j]
+        let b = path[umin(j + 1, path.len() - 1)]
+        let f = fclamp((d - arc[j]) / fmax(arc[umin(j + 1, path.len() - 1)] - arc[j], 1e-6), 0.0, 1.0)
+        at = pt(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+        let m = (b.x - a.x).hypot(b.y - a.y)
+        if m > 1e-6 { dir = pt((b.x - a.x) / m, (b.y - a.y) / m) }
+        let e = knife_edge(pull.angle, dir)
+        let gap = 300.0 * (1.0 - fclamp(pull.p0 + (pull.p1 - pull.p0) * (d / total), 0.0, 1.0)).pow(1.5)
+        blade.clear()
+        hs.clear()
+        for q in 0..=nb {
+            let u = -half + 2.0 * half * q.to_f32() / nb.to_f32()
+            let p = pt(at.x + e.x * u, at.y + e.y * u)
+            if knife_px(sf, p) is .Some(i) {
+                if blade.len() > 0 { if blade[blade.len() - 1].i == i { continue } }
+                blade.push(BladePx { i, u: u / half, at: p })
+                hs.push(height[i])
+            }
+        }
+        if blade.len() == 0 { continue }
+        knife_rest(hs, reach, mut deq, mut rest)
+        for bi in 0..blade.len() {
+            let i = blade[bi].i
+            let u = blade[bi].u
+            let p = blade[bi].at
+            let plane = rest[bi] + gap
+            let tear = vnoise(u * tear_u0 + 7.0, d * tear_d0, seed) * 0.7 + vnoise(u * tear_u1, d * tear_d1, seed ^ 0x51) * 0.3
+            let v = sf.vol[i]
+            let sol = sf.solv[i] / COAT_UM
+            let top = height[i] + (v + sol) * COAT_UM
+            let bridge = 2.0 * gap + KNIFE_PRESS_IN_UM
+            if top > plane && v > 1e-6 {
+                let fl: f32 = if sf.dry.len() == 0 { 1.0 } else { drying_fluid(sf.dry[i].cure) }
+                let cut = fmin((top - plane) / COAT_UM, v + sol) * fl
+                let ex = cut * v / (v + sol)
+                let ex_s = cut * sol / (v + sol)
+                if ex <= 1e-7 { continue }
+                let cure: f32 = if sf.dry.len() == 0 { 0.0 } else { sf.dry[i].cure }
+                let (hd, lifted) = sf.take(i, ex, mut taken)
+                sf.solv[i] -= ex_s * COAT_UM
+                // Paint at the blade's ends is pushed out beside it in a ridge.
+                let side = half * sign_of(u) * 0.2 + 1.5 * sign_of(u)
+                let out = pt(p.x + e.x * side, p.y + e.y * side)
+                let ridge: Option<u64> = if u.abs() > 0.85 { knife_px(sf, out) } else { .None }
+                if ridge is .Some(jx) {
+                    if !lifted { taken.copy_from(sf.lat[i]) }
+                    sf.add(jx, ex, taken, hd, cure)
+                    sf.solv[jx] += ex_s * COAT_UM
+                    sf.cover[jx] = 1.0
+                    knife_mark(mut changed, out)
+                } else {
+                    k.solvent += ex_s * px_area
+                    k.take_up(ex * px_area, if lifted { taken } else { sf.lat[i] }, hd.list(), cure)
+                }
+            } else if pull.lay && top < plane && plane - top <= bridge && (plane - top > bridge * (0.45 + 1.1 * tear) || (u.abs() > 0.72 && tear < (u.abs() - 0.72) / 0.28 * 1.1) || d < (1.0 + 7.0 * tear) / s_mm) {
+                // Torn: the paint stays on the blade and isn't laid again this pull.
+                if k.vol > 1e-9 && sf.stroke[i] != id {
+                    let liquid = k.vol + k.solvent
+                    let hold = fmin((plane - top) / COAT_UM, liquid / px_area * 0.25) * px_area
+                    let solvent = hold * k.solvent / liquid
+                    k.solvent -= solvent
+                    held_solvent += solvent
+                    k.vol -= hold - solvent
+                    held += hold - solvent
+                }
+            } else if pull.lay && top < plane && plane - top <= bridge * (0.45 + 1.1 * tear) && k.vol > 1e-9 {
+                let liquid = k.vol + k.solvent
+                let give = fmin((plane - top) / COAT_UM, liquid / px_area * 0.25)
+                let phi = k.solvent / liquid
+                if give > 1e-7 {
+                    knife_lay(mut sf, i, give * (1.0 - phi), k, skim)
+                    sf.solv[i] += give * phi * COAT_UM
+                    sf.cover[i] = 1.0
+                    k.vol = fmax(k.vol - give * (1.0 - phi) * px_area, 0.0)
+                    k.solvent = fmax(k.solvent - give * phi * px_area, 0.0)
+                }
+            }
+            sf.stroke[i] = id
+            knife_mark(mut changed, p)
+        }
+    }
+    if pull.lift > 0.0 && k.vol > 1e-9 { knife_leave(mut sf, mut k, at, dir, knife_edge(pull.angle, dir), half, nb, fclamp(pull.lift, 0.0, 1.0), id, seed, skim, mut changed) }
+    k.vol += held
+    k.solvent += held_solvent
+    changed
+}
+priv fn knife_edge(angle: Option<f32>, dir: Pt) -> Pt {
+    let .Some(a) = angle else { return pt(-dir.y, dir.x) }
+    let (sa, ca) = exact_sin_cos(a)
+    pt(ca, sa)
+}
+@derive(Copy)
+priv struct KnifeCell { i: u64, w: f32, at: Pt }
+/// Lifting off leaves a share of what the blade holds in a torn line at its edge.
+priv fn knife_leave(mut sf: Surf, mut k: Knife, at: Pt, dir: Pt, e: Pt, half: f32, nb: u64, lift: f32, id: u32, seed: u64, skim: bool, mut changed: Option<Rect>) {
+    let phi = k.solvent / (k.vol + k.solvent)
+    let leave = (k.vol + k.solvent) * lift
+    let px_area = 1.0 / (sf.scale * sf.scale)
+    let cells: Vec<KnifeCell> = []
+    let sum: f32 = 0.0
+    for q in 0..=nb {
+        let u = -half + 2.0 * half * q.to_f32() / nb.to_f32()
+        for b in 0..3 {
+            let back = b.to_f32()
+            let p = pt(at.x + e.x * u + dir.x * back, at.y + e.y * u + dir.y * back)
+            if knife_px(sf, p) is .Some(i) {
+                let torn = smoothstep(0.25, 0.65, vnoise(u / half * 6.0 + 3.0, back, seed ^ 0x11F7))
+                let w = fmax(1.0 - sq(u / half), 0.2) * (1.0 - 0.3 * back) * torn
+                sum += w
+                cells.push(KnifeCell { i, w, at: p })
+            }
+        }
+    }
+    if !(sum > 0.0) { return }
+    for q in cells {
+        let v = leave * q.w / sum / px_area
+        knife_lay(mut sf, q.i, v * (1.0 - phi), k, skim)
+        sf.solv[q.i] += v * phi * COAT_UM
+        sf.cover[q.i] = 1.0
+        sf.stroke[q.i] = id
+        knife_mark(mut changed, q.at)
+    }
+    k.vol = fmax(k.vol - leave * (1.0 - phi), 0.0)
+    k.solvent = fmax(k.solvent - leave * phi, 0.0)
+}

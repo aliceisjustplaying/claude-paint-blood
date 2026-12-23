@@ -1,0 +1,955 @@
+/// The parser (lparser.c): one pass over the text, making code as it reads.
+namespace lua
+
+// kinds of variables
+pub const VD_REG: u8 = 0
+pub const VD_CONST: u8 = 1
+pub const VD_VARARG: u8 = 2
+pub const VD_CLOSE: u8 = 3
+/// A constant known while compiling: it has no register.
+pub const VD_CTC: u8 = 4
+pub const VD_GLOBAL: u8 = 5
+pub const VD_GLOBAL_CONST: u8 = 6
+
+pub fn compile(move ss: Strings, names: Names, src: [u8], source: u32, depth: u32, mut out: Vec<FuncState>, mut back: Strings) fails { SyntaxError } {
+    let c = Compiler.new(move ss, names, src, source, depth)
+    let r = try c.main_func()
+    let Compiler { ss, done, .. } = move c
+    back = move ss
+    out = move done
+    r?
+}
+priv fn Compiler.main_func(mut c: Compiler) fails { SyntaxError } {
+    c.enter_block(0)
+    c.set_vararg()
+    c.f.ups.push(UpDesc { name: c.names.env, in_stack: true, idx: 0, kind: VD_REG })
+    c.next()?
+    c.stat_list()?
+    c.check(TK_EOS)?
+    let _ = c.close_func()?
+}
+
+priv fn Compiler.expected(c: Compiler, t: i32) -> SyntaxError { c.error("${token_text(t)} expected") }
+priv fn Compiler.test_next(mut c: Compiler, t: i32) -> bool fails { SyntaxError } {
+    if c.t.t != t { return false }
+    c.next()?
+    true
+}
+priv fn Compiler.check(c: Compiler, t: i32) fails { SyntaxError } { if c.t.t != t { fail c.expected(t) } }
+priv fn Compiler.check_next(mut c: Compiler, t: i32) fails { SyntaxError } {
+    c.check(t)?
+    c.next()?
+}
+priv fn Compiler.check_match(mut c: Compiler, what: i32, who: i32, line: u32) fails { SyntaxError } {
+    if c.test_next(what)? { return }
+    if line == c.line { fail c.expected(what) }
+    fail c.error("${token_text(what)} expected (to close ${token_text(who)} at line $line)")
+}
+priv fn Compiler.name(mut c: Compiler) -> u32 fails { SyntaxError } {
+    c.check(TK_NAME)?
+    let s = if c.t.v is .Str(s) { s } else { 0 }
+    c.next()?
+    s
+}
+priv fn Compiler.shown(c: Compiler, s: u32) -> str { std.text.from_utf8_lossy(c.ss.get(s)) }
+priv fn Compiler.enter(mut c: Compiler) fails { SyntaxError } {
+    c.depth += 1
+    if c.depth >= 200 { fail SyntaxError { message: "C stack overflow" } }
+}
+priv fn Compiler.leave(mut c: Compiler) { c.depth -= 1 }
+
+// ---------------------------------------------------------------- variables
+
+priv fn Compiler.new_var(mut c: Compiler, name: u32, kind: u8) -> i32 fails { SyntaxError } {
+    if c.vars.len() >= 32767 { fail c.error("too many variable declarations (limit is 32767) in ${if c.f.line == 0 { "main function" } else { "function at line ${c.f.line}" }}") }
+    c.vars.push(VarDesc { value: .Nil, kind, reg: 0, local: 0, name })
+    (c.vars.len() - 1 - c.f.first_local).to_i32()
+}
+priv fn Compiler.new_state_var(mut c: Compiler, name: str) fails { SyntaxError } {
+    let s = c.ss.intern(name)
+    let _ = c.new_var(s, VD_REG)?
+}
+priv fn Compiler.var_at(c: Compiler, i: i32) -> VarDesc { c.vars[c.f.first_local + i.to_u64()] }
+priv fn Compiler.reg_level(c: Compiler, n: i32) -> i32 {
+    let i = n
+    while i > 0 {
+        i -= 1
+        let v = c.var_at(i)
+        if v.kind <= VD_CLOSE { return v.reg + 1 }
+    }
+    0
+}
+pub fn Compiler.nvarstack(c: Compiler) -> i32 { c.reg_level(c.f.nact) }
+priv fn Compiler.adjust_locals(mut c: Compiler, n: i32) fails { SyntaxError } {
+    let reg = c.nvarstack()
+    for _ in 0..n {
+        let i = c.f.first_local + c.f.nact.to_u64()
+        c.f.nact += 1
+        c.vars[i].reg = reg
+        reg += 1
+        c.vars[i].local = c.f.locals.len().to_u32()
+        c.f.locals.push(LocVar { name: c.vars[i].name, start: c.pc().to_u32(), end: 0 })
+        c.limit(reg, 200, "local variables")?
+    }
+}
+priv fn Compiler.remove_vars(mut c: Compiler, to: i32) {
+    while c.f.nact > to {
+        c.f.nact -= 1
+        if c.vars.try_pop() is .Some(v) && v.kind <= VD_CLOSE { c.f.locals[v.local].end = c.pc().to_u32() }
+    }
+}
+priv fn Compiler.at_level<R>(mut c: Compiler, level: u64, f: (mut FuncState) -> R) -> R {
+    if level == c.outer.len() { f(mut c.f) } else { f(mut c.outer[level]) }
+}
+/// Looks for a variable among one function's own: its expression, or `VVOID`. `glob` is what is
+/// known of global declarations: -1 none, -2 some but no `*`, else the innermost `*`.
+priv fn Compiler.search_var(mut c: Compiler, level: u64, name: u32, mut glob: i32) -> Exp {
+    let (first, nact) = c.at_level(level) { fs => (fs.first_local, fs.nact) }
+    let i = nact
+    while i > 0 {
+        i -= 1
+        let v = c.vars[first + i.to_u64()]
+        let abs = (first + i.to_u64()).to_i32()
+        if v.kind >= VD_GLOBAL {
+            if v.name == NONE { if glob < 0 { glob = abs } }
+            else if v.name == name { return exp_of(VGLOBAL, abs) }
+            else if glob == -1 { glob = -2 }
+        } else if v.name == name {
+            if v.kind == VD_CTC { return exp_of(VCONST, abs) }
+            return Exp { reg: v.reg, var: i, ..exp_of(if v.kind == VD_VARARG { VVARGVAR } else { VLOCAL }, 0) }
+        }
+    }
+    exp_of(VVOID, 0)
+}
+priv fn Compiler.new_upvalue(mut c: Compiler, level: u64, name: u32, v: Exp) -> i32 fails { SyntaxError } {
+    let d = if v.k == VLOCAL {
+        let first = c.at_level(level - 1) { fs => fs.first_local }
+        UpDesc { name, in_stack: true, idx: v.reg.to_u8(), kind: c.vars[first + v.var.to_u64()].kind }
+    } else {
+        let kind = c.at_level(level - 1) { fs => fs.ups[v.info.to_u64()].kind }
+        UpDesc { name, in_stack: false, idx: v.info.to_u8(), kind }
+    }
+    let (n, line) = c.at_level(level) { fs => (fs.ups.len(), fs.line) }
+    if n >= 255 { fail c.error("too many upvalues (limit is 255) in ${if line == 0 { "main function" } else { "function at line $line" }}") }
+    c.at_level(level) { fs => fs.ups.push(d) }
+    n.to_i32()
+}
+priv fn Compiler.find_var(mut c: Compiler, level: u64, name: u32, base: bool, mut glob: i32) -> Exp fails { SyntaxError } {
+    let e = c.search_var(level, name, mut glob)
+    if e.k != VVOID {
+        if !base {
+            if e.k == VVARGVAR {
+                c.at_level(level) { fs => fs.flag |= PF_VARARG_TABLE }
+                e.k = VLOCAL
+            }
+            if e.k == VLOCAL {
+                c.at_level(level) { fs => {
+                    let b = fs.blocks.len() - 1
+                    while fs.blocks[b].nact > e.var { b -= 1 }
+                    fs.blocks[b].upval = true
+                    fs.need_close = true
+                } }
+            }
+        }
+        return e
+    }
+    let at = c.at_level(level) { fs => {
+        let r: i32 = -1
+        for i in 0..fs.ups.len() {
+            if fs.ups[i].name == name {
+                r = i.to_i32()
+                break
+            }
+        }
+        r
+    } }
+    if at < 0 {
+        if level == 0 { return exp_of(VGLOBAL, glob) }
+        let o = c.find_var(level - 1, name, false, mut glob)?
+        if o.k != VLOCAL && o.k != VUPVAL { return o }
+        at = c.new_upvalue(level, name, o)?
+    }
+    exp_of(VUPVAL, at)
+}
+priv fn Compiler.build_global(mut c: Compiler, name: u32) -> Exp fails { SyntaxError } {
+    let glob: i32 = -1
+    let e = c.find_var(c.outer.len(), c.names.env, true, mut glob)?
+    if e.k == VGLOBAL { fail c.sem_error("_ENV is global when accessing variable '${c.shown(name)}'") }
+    c.to_any_reg_up(mut e)?
+    c.index(mut e, exp_str(name))?
+    e
+}
+priv fn Compiler.build_var(mut c: Compiler, name: u32) -> Exp fails { SyntaxError } {
+    let glob: i32 = -1
+    let e = c.find_var(c.outer.len(), name, true, mut glob)?
+    if e.k != VGLOBAL { return e }
+    let info = e.info
+    if info == -2 { fail c.sem_error("variable '${c.shown(name)}' not declared") }
+    e = c.build_global(name)?
+    if info != -1 && c.vars[info.to_u64()].kind == VD_GLOBAL_CONST { e.ro = true }
+    e
+}
+priv fn Compiler.check_readonly(mut c: Compiler, mut e: Exp) fails { SyntaxError } {
+    let name = NONE
+    if e.k == VCONST { name = c.vars[e.info.to_u64()].name }
+    else if e.k == VLOCAL || e.k == VVARGVAR {
+        let v = c.var_at(e.var)
+        if v.kind != VD_REG { name = v.name }
+    } else if e.k == VUPVAL {
+        let u = c.f.ups[e.info.to_u64()]
+        if u.kind != VD_REG { name = u.name }
+    } else if e.k == VVARGIND || e.k == VINDEXUP || e.k == VINDEXSTR || e.k == VINDEXED {
+        if e.k == VVARGIND {
+            c.f.flag |= PF_VARARG_TABLE
+            e.k = VINDEXED
+        }
+        if e.ro && c.f.k[e.key.to_u64()] is .Str(s) { name = s }
+    }
+    if name != NONE { fail c.sem_error("attempt to assign to const variable '${c.shown(name)}'") }
+}
+priv fn Compiler.adjust_assign(mut c: Compiler, nvars: i32, nexps: i32, mut e: Exp) fails { SyntaxError } {
+    let needed = nvars - nexps
+    c.check_stack(needed)?
+    if e.multi() {
+        c.set_returns(e, if needed + 1 < 0 { 0 } else { needed + 1 })?
+    } else {
+        if e.k != VVOID { c.to_next_reg(mut e)? }
+        if needed > 0 { c.load_nil(c.f.free, needed) }
+    }
+    if needed > 0 { c.reserve(needed)? } else { c.f.free += needed }
+}
+
+// ---------------------------------------------------------------- blocks, labels, functions
+
+priv fn Compiler.close_goto(mut c: Compiler, g: u64, label: LabelDesc, bup: bool) fails { SyntaxError } {
+    let gt = c.gotos[g]
+    if gt.nact < label.nact {
+        let v = c.var_at(gt.nact)
+        fail c.sem_error("<goto ${c.shown(gt.name)}> at line ${gt.line} jumps into the scope of '${if v.name == NONE { "*" } else { c.shown(v.name) }}'")
+    }
+    if gt.close || (label.nact < gt.nact && bup) {
+        let p = gt.pc.to_u64()
+        c.f.code[p + 1] = c.f.code[p]
+        c.f.code[p] = i_abck(OP_CLOSE, c.reg_level(label.nact), 0, 0, false)
+        gt.pc += 1
+    }
+    let _ = c.gotos.try_remove(g)
+    c.patch(gt.pc, label.pc)?
+}
+priv fn Compiler.find_label(c: Compiler, name: u32, from: u64) -> Option<LabelDesc> {
+    for i in from..c.labels.len() { if c.labels[i].name == name { return .Some(c.labels[i]) } }
+    .None
+}
+priv fn Compiler.new_goto(mut c: Compiler, name: u32, line: u32) {
+    let pc = c.jump()
+    let _ = c.emit_abc(OP_CLOSE, 0, 1, 0)
+    c.gotos.push(LabelDesc { name, pc, line, nact: c.f.nact, close: false })
+}
+priv fn Compiler.block(c: Compiler) -> Block { c.f.blocks[c.f.blocks.len() - 1] }
+priv fn Compiler.create_label(mut c: Compiler, name: u32, line: u32, last: bool) {
+    let pc = c.label_here()
+    c.labels.push(LabelDesc { name, pc, line, nact: if last { c.block().nact } else { c.f.nact }, close: false })
+}
+priv fn Compiler.solve_gotos(mut c: Compiler, b: Block) fails { SyntaxError } {
+    let out = c.reg_level(b.nact)
+    let i = b.first_goto
+    while i < c.gotos.len() {
+        let gt = c.gotos[i]
+        if c.find_label(gt.name, b.first_label) is .Some(l) { c.close_goto(i, l, b.upval)? } else {
+            if b.upval && c.reg_level(gt.nact) > out { c.gotos[i].close = true }
+            c.gotos[i].nact = b.nact
+            i += 1
+        }
+    }
+    c.labels.truncate(b.first_label)
+}
+priv fn Compiler.enter_block(mut c: Compiler, loops: u8) {
+    let n = c.f.blocks.len()
+    c.f.blocks.push(Block { first_label: c.labels.len(), first_goto: c.gotos.len(), nact: c.f.nact, upval: false, loops, in_tbc: n > 0 && c.f.blocks[n - 1].in_tbc })
+}
+priv fn Compiler.leave_block(mut c: Compiler) fails { SyntaxError } {
+    let b = c.block()
+    let lev = c.reg_level(b.nact)
+    let first = c.f.blocks.len() == 1
+    if !first && b.upval { let _ = c.emit_abc(OP_CLOSE, lev, 0, 0) }
+    c.f.free = lev
+    // before the variables go: gotos ask for their kinds and names
+    if b.loops == 2 {
+        let pc = c.label_here()
+        c.labels.push(LabelDesc { name: c.names.brk, pc, line: 0, nact: b.nact, close: false })
+    }
+    c.solve_gotos(b)?
+    c.remove_vars(b.nact)
+    if first && b.first_goto < c.gotos.len() {
+        let gt = c.gotos[b.first_goto]
+        fail c.sem_error("no visible label '${c.shown(gt.name)}' for <goto> at line ${gt.line}")
+    }
+    let _ = c.f.blocks.try_pop()
+}
+/// Finishes the current function and goes back to the one around it; gives its number in `done`.
+priv fn Compiler.close_func(mut c: Compiler) -> u32 fails { SyntaxError } {
+    c.ret(c.nvarstack(), 0)?
+    c.leave_block()?
+    c.finish()?
+    let up = c.outer.try_pop() ?? FuncState.new(0, 0, 0)
+    c.done.push(std.mem.replace(mut c.f, move up))
+    c.done.len().to_u32() - 1
+}
+
+// ---------------------------------------------------------------- expressions
+
+priv fn Compiler.block_follow(c: Compiler, with_until: bool) -> bool {
+    let t = c.t.t
+    t == TK_ELSE || t == TK_ELSEIF || t == TK_END || t == TK_EOS || (t == TK_UNTIL && with_until)
+}
+priv fn Compiler.stat_list(mut c: Compiler) fails { SyntaxError } {
+    while !c.block_follow(true) {
+        let last = c.t.t == TK_RETURN
+        c.statement()?
+        if last { return }
+    }
+}
+priv fn Compiler.field_sel(mut c: Compiler, mut e: Exp) fails { SyntaxError } {
+    c.to_any_reg_up(mut e)?
+    c.next()?
+    let n = c.name()?
+    c.index(mut e, exp_str(n))?
+}
+priv fn Compiler.bracket(mut c: Compiler) -> Exp fails { SyntaxError } {
+    c.next()?
+    let e = c.expr()?
+    c.to_val(mut e)?
+    c.check_next(']')?
+    e
+}
+priv fn Compiler.constructor(mut c: Compiler) -> Exp fails { SyntaxError } {
+    let line = c.line
+    let pc = c.emit(OP_NEWTABLE)
+    let _ = c.emit(0)
+    let t = exp_of(VNONRELOC, c.f.free)
+    c.reserve(1)?
+    let item = exp_of(VVOID, 0)
+    let nh: i32 = 0
+    let na: i32 = 0
+    let pending: i32 = 0
+    c.check_next('{')?
+    let regs = 255 - c.f.free
+    let most = if regs >= 160 { regs / 5 } else if regs >= 80 { 10 } else { 1 }
+    while c.t.t != '}' {
+        if item.k != VVOID {
+            c.to_next_reg(mut item)?
+            item.k = VVOID
+            if pending >= most {
+                c.set_list(t.info, na, pending)
+                na += pending
+                pending = 0
+            }
+        }
+        if c.t.t == '[' || (c.t.t == TK_NAME && c.look_ahead()? == '=') {
+            let reg = c.f.free
+            let key = exp_of(VVOID, 0)
+            if c.t.t == TK_NAME { key = exp_str(c.name()?) } else { key = c.bracket()? }
+            nh += 1
+            c.check_next('=')?
+            let slot = t
+            c.index(mut slot, key)?
+            let v = c.expr()?
+            c.store(slot, v)?
+            c.f.free = reg
+        } else {
+            item = c.expr()?
+            pending += 1
+        }
+        c.limit(pending + na + nh, 1073741823, "items in a constructor")?
+        if !(c.test_next(',')? || c.test_next(';')?) { break }
+    }
+    c.check_match('}', '{', line)?
+    if pending > 0 {
+        if item.multi() {
+            c.set_returns_all(item)?
+            c.set_list(t.info, na, 0)
+            na -= 1
+        } else {
+            if item.k != VVOID { c.to_next_reg(mut item)? }
+            c.set_list(t.info, na, pending)
+        }
+        na += pending
+    }
+    c.table_size(pc, t.info, na, nh)
+    t
+}
+priv fn Compiler.set_returns_all(mut c: Compiler, e: Exp) fails { SyntaxError } { c.set_returns(e, -1)? }
+priv fn Compiler.set_vararg(mut c: Compiler) {
+    c.f.flag |= PF_HIDDEN_ARGS
+    let _ = c.emit_abc(OP_VARARGPREP, 0, 0, 0)
+}
+priv fn Compiler.par_list(mut c: Compiler) fails { SyntaxError } {
+    let n: i32 = 0
+    let dots = false
+    if c.t.t != ')' {
+        while true {
+            if c.t.t == TK_NAME {
+                let s = c.name()?
+                let _ = c.new_var(s, VD_REG)?
+                n += 1
+            } else if c.t.t == TK_DOTS {
+                dots = true
+                c.next()?
+                if c.t.t == TK_NAME {
+                    let s = c.name()?
+                    let _ = c.new_var(s, VD_VARARG)?
+                } else { c.new_state_var("(vararg table)")? }
+            } else { fail c.error("<name> or '...' expected") }
+            if dots || !c.test_next(',')? { break }
+        }
+    }
+    c.adjust_locals(n)?
+    c.f.params = c.f.nact.to_u8()
+    if dots {
+        c.set_vararg()
+        c.adjust_locals(1)?
+    }
+    c.reserve(c.f.nact)?
+}
+priv fn Compiler.body(mut c: Compiler, method: bool, line: u32) -> Exp fails { SyntaxError } {
+    let fs = FuncState.new(line, c.vars.len(), c.labels.len())
+    c.outer.push(std.mem.replace(mut c.f, move fs))
+    c.enter_block(0)
+    c.check_next('(')?
+    if method {
+        c.new_state_var("self")?
+        c.adjust_locals(1)?
+    }
+    c.par_list()?
+    c.check_next(')')?
+    c.stat_list()?
+    c.f.last_line = c.line
+    c.check_match(TK_END, TK_FUNCTION, line)?
+    let last = c.last_line
+    let p = c.close_func()?
+    c.last_line = last
+    c.f.protos.push(p)
+    let e = exp_of(VRELOC, c.emit(i_abx(OP_CLOSURE, 0, c.f.protos.len().to_i32() - 1)))
+    c.to_next_reg(mut e)?
+    e
+}
+priv fn Compiler.exp_list(mut c: Compiler, mut e: Exp) -> i32 fails { SyntaxError } {
+    let n: i32 = 1
+    e = c.expr()?
+    while c.test_next(',')? {
+        c.to_next_reg(mut e)?
+        e = c.expr()?
+        n += 1
+    }
+    n
+}
+priv fn Compiler.func_args(mut c: Compiler, mut f: Exp) fails { SyntaxError } {
+    let line = c.line
+    let a = exp_of(VVOID, 0)
+    if c.t.t == '(' {
+        c.next()?
+        if c.t.t != ')' {
+            let _ = c.exp_list(mut a)?
+            if a.multi() { c.set_returns_all(a)? }
+        }
+        c.check_match(')', '(', line)?
+    } else if c.t.t == '{' { a = c.constructor()? }
+    else if c.t.t == TK_STRING {
+        a = Exp { v: c.t.v, ..exp_of(VKSTR, 0) }
+        c.next()?
+    } else { fail c.error("function arguments expected") }
+    let base = f.info
+    let n: i32 = -1
+    if !a.multi() {
+        if a.k != VVOID { c.to_next_reg(mut a)? }
+        n = c.f.free - (base + 1)
+    }
+    f = exp_of(VCALL, c.emit_abc(OP_CALL, base, n + 1, 2))
+    c.fix_line(line)
+    c.f.free = base + 1
+}
+priv fn Compiler.suffixed(mut c: Compiler) -> Exp fails { SyntaxError } {
+    let e = exp_of(VVOID, 0)
+    if c.t.t == '(' {
+        let line = c.line
+        c.next()?
+        e = c.expr()?
+        c.check_match(')', '(', line)?
+        c.discharge_vars(mut e)
+    } else if c.t.t == TK_NAME {
+        let n = c.name()?
+        e = c.build_var(n)?
+    } else { fail c.error("unexpected symbol") }
+    while true {
+        let t = c.t.t
+        if t == '.' { c.field_sel(mut e)? }
+        else if t == '[' {
+            c.to_any_reg_up(mut e)?
+            let k = c.bracket()?
+            c.index(mut e, k)?
+        } else if t == ':' {
+            c.next()?
+            let n = c.name()?
+            c.self_call(mut e, exp_str(n))?
+            c.func_args(mut e)?
+        } else if t == '(' || t == TK_STRING || t == '{' {
+            c.to_next_reg(mut e)?
+            c.func_args(mut e)?
+        } else { break }
+    }
+    e
+}
+priv fn Compiler.simple_exp(mut c: Compiler) -> Exp fails { SyntaxError } {
+    let t = c.t.t
+    let e = exp_of(VVOID, 0)
+    if t == TK_FLT { e = Exp { v: c.t.v, ..exp_of(VKFLT, 0) } }
+    else if t == TK_INT { e = Exp { v: c.t.v, ..exp_of(VKINT, 0) } }
+    else if t == TK_STRING { e = Exp { v: c.t.v, ..exp_of(VKSTR, 0) } }
+    else if t == TK_NIL { e.k = VNIL }
+    else if t == TK_TRUE { e.k = VTRUE }
+    else if t == TK_FALSE { e.k = VFALSE }
+    else if t == TK_DOTS {
+        if c.f.flag & 3 == 0 { fail c.error("cannot use '...' outside a vararg function") }
+        e = exp_of(VVARARG, c.emit_abc(OP_VARARG, 0, c.f.params.to_i32(), 1))
+    } else if t == '{' { return c.constructor()? }
+    else if t == TK_FUNCTION {
+        c.next()?
+        return c.body(false, c.line)?
+    } else { return c.suffixed()? }
+    c.next()?
+    e
+}
+priv fn bin_op(t: i32) -> u32 {
+    if t == '+' { OPR_ADD } else if t == '-' { OPR_SUB } else if t == '*' { OPR_MUL } else if t == '%' { OPR_MOD } else if t == '^' { OPR_POW } else if t == '/' { OPR_DIV }
+    else if t == TK_IDIV { OPR_IDIV } else if t == '&' { OPR_BAND } else if t == '|' { OPR_BOR } else if t == '~' { OPR_BXOR } else if t == TK_SHL { OPR_SHL } else if t == TK_SHR { OPR_SHR }
+    else if t == TK_CONCAT { OPR_CONCAT } else if t == TK_NE { OPR_NE } else if t == TK_EQ { OPR_EQ } else if t == '<' { OPR_LT } else if t == TK_LE { OPR_LE } else if t == '>' { OPR_GT } else if t == TK_GE { OPR_GE }
+    else if t == TK_AND { OPR_AND } else if t == TK_OR { OPR_OR } else { OPR_NONE }
+}
+priv const LEFT_PRIORITY: [u8; 22] = [10, 10, 11, 11, 14, 11, 11, 6, 4, 5, 7, 7, 9, 3, 3, 3, 3, 3, 3, 2, 1, 0]
+priv const RIGHT_PRIORITY: [u8; 22] = [10, 10, 11, 11, 13, 11, 11, 6, 4, 5, 7, 7, 8, 3, 3, 3, 3, 3, 3, 2, 1, 0]
+priv fn Compiler.sub_expr(mut c: Compiler, mut e: Exp, limit: u8) -> u32 fails { SyntaxError } {
+    c.enter()?
+    let t = c.t.t
+    let un = if t == TK_NOT { OPR_NOT } else if t == '-' { OPR_MINUS } else if t == '~' { OPR_BNOT } else if t == '#' { OPR_LEN } else { OPR_NONE }
+    if un != OPR_NONE {
+        let line = c.line
+        c.next()?
+        let _ = c.sub_expr(mut e, 12)?
+        c.prefix(un, mut e, line)?
+    } else { e = c.simple_exp()? }
+    let op = bin_op(c.t.t)
+    while op != OPR_NONE && LEFT_PRIORITY[op] > limit {
+        let line = c.line
+        c.next()?
+        c.infix(op, mut e)?
+        let b = exp_of(VVOID, 0)
+        let next = c.sub_expr(mut b, RIGHT_PRIORITY[op])?
+        c.posfix(op, mut e, mut b, line)?
+        op = next
+    }
+    c.leave()
+    op
+}
+pub fn Compiler.expr(mut c: Compiler) -> Exp fails { SyntaxError } {
+    let e = exp_of(VVOID, 0)
+    let _ = c.sub_expr(mut e, 0)?
+    e
+}
+
+// ---------------------------------------------------------------- statements
+
+priv fn Compiler.scoped(mut c: Compiler) fails { SyntaxError } {
+    c.enter_block(0)
+    c.stat_list()?
+    c.leave_block()?
+}
+priv fn Compiler.check_conflict(mut c: Compiler, mut lhs: Vec<Exp>, v: Exp) fails { SyntaxError } {
+    let extra = c.f.free
+    let conflict = false
+    for i in 0..lhs.len() {
+        let l = lhs[i]
+        if !l.indexed() { continue }
+        if l.k == VINDEXUP {
+            if v.k == VUPVAL && l.tab == v.info {
+                conflict = true
+                lhs[i].k = VINDEXSTR
+                lhs[i].tab = extra
+            }
+        } else {
+            if v.k == VLOCAL && l.tab == v.reg {
+                conflict = true
+                lhs[i].tab = extra
+            }
+            if l.k == VINDEXED && v.k == VLOCAL && l.idx == v.reg {
+                conflict = true
+                lhs[i].idx = extra
+            }
+        }
+    }
+    if conflict {
+        let _ = if v.k == VLOCAL { c.emit_abc(OP_MOVE, extra, v.reg, 0) } else { c.emit_abc(OP_GETUPVAL, extra, v.info, 0) }
+        c.reserve(1)?
+    }
+}
+priv fn Compiler.store_top(mut c: Compiler, v: Exp) fails { SyntaxError } { c.store(v, exp_of(VNONRELOC, c.f.free - 1))? }
+priv fn Compiler.assignment(mut c: Compiler, first: Exp) fails { SyntaxError } {
+    let lhs: Vec<Exp> = [first]
+    let depth = c.depth
+    while true {
+        let i = lhs.len() - 1
+        if !(lhs[i].k >= VLOCAL && lhs[i].k <= VINDEXSTR) { fail c.error("syntax error") }
+        c.check_readonly(mut lhs[i])?
+        if !c.test_next(',')? { break }
+        let v = c.suffixed()?
+        if !v.indexed() { c.check_conflict(mut lhs, v)? }
+        c.enter()?
+        lhs.push(v)
+    }
+    c.check_next('=')?
+    let e = exp_of(VVOID, 0)
+    let n = c.exp_list(mut e)?
+    let last = lhs.len()
+    if n == last.to_i32() {
+        c.set_one_ret(mut e)
+        c.store(lhs[last - 1], e)?
+        last -= 1
+    } else { c.adjust_assign(last.to_i32(), n, mut e)? }
+    while last > 0 {
+        last -= 1
+        c.store_top(lhs[last])?
+    }
+    c.depth = depth
+}
+/// Reads a condition; gives the jumps out when it is false.
+priv fn Compiler.cond(mut c: Compiler) -> i32 fails { SyntaxError } {
+    let e = c.expr()?
+    if e.k == VNIL { e.k = VFALSE }
+    c.go_if_true(mut e)?
+    e.f
+}
+priv fn Compiler.while_stat(mut c: Compiler, line: u32) fails { SyntaxError } {
+    c.next()?
+    let start = c.label_here()
+    let exit = c.cond()?
+    c.enter_block(1)
+    c.check_next(TK_DO)?
+    c.scoped()?
+    let j = c.jump()
+    c.patch(j, start)?
+    c.check_match(TK_END, TK_WHILE, line)?
+    c.leave_block()?
+    c.patch_here(exit)?
+}
+priv fn Compiler.repeat_stat(mut c: Compiler, line: u32) fails { SyntaxError } {
+    let start = c.label_here()
+    c.enter_block(1)
+    c.enter_block(0)
+    c.next()?
+    c.stat_list()?
+    c.check_match(TK_UNTIL, TK_REPEAT, line)?
+    let exit = c.cond()?
+    let b = c.block()
+    if b.upval {
+        let out = c.jump()
+        c.patch_here(exit)?
+        let _ = c.emit_abc(OP_CLOSE, c.reg_level(b.nact), 0, 0)
+        exit = c.jump()
+        c.patch_here(out)?
+    }
+    c.patch(exit, start)?
+    c.leave_block()?
+    c.leave_block()?
+}
+priv fn Compiler.exp1(mut c: Compiler) fails { SyntaxError } {
+    let e = c.expr()?
+    c.to_next_reg(mut e)?
+}
+priv fn Compiler.for_jump(mut c: Compiler, pc: i32, dest: i32, back: bool) fails { SyntaxError } {
+    let off = dest - (pc + 1)
+    if back { off = 0 - off }
+    if off > MAX_ARG_BX { fail c.error("control structure too long") }
+    c.f.code[pc.to_u64()] = i_set_bx(c.f.code[pc.to_u64()], off)
+}
+priv fn Compiler.for_body(mut c: Compiler, base: i32, line: u32, nvars: i32, generic: bool) fails { SyntaxError } {
+    c.check_next(TK_DO)?
+    let prep = c.emit(i_abx(if generic { OP_TFORPREP } else { OP_FORPREP }, base, 0))
+    c.f.free -= 1
+    c.enter_block(0)
+    c.adjust_locals(nvars)?
+    c.reserve(nvars)?
+    c.scoped()?
+    c.leave_block()?
+    let here = c.label_here()
+    c.for_jump(prep, here, false)?
+    if generic {
+        let _ = c.emit_abc(OP_TFORCALL, base, 0, nvars)
+        c.fix_line(line)
+    }
+    let end = c.emit(i_abx(if generic { OP_TFORLOOP } else { OP_FORLOOP }, base, 0))
+    c.for_jump(end, prep + 1, true)?
+    c.fix_line(line)
+}
+priv fn Compiler.for_stat(mut c: Compiler, line: u32) fails { SyntaxError } {
+    c.enter_block(1)
+    c.next()?
+    let v = c.name()?
+    let base = c.f.free
+    if c.t.t == '=' {
+        c.new_state_var("(for state)")?
+        c.new_state_var("(for state)")?
+        let _ = c.new_var(v, VD_CONST)?
+        c.next()?
+        c.exp1()?
+        c.check_next(',')?
+        c.exp1()?
+        if c.test_next(',')? { c.exp1()? } else {
+            c.load_int(c.f.free, 1)
+            c.reserve(1)?
+        }
+        c.adjust_locals(2)?
+        c.for_body(base, line, 1, false)?
+    } else if c.t.t == ',' || c.t.t == TK_IN {
+        for _ in 0..3 { c.new_state_var("(for state)")? }
+        let _ = c.new_var(v, VD_CONST)?
+        let n: i32 = 4
+        while c.test_next(',')? {
+            let s = c.name()?
+            let _ = c.new_var(s, VD_REG)?
+            n += 1
+        }
+        c.check_next(TK_IN)?
+        let at = c.line
+        let e = exp_of(VVOID, 0)
+        let got = c.exp_list(mut e)?
+        c.adjust_assign(4, got, mut e)?
+        c.adjust_locals(3)?
+        c.mark_tbc()
+        c.check_stack(2)?
+        c.for_body(base, at, n - 3, true)?
+    } else { fail c.error("'=' or 'in' expected") }
+    c.check_match(TK_END, TK_FOR, line)?
+    c.leave_block()?
+}
+priv fn Compiler.mark_tbc(mut c: Compiler) {
+    let n = c.f.blocks.len() - 1
+    c.f.blocks[n].upval = true
+    c.f.blocks[n].in_tbc = true
+    c.f.need_close = true
+}
+priv fn Compiler.then_block(mut c: Compiler, mut escape: i32) fails { SyntaxError } {
+    c.next()?
+    let no = c.cond()?
+    c.check_next(TK_THEN)?
+    c.scoped()?
+    if c.t.t == TK_ELSE || c.t.t == TK_ELSEIF {
+        let j = c.jump()
+        c.join(mut escape, j)?
+    }
+    c.patch_here(no)?
+}
+priv fn Compiler.attribute(mut c: Compiler, default: u8) -> u8 fails { SyntaxError } {
+    if !c.test_next('<')? { return default }
+    let s = c.name()?
+    c.check_next('>')?
+    let t = c.shown(s)
+    if t == "const" { return VD_CONST }
+    if t == "close" { return VD_CLOSE }
+    fail c.sem_error("unknown attribute '$t'")
+}
+priv fn Compiler.local_stat(mut c: Compiler) fails { SyntaxError } {
+    if c.test_next(TK_FUNCTION)? {
+        let i = c.f.nact
+        let s = c.name()?
+        let _ = c.new_var(s, VD_REG)?
+        c.adjust_locals(1)?
+        let _ = c.body(false, c.line)?
+        c.f.locals[c.var_at(i).local].start = c.pc().to_u32()
+        return
+    }
+    let close: i32 = -1
+    let n: i32 = 0
+    let last: i32 = 0
+    let kind0 = c.attribute(VD_REG)?
+    while true {
+        let s = c.name()?
+        let kind = c.attribute(kind0)?
+        last = c.new_var(s, kind)?
+        if kind == VD_CLOSE {
+            if close != -1 { fail c.sem_error("multiple to-be-closed variables in local list") }
+            close = c.f.nact + n
+        }
+        n += 1
+        if !c.test_next(',')? { break }
+    }
+    let e = exp_of(VVOID, 0)
+    let got: i32 = 0
+    if c.test_next('=')? { got = c.exp_list(mut e)? }
+    if n == got && c.var_at(last).kind == VD_CONST && c.const_of(e) is .Some(v) {
+        let i = c.f.first_local + last.to_u64()
+        c.vars[i].kind = VD_CTC
+        c.vars[i].value = v
+        c.adjust_locals(n - 1)?
+        c.f.nact += 1
+    } else {
+        c.adjust_assign(n, got, mut e)?
+        c.adjust_locals(n)?
+    }
+    if close != -1 {
+        c.mark_tbc()
+        let _ = c.emit_abc(OP_TBC, c.reg_level(close), 0, 0)
+    }
+}
+priv fn Compiler.global_attribute(mut c: Compiler, default: u8) -> u8 fails { SyntaxError } {
+    let k = c.attribute(default)?
+    if k == VD_CLOSE { fail c.sem_error("global variables cannot be to-be-closed") }
+    if k == VD_CONST { VD_GLOBAL_CONST } else { k }
+}
+priv fn Compiler.check_global(mut c: Compiler, name: u32, line: u32) fails { SyntaxError } {
+    let e = c.build_global(name)?
+    c.check_global_new(e, e.key, line)?
+}
+priv fn Compiler.init_globals(mut c: Compiler, n: i32, first: i32, i: i32, line: u32) fails { SyntaxError } {
+    if i == n {
+        let e = exp_of(VVOID, 0)
+        let got = c.exp_list(mut e)?
+        c.adjust_assign(n, got, mut e)?
+        return
+    }
+    let name = c.var_at(first + i).name
+    let v = c.build_global(name)?
+    c.enter()?
+    c.init_globals(n, first, i + 1, line)?
+    c.leave()
+    c.check_global(name, line)?
+    c.store_top(v)?
+}
+priv fn Compiler.global_stat(mut c: Compiler, line: u32) fails { SyntaxError } {
+    c.next()?
+    if c.test_next(TK_FUNCTION)? {
+        let name = c.name()?
+        let _ = c.new_var(name, VD_GLOBAL)?
+        c.f.nact += 1
+        let v = c.build_global(name)?
+        let b = c.body(false, c.line)?
+        c.check_global(name, line)?
+        c.store(v, b)?
+        c.fix_line(line)
+        return
+    }
+    let kind0 = c.global_attribute(VD_GLOBAL)?
+    if c.test_next('*')? {
+        let _ = c.new_var(NONE, kind0)?
+        c.f.nact += 1
+        return
+    }
+    let n: i32 = 0
+    let last: i32 = 0
+    while true {
+        let s = c.name()?
+        let kind = c.global_attribute(kind0)?
+        last = c.new_var(s, kind)?
+        n += 1
+        if !c.test_next(',')? { break }
+    }
+    if c.test_next('=')? { c.init_globals(n, last - n + 1, 0, c.line)? }
+    c.f.nact += n
+}
+priv fn Compiler.func_stat(mut c: Compiler, line: u32) fails { SyntaxError } {
+    c.next()?
+    let n = c.name()?
+    let v = c.build_var(n)?
+    let method = false
+    while c.t.t == '.' { c.field_sel(mut v)? }
+    if c.t.t == ':' {
+        method = true
+        c.field_sel(mut v)?
+    }
+    c.check_readonly(mut v)?
+    let b = c.body(method, line)?
+    c.store(v, b)?
+    c.fix_line(line)
+}
+priv fn Compiler.exp_stat(mut c: Compiler) fails { SyntaxError } {
+    let e = c.suffixed()?
+    if c.t.t == '=' || c.t.t == ',' { c.assignment(e)? } else {
+        if e.k != VCALL { fail c.error("syntax error") }
+        c.f.code[e.info.to_u64()] = i_set_c(c.f.code[e.info.to_u64()], 1)
+    }
+}
+priv fn Compiler.ret_stat(mut c: Compiler) fails { SyntaxError } {
+    let first = c.nvarstack()
+    let n: i32 = 0
+    if !(c.block_follow(true) || c.t.t == ';') {
+        let e = exp_of(VVOID, 0)
+        n = c.exp_list(mut e)?
+        if e.multi() {
+            c.set_returns_all(e)?
+            if e.k == VCALL && n == 1 && !c.block().in_tbc { c.f.code[e.info.to_u64()] = i_set_op(c.f.code[e.info.to_u64()], OP_TAILCALL) }
+            n = -1
+        } else if n == 1 { first = c.to_any_reg(mut e)? } else { c.to_next_reg(mut e)? }
+    }
+    c.ret(first, n)?
+    let _ = c.test_next(';')?
+}
+priv fn Compiler.statement(mut c: Compiler) fails { SyntaxError } {
+    let line = c.line
+    c.enter()?
+    let t = c.t.t
+    if t == ';' { c.next()? }
+    else if t == TK_IF {
+        let escape = NO_JUMP
+        c.then_block(mut escape)?
+        while c.t.t == TK_ELSEIF { c.then_block(mut escape)? }
+        if c.test_next(TK_ELSE)? { c.scoped()? }
+        c.check_match(TK_END, TK_IF, line)?
+        c.patch_here(escape)?
+    }
+    else if t == TK_WHILE { c.while_stat(line)? }
+    else if t == TK_DO {
+        c.next()?
+        c.scoped()?
+        c.check_match(TK_END, TK_DO, line)?
+    }
+    else if t == TK_FOR { c.for_stat(line)? }
+    else if t == TK_REPEAT { c.repeat_stat(line)? }
+    else if t == TK_FUNCTION { c.func_stat(line)? }
+    else if t == TK_LOCAL {
+        c.next()?
+        c.local_stat()?
+    }
+    else if t == TK_DBCOLON {
+        c.next()?
+        let s = c.name()?
+        c.check_next(TK_DBCOLON)?
+        while c.t.t == ';' || c.t.t == TK_DBCOLON { c.statement()? }
+        if c.find_label(s, c.f.first_label) is .Some(l) { fail c.sem_error("label '${c.shown(s)}' already defined on line ${l.line}") }
+        c.create_label(s, line, c.block_follow(false))
+    }
+    else if t == TK_RETURN {
+        c.next()?
+        c.ret_stat()?
+    }
+    else if t == TK_BREAK {
+        let i = c.f.blocks.len()
+        while i > 0 && c.f.blocks[i - 1].loops == 0 { i -= 1 }
+        if i == 0 { fail c.error("break outside loop") }
+        c.f.blocks[i - 1].loops = 2
+        c.next()?
+        c.new_goto(c.names.brk, line)
+    }
+    else if t == TK_GOTO {
+        c.next()?
+        let s = c.name()?
+        c.new_goto(s, line)
+    }
+    else {
+        let declares = false
+        if t == TK_NAME && c.t.v is .Str(s) && s == c.names.global {
+            let a = c.look_ahead()?
+            declares = a == '<' || a == TK_NAME || a == '*' || a == TK_FUNCTION
+        }
+        if declares { c.global_stat(line)? } else { c.exp_stat()? }
+    }
+    c.f.free = c.nvarstack()
+    c.leave()
+}

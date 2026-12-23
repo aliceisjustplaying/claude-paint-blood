@@ -1,0 +1,995 @@
+/// Working an area with a simulated brush (`Handling` and `Canvas.work`).
+namespace paint
+
+const OPEN_COATS: f32 = 0.05
+const DAB_SHARE: f32 = 0.6
+const FILL_BARE: f32 = 0.04
+const FILM_REACH: f32 = 0.97
+const SCALE_MIN: f32 = 0.15
+const SCALE_MAX: f32 = 6.0
+
+/// How strokes follow one another: passage by passage, in a sweep towards an angle, or anyhow.
+@derive(Copy, Eq)
+pub enum Order { Passages, Sweep(f32), Scatter }
+
+/// A pile on the palette, and how much medium goes into it.
+pub struct Piled { pub palette: view Palette, pub pile: Mixture, pub medium: f32 }
+/// One of the piles a pass grades between, with its weight over the canvas.
+pub struct PileAt { pub pile: Mixture, pub medium: f32, pub thinner: f32, pub weight: Field }
+/// A second dip after the first, onto part of the brush.
+pub struct Second { pub palette: view Palette, pub pile: Mixture, pub medium: f32, pub thinner: f32, pub load: f32, pub part: Part }
+
+/// How to work an area: the brush, its strokes and its paint.
+pub struct Handling {
+    pub tool: Tool
+    pub length: [f32; 2] = [30.0, 90.0]
+    pub coverage: f32 = 2.0
+    pub angle: Field = .Const(0.0)
+    pub angle_jitter: f32 = 0.08
+    /// The paint's colour, lightness and hue jitter, hiding and stiffness, when there is no `pile`.
+    pub color: ColorField = .Const([0.5, 0.5, 0.5])
+    pub jitter: [f32; 2] = [0.02, 0.006]
+    pub hiding: f32 = 0.85
+    pub stiff: f32 = 0.8
+    pub mix_jitter: f32 = 0.08
+    pub pile: Option<Piled> = .None
+    pub thinner: f32 = 0.0
+    pub load_at: Option<Field> = .None
+    pub scale_at: Option<Field> = .None
+    pub piles_at: Option<Vec<PileAt>> = .None
+    /// The brush that draws the edge, inside it.
+    pub cut_in: Option<Tool> = .None
+    pub pressure: [f32; 2] = [0.6, 0.9]
+    pub orient: Orient = .Across
+    pub dip_every: u64 = 1
+    /// As the reference multiplies it, which is not quite 0.64.
+    pub load: f32 = 0.640_000_04
+    pub wipe: f32 = 0.6
+    pub blender: bool = false
+    pub scrub: u64 = 0
+    /// The most coats the pass may lay anywhere.
+    pub film: Option<f32> = .None
+    /// Keep hairs inside the mask (or the fence).
+    pub clip: bool = false
+    pub limit: Option<view Mask> = .None
+    pub fence: Option<view Fence> = .None
+    /// Go back over what the strokes missed.
+    pub fill: bool = false
+    pub hug: bool = true
+    pub threshold: f32 = 0.3
+    pub ramps: [f32; 2] = [0.08, 0.15]
+    pub shake: f32 = 1.0
+    pub curve: f32 = 0.05
+    pub wave: f32 = 0.25
+    pub cross: f32 = 0.0
+    pub drift: [f32; 2] = [0.12, 300.0]
+    pub tail: f32 = 0.12
+    pub broken: f32 = 0.06
+    pub swell: f32 = 0.15
+    pub clump: f32 = 0.3
+    pub order: Option<Order> = .None
+    pub part: Part = PART_ALL
+    pub second: Option<Second> = .None
+}
+pub fn Handling.new(tool: Tool) -> Handling from {} { Handling { tool } }
+/// Straight, even strokes, as if along a ruler.
+pub fn Handling.set_ruler(mut h: Handling) {
+    h.curve = 0.0
+    h.cross = 0.0
+    h.drift[0] = 0.0
+    h.tail = 0.0
+    h.broken = 0.0
+    h.swell = 0.0
+    h.clump = 0.0
+    h.order = .Some(.Scatter)
+}
+pub fn Handling.set_dips(mut h: Handling, every: u64, load: f32, wipe: f32) {
+    h.dip_every = umax(every, 1)
+    h.load = load
+    h.wipe = wipe
+}
+/// How much larger or smaller than `tool` the brush is here.
+pub fn Handling.scale_here(h: Handling, f: Frame, x: f32, y: f32) -> f32 {
+    let .Some(s) = h.scale_at else { return 1.0 }
+    let k = s.at(fclamp(x, 0.0, f.width()), fclamp(y, 0.0, f.height()))
+    if k.is_nan() { 1.0 } else { fclamp(k, SCALE_MIN, SCALE_MAX) }
+}
+priv fn Handling.mean_length(h: Handling) -> f32 {
+    let a = h.length[0]
+    let b = h.length[1]
+    let t = h.tail
+    (1.0 - t) * 0.5 * (a + b) + t * DAB_SHARE * 0.45 * a + t * (1.0 - DAB_SHARE) * 1.35 * b
+}
+priv fn Handling.validate(h: Handling) fails { PaintError } {
+    h.tool.validate()?
+    if h.cut_in is .Some(t) { t.validate()? }
+    if !(h.coverage.is_finite() && h.coverage >= 0.0) { fail PaintError { msg: "Handling::coverage must be finite and ≥ 0, got ${h.coverage}" } }
+    if h.film is .Some(c) { if !(c.is_finite() && c > 0.0) { fail PaintError { msg: "Handling::film must be finite and > 0, got $c" } } }
+}
+
+/// A second dip.
+priv struct WorkDip { paint: Paint, load: f32, want: [f32; 3] }
+/// One planned stroke.
+priv struct WorkPlan {
+    at: Pt
+    rect: Option<Rect>
+    g: Gesture
+    sources: Vec<Share>
+    dip_seed: u64 = 0
+    dip2_seed: u64 = 0
+    dip: Option<Paint>
+    load: f32
+    /// The passage it belongs to; the brush is dipped again in a new one.
+    passage: u32 = 0
+    /// Starts with a clean brush.
+    fresh: bool = false
+    id: Option<u32> = .None
+    want: [f32; 3]
+    dip2: Option<WorkDip> = .None
+    tool: Option<Tool> = .None
+    sized: bool = false
+    pickup: Option<[f32; 3]> = .None
+}
+
+@inline priv fn work_in_frame(f: Frame, p: Pt) -> bool { p.x >= 0.0 && p.y >= 0.0 && p.x < f.width() && p.y < f.height() }
+@inline priv fn work_mask_at(m: Mask, p: Pt) -> f32 { m.data[m.f.index(p.x, p.y)] }
+priv fn work_inside(m: Mask, p: Pt, threshold: f32) -> bool { work_in_frame(m.f, p) && work_mask_at(m, p) >= threshold }
+priv fn work_sized(t: Tool, k: f32) -> Tool { Tool { width: t.width * k, length: t.length * k, run: t.run * k, ..t } }
+/// Every fourth point of `dense` from `a` to `b`, and `b`.
+priv fn work_thin(dense: [Pt], a: u64, b: u64) -> Vec<Pt> {
+    let out: Vec<Pt> = []
+    let i = a
+    while i <= b {
+        out.push(dense[i])
+        i += 4
+    }
+    out.push(dense[b])
+    out
+}
+@inline priv fn sign_of(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+/// Traps nowhere on a mask of another canvas: says which it was made for.
+pub fn Canvas.check_mask(c: Canvas, m: Mask) fails { PaintError } {
+    let f = c.f.whole()
+    if m.f != f || m.data.len() != f.w * f.h {
+        fail PaintError { msg: "mask ${m.f.w}x${m.f.h} does not match canvas ${f.w}x${f.h} (build masks with canvas.frame())" }
+    }
+}
+
+/// Works `mask` over with a brush.
+pub fn Canvas.work(mut c: Canvas, mask: Mask, hd: Handling, seed: u64) needs { std.tasks.Tasks } fails { PaintError } {
+    let piles = Piles.new()
+    let dip = NoDip {}
+    c.work_with(mut piles, mask, hd, seed, mut dip, { _ => {} })?
+}
+/// The same, dipping into `piles` for the tally, taking paint through `dip`, and showing `hook` the
+/// canvas after each slice of hand time.
+pub fn Canvas.work_with<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mask, hd: Handling, seed: u64, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    hd.validate()?
+    c.check_mask(mask)?
+    if hd.limit is .Some(l) { c.check_mask(l)? }
+    if hd.coverage == 0.0 { return }
+    let rng = Rng.new(seed)
+    let gap = work_gap(hd)
+    let plans = work_plan(c, mask, hd, gap, seed, mut rng)?
+    if plans.len() == 0 { return }
+    let clips = hd.clip && hd.cut_in.is_none()
+    let fenced = clips && hd.fence.is_some()
+    let both = clip_product(mask, hd.limit, clips && !fenced)
+    let clip = clip_of(mask, hd.limit, clips, both)
+    if fenced { if hd.fence is .Some(fe) { clip = .Fence { fence: fe, u: 0.0, limit: if hd.limit is .Some(l) { Option.Some(l.data.view_of()) } else { Option.None } } } }
+    let before = c.wet.current
+    if hd.film is .Some(cap) { c.film_pass = .Some(FilmPass { cap, from: std.num.max(before.wrapping_add(1), 1) }) }
+    let slice = c.hand_slice_secs()
+    // Time passes between slices, so some of what the pass lays may be dry when it's filled.
+    let film0: Vec<f32> = if hd.fill && slice.is_some() { c.film.clone() } else { [] }
+    let run = WorkRun { tool: hd.tool, gap, ramps: hd.ramps, seed, slice }
+    c.work_run(move plans, run, hd, clip, mut rng, mut piles, mut dip, hook)?
+    if hd.fill { c.work_fill(mask, hd, before, film0, clip, seed, mut dip, hook)? }
+    if hd.cut_in is .Some(edge) { c.work_cut_in(mask, edge, hd, seed ^ 0xED6E, mut rng, mut piles, mut dip, hook)? }
+    c.film_pass = .None
+}
+/// How far apart strokes start.
+priv fn work_gap(hd: Handling) -> f32 {
+    let w = hd.tool.width
+    let mean = hd.mean_length()
+    if hd.film.is_none() { return fmax((w * fmax(mean, w) / fmax(hd.coverage, 0.05)).sqrt(), 0.5) }
+    let area = (fmax(mean, w) + w) * (w + hd.scrub.to_f32() * 0.35 * w)
+    fmax((area / fmax(-(1.0 - FILM_REACH * fmin(hd.coverage, 1.0)).ln(), 0.05)).sqrt(), 0.5)
+}
+
+/// Where a stroke is centred, and in which passage.
+@derive(Copy)
+priv struct WorkSpot { at: Pt, passage: u32 }
+
+/// The smallest the brush gets inside the mask.
+priv fn work_least_scale(mask: Mask, hd: Handling) -> f32 {
+    let f = mask.f
+    let least = std.f32.MAX
+    let y: f32 = 0.0
+    while y <= f.height() {
+        let x: f32 = 0.0
+        while x <= f.width() {
+            if work_mask_at(mask, pt(x, y)) >= hd.threshold { least = fmin(least, hd.scale_here(f, x, y)) }
+            x += 2.0
+        }
+        y += 2.0
+    }
+    if least < std.f32.MAX { return least }
+    for py in 0..f.h { for px in 0..f.w { if mask.data[py * f.w + px] >= hd.threshold { least = fmin(least, hd.scale_here(f, f.ux(px), f.uy(py))) } } }
+    if least < std.f32.MAX { least } else { 1.0 }
+}
+priv fn work_spots(mask: Mask, hd: Handling, gap: f32, seed: u64, mut rng: Rng) -> Vec<WorkSpot> {
+    let mean = hd.mean_length()
+    if hd.scale_at.is_none() { return work_place(hd, mask.f, gap, mean, 1.0, seed, mut rng) }
+    let least = work_least_scale(mask, hd)
+    let out: Vec<WorkSpot> = []
+    for s in work_place(hd, mask.f, gap * least, mean * least, least, seed, mut rng) {
+        if rng.f() < sq(least / hd.scale_here(mask.f, s.at.x, s.at.y)) { out.push(s) }
+    }
+    out
+}
+
+/// Every stroke of the pass, before it is cut in tiles.
+priv fn work_plan(c: Canvas, mask: Mask, hd: Handling, gap: f32, seed: u64, mut rng: Rng) -> Vec<WorkPlan> fails { PaintError } {
+    let f = mask.f
+    let cuts = hd.cut_in.is_some()
+    let spots = work_spots(mask, hd, gap, seed, mut rng)
+    let drift = Fbm.new(seed.to_u32() ^ 0xD21F, 3, hd.drift[1])
+    let reach_in = hd.clip && !cuts
+    let carry = !hd.clip && !cuts && hd.hug && !hd.blender
+    let scaled = hd.scale_at.is_some()
+    let plans: Vec<WorkPlan> = Vec.with_capacity(spots.len())
+    for s in spots {
+        let at = s.at
+        let inside = work_mask_at(mask, at) >= hd.threshold
+        if !inside && !cuts && hd.hug {
+            if work_hug_edge(hd, mask, at, hd.tool.width * hd.scale_here(f, at.x, at.y)) is .Some(p) {
+                inside = true
+                at = p
+            }
+        }
+        if !inside && !reach_in && !carry { continue }
+        let len0 = work_length(hd, mut rng)
+        let k = hd.scale_here(f, at.x, at.y)
+        let len = if scaled { len0 * k } else { len0 }
+        let tool = if scaled { work_sized(hd.tool, k) } else { hd.tool }
+        let bend = rng.normal() * hd.angle_jitter
+        let pts = if hd.scrub > 0 { work_scrub(hd, tool.width, at, len, bend, mut rng) } else { work_trace(hd, drift, at, len, bend, mut rng) }
+        if inside {
+            at = pt(fclamp(at.x, 0.0, f.width()), fclamp(at.y, 0.0, f.height()))
+        } else {
+            let .Some(p) = work_entry(mask, pts, at, hd.threshold) else { continue }
+            at = p
+        }
+        if cuts { pts = work_trim(mask, pts, at, tool.width) }
+        if carry && !inside { pts = work_carry_in(mask, pts, at, tool.width, hd.threshold) }
+        if pts.len() == 0 { continue }
+        let second: Vec<Pt> = []
+        if hd.scrub == 0 { second = work_break(hd, mut pts, tool.width, mut rng) }
+        let knots = 2 + fclamp(len / (4.0 * fmax(tool.width, 1.0)), 1.0, 4.0).to_u64()
+        let pieces: u64 = if second.len() > 0 { 2 } else { 1 }
+        for piece in 0..pieces {
+            let p = work_finish(c.f, c.on.early_brush, hd, tool, at, if piece == 0 { std.mem.take(mut pts) } else { std.mem.take(mut second) }, mut rng)?
+            if scaled {
+                p.tool = .Some(tool)
+                p.sized = true
+                p.fresh = piece == 0
+            }
+            if piece > 0 {
+                p.dip = .None
+                p.dip2 = .None
+            }
+            p.passage = s.passage
+            p.load *= fclamp(len0 / fmax(hd.length[0], 1e-3), 0.25, 1.0)
+            if hd.swell > 0.0 { for _ in 0..knots { p.g.swell.push(fclamp(1.0 + rng.normal() * hd.swell, 0.35, 1.6)) } }
+            plans.push(move p)
+        }
+    }
+    plans
+}
+
+/// Brings a pass back over the bare patches it left inside the mask.
+@overflow(wrap)
+priv fn Canvas.work_fill<D: Dipper>(mut c: Canvas, mask: Mask, hd: Handling, before: u32, film0: [f32], clip: Clip, seed: u64, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    let f = c.f
+    let w = fmax(hd.tool.width, 0.3)
+    let cell = fmax(0.5 * w, 1.5 / f.scale)
+    let cw = (f.width() / cell).ceil().to_u64()
+    let ch = (f.height() / cell).ceil().to_u64()
+    let bare: Vec<WorkBare> = Vec.filled(cw * ch, WorkBare { n: 0, x: 0.0, y: 0.0 })
+    let thr = fmax(hd.threshold, 0.5)
+    for y in 0..f.h {
+        let uy = f.uy(y)
+        let row = umin((uy / cell).to_u64(), ch - 1) * cw
+        for x in 0..f.w {
+            let i = y * f.w + x
+            let laid = if film0.len() > 0 { c.wet.vol[i] + (c.film[i] - film0[i]) } else { c.wet.vol[i] }
+            if c.wet.stroke[i] > before && laid >= FILL_BARE { continue }
+            let ux = f.ux(x)
+            if work_mask_at(mask, pt(ux, uy)) < thr { continue }
+            let k = row + umin((ux / cell).to_u64(), cw - 1)
+            bare[k].n += 1
+            bare[k].x += ux
+            bare[k].y += uy
+        }
+    }
+    let px_area = 1.0 / (f.scale * f.scale)
+    let least = fmax(0.005 * w * w, 1.5 * px_area)
+    let drift = Fbm.new(seed.to_u32() ^ 0xD21F, 3, hd.drift[1])
+    let len = fclamp(0.5 * hd.length[0], w, 2.0 * w)
+    let .Some(b) = work_mask_cells(mask, thr, cell, cw, ch) else { return }
+    let first = c.next_stroke_ids((b.w() * b.h()).to_u32())
+    let scaled = hd.scale_at.is_some()
+    let kmax: f32 = 1.0
+    if scaled {
+        kmax = SCALE_MIN
+        for ky in b.y0..b.y1 { for kx in b.x0..b.x1 { kmax = fmax(kmax, hd.scale_here(f, (kx.to_f32() + 0.5) * cell, (ky.to_f32() + 0.5) * cell)) } }
+    }
+    let plans: Vec<WorkPlan> = []
+    for ky in b.y0..b.y1 {
+        for kx in b.x0..b.x1 {
+            let key = ky * cw + kx
+            let e = bare[key]
+            if e.n == 0 || e.n.to_f32() * px_area < least { continue }
+            let rng = Rng.new(seed ^ 0xF111_0F11 ^ (key * 0x9E37_79B9_7F4A_7C15))
+            let at = pt(e.x / e.n.to_f32(), e.y / e.n.to_f32())
+            let bend = rng.normal() * hd.angle_jitter
+            let k = fmin(hd.scale_here(f, at.x, at.y), kmax)
+            let tool = if scaled { work_sized(hd.tool, k) } else { hd.tool }
+            let pts = work_trace(hd, drift, at, len * k, bend, mut rng)
+            let p = work_finish(f, c.on.early_brush, hd, tool, at, move pts, mut rng)?
+            p.load *= fclamp(len / fmax(hd.length[0], 1e-3), 0.25, 1.0)
+            p.fresh = true
+            if scaled { p.tool = .Some(tool) }
+            p.passage = 0x8000_0000 | key.to_u32()
+            p.id = .Some(first + ((ky - b.y0) * b.w() + kx - b.x0).to_u32())
+            plans.push(move p)
+        }
+    }
+    if plans.len() == 0 { return }
+    let rng = Rng.new(seed ^ 0xF111)
+    let piles = Piles.new()
+    let run = WorkRun { tool: hd.tool, gap: w * 2.0, ramps: hd.ramps, seed: seed ^ 0xF111, slice: .None, reach: if c.on.early_brush { work_fill_reach(hd, len)? } else { Option.None } }
+    c.work_run(move plans, run, hd, clip, mut rng, mut piles, mut dip, hook)?
+}
+/// How far a filling stroke goes from its centre, going by one laid on a grid of units.
+priv fn work_fill_reach(hd: Handling, len: f32) -> Option<f32> fails { PaintError } {
+    let x: f32 = 10000.0
+    let side: u64 = 1 << 16
+    let .Some(r) = footprint_conservative(hd.tool, [pt(x - 0.5 * len, x), pt(x + 0.5 * len, x)], hd.shake, 1.0, side, side)? else { return .Some(1.15 * len) }
+    .Some(fmax(fmax(x - r.x0.to_f32(), r.x1.to_f32() - x), fmax(x - r.y0.to_f32(), r.y1.to_f32() - x)) + 0.15 * len)
+}
+/// A cell's bare pixels: how many, and the sum of where they are.
+@derive(Copy)
+priv struct WorkBare { n: u32, x: f32, y: f32 }
+
+/// Draws round the mask's edge, just inside it, with the edge brush.
+priv fn Canvas.work_cut_in<D: Dipper>(mut c: Canvas, mask: Mask, tool: Tool, hd: Handling, seed: u64, mut rng: Rng, mut piles: Piles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    let f = mask.f
+    let lines = contours(mask, fmax(tool.width * 0.5, 1.0 / f.scale))
+    let kmax: f32 = 1.0
+    if hd.scale_at.is_some() {
+        kmax = SCALE_MIN
+        for l in lines { for q in l { kmax = fmax(kmax, hd.scale_here(f, q.at.x, q.at.y)) } }
+    }
+    let reach = fmax(hd.tool.width * kmax * 0.5 + tool.width * 0.5, tool.width * 0.5)
+    let plans: Vec<WorkPlan> = []
+    let ring: u64 = 0
+    loop {
+        let inset = tool.width * (0.45 + 0.8 * ring.to_f32())
+        if inset > reach { break }
+        for line in lines {
+            let run: Vec<Pt> = []
+            for i in 0..=line.len() {
+                if i < line.len() {
+                    let q = pt(line[i].at.x + line[i].n.x * inset, line[i].at.y + line[i].n.y * inset)
+                    if work_inside(mask, q, 0.5) {
+                        run.push(q)
+                        continue
+                    }
+                }
+                if run.len() >= 2 { work_cut_run(c.f, hd, tool, run, mut rng, mut plans)? }
+                run.clear()
+            }
+        }
+        ring += 1
+    }
+    if plans.len() == 0 { return }
+    let clip: Clip = if hd.limit is .Some(l) { Clip.Mask(l.data) } else { Clip.Open }
+    let run = WorkRun { tool, gap: tool.width * 4.0, ramps: [0.03, 0.08], seed, slice: .None }
+    c.work_run(move plans, run, hd, clip, mut rng, mut piles, mut dip, hook)?
+}
+/// Overlapping strokes along one run of the edge.
+priv fn work_cut_run(f: Frame, hd: Handling, tool: Tool, run: [Pt], mut rng: Rng, mut plans: Vec<WorkPlan>) fails { PaintError } {
+    let k: u64 = 0
+    while k + 1 < run.len() {
+        let len = rng.range(6.0, 16.0) * fmax(tool.width, 1.0)
+        let acc: f32 = 0.0
+        let j = k
+        while j + 1 < run.len() && acc < len {
+            acc += dist(run[j], run[j + 1])
+            j += 1
+        }
+        let pts = run[k..j + 1].to_vec()
+        let at = pts[pts.len() / 2]
+        plans.push(work_finish(f, false, hd, tool, at, move pts, mut rng)?)
+        if j + 1 >= run.len() { return }
+        k = umax(k + (j - k) * 2 / 3, k + 1)
+    }
+}
+
+/// How a set of strokes is run.
+/// `reach` is how far strokes go from their centres, for early strokes whose plan says so.
+@derive(Copy)
+priv struct WorkRun { tool: Tool, gap: f32, ramps: [f32; 2], seed: u64, slice: Option<f64>, reach: Option<f32> = .None }
+
+/// Cuts the strokes in tiles, counts them, and paints them.
+priv fn Canvas.work_run<D: Dipper>(
+    mut c: Canvas, move plans: Vec<WorkPlan>, run: WorkRun, hd: Handling, clip: Clip, mut rng: Rng, mut piles: Piles, mut dip: D, hook: (view Canvas) -> (),
+) needs { std.tasks.Tasks } fails { PaintError } {
+    let f = c.f
+    let margin = 2.0 / f.scale
+    let at: Vec<Pt> = []
+    let boxes: Vec<Rect> = []
+    for p in plans { if p.rect is .Some(r) {
+        at.push(p.at)
+        boxes.push(r)
+    } }
+    let (ex, ey) = if run.reach is .Some(r) { (r, r) } else if c.on.early_brush { footprint_most_reach(at, boxes, f.scale) } else { footprint_tile_reach(at, boxes, f.scale) }
+    let tile_x = fmax(2.0 * ex + margin, run.gap * 2.0)
+    let tile_y = fmax(2.0 * ey + margin, run.gap * 2.0)
+    let tw = umax((f.width() / tile_x).ceil().to_u64(), 1)
+    let th = umax((f.height() / tile_y).ceil().to_u64(), 1)
+    let tiles: Vec<Vec<WorkPlan>> = Vec.from_fn(tw * th) { _ => [] }
+    let rects: Vec<Option<Rect>> = Vec.filled(tw * th, .None)
+    for p in move plans {
+        let .Some(r) = p.rect else { continue }
+        let t = umin((p.at.y / tile_y).to_u64(), th - 1) * tw + umin((p.at.x / tile_x).to_u64(), tw - 1)
+        bounds_grow(mut rects[t], r)
+        p.g.attack = run.ramps[0]
+        p.g.release = run.ramps[1]
+        tiles[t].push(move p)
+    }
+    let secs: Vec<f64> = Vec.with_capacity(tiles.len())
+    let ids: Vec<u32> = Vec.with_capacity(tiles.len())
+    for t in 0..tiles.len() {
+        let was = c.tally.secs
+        ids.push(work_dips(mut tiles[t], mut c.tally, mut piles, hd, run.tool, c.mm_per_unit))
+        secs.push(c.tally.secs - was)
+    }
+    let order = work_tile_order(hd.order ?? .Passages, tw, th, tile_x, tile_y, mut rng)
+    let pass = Pass { tw, th, order: move order, asked: hd.order.is_some(), rects: move rects, secs: move secs, ids: move ids, slice: run.slice }
+    if hd.blender && c.on.blend_feather { c.receptive = .Some(c.receptive_now(run.tool)) }
+    c.work_paint(move pass, WorkTiles { tiles, hd, run, clip }, mut dip, hook)?
+    c.receptive = .None
+}
+priv fn Canvas.work_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: WorkTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    c.paint_pass(move pass, dip.takes(), w, { sf, un, t, first, win => work_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
+}
+/// Settles which strokes of a tile dip, and counts them. Returns how many the pass must number.
+priv fn work_dips(mut plans: Vec<WorkPlan>, mut tally: Tally, mut piles: Piles, hd: Handling, tool: Tool, mm_per_unit: f32) -> u32 {
+    let since: u64 = 0
+    let last: Option<u32> = .None
+    let n: u32 = 0
+    for i in 0..plans.len() {
+        let moved = last != Option.Some(plans[i].passage)
+        last = .Some(plans[i].passage)
+        if since % hd.dip_every != 0 && !moved && !plans[i].sized {
+            plans[i].dip = .None
+            plans[i].dip2 = .None
+            since += 1
+        } else {
+            since = 1
+        }
+        if plans[i].id.is_none() { n += 1 }
+        tally.stroke(plans[i].tool ?? tool, plans[i].g.pts, mm_per_unit)
+        if plans[i].dip.is_none() { continue }
+        if hd.blender {
+            tally.wipe()
+        } else if plans[i].fresh && !plans[i].sized {
+            let dabs: f64 = 1.0
+            if plans[i].dip2.is_some() { dabs += 1.0 }
+            if plans[i].pickup.is_some() { dabs += 1.0 }
+            tally.reload(dabs / PACE_DABS_PER_RELOAD)
+        } else {
+            piles.trip(mut tally, plans[i].want)
+            if plans[i].dip2 is .Some(d) { piles.trip(mut tally, d.want) }
+            if plans[i].pickup is .Some(w) { piles.trip(mut tally, w) }
+        }
+    }
+    n
+}
+priv struct WorkTiles { tiles: [Vec<WorkPlan>], hd: view Handling, run: WorkRun, clip: Clip }
+impl TilePainter for WorkTiles {
+    fn tile(me: WorkTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> Option<Rect> {
+        let dip = NoDip {}
+        work_tile(me, mut sf, un, t, first, mut dip, mut win)
+    }
+}
+@overflow(wrap)
+priv fn work_tile<D: Dipper>(me: WorkTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut dip: D, mut win: Window) -> Option<Rect> {
+    let hd = me.hd
+    let run = me.run
+    if hd.blender { sf.skim = 0.0 }
+    let held = Held.new(run.tool, run.seed ^ 0x5EED ^ (t * 0x9E37_79B9))
+    let changed: Option<Rect> = .None
+    let n: u32 = 0
+    for p in me.tiles[t] {
+        let id = p.id ?? (first + n)
+        if p.id.is_none() { n += 1 }
+        let x = p.g.pts[0].x.to_bits().to_u64()
+        let y = p.g.pts[0].y.to_bits().to_u64()
+        if p.fresh { held = Held.new(p.tool ?? run.tool, run.seed ^ 0xF4E5 ^ (x << 20) ^ y) }
+        if p.dip is .Some(paint) {
+            if hd.blender {
+                held.wipe(0.9)
+            } else {
+                held.wipe(hd.wipe)
+                let part = Part { seed: (x << 21) ^ y ^ 0x57EA, ..hd.part }
+                if dip.takes() {
+                    let got = dip.dip(held, p.sources, p.dip_seed)
+                    held.load_part(got, p.load, part)
+                } else {
+                    held.load_part(paint, p.load, part)
+                }
+                if p.dip2 is .Some(d2) && hd.second is .Some(s2) {
+                    let part2 = Part { seed: (y << 19) ^ x ^ 0x5EC0, ..s2.part }
+                    if dip.takes() {
+                        let from: u64 = if hd.piles_at is .Some(ps) { ps.len() + 1 } else { 1 }
+                        let got = dip.dip(held, [Share { i: from, f: 1.0 }], p.dip2_seed)
+                        held.load_part(got, d2.load, part2)
+                    } else {
+                        held.load_part(d2.paint, d2.load, part2)
+                    }
+                }
+            }
+        }
+        // Each stroke draws how far past a fence it runs.
+        let own = me.clip
+        if me.clip is .Fence { fence, limit, .. } { own = Clip.Fence { fence, u: Fence.stroke_draw(p.g.pts[0], run.seed), limit } }
+        changed = bounds_union(changed, drag_on(mut sf, un, mut held, p.g, own, id, mut win))
+    }
+    changed
+}
+
+/// How ready each pixel is for a blender's paint: wet ones wholly, dry ones beside them by nearness.
+priv fn Canvas.receptive_now(c: Canvas, tool: Tool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let w = c.f.w
+    let h = c.f.h
+    let aged = c.wet.dry.len() == w * h
+    let open: Vec<f32> = Vec.from_fn(w * h) { i => (if aged { drying_fluid(c.wet.dry[i].cure) } else { 1.0 }) * smoothstep(0.0, OPEN_COATS, c.wet.vol[i]) }
+    let q = tool.length * c.f.scale / 6.0
+    let r = umax((0.5 * ((1.0 + 6.0 * q * q).sqrt() - 1.0)).round().to_u64(), 1)
+    let near = box_blur(box_blur(open, w, h, r), w, h, r)
+    for i in 0..near.len() { near[i] = fmax(fmin(2.0 * near[i], 1.0), open[i]) }
+    near
+}
+
+/// Mixes the paint of a stroke that starts from the piles at `at`.
+priv struct WorkPaint { paint: Paint, sources: Vec<Share>, want: [f32; 3], pickup: Option<[f32; 3]> }
+priv struct WorkMix { mix: Mixture, medium: f32, thinner: f32, sources: Vec<Share>, main: [f32; 3], next: Option<[f32; 3]> }
+
+/// The piles a graded pass mixes here by their weights, if any has weight.
+priv fn work_graded(pal: Palette, ps: [PileAt], at: Pt) -> Option<WorkMix> {
+    let w: Vec<f32> = Vec.with_capacity(ps.len())
+    let total: f32 = 0.0
+    for p in ps {
+        let v = p.weight.at(at.x, at.y)
+        w.push(if v.is_finite() { fmax(v, 0.0) } else { 0.0 })
+        total += w[w.len() - 1]
+    }
+    if total <= 1e-6 || !total.is_finite() { return .None }
+    let sources: Vec<Share> = []
+    let parts: Vec<Share> = []
+    let medium: f32 = 0.0
+    let thinner: f32 = 0.0
+    let solvent: f32 = 0.0
+    let oil: f32 = 0.0
+    // The two heaviest, the earlier of equals first.
+    let main = ps.len()
+    let next = ps.len()
+    for k in 0..ps.len() {
+        let wk = w[k] / total
+        if wk <= 0.0 { continue }
+        sources.push(Share { i: k, f: wk })
+        if main == ps.len() || w[k] > w[main] {
+            next = main
+            main = k
+        } else if next == ps.len() || w[k] > w[next] {
+            next = k
+        }
+        let sum: f32 = 0.0
+        for q in ps[k].pile.parts { sum += q.f }
+        shares_mix(mut parts, ps[k].pile.parts, wk, fmax(sum, 1e-9))
+        medium += wk * ps[k].medium
+        thinner += wk * ps[k].thinner
+        solvent += wk * ps[k].pile.solvent
+        oil += wk * ps[k].pile.oil_rate
+    }
+    let mix = pal.pile(move parts)
+    mix.solvent = solvent
+    mix.oil_rate = oil
+    let second: Option<[f32; 3]> = .None
+    if next < ps.len() { if w[next] / total >= 0.2 { second = .Some(ps[next].pile.color) } }
+    .Some(WorkMix { mix: move mix, medium, thinner, sources: move sources, main: ps[main].pile.color, next: second })
+}
+priv fn shares_mix(mut dst: Vec<Share>, src: [Share], w: f32, sum: f32) {
+    for s in src {
+        let at = dst.len()
+        for i in 0..dst.len() { if dst[i].i == s.i { at = i } }
+        if at < dst.len() { dst[at].f += w * s.f / sum } else { dst.push(Share { i: s.i, f: w * s.f / sum }) }
+    }
+}
+
+/// A stroke along `pts`, with its pressure and its paint.
+priv fn work_finish(f: Frame, early: bool, hd: Handling, tool: Tool, at: Pt, move pts: Vec<Pt>, mut rng: Rng) -> WorkPlan fails { PaintError } {
+    let rect = if early { footprint_conservative(tool, pts, hd.shake, f.scale, f.full_w, f.full_h)? } else { footprint_planned(tool, pts, hd.shake, hd.orient, f.scale, f.full_w, f.full_h)? }
+    let p0 = rng.range(hd.pressure[0], hd.pressure[1])
+    let fade = rng.range(0.75, 1.05)
+    let more: f32 = if hd.load_at is .Some(l) { fmax(l.at(at.x, at.y), 0.0) } else { 1.0 }
+    let g = Gesture { pts: move pts, p0, p1: p0 * fade, orient: hd.orient, shake: hd.shake, swell: [] }
+    let load = hd.load * more
+    let .Some(piled) = hd.pile else {
+        let want = hd.color.at(at.x, at.y)
+        let lab = to_oklab(want)
+        lab[0] += rng.normal() * hd.jitter[0]
+        lab[1] += rng.normal() * hd.jitter[1]
+        lab[2] += rng.normal() * hd.jitter[1]
+        return WorkPlan { at, rect, g: move g, sources: [], dip: .Some(Paint.new(from_oklab(lab), hd.hiding, hd.stiff)), load, want }
+    }
+    let graded: Option<WorkMix> = .None
+    if hd.piles_at is .Some(ps) { graded = work_graded(piled.palette, ps, at) }
+    let own: u64 = if hd.piles_at is .Some(ps) { ps.len() } else { 0 }
+    let seed = rng.next_u64()
+    let prng = Rng.new(seed)
+    let p = WorkPlan { at, rect, g: move g, sources: [], dip_seed: seed, dip: .None, load, want: piled.pile.color }
+    let thinner = hd.thinner
+    let paint = if graded is .Some(m) {
+        thinner = m.thinner
+        p.want = m.main
+        p.pickup = m.next
+        p.sources = m.sources.clone()
+        piled.palette.remix(m.mix, hd.mix_jitter, mut prng).laid(m.medium)
+    } else {
+        p.sources.push(Share { i: own, f: 1.0 })
+        piled.palette.remix(piled.pile, hd.mix_jitter, mut prng).laid(piled.medium)
+    }
+    p.dip = .Some(if thinner > 0.0 { paint.with_thinner(thinner) } else { paint })
+    if hd.second is .Some(s2) {
+        p.dip2_seed = prng.next_u64() ^ 0x2D1F
+        let rng2 = Rng.new(p.dip2_seed)
+        let paint2 = s2.palette.remix(s2.pile, hd.mix_jitter, mut rng2).laid(s2.medium).with_thinner(s2.thinner)
+        p.dip2 = .Some(WorkDip { paint: move paint2, load: s2.load * more, want: s2.pile.color })
+    }
+    p
+}
+
+/// The path at about unit steps.
+priv fn work_dense(pts: [Pt]) -> Vec<Pt> {
+    let out: Vec<Pt> = [pts[0]]
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let n = fmax(dist(a, b).ceil(), 1.0).to_u64()
+        for k in 1..=n {
+            let t = k.to_f32() / n.to_f32()
+            out.push(pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+        }
+    }
+    out
+}
+priv fn work_nearest(pts: [Pt], c: Pt) -> u64 {
+    let best: u64 = 0
+    let least = std.f32.INFINITY
+    for i in 0..pts.len() {
+        let d = sq(pts[i].x - c.x) + sq(pts[i].y - c.y)
+        if d < least {
+            least = d
+            best = i
+        }
+    }
+    best
+}
+/// Whether a brush this wide fits inside the mask at point `i`.
+priv fn work_clear_at(mask: Mask, dense: [Pt], i: u64, clear: f32) -> bool {
+    let a = dense[i.saturating_sub(1)]
+    let b = dense[umin(i + 1, dense.len() - 1)]
+    let n = fmax(dist(a, b), 1e-6)
+    let nx = -(b.y - a.y) / n * clear
+    let ny = (b.x - a.x) / n * clear
+    let p = dense[i]
+    work_inside(mask, p, 0.5) && work_inside(mask, pt(p.x + nx, p.y + ny), 0.5) && work_inside(mask, pt(p.x - nx, p.y - ny), 0.5)
+}
+/// The part of a stroke about `c` that stays inside, clear of the edge a cut-in draws.
+priv fn work_trim(mask: Mask, pts: [Pt], c: Pt, width: f32) -> Vec<Pt> {
+    let dense = work_dense(pts)
+    let clear = width * 0.45
+    let ci = work_nearest(dense, c)
+    if !work_clear_at(mask, dense, ci, clear) { return [] }
+    let a = ci
+    let b = ci
+    while a > 0 && work_clear_at(mask, dense, a - 1, clear) { a -= 1 }
+    while b + 1 < dense.len() && work_clear_at(mask, dense, b + 1, clear) { b += 1 }
+    let back = (width * 0.5).round().to_u64()
+    if a > 0 { a = umin(a + back, ci) }
+    if b + 1 < dense.len() { b = umax(b.saturating_sub(back), ci) }
+    if b <= a { [dense[ci], dense[umin(ci + 1, dense.len() - 1)]] } else { work_thin(dense, a, b) }
+}
+/// Moves a stroke that starts just outside the mask in over its edge.
+priv fn work_hug_edge(hd: Handling, mask: Mask, c: Pt, w: f32) -> Option<Pt> {
+    let f = mask.f
+    let (sa, ca) = exact_sin_cos(hd.angle.at(fclamp(c.x, 0.0, f.width()), fclamp(c.y, 0.0, f.height())))
+    let tries: [f32; 6] = [0.15, -0.15, 0.3, -0.3, 0.5, -0.5]
+    for i in 0..6 {
+        let k = tries[i]
+        let p = pt(c.x - sa * k * w, c.y + ca * k * w)
+        if !work_inside(mask, p, hd.threshold) { continue }
+        if hd.clip { return .Some(p) }
+        let deeper = k + sign_of(k) * 0.25
+        let q = pt(c.x - sa * deeper * w, c.y + ca * deeper * w)
+        return .Some(if work_inside(mask, q, hd.threshold) { q } else { p })
+    }
+    .None
+}
+/// How far a stroke runs from `ci` before leaving the mask for more than `over` steps.
+priv fn work_run_out(mask: Mask, dense: [Pt], ci: u64, on: bool, over: u64, threshold: f32) -> u64 {
+    let i = ci
+    let out: u64 = 0
+    while if on { i + 1 < dense.len() } else { i > 0 } {
+        let j = if on { i + 1 } else { i - 1 }
+        if work_inside(mask, dense[j], threshold) {
+            out = 0
+        } else {
+            out += 1
+            if out > over { break }
+        }
+        i = j
+    }
+    i
+}
+/// A stroke that begins outside is laid from inside out over the edge, unless it runs along it.
+priv fn work_carry_in(mask: Mask, pts: [Pt], c: Pt, width: f32, threshold: f32) -> Vec<Pt> {
+    let f = mask.f
+    let dense = work_dense(pts)
+    let ci = work_nearest(dense, c)
+    let over = (0.25 * width).ceil().to_u64()
+    let a = work_run_out(mask, dense, ci, false, over, threshold)
+    let b = work_run_out(mask, dense, ci, true, over, threshold)
+    if b <= a { return [] }
+    let p0 = dense[ci.saturating_sub(2)]
+    let p1 = dense[umin(ci + 2, dense.len() - 1)]
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let h = 1.5 / fmin(f.scale, 1.0)
+    let gx = work_sample(mask, c.x + h, c.y) - work_sample(mask, c.x - h, c.y)
+    let gy = work_sample(mask, c.x, c.y + h) - work_sample(mask, c.x, c.y - h)
+    let dn = (dx * dx + dy * dy).sqrt()
+    let gn = (gx * gx + gy * gy).sqrt()
+    if dn <= 1e-6 || gn <= 1e-6 || ((dx * gx + dy * gy) / (dn * gn)).abs() < 0.5 { return [] }
+    let run = work_thin(dense, a, b)
+    if work_inside(mask, dense[a], threshold) && !work_inside(mask, dense[b], threshold) { run.reverse() }
+    run
+}
+priv fn work_sample(m: Mask, x: f32, y: f32) -> f32 { m.sample(fclamp(x, 0.0, m.f.width() - 1e-3), fclamp(y, 0.0, m.f.height() - 1e-3)) }
+
+/// The cells the mask reaches, or none.
+priv fn work_mask_cells(mask: Mask, thr: f32, cell: f32, cw: u64, ch: u64) -> Option<Rect> {
+    let f = mask.f
+    let b: Option<Rect> = .None
+    for y in 0..f.h {
+        let row = y * f.w
+        let x0: u64 = 0
+        while x0 < f.w && !(mask.data[row + x0] >= thr) { x0 += 1 }
+        if x0 == f.w { continue }
+        let x1 = f.w
+        while !(mask.data[row + x1 - 1] >= thr) { x1 -= 1 }
+        bounds_grow(mut b, Rect.of(x0, y, x1, y + 1))
+    }
+    let .Some(r) = b else { return .None }
+    .Some(Rect.of(work_cell(r.x0, f.scale, cell, cw), work_cell(r.y0, f.scale, cell, ch), work_cell(r.x1 - 1, f.scale, cell, cw) + 1, work_cell(r.y1 - 1, f.scale, cell, ch) + 1))
+}
+priv fn work_cell(px: u64, scale: f32, cell: f32, n: u64) -> u64 { umin(((px.to_f32() + 0.5) / scale / cell).to_u64(), n - 1) }
+
+/// A stroke's place while strokes are put in order.
+@derive(Copy)
+priv struct WorkKey { at: Pt, passage: u32, rank: u64, key: f32 }
+
+/// Scatters strokes over the canvas on a loose grid that turns with `angle`, one passage at a time.
+priv fn work_place(hd: Handling, f: Frame, gap: f32, mean_len: f32, wk: f32, seed: u64, mut rng: Rng) -> Vec<WorkSpot> {
+    let w = fmax(hd.tool.width, 0.3) * wk
+    let len = fmax(mean_len, w)
+    let along = gap * (len / w).sqrt()
+    let across = gap * (w / len).sqrt()
+    let m = 0.5 * len + 0.5 * w
+    let x1 = f.width() + m
+    let y1 = f.height() + m
+    let side = fmax(1.6 * len, 6.0 * gap)
+    let nx = fmax(((x1 + m) / side).ceil(), 1.0).to_u64()
+    let ny = fmax(((y1 + m) / side).ceil(), 1.0).to_u64()
+    let dens = Fbm.new(seed.to_u32() ^ 0xC1C1, 2, side * 1.3)
+    let rank: Vec<u64> = Vec.from_fn(nx * ny) { i => i }
+    let i = rank.len()
+    while i > 1 {
+        i -= 1
+        rank.swap(i, rng.next_u64() % (i + 1))
+    }
+    let order = hd.order ?? .Passages
+    let half = side * 0.707_106_77
+    let keys: Vec<WorkKey> = []
+    for pj in 0..ny {
+        for pi in 0..nx {
+            let sx = -m + pi.to_f32() * side
+            let sy = -m + pj.to_f32() * side
+            let pcx = sx + 0.5 * side
+            let pcy = sy + 0.5 * side
+            let (sa, ca) = exact_sin_cos(hd.angle.at(fclamp(pcx, 0.0, f.width()), fclamp(pcy, 0.0, f.height())))
+            let ou = rng.f() * along
+            let ov = rng.f() * across
+            let nu = (half / along).ceil().to_i64() + 1
+            let nv = (half / across).ceil().to_i64() + 1
+            let dir: f32 = if rng.chance(0.5) { 1.0 } else { -1.0 }
+            for j in -nv..nv {
+                for i in -nu..nu {
+                    let u = (i.to_f32() + 0.5) * along + ou
+                    let v = (j.to_f32() + 0.5) * across + ov
+                    let qx = pcx + u * ca - v * sa
+                    let qy = pcy + u * sa + v * ca
+                    let lim = 0.5 * side + along + across
+                    if (qx - pcx).abs() > lim || (qy - pcy).abs() > lim { continue }
+                    let d: f32 = if hd.clump > 0.0 { 1.0 + hd.clump * 2.0 * fmax(dens.get(qx, qy), 0.0) } else { 1.0 }
+                    let n = d.floor().to_u64()
+                    if rng.chance(d.fract()) { n += 1 }
+                    for _ in 0..n {
+                        u = (i.to_f32() + 0.5 + 0.7 * (rng.f() - 0.5)) * along + ou
+                        v = (j.to_f32() + 0.5 + 0.7 * (rng.f() - 0.5)) * across + ov
+                        let x = pcx + u * ca - v * sa
+                        let y = pcy + u * sa + v * ca
+                        if x < sx || x >= sx + side || y < sy || y >= sy + side { continue }
+                        let key = match order {
+                            .Passages => dir * v + rng.normal() * across * 0.7
+                            .Sweep(s) => x * exact_sin_cos(s).1 + y * exact_sin_cos(s).0 + rng.normal() * gap * 0.3
+                            .Scatter => rng.f()
+                        }
+                        let cell = pj * nx + pi
+                        keys.push(WorkKey { at: pt(x, y), passage: cell.to_u32(), rank: if order is .Passages { rank[cell] } else { 0 }, key })
+                    }
+                }
+            }
+        }
+    }
+    keys.sort_by { a, b => if a.rank != b.rank { a.rank.cmp(b.rank) } else { total_cmp(a.key, b.key) } }
+    let out: Vec<WorkSpot> = Vec.with_capacity(keys.len())
+    for k in keys { out.push(WorkSpot { at: k.at, passage: k.passage }) }
+    out
+}
+
+/// Mostly within the asked range, with a tail of dabs and long pulls.
+priv fn work_length(hd: Handling, mut rng: Rng) -> f32 {
+    let a = hd.length[0]
+    let b = hd.length[1]
+    if hd.tail > 0.0 && rng.chance(hd.tail) { return if rng.chance(DAB_SHARE) { a * rng.range(0.2, 0.7) } else { b * rng.range(1.0, 1.7) } }
+    rng.range(a, b)
+}
+/// To and fro about `at`.
+priv fn work_scrub(hd: Handling, width: f32, at: Pt, len: f32, bend: f32, mut rng: Rng) -> Vec<Pt> {
+    let (sa, ca) = exact_sin_cos(hd.angle.at(at.x, at.y) + bend)
+    let amp = len * 0.5
+    let adv = width * 0.35
+    let out: Vec<Pt> = []
+    for k in 0..=hd.scrub * 2 {
+        let s = if k % 2 == 0 { -amp } else { amp }
+        let t = (k.to_f32() - hd.scrub.to_f32()) * adv * 0.5
+        let x = at.x + ca * s - sa * t + rng.normal() * 1.5
+        let y = at.y + sa * s + ca * t + rng.normal() * 1.5
+        out.push(pt(x, y))
+    }
+    out
+}
+/// How a hand's line bends as it goes.
+@derive(Copy)
+priv struct WorkBend { fam: f32, bend: f32, k0: f32, k1: f32, h: f32, steps: u64 }
+/// Follows the angle field out from `at` both ways.
+priv fn work_follow(hd: Handling, drift: Fbm, at: Pt, b: WorkBend) -> Vec<Pt> {
+    let out: Vec<Pt> = Vec.with_capacity(2 * b.steps + 1)
+    for side in 0..2 {
+        let way: f32 = if side == 0 { -1.0 } else { 1.0 }
+        let x = at.x
+        let y = at.y
+        if side == 1 {
+            out.reverse()
+            out.push(at)
+        }
+        for k in 0..b.steps {
+            let s = way * (k.to_f32() + 0.5) * b.h
+            let wavers: f32 = if hd.drift[0] != 0.0 { hd.drift[0] * drift.get(x, y) } else { 0.0 }
+            let (sa, ca) = exact_sin_cos(hd.angle.at(x, y) + wavers + b.fam + b.bend + b.k0 * s + 0.5 * b.k1 * s * s)
+            x += way * ca * b.h
+            y += way * sa * b.h
+            out.push(pt(x, y))
+        }
+    }
+    out
+}
+/// A stroke as a hand pulls it: along the angle, bowed or in an S, one way or the other.
+priv fn work_trace(hd: Handling, drift: Fbm, at: Pt, len0: f32, bend: f32, mut rng: Rng) -> Vec<Pt> {
+    let fam = if hd.cross != 0.0 && rng.chance(0.5) { -hd.cross } else { hd.cross }
+    let bow = hd.curve * rng.normal()
+    let wave = rng.chance(hd.wave)
+    let flip = rng.chance(0.7)
+    let reverse = rng.chance(0.5)
+    let len = fmax(len0, 0.1)
+    let steps = umin(3 + (len / 30.0).to_u64(), 9)
+    let b = WorkBend { fam, bend, k0: 0.0, k1: 0.0, h: len / (2 * steps).to_f32(), steps }
+    if wave { b.k1 = 48.0 * bow / (len * len) } else { b.k0 = 8.0 * bow / len }
+    let pts = work_follow(hd, drift, at, b)
+    if bow != 0.0 && !wave && flip {
+        let p = pts[0]
+        let m = pts[pts.len() / 2]
+        let q = pts[pts.len() - 1]
+        if (m.x - 0.5 * (p.x + q.x)) * 0.45 + (m.y - 0.5 * (p.y + q.y)) * 0.9 > 0.0 {
+            b.k0 = -b.k0
+            pts = work_follow(hd, drift, at, b)
+        }
+    }
+    if reverse { pts.reverse() }
+    pts
+}
+/// Now and then the brush lifts and goes on a little to one side. Cuts `pts`, and returns the rest.
+priv fn work_break(hd: Handling, mut pts: Vec<Pt>, w: f32, mut rng: Rng) -> Vec<Pt> {
+    let n = pts.len()
+    if n < 5 || hd.broken <= 0.0 || !rng.chance(hd.broken) { return [] }
+    let cut = uclamp((n.to_f32() * rng.range(0.3, 0.7)).to_u64(), 2, n - 3)
+    let o = pts[cut]
+    let d = fmax(dist(o, pts[cut + 1]), 1e-6)
+    let tx = (pts[cut + 1].x - o.x) / d
+    let ty = (pts[cut + 1].y - o.y) / d
+    let off = rng.normal() * 0.3 * w
+    let shift = rng.range(-0.8, 0.6) * w
+    let (st, ct) = exact_sin_cos(rng.normal() * 0.06)
+    let rest: Vec<Pt> = Vec.with_capacity(n - cut)
+    for i in cut..n {
+        let rx = pts[i].x - o.x
+        let ry = pts[i].y - o.y
+        rest.push(pt(o.x + rx * ct - ry * st - ty * off + tx * shift, o.y + rx * st + ry * ct + tx * off + ty * shift))
+    }
+    pts.truncate(cut + 1)
+    rest
+}
+/// The nearest place to `c` where a stroke is inside the mask.
+priv fn work_entry(mask: Mask, pts: [Pt], c: Pt, threshold: f32) -> Option<Pt> {
+    let best: Option<Pt> = .None
+    let least = std.f32.INFINITY
+    for k in 0..pts.len() {
+        let n: u64 = if k + 1 < pts.len() { 4 } else { 1 }
+        for q in 0..n {
+            let t = 0.25 * q.to_f32()
+            let p = if q == 0 { pts[k] } else { pt(pts[k].x + (pts[k + 1].x - pts[k].x) * t, pts[k].y + (pts[k + 1].y - pts[k].y) * t) }
+            if !work_inside(mask, p, threshold) { continue }
+            let d = sq(p.x - c.x) + sq(p.y - c.y)
+            if d < least {
+                least = d
+                best = .Some(p)
+            }
+        }
+    }
+    best
+}
+
+/// A tile's place in a sweep.
+@derive(Copy)
+priv struct WorkTurn { band: i64, parity: u64, t: u64 }
+priv fn work_tile_order(order: Order, tw: u64, th: u64, tile_x: f32, tile_y: f32, mut rng: Rng) -> Vec<u64> {
+    let .Sweep(a) = order else { return checkerboard_order(tw, th, mut rng) }
+    let (sa, ca) = exact_sin_cos(a)
+    let bw = fmin(tile_x, tile_y)
+    let turns: Vec<WorkTurn> = Vec.from_fn(tw * th) { t =>
+        let x = ((t % tw).to_f32() + 0.5) * tile_x
+        let y = ((t / tw).to_f32() + 0.5) * tile_y
+        WorkTurn { band: ((x * ca + y * sa) / bw).round().to_i64(), parity: tile_parity(t, tw), t }
+    }
+    turns.sort_by { p, q => if p.band != q.band { p.band.cmp(q.band) } else if p.parity != q.parity { p.parity.cmp(q.parity) } else { p.t.cmp(q.t) } }
+    let out: Vec<u64> = Vec.with_capacity(turns.len())
+    for q in turns { out.push(q.t) }
+    out
+}

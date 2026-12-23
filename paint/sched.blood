@@ -1,0 +1,201 @@
+/// Running a pass's tiles: in order where they overlap, side by side where they don't.
+namespace paint
+
+/// The passage's mask and `limit` multiplied, when a pass's hairs are held inside both; else nothing.
+pub fn clip_product(mask: Mask, limit: Option<view Mask>, clip: bool) -> Vec<f32> {
+    if !clip { return [] }
+    let .Some(l) = limit else { return [] }
+    Vec.from_fn(mask.data.len()) { i => mask.data[i] * l.data[i] }
+}
+/// What holds a pass's hairs: the mask, `limit`, or both (their product). `both` is `clip_product`'s.
+pub fn clip_of(mask: Mask, limit: Option<view Mask>, clip: bool, both: [f32]) -> Clip from { mask, limit, both } {
+    if both.len() > 0 { return .Mask(both) }
+    if clip { return .Mask(mask.data) }
+    if limit is .Some(l) { return .Mask(l.data) }
+    .Open
+}
+
+pub fn checkerboard_order(tw: u64, th: u64, mut rng: Rng) -> Vec<u64> {
+    let phases: [u64; 4] = [0, 1, 2, 3]
+    for k in 0..3 {
+        let i = 3 - k
+        let j = rng.next_u64() % (i + 1)
+        let p = phases[i]
+        phases[i] = phases[j]
+        phases[j] = p
+    }
+    let out: Vec<u64> = Vec.with_capacity(tw * th)
+    for k in 0..4 { for t in 0..tw * th { if tile_parity(t, tw) == phases[k] { out.push(t) } } }
+    out
+}
+@inline pub fn tile_parity(t: u64, tw: u64) -> u64 { (t % tw) % 2 + 2 * ((t / tw) % 2) }
+/// Down the canvas in rows, every other tile of a row first.
+pub fn sweep_down(tw: u64, th: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(tw * th)
+    for y in 0..th { for odd in 0..2 { for x in 0..tw { if x % 2 == odd { out.push(y * tw + x) } } } }
+    out
+}
+
+/// A pass laid out in tiles.
+pub struct Pass {
+    pub tw: u64
+    pub th: u64
+    pub order: Vec<u64>
+    /// The painter asked for this order, so it holds even when the hand's time is sliced.
+    pub asked: bool
+    pub rects: Vec<Option<Rect>>
+    pub secs: Vec<f64>
+    /// How many strokes each tile numbers.
+    pub ids: Vec<u32>
+    /// Hand time between waits.
+    pub slice: Option<f64>
+}
+priv struct PassBatch { order: Vec<u64>, secs: f64 }
+/// Tiles in order, cut each time the hand has worked a slice.
+priv fn pass_batches(order: [u64], secs: [f64], slice: Option<f64>) -> Vec<PassBatch> {
+    let limit = slice ?? std.f64.INFINITY
+    if !(limit > 0.0) { limit = std.f64.INFINITY }
+    let out: Vec<PassBatch> = [PassBatch { order: [], secs: 0.0 }]
+    for t in order {
+        if out[out.len() - 1].secs >= limit { out.push(PassBatch { order: [], secs: 0.0 }) }
+        let last = out.len() - 1
+        out[last].order.push(t)
+        out[last].secs += secs[t]
+    }
+    out
+}
+
+/// Takes the paint for a dip from somewhere that keeps count, such as the palette board's heaps.
+pub trait Dipper {
+    /// Whether it does. Dips then happen in order, so the pass runs one tile at a time.
+    fn takes(me: Self) -> bool;
+    /// The paint for one dip of `held` into `sources` (indices of the pass's piles and their shares).
+    fn dip(mut me: Self, held: Held, sources: [Share], seed: u64) -> Paint;
+}
+/// Paint is as planned and never runs out.
+pub struct NoDip {}
+impl Dipper for NoDip {
+    fn takes(me: NoDip) -> bool { false }
+    fn dip(mut me: NoDip, held: Held, sources: [Share], seed: u64) -> Paint { Paint.km([0.0; 3], 0.0, 0.0) }
+}
+
+/// What a pass does in a tile when many are painted at once: paints tile `t`, whose strokes are
+/// numbered from `first`, on a surface that holds its rectangle, and says what changed.
+pub trait TilePainter { fn tile(me: Self, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> Option<Rect>; }
+
+/// Paints a pass: many tiles at once with `apart`, or one at a time in order with `serial`, which
+/// does the same and may also keep count of paint.
+@overflow(wrap)
+pub fn Canvas.paint_pass<P: TilePainter + std.Shareable>(
+    mut c: Canvas, move pass: Pass, in_order: bool, apart: P, serial: (mut Surf, Under, u64, u32, mut Window) -> Option<Rect>, hook: (view Canvas) -> (),
+) needs { std.tasks.Tasks } fails { PaintError } {
+    let order = if pass.slice.is_some() && !pass.asked { sweep_down(pass.tw, pass.th) } else { std.mem.take(mut pass.order) }
+    let batches = pass_batches(order, pass.secs, pass.slice)
+    let firsts: Vec<u32> = Vec.filled(pass.ids.len(), 0)
+    let frame = c.f.rect()
+    for b in 0..batches.len() {
+        // Strokes are numbered by tile, whatever order the tiles run in.
+        let todo = batches[b].order.clone()
+        todo.sort()
+        let n: u32 = 0
+        for t in todo { n += pass.ids[t] }
+        let id: u32 = if n > 0 { c.next_stroke_ids(n) } else { 0 }
+        for t in todo {
+            firsts[t] = id
+            id += pass.ids[t]
+        }
+        let tiles: Vec<Tile> = []
+        for t in batches[b].order {
+            if pass.rects[t] is .Some(r) { if r.meet(frame) is .Some(q) { tiles.push(Tile { t, r: q, first: firsts[t] }) } }
+        }
+        let sf = c.open_surf()
+        let win = std.mem.replace(mut c.win, Window.new())
+        let dirty: Option<Rect> = .None
+        let workers = if in_order { 1 } else { umin(std.tasks.Tasks.width(), tiles_apart(tiles)) }
+        if workers < 2 {
+            for q in tiles { dirty = bounds_union(dirty, serial(mut sf, c.reads(), q.t, q.first, mut win)) }
+        } else {
+            let (back, changed) = tiles_run(tiles, workers, move sf, c.reads(), apart)
+            sf = move back
+            dirty = changed
+        }
+        c.win = move win
+        c.close_surf(move sf, dirty)
+        if b + 1 < batches.len() { c.hand_pass(batches[b].secs, hook)? }
+    }
+}
+
+/// One tile to paint: its rectangle of the canvas and its first stroke's number.
+@derive(Copy)
+pub struct Tile { pub t: u64, pub r: Rect, pub first: u32 }
+priv struct TileGraph { next: Vec<Vec<u64>>, pending: Vec<u64>, left: u64 }
+
+/// How many tiles lie clear of one another, so that they can be painted at once. More workers would only wait, each with a
+/// tile's window in memory.
+priv fn tiles_apart(tiles: [Tile]) -> u64 {
+    let clear: Vec<Rect> = []
+    for q in tiles {
+        let free = true
+        for r in clear { free = free && !r.overlaps(q.r) }
+        if free { clear.push(q.r) }
+    }
+    clear.len()
+}
+/// Which tiles wait for which: each for every earlier one it overlaps.
+priv fn tile_graph(tiles: [Tile]) -> TileGraph {
+    let n = tiles.len()
+    let next: Vec<Vec<u64>> = Vec.filled(n, [])
+    let pending: Vec<u64> = Vec.filled(n, 0)
+    for j in 0..n { for i in 0..j { if tiles[i].r.overlaps(tiles[j].r) {
+        next[i].push(j)
+        pending[j] += 1
+    } } }
+    TileGraph { next: move next, pending: move pending, left: n }
+}
+/// Marks tile `k` painted, and queues those it alone was holding back.
+priv fn tile_done(graph: Mutex<TileGraph>, k: u64, queue: std.sync.Channel<u64>) {
+    let ready: Vec<u64> = []
+    let left = graph.with { g =>
+        g.left -= 1
+        for i in 0..g.next[k].len() {
+            let j = g.next[k][i]
+            g.pending[j] -= 1
+            if g.pending[j] == 0 { ready.push(j) }
+        }
+        g.left
+    }
+    for j in ready { let _ = queue.send(j) }
+    if left == 0 { queue.close() }
+}
+priv fn tile_next(queue: std.sync.Channel<u64>) -> Option<u64> { try { Option.Some(queue.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
+priv fn tile_check_out(canvas: Mutex<Surf>, mut own: Surf, r: Rect) { canvas.with { whole => own.check_out(mut whole, r) } }
+priv fn tile_check_in(canvas: Mutex<Surf>, mut own: Surf) { canvas.with { whole => own.check_in(mut whole) } }
+
+/// Paints overlapping tiles in order and the rest at once, each worker in a window of its own.
+priv fn tiles_run<P: TilePainter + std.Shareable>(tiles: [Tile], workers: u64, move sf: Surf, un: Under, painter: P) -> (Surf, Option<Rect>) needs { std.tasks.Tasks } {
+    let blank: Vec<Surf> = Vec.from_fn(workers) { _ => Surf.window_of(sf) }
+    let g = tile_graph(tiles)
+    let queue: std.sync.Channel<u64> = std.sync.Channel.new(tiles.len())
+    for k in 0..tiles.len() { if g.pending[k] == 0 { let _ = queue.send(k) } }
+    let graph = Mutex.new(move g)
+    let dry = sf.dry.len() > 0
+    let absorb = sf.absorb.len() > 0
+    let canvas = Mutex.new(move sf)
+    std.tasks.par_for_chunks_mut(mut blank, 1) { _, mine =>
+        let win = Window.new()
+        while tile_next(queue) is .Some(k) {
+            let q = tiles[k]
+            mine[0].set_rect(q.r, dry, absorb)
+            tile_check_out(canvas, mut mine[0], q.r)
+            let b = painter.tile(mut mine[0], un, q.t, q.first, mut win)
+            tile_check_in(canvas, mut mine[0])
+            mine[0].dirty = bounds_union(mine[0].dirty, b)
+            tile_done(graph, k, queue)
+        }
+    }
+    let _ = Mutex.into_inner(move graph)
+    std.sync.Channel.release(move queue)
+    let dirty: Option<Rect> = .None
+    for s in blank { dirty = bounds_union(dirty, s.dirty) }
+    (Mutex.into_inner(move canvas), dirty)
+}

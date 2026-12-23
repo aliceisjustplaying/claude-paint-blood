@@ -1,0 +1,1010 @@
+/// Craquelure: age cracks grown one after another through a stress field, cut into relief and paint.
+namespace paint
+
+@derive(Copy)
+pub struct Cracks {
+    pub island_mm: Option<f32>
+    pub ground_um: Option<f32>
+    pub width_um: Option<f32>
+    pub depth_um: f32
+    pub cupping_um: f32
+    pub dirt: f32
+    pub corners: bool
+    pub vary: f32
+    pub veil: f32
+    pub hierarchy: f32
+    pub patchy: f32
+    pub grain: f32
+    pub grime: f32
+    pub seed: u64
+}
+
+pub const ISLAND_PER_UM: f32 = 14.0e-3
+pub const CRACK_STRAIN: f32 = 0.009
+const CRACK_PAINT_UM: f32 = 20.0
+
+pub fn Cracks.aged(seed: u64) -> Cracks {
+    Cracks {
+        island_mm: .None, ground_um: .None, width_um: .None, depth_um: 20.0, cupping_um: 15.0, dirt: 0.4, corners: true, vary: 1.0,
+        veil: 0.5, hierarchy: 1.0, patchy: 1.0, grain: 0.15, grime: 1.0, seed,
+    }
+}
+pub fn Cracks.even(seed: u64) -> Cracks { Cracks { hierarchy: 0.0, patchy: 0.0, grain: 0.0, grime: 0.0, ..Cracks.aged(seed) } }
+/// Fills in what the ground's thickness decides.
+pub fn Cracks.fit(k: Cracks, ground_um: f32) -> Cracks {
+    let ground = k.ground_um ?? ground_um
+    let island = k.island_mm ?? island_for(ground)
+    let width = k.width_um ?? (CRACK_STRAIN * island * 1000.0)
+    Cracks { ground_um: .Some(ground), island_mm: .Some(island), width_um: .Some(width), ..k }
+}
+pub fn Cracks.ground(k: Cracks) -> f32 { k.ground_um ?? 0.0 }
+pub fn Cracks.island(k: Cracks) -> f32 { k.island_mm ?? island_for(k.ground()) }
+pub fn Cracks.width(k: Cracks) -> f32 { k.width_um ?? (CRACK_STRAIN * k.island() * 1000.0) }
+/// How much of the weave telegraphs through the ground.
+pub fn Cracks.weave(k: Cracks) -> f32 { fclamp(1.0 - k.ground() / 100.0, 0.0, 1.0) }
+/// The size of an island of a ground this thick, in mm.
+pub fn island_for(ground_um: f32) -> f32 { fclamp(ISLAND_PER_UM * (ground_um + CRACK_PAINT_UM), 1.2, 7.0) }
+
+@derive(Copy, Eq)
+pub enum CrackEnd { Crack(u32), Border, Free }
+/// One side of a crack from where it began, in mm.
+pub struct CrackArm { pub crack: u32, pub pts: Vec<Pt>, pub end: CrackEnd, pub opening: f32, pub generation: u8 }
+pub struct CrackNetwork { pub w_mm: f32, pub h_mm: f32, pub arms: Vec<CrackArm> }
+
+const CRACK_GENERATIONS: u64 = 5
+const CRACK_R_FIRST: f32 = 1.6
+const CRACK_R_LAST: f32 = 0.42
+const CRACK_SB_OVER_SC: f32 = 1.5
+const CRACK_RELAX: f32 = 0.5
+const CRACK_RELAX_CUT: f32 = 3.0
+const CRACK_GRID: f32 = 1.0 / 6.0
+const CRACK_STRENGTH_SD: f32 = 0.22
+const CRACK_STEER: f32 = 0.6
+const CRACK_LINK: f32 = 0.45
+const CRACK_FATIGUE: f32 = 0.6
+const CRACK_CORNER_STRESS: f32 = 0.7
+const CRACK_CORNER_ZONE: f32 = 0.08
+const CRACK_CORNER_UNIAXIAL: f32 = 0.75
+const CRACK_GRAIN: f32 = 0.25
+const CRACK_PATCHY: f32 = 1.1
+const CRACK_HIER_PRIMARY: f32 = 1.7
+const CRACK_THICK0_UM: f32 = 150.0
+const CRACK_THICK1_UM: f32 = 700.0
+const CRACK_WALL_THIN: f32 = 0.5
+const CRACK_WALL_THICK: f32 = 0.15
+const CRACK_SLOT: f32 = 0.35
+const CRACK_RAW_FILM: f32 = 0.2
+const CRACK_GROUND_WALL: [f32; 3] = [0.52, 0.44, 0.32]
+const CRACK_VEIL_CELL: f32 = 0.3
+const CRACK_VEIL: f32 = 0.05
+
+@inline priv fn v2_sub(a: Pt, b: Pt) -> Pt { pt(a.x - b.x, a.y - b.y) }
+@inline priv fn v2_add(a: Pt, b: Pt) -> Pt { pt(a.x + b.x, a.y + b.y) }
+@inline priv fn v2_mul(a: Pt, k: f32) -> Pt { pt(a.x * k, a.y * k) }
+@inline priv fn v2_dot(a: Pt, b: Pt) -> f32 { a.x * b.x + a.y * b.y }
+@inline priv fn v2_dist2(a: Pt, b: Pt) -> f32 { sq(a.x - b.x) + sq(a.y - b.y) }
+@inline priv fn v2_norm(a: Pt) -> Pt {
+    let l = fmax(v2_dot(a, a).sqrt(), 1e-12)
+    pt(a.x / l, a.y / l)
+}
+@inline priv fn v2_perp(a: Pt) -> Pt { pt(-a.y, a.x) }
+@inline priv fn v2_rot(a: Pt, t: f32) -> Pt {
+    let (s, c) = exact_sin_cos(t)
+    pt(a.x * c - a.y * s, a.x * s + a.y * c)
+}
+/// One with the sign of `x`, zero counting by its sign bit.
+@inline priv fn crack_sign(x: f32) -> f32 { std.f32.copysign(1.0, x) }
+
+/// The nearest point to `p` on a segment, and how far along it lies.
+@inline
+priv fn crack_closest(p: Pt, a: Pt, b: Pt) -> (f32, Pt) {
+    let ab = v2_sub(b, a)
+    let l2 = v2_dot(ab, ab)
+    let t: f32 = if l2 > 0.0 { fclamp(v2_dot(v2_sub(p, a), ab) / l2, 0.0, 1.0) } else { 0.0 }
+    (t, v2_add(a, v2_mul(ab, t)))
+}
+/// For four points of a row, `x` across: how far along the line `a` + `ab` each lies, and its squared distance to the
+/// segment. As `crack_closest`; `l2` is `ab`'s squared length, above 0.
+@inline(always)
+priv fn crack_four(x: simd<f32, 4>, y: f32, a: Pt, ab: Pt, l2: f32) -> (simd<f32, 4>, simd<f32, 4>) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let tr = ((x - std.simd.f32x4.splat(a.x)) * std.simd.f32x4.splat(ab.x) + std.simd.f32x4.splat((y - a.y) * ab.y)) / std.simd.f32x4.splat(l2)
+    let t = std.simd.f32x4.select(tr < zero, zero, std.simd.f32x4.select(tr > one, one, tr))
+    let dx = x - (std.simd.f32x4.splat(a.x) + std.simd.f32x4.splat(ab.x) * t)
+    let dy = std.simd.f32x4.splat(y) - (std.simd.f32x4.splat(a.y) + std.simd.f32x4.splat(ab.y) * t)
+    (tr, dx * dx + dy * dy)
+}
+/// The middles of four cells `size` wide from the `x`th on.
+@inline(always) priv fn crack_middles(x: u64, size: f32) -> simd<f32, 4> { (std.simd.f32x4.splat(x.to_f32()) + std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]) + std.simd.f32x4.splat(0.5)) * std.simd.f32x4.splat(size) }
+/// Where along `p`..`q` it crosses `a`..`b`; negative when it doesn't.
+@inline
+priv fn crack_cross(p: Pt, q: Pt, a: Pt, b: Pt) -> f32 {
+    let r = v2_sub(q, p)
+    let s = v2_sub(b, a)
+    let den = r.x * s.y - r.y * s.x
+    if den.abs() < 1e-12 { return -1.0 }
+    let ap = v2_sub(a, p)
+    let t = (ap.x * s.y - ap.y * s.x) / den
+    let u = (ap.x * r.y - ap.y * r.x) / den
+    if t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0 { t } else { -1.0 }
+}
+
+/// A stress: across x, across y, and shear.
+@derive(Copy) priv struct CrackStress { xx: f32, yy: f32, xy: f32 }
+/// Its two principal values and the way the larger pulls.
+@inline
+priv fn crack_principal(s: CrackStress) -> (f32, f32, Pt) {
+    let m = 0.5 * (s.xx + s.yy)
+    let r = (0.25 * sq(s.xx - s.yy) + s.xy * s.xy).sqrt()
+    let (sn, cs) = exact_sin_cos(0.5 * (2.0 * s.xy).atan2(s.xx - s.yy))
+    (m + r, m - r, pt(cs, sn))
+}
+/// The larger principal value alone.
+@inline priv fn crack_pull(s: CrackStress) -> f32 { 0.5 * (s.xx + s.yy) + (0.25 * sq(s.xx - s.yy) + s.xy * s.xy).sqrt() }
+@inline priv fn crack_normal_stress(s: CrackStress, n: Pt) -> f32 { s.xx * n.x * n.x + s.yy * n.y * n.y + 2.0 * s.xy * n.x * n.y }
+@inline
+priv fn crack_relief(d2: f32, l: f32) -> f32 {
+    let lc = 1.0 / (1.0 + CRACK_RELAX_CUT * CRACK_RELAX_CUT)
+    fmax((1.0 / (1.0 + d2 / (l * l)) - lc) / (1.0 - lc), 0.0)
+}
+
+/// The four cells about a point and their weights.
+@derive(Copy) priv struct CrackMix { i: [u64; 4], w: [f32; 4] }
+@inline
+priv fn crack_mix(p: Pt, o: Pt, cell: f32, nx: u64, ny: u64) -> CrackMix {
+    let fx = fclamp((p.x - o.x) / cell - 0.5, 0.0, (nx - 1).to_f32())
+    let fy = fclamp((p.y - o.y) / cell - 0.5, 0.0, (ny - 1).to_f32())
+    let x0 = fx.to_u64()
+    let y0 = fy.to_u64()
+    let x1 = umin(x0 + 1, nx - 1)
+    let y1 = umin(y0 + 1, ny - 1)
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    CrackMix { i: [y0 * nx + x0, y0 * nx + x1, y1 * nx + x0, y1 * nx + x1], w: [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty] }
+}
+
+@derive(Copy) priv struct CrackSeg { a: Pt, b: Pt, crack: u32, arm: u32, k: u32 }
+@derive(Copy) priv struct CrackWho { crack: u32, arm: u32, k: u32 }
+@inline
+priv fn crack_skips(w: CrackWho, s: CrackSeg) -> bool { s.crack == w.crack && ((s.arm == w.arm && s.k + 4 > w.k) || (s.arm != w.arm && s.k < 3 && w.k < 3)) }
+
+priv struct CrackTip {
+    arm: CrackArm
+    h: Pt
+    omega: f32
+    wob: f32
+    acc: Pt
+    stair: Pt
+    stairs: u32
+    ideal: Pt
+    rng: Rng
+    rel: f32
+    rel_n: f32
+}
+@derive(Copy) priv struct CrackChord { a: Pt, b: Pt, tip: bool }
+@derive(Copy) priv struct CrackGrown { arm: u64, from: u64, to: u64 }
+@derive(Copy) priv struct CrackCell { s: CrackStress, st: f32 }
+@derive(Copy) priv struct CrackHit { at: Pt, crack: u32 }
+
+/// The film's stress on a grid, and the cracks through it so far.
+priv struct CrackField {
+    w: f32
+    h: f32
+    s: f32
+    step: f32
+    sub: u32
+    pitch: Pt
+    weave: f32
+    grain: f32
+    gc: f32
+    gx: u64
+    gy: u64
+    cell: Vec<CrackCell>
+    ic: f32
+    ix: u64
+    iy: u64
+    near: Vec<Vec<u32>>
+    segs: Vec<CrackSeg>
+    mark: Vec<u32>
+    best_d: Vec<f32>
+    best_n: Vec<Pt>
+    touched: Vec<u32>
+    epoch: u32
+    r: f32
+    limit: Option<u64>
+    seed: u64
+}
+
+priv fn crack_sample(f: CrackField, p: Pt) -> CrackCell {
+    let m = crack_mix(p, pt(0.0, 0.0), f.gc, f.gx, f.gy)
+    let o = CrackCell { s: CrackStress { xx: 0.0, yy: 0.0, xy: 0.0 }, st: 0.0 }
+    for k in 0..4 {
+        let c = f.cell[m.i[k]]
+        o.s.xx += c.s.xx * m.w[k]
+        o.s.yy += c.s.yy * m.w[k]
+        o.s.xy += c.s.xy * m.w[k]
+        o.st += c.st * m.w[k]
+    }
+    o
+}
+/// The index cells a segment's box touches, the far ones included.
+@inline
+priv fn crack_box(f: CrackField, a: Pt, b: Pt, eps: f32) -> Rect {
+    Rect.of(
+        umin(((fmin(a.x, b.x) - eps) / f.ic).floor().to_u64(), f.ix - 1), umin(((fmin(a.y, b.y) - eps) / f.ic).floor().to_u64(), f.iy - 1),
+        umin(((fmax(a.x, b.x) + eps) / f.ic).floor().to_u64(), f.ix - 1), umin(((fmax(a.y, b.y) + eps) / f.ic).floor().to_u64(), f.iy - 1),
+    )
+}
+priv fn crack_add_seg(mut f: CrackField, a: Pt, b: Pt, who: CrackWho) {
+    let id = f.segs.len().to_u32()
+    f.segs.push(CrackSeg { a, b, crack: who.crack, arm: who.arm, k: who.k })
+    let r = crack_box(f, a, b, 0.0)
+    for y in r.y0..=r.y1 { for x in r.x0..=r.x1 { f.near[y * f.ix + x].push(id) } }
+}
+priv fn crack_hit(f: CrackField, p: Pt, q: Pt, who: CrackWho) -> Option<CrackHit> {
+    let eps = 0.01 * f.s
+    let r = crack_box(f, p, q, eps)
+    let best = std.f32.INFINITY
+    let hit: Option<CrackHit> = .None
+    for y in r.y0..=r.y1 {
+        for x in r.x0..=r.x1 {
+            for id in f.near[y * f.ix + x] {
+                let sg = f.segs[id.to_u64()]
+                if crack_skips(who, sg) { continue }
+                let t = crack_cross(p, q, sg.a, sg.b)
+                if t >= 0.0 {
+                    if t < best {
+                        best = t
+                        hit = .Some(CrackHit { at: v2_add(p, v2_mul(v2_sub(q, p), t)), crack: sg.crack })
+                    }
+                } else if best > 1.0 {
+                    let (_, near) = crack_closest(q, sg.a, sg.b)
+                    let d2 = v2_dist2(q, near)
+                    if d2 < eps * eps {
+                        best = 1.0 + d2.sqrt()
+                        hit = .Some(CrackHit { at: near, crack: sg.crack })
+                    }
+                }
+            }
+        }
+    }
+    hit
+}
+/// Where a step leaves the canvas.
+priv fn crack_border(f: CrackField, p: Pt, q: Pt) -> Option<Pt> {
+    if q.x >= 0.0 && q.x <= f.w && q.y >= 0.0 && q.y <= f.h { return .None }
+    let d = v2_sub(q, p)
+    let t: f32 = 1.0
+    if d.x < 0.0 { t = fmin(t, -p.x / d.x) } else if d.x > 0.0 { t = fmin(t, (f.w - p.x) / d.x) }
+    if d.y < 0.0 { t = fmin(t, -p.y / d.y) } else if d.y > 0.0 { t = fmin(t, (f.h - p.y) / d.y) }
+    .Some(v2_add(p, v2_mul(d, fclamp(t, 0.0, 1.0))))
+}
+/// Turns a heading a share `k` of the way to the nearest thread.
+priv fn crack_snap(h: Pt, k: f32) -> Pt {
+    let a = if h.x.abs() >= h.y.abs() { pt(crack_sign(h.x), 0.0) } else { pt(0.0, crack_sign(h.y)) }
+    v2_norm(v2_add(h, v2_mul(v2_sub(a, h), k)))
+}
+priv fn crack_finish(mut f: CrackField, mut a: CrackTip, p: Pt, x: Pt, who: CrackWho, end: CrackEnd) {
+    crack_add_seg(mut f, p, x, who)
+    a.arm.pts.push(x)
+    a.arm.end = end
+}
+/// Runs an arm on until it meets something or the stress gives out. Returns the segments it added.
+priv fn crack_grow(mut f: CrackField, ai: u64, mut a: CrackTip) -> CrackGrown {
+    let first = f.segs.len()
+    let w = f.weave
+    let crack = a.arm.crack
+    let steps = f.limit ?? ((4.0 * (f.w + f.h) / f.step).to_u64() + 16)
+    let c_corr = exact_exp(-f.step / f.s)
+    let s_corr = (1.0 - c_corr * c_corr).sqrt()
+    a.arm.end = .Free
+    for _ in 0..steps {
+        let n = a.arm.pts.len()
+        let p = a.arm.pts[n - 1]
+        let who = CrackWho { crack, arm: ai.to_u32(), k: (n - 1).to_u32() }
+        let here = crack_sample(f, p)
+        let snn = crack_normal_stress(here.s, v2_perp(a.h))
+        if snn < f.r * here.st / CRACK_SB_OVER_SC {
+            if crack_hit(f, p, v2_add(p, v2_mul(a.h, CRACK_LINK * f.s)), who) is .Some(x) { crack_finish(mut f, mut a, p, x.at, who, .Crack(x.crack)) }
+            break
+        }
+        a.rel += snn
+        a.rel_n += 1.0
+        let (s1, s2, e1) = crack_principal(here.s)
+        let conf = fclamp((s1 - s2) / (s1.abs() + s2.abs() + 1e-6), 0.0, 1.0)
+        let t = v2_perp(e1)
+        if v2_dot(t, a.h) < 0.0 { t = v2_mul(t, -1.0) }
+        let h = v2_norm(v2_add(a.h, v2_mul(t, CRACK_STEER * conf)))
+        a.omega = c_corr * a.omega + s_corr * (1.0 - w) / (8.0 * f.s) * a.rng.normal()
+        a.h = crack_snap(v2_rot(h, a.omega * f.step + 0.03 * a.rng.normal()), 0.3 * w)
+        a.wob = c_corr * a.wob + s_corr * 0.2 * a.rng.normal()
+        let d = v2_mul(a.h, f.step)
+        if w > 0.0 {
+            if a.stairs == 0 { crack_stair(f, mut a) }
+            a.stairs -= 1
+            d = v2_add(v2_mul(d, 1.0 - w), v2_mul(a.stair, w))
+        }
+        a.ideal = v2_add(a.ideal, d)
+        let q = v2_add(a.ideal, v2_mul(v2_norm(v2_perp(d)), f.step * (0.12 - 0.06 * w) * a.rng.normal()))
+        if crack_hit(f, p, q, who) is .Some(x) {
+            crack_finish(mut f, mut a, p, x.at, who, .Crack(x.crack))
+            break
+        }
+        if crack_border(f, p, q) is .Some(x) {
+            crack_finish(mut f, mut a, p, x, who, .Border)
+            break
+        }
+        crack_add_seg(mut f, p, q, who)
+        a.arm.pts.push(q)
+    }
+    CrackGrown { arm: ai, from: first, to: f.segs.len() }
+}
+/// The next thread a crack follows, along the warp or the weft.
+priv fn crack_stair(f: CrackField, mut a: CrackTip) {
+    let hw = v2_rot(a.h, a.wob)
+    a.acc = v2_add(a.acc, v2_mul(hw, 1.0 / fmax(hw.x.abs() / f.pitch.x + hw.y.abs() / f.pitch.y, 1e-6)))
+    if a.acc.x * hw.x < 0.0 { a.acc.x = 0.0 }
+    if a.acc.y * hw.y < 0.0 { a.acc.y = 0.0 }
+    let st = if (a.acc.x / f.pitch.x).abs() >= (a.acc.y / f.pitch.y).abs() { pt(f.pitch.x * crack_sign(a.acc.x), 0.0) } else { pt(0.0, f.pitch.y * crack_sign(a.acc.y)) }
+    a.acc = v2_sub(a.acc, st)
+    a.stair = v2_mul(st, 1.0 / f.sub.to_f32())
+    a.stairs = f.sub
+}
+
+/// Lets go the stress across new cracks, near them.
+priv fn crack_relax(mut f: CrackField, chords: [CrackChord]) {
+    f.epoch += 1
+    let ep = f.epoch
+    let l = CRACK_RELAX * f.s
+    let reach = CRACK_RELAX_CUT * CRACK_RELAX * f.s
+    let reach2 = reach * reach
+    f.touched.clear()
+    for q in chords {
+        let ab = v2_sub(q.b, q.a)
+        let l2 = v2_dot(ab, ab)
+        if l2 <= 0.0 { continue }
+        let nrm = v2_norm(v2_perp(ab))
+        let gc = f.gc
+        let gx = f.gx
+        let x0 = ((fmin(q.a.x, q.b.x) - reach) / f.gc - 0.5).floor().to_u64()
+        let y0 = ((fmin(q.a.y, q.b.y) - reach) / f.gc - 0.5).floor().to_u64()
+        let x1 = umin(((fmax(q.a.x, q.b.x) + reach) / f.gc - 0.5).ceil().to_u64(), f.gx - 1)
+        let y1 = umin(((fmax(q.a.y, q.b.y) + reach) / f.gc - 0.5).ceil().to_u64(), f.gy - 1)
+        for y in y0..=y1 {
+            let cy = (y.to_f32() + 0.5) * f.gc
+            let row = y * gx
+            let mark: [u32] = f.mark.slice_mut(row, row + gx)
+            let best_d: [f32] = f.best_d.slice_mut(row, row + gx)
+            let from = x0
+            while from <= x1 {
+              let (trs, dds) = crack_four(crack_middles(from, gc), cy, q.a, ab, l2)
+              let near = (dds < std.simd.f32x4.splat(reach2)).bitmask() & (if q.tip { (trs <= std.simd.f32x4.splat(1.0)).bitmask() } else { 15 })
+              let lanes = std.simd.f32x4.to_array(dds)
+              let start = from
+              from += 4
+              if near == 0 { continue }
+              for j in 0..4u64 {
+                let x = start + j
+                if (near >> j.to_u32()) & 1 == 0 || x > x1 { continue }
+                let dd = lanes[j]
+                let fresh = mark[x] != ep
+                if fresh {
+                    mark[x] = ep
+                    f.touched.push((row + x).to_u32())
+                }
+                if fresh || dd < best_d[x] {
+                    best_d[x] = dd
+                    f.best_n[row + x] = nrm
+                }
+              }
+            }
+        }
+    }
+    for t in 0..f.touched.len() {
+        let i = f.touched[t].to_u64()
+        let n = f.best_n[i]
+        let r = crack_relief(f.best_d[i], l)
+        if r <= 0.0 { continue }
+        let a = 1.0 - fmax(1.0 - r, 0.0).sqrt()
+        let s = f.cell[i].s
+        let vx = s.xx * n.x + s.xy * n.y
+        let vy = s.xy * n.x + s.yy * n.y
+        let nv = n.x * vx + n.y * vy
+        f.cell[i].s = CrackStress {
+            xx: s.xx - 2.0 * a * n.x * vx + a * a * nv * n.x * n.x,
+            yy: s.yy - 2.0 * a * n.y * vy + a * a * nv * n.y * n.y,
+            xy: s.xy - a * (n.x * vy + vx * n.y) + a * a * nv * n.x * n.y,
+        }
+    }
+}
+
+/// The bars of the stretcher behind the canvas, which keep the film over them from working.
+@derive(Copy) priv struct CrackBars { w: f32, h: f32, bar: f32, mid_x: bool, mid_y: bool }
+priv fn crack_bars(w: f32, h: f32) -> CrackBars { CrackBars { w, h, bar: fclamp(0.1 * fmin(w, h), 30.0, 70.0), mid_x: w > 900.0, mid_y: h > 900.0 } }
+@inline priv fn crack_ridge(d: f32, band: f32) -> f32 { exact_exp(-sq(d / band)) }
+/// How the bars' edges wander along one line of cells: the near edge, the far one and the middle bar's.
+@derive(Copy) priv struct CrackWander { near: f32, far: f32, mid: f32 }
+priv fn crack_down(q: CrackBars, y: f32, wob: Fbm) -> CrackWander { CrackWander { near: wob.get(0.0, y), far: wob.get(250.0, y), mid: if q.mid_x { wob.get(0.5 * q.w, y) } else { 0.0 } } }
+priv fn crack_across(q: CrackBars, x: f32, wob: Fbm) -> CrackWander { CrackWander { near: wob.get(x, 500.0), far: wob.get(x, 750.0), mid: if q.mid_y { wob.get(x, 0.5 * q.h) } else { 0.0 } } }
+/// How far a point lies over a bar, and how near a bar's edge across and down.
+priv fn crack_bars_at(q: CrackBars, p: Pt, s: f32, down: CrackWander, across: CrackWander) -> (f32, f32, f32) {
+    let w = q.w
+    let h = q.h
+    let b = q.bar
+    let half = 0.5 * s
+    let dx = fmin((p.x - (b + 0.6 * s * down.near)).abs(), (w - (b + 0.6 * s * down.far) - p.x).abs())
+    let dy = fmin((p.y - (b + 0.6 * s * across.near)).abs(), (h - (b + 0.6 * s * across.far) - p.y).abs())
+    let over = 1.0 - fmin(fmin(smoothstep(0.0, half, p.x - b), smoothstep(0.0, half, w - b - p.x)), fmin(smoothstep(0.0, half, p.y - b), smoothstep(0.0, half, h - b - p.y)))
+    if q.mid_x {
+        let c = 0.5 * w
+        let o = down.mid * 0.6 * s
+        dx = fmin(fmin(dx, (p.x - (c - 0.5 * b) - o).abs()), (p.x - (c + 0.5 * b) - o).abs())
+        over = fmax(over, 1.0 - smoothstep(0.5 * b - half, 0.5 * b, (p.x - c).abs()))
+    }
+    if q.mid_y {
+        let c = 0.5 * h
+        let o = across.mid * 0.6 * s
+        dy = fmin(fmin(dy, (p.y - (c - 0.5 * b) - o).abs()), (p.y - (c + 0.5 * b) - o).abs())
+        over = fmax(over, 1.0 - smoothstep(0.5 * b - half, 0.5 * b, (p.y - c).abs()))
+    }
+    (over, crack_ridge(dx, 0.8 * s), crack_ridge(dy, 0.8 * s))
+}
+
+priv struct CrackNoises { broad: Fbm, patchy: Fbm, uneven: Fbm, wob: Fbm, patch: Fbm, drift: Fbm }
+/// The stress and strength of the film at a grid cell before anything cracks.
+priv fn crack_cell_at(k: Cracks, z: CrackNoises, bars: CrackBars, s: f32, x: u64, y: u64, gc: f32, down: CrackWander, across: CrackWander) -> CrackCell {
+    let p = pt(x.to_f32() * gc + 0.5 * gc, y.to_f32() * gc + 0.5 * gc)
+    let vary = fclamp(k.vary, 0.0, 1.0)
+    let patchy = fclamp(k.patchy, 0.0, 1.0)
+    let grain = CRACK_GRAIN * fclamp(k.grain, 0.0, 1.0)
+    let m = 1.0 + 0.12 * z.broad.get(p.x, p.y) + 0.3 * vary * z.uneven.get(p.x, p.y)
+    let t = CrackStress { xx: m, yy: m, xy: 0.0 }
+    if vary > 0.0 {
+        let (over, ex, ey) = crack_bars_at(bars, p, s, down, across)
+        m *= 1.0 - 0.15 * vary * over
+        t = CrackStress { xx: m + 0.35 * vary * ex, yy: m + 0.35 * vary * ey, xy: 0.0 }
+    }
+    if grain > 0.0 {
+        let base: f32 = if bars.w >= bars.h { 0.0 } else { std.f32.HALF_PI }
+        let (s2, c2) = exact_sin_cos(2.0 * (base + 0.45 * z.drift.get(p.x, p.y)))
+        t = CrackStress { xx: t.xx + grain * m * c2, yy: t.yy - grain * m * c2, xy: t.xy + grain * m * s2 }
+    }
+    if k.corners {
+        let zone = CRACK_CORNER_ZONE * (bars.w * bars.w + bars.h * bars.h).sqrt()
+        for q in 0..4 {
+            let cx: f32 = if q % 2 == 0 { 0.0 } else { bars.w }
+            let cy: f32 = if q < 2 { 0.0 } else { bars.h }
+            let r = v2_dist2(p, pt(cx, cy)).sqrt()
+            if r >= zone { continue }
+            let u = v2_norm(pt(bars.w * (if cx > 0.0 { -1.0 } else { 1.0 }), bars.h * (if cy > 0.0 { -1.0 } else { 1.0 })))
+            let f = 1.0 - smoothstep(0.5 * zone, zone, r)
+            let scale = 1.0 - CRACK_CORNER_UNIAXIAL * f
+            let along = m * CRACK_CORNER_UNIAXIAL * f + CRACK_CORNER_STRESS * f
+            t = CrackStress { xx: t.xx * scale + along * u.x * u.x, yy: t.yy * scale + along * u.y * u.y, xy: t.xy * scale + along * u.x * u.y }
+        }
+    }
+    let white = hash2(x.to_i64(), y.to_i64(), k.seed ^ 0x53) - 0.5
+    let st = exact_exp(CRACK_STRENGTH_SD * (1.4 * z.patchy.get(p.x, p.y) + 0.9 * white))
+    if patchy > 0.0 {
+        let v = smoothstep(-0.35, 0.55, z.patch.get(p.x, p.y))
+        st *= exact_exp(CRACK_PATCHY * patchy * v * v)
+    }
+    CrackCell { s: t, st }
+}
+priv fn crack_field(k: Cracks, w: f32, h: f32, pitch0: Pt) -> CrackField needs { std.tasks.Tasks } {
+    let s = fmax(k.island(), 0.2)
+    let seed = k.seed.to_u32()
+    let gc = s * CRACK_GRID
+    let gx = (w / gc).ceil().to_u64() + 1
+    let gy = (h / gc).ceil().to_u64() + 1
+    let z = CrackNoises {
+        broad: Fbm.new(seed ^ 0x51, 3, 12.0 * s), patchy: Fbm.new(seed ^ 0x52, 3, 2.5 * s), uneven: Fbm.new(seed ^ 0x54, 3, 60.0),
+        wob: Fbm.new(seed ^ 0x55, 2, 40.0), patch: Fbm.new(seed ^ 0x56, 3, 110.0), drift: Fbm.new(seed ^ 0x57, 2, 180.0),
+    }
+    let bars = crack_bars(w, h)
+    let across: Vec<CrackWander> = Vec.from_fn(gx) { x => crack_across(bars, x.to_f32() * gc + 0.5 * gc, z.wob) }
+    let cell: Vec<CrackCell> = Vec.filled(gx * gy, CrackCell { s: CrackStress { xx: 0.0, yy: 0.0, xy: 0.0 }, st: 0.0 })
+    std.tasks.par_for_chunks_mut(mut cell, gx) { y, row =>
+        let down = crack_down(bars, y.to_f32() * gc + 0.5 * gc, z.wob)
+        for x in 0..row.len() { row[x] = crack_cell_at(k, z, bars, s, x, y, gc, down, across[x]) }
+    }
+    let pitch = pt(fmin(pitch0.x, s / 3.0), fmin(pitch0.y, s / 3.0))
+    let pm = fmin(pitch.x, pitch.y)
+    let sub = fmax((pm / fmin(0.25, s / 10.0)).ceil(), 1.0).to_u32()
+    let step = pm / sub.to_f32()
+    let ic = fmax(0.25 * s, step)
+    let ix = (w / ic).ceil().to_u64() + 1
+    let iy = (h / ic).ceil().to_u64() + 1
+    CrackField {
+        w, h, s, step, sub, pitch, weave: k.weave(), grain: CRACK_GRAIN * fclamp(k.grain, 0.0, 1.0), gc, gx, gy, cell: move cell, ic, ix, iy,
+        near: Vec.from_fn(ix * iy) { _ => [] }, segs: [], mark: Vec.filled(gx * gy, 0), best_d: Vec.filled(gx * gy, 0.0), best_n: Vec.filled(gx * gy, pt(0.0, 0.0)),
+        touched: [], epoch: 0, r: CRACK_R_FIRST, limit: .None, seed: k.seed,
+    }
+}
+priv fn crack_relax_arms(mut f: CrackField, tips: [CrackTip], grown: [CrackGrown]) {
+    let lc = 0.5 * CRACK_RELAX_CUT * CRACK_RELAX * f.s
+    let chords: Vec<CrackChord> = []
+    for g in grown {
+        if g.from >= g.to { continue }
+        let free = tips[g.arm].arm.end == .Free
+        let a = f.segs[g.from].a
+        let run: f32 = 0.0
+        for si in g.from..g.to {
+            let sg = f.segs[si]
+            run += v2_dist2(sg.b, sg.a).sqrt()
+            let last = si + 1 == g.to
+            if run >= lc || last {
+                chords.push(CrackChord { a, b: sg.b, tip: free && last })
+                a = sg.b
+                run = 0.0
+            }
+        }
+    }
+    crack_relax(mut f, chords)
+}
+/// How near a cell is to cracking: over 1 it does.
+@inline priv fn crack_ratio(f: CrackField, i: u64) -> f32 { crack_pull(f.cell[i].s) / (f.r * f.cell[i].st) }
+
+@overflow(wrap) priv fn crack_tip_seed(seed: u64, crack: u32, side: u64) -> u64 { seed ^ (((crack.to_u64() << 1) | side) * 0x9E37_79B9) }
+priv fn crack_nucleate(mut f: CrackField, mut tips: Vec<CrackTip>, crack: u32, i: u64, generation: u8) {
+    let cx = i % f.gx
+    let cy = i / f.gx
+    let j1 = hash2(cx.to_i64(), cy.to_i64(), f.seed ^ 0x61) - 0.5
+    let j2 = hash2(cx.to_i64(), cy.to_i64(), f.seed ^ 0x62) - 0.5
+    let p = pt(fclamp((cx.to_f32() + 0.5 + j1) * f.gc, 0.0, f.w), fclamp((cy.to_f32() + 0.5 + j2) * f.gc, 0.0, f.h))
+    let (s1, s2, e1) = crack_principal(f.cell[i].s)
+    let conf = (s1 - s2) / (s1.abs() + s2.abs() + 1e-6)
+    let h = if conf > 0.05 { v2_perp(e1) } else { v2_rot(pt(1.0, 0.0), std.f32.PI * (hash2(cx.to_i64(), cy.to_i64(), f.seed ^ 0x63) - 0.5 + 0.5)) }
+    if f.grain > 0.0 && conf > 0.05 { h = v2_rot(h, 1.75 * (hash2(cx.to_i64(), cy.to_i64(), f.seed ^ 0x64) - 0.5) * (1.0 - fmin(conf / 0.3, 1.0))) }
+    h = crack_snap(h, f.weave)
+    let first = tips.len()
+    let grown: Vec<CrackGrown> = []
+    for side in 0..2 {
+        tips.push(CrackTip {
+            arm: CrackArm { crack, pts: [p], end: .Free, opening: 0.0, generation }, h: if side == 0 { h } else { v2_mul(h, -1.0) }, omega: 0.0, wob: 0.0,
+            acc: pt(0.0, 0.0), stair: pt(0.0, 0.0), stairs: 0, ideal: p, rng: Rng.new(crack_tip_seed(f.seed, crack, 1 - side)), rel: 0.0, rel_n: 0.0,
+        })
+        grown.push(crack_grow(mut f, first + side, mut tips[first + side]))
+    }
+    let rel = (tips[first].rel + tips[first + 1].rel) / fmax(tips[first].rel_n + tips[first + 1].rel_n, 1.0)
+    tips[first].arm.opening = rel
+    tips[first + 1].arm.opening = rel
+    crack_relax_arms(mut f, tips, grown)
+}
+
+/// A cell in the order they crack: the nearest to cracking first, then the lowest.
+@inline priv fn crack_turn(q: f32, i: u64) -> u64 { (q.to_bits().to_u64() << 32) | (std.u32.MAX.to_u64() - i) }
+
+/// Grows a whole network over a canvas `w_mm` by `h_mm`, on cloth of this thread pitch.
+pub fn crack_network(k: Cracks, w_mm: f32, h_mm: f32, pitch: Pt) -> CrackNetwork needs { std.tasks.Tasks } {
+    let f = crack_field(k, w_mm, h_mm, pitch)
+    let tips: Vec<CrackTip> = []
+    let cracks: u32 = 0
+    let n = f.gx * f.gy
+    for g in 0..CRACK_GENERATIONS {
+        f.r = CRACK_R_FIRST * (CRACK_R_LAST / CRACK_R_FIRST).pow(g.to_f32() / (CRACK_GENERATIONS - 1).to_f32())
+        for ai in 0..tips.len() {
+            if tips[ai].arm.end != .Free { continue }
+            let r = crack_grow(mut f, ai, mut tips[ai])
+            if r.to > r.from { crack_relax_arms(mut f, tips, [r]) }
+        }
+        let turns: Vec<u64> = []
+        for i in 0..n {
+            let q = crack_ratio(f, i)
+            if q > 1.0 { turns.push(crack_turn(q, i)) }
+        }
+        turns.sort_u64()
+        // Cells whose stress has eased since wait again among the others.
+        let again: std.BinaryHeap<u64> = std.BinaryHeap.new()
+        loop {
+            let next = if turns.len() > 0 { turns[turns.len() - 1] } else { 0 }
+            let top = again.peek_cloned() ?? 0
+            if next == 0 && top == 0 { break }
+            if top > next { let _ = again.pop() } else { top = next; let _ = turns.try_pop() }
+            let i = std.u32.MAX.to_u64() - (top & 0xffff_ffff)
+            let q = crack_ratio(f, i)
+            if !(q > 1.0) { continue }
+            if q.to_bits().to_u64() < top >> 32 {
+                again.push(crack_turn(q, i))
+                continue
+            }
+            crack_nucleate(mut f, mut tips, cracks, i, g.to_u8())
+            cracks += 1
+        }
+    }
+    f.r = 0.0
+    f.limit = .Some((CRACK_FATIGUE * f.s / f.step).ceil().to_u64())
+    for ai in 0..tips.len() {
+        if tips[ai].arm.end != .Free { continue }
+        let len = tips[ai].arm.pts.len()
+        let r = crack_grow(mut f, ai, mut tips[ai])
+        if tips[ai].arm.end is .Crack(_) { continue }
+        while f.segs.len() > r.from { crack_drop_seg(mut f) }
+        tips[ai].arm.pts.truncate(len)
+        tips[ai].arm.end = .Free
+    }
+    let arms: Vec<CrackArm> = Vec.with_capacity(tips.len())
+    for t in move tips {
+        let CrackTip { arm, .. } = move t
+        arms.push(move arm)
+    }
+    CrackNetwork { w_mm, h_mm, arms: move arms }
+}
+/// Takes the last segment back out.
+priv fn crack_drop_seg(mut f: CrackField) {
+    let id = f.segs.len() - 1
+    let sg = f.segs[id]
+    let b = crack_box(f, sg.a, sg.b, 0.0)
+    for y in b.y0..=b.y1 {
+        for x in b.x0..=b.x1 {
+            let c = y * f.ix + x
+            let n = f.near[c].len()
+            if n > 0 && f.near[c][n - 1] == id.to_u32() { f.near[c].truncate(n - 1) }
+        }
+    }
+    f.segs.truncate(id)
+}
+
+@derive(Copy) priv struct CrackCut { a: Pt, b: Pt, wa: f32, wb: f32, generation: f32, cup: f32, grime: f32, amber: f32 }
+priv fn crack_along(s: f32, l: f32, crack: u32, salt: u64) -> f32 {
+    let x = s / l
+    let i = x.floor()
+    let f = x - i
+    lerp(hash2(crack.to_i64(), i.to_i64() + 1, salt), hash2(crack.to_i64(), i.to_i64() + 2, salt), f * f * (3.0 - 2.0 * f))
+}
+
+/// How the film varies over the canvas: how many generations reach it, how far cracks open, and how much ground shows in their walls.
+pub struct CrackLocal { cell: f32, o: Pt, nx: u64, ny: u64, reach: Vec<f32>, open: Vec<f32>, walls: Vec<f32> }
+pub fn CrackLocal.uniform() -> CrackLocal { CrackLocal { cell: 1e9, o: pt(0.0, 0.0), nx: 1, ny: 1, reach: [CRACK_GENERATIONS.to_f32()], open: [1.0], walls: [CRACK_WALL_THIN] } }
+priv fn crack_local_wall(l: CrackLocal, p: Pt) -> f32 {
+    let m = crack_mix(p, l.o, l.cell, l.nx, l.ny)
+    let s: f32 = 0.0
+    for k in 0..4 { s += l.walls[m.i[k]] * m.w[k] }
+    s
+}
+@inline
+priv fn crack_local_at(l: CrackLocal, p: Pt) -> (f32, f32) {
+    let m = crack_mix(p, l.o, l.cell, l.nx, l.ny)
+    let r: f32 = 0.0
+    let o: f32 = 0.0
+    for k in 0..4 {
+        r += l.reach[m.i[k]] * m.w[k]
+        o += l.open[m.i[k]] * m.w[k]
+    }
+    (r, o)
+}
+
+/// What the cracks do to a pixel: how much of it they and their shoulders cover, its change of height, and the dirt in them.
+@derive(Copy)
+pub struct CrackPx { pub cover: f32, pub shoulder: f32, pub dz: f32, pub grime: f32, pub amber: f32 }
+
+@inline
+priv fn crack_cdf(u: f32, r: f32) -> f32 { if u <= -r { 0.0 } else if u < 0.0 { sq(u + r) / (2.0 * r * r) } else if u < r { 1.0 - sq(r - u) / (2.0 * r * r) } else { 1.0 } }
+/// The share of a pixel `d` from the middle of a band `w` wide that it covers.
+@inline priv fn crack_band_cover(d: f32, w: f32, r: f32) -> f32 { fclamp(crack_cdf(0.5 * w - d, r) - crack_cdf(-0.5 * w - d, r), 0.0, 1.0) }
+
+priv fn crack_cuts(net: CrackNetwork, k: Cracks) -> Vec<CrackCut> {
+    let taper = 0.35 * k.island()
+    let h = fclamp(k.hierarchy, 0.0, 1.0)
+    let gr = fclamp(k.grime, 0.0, 1.0)
+    let cleaned = Fbm.new(k.seed.to_u32() ^ 0x74, 3, 90.0)
+    let out: Vec<CrackCut> = []
+    for a in net.arms {
+        let n = a.pts.len()
+        if n < 2 { continue }
+        let id = a.crack.to_i64()
+        let open0 = fclamp(a.opening * exact_exp(0.51 * (hash2(id, 0, k.seed ^ 0x71) - 0.5)), 0.2, 1.4)
+        let rel = fclamp(a.opening, 0.3, 1.2)
+        let gf = rel * rel
+        let open = lerp(open0, CRACK_HIER_PRIMARY * gf * exact_exp(0.765 * (hash2(id, 0, k.seed ^ 0x73) - 0.5)), h)
+        let cup = lerp(1.0, 1.3 * rel, h)
+        let grime: f32 = 1.0
+        let amber: f32 = 0.0
+        if gr > 0.0 {
+            let clean = smoothstep(0.1, 0.6, cleaned.get(a.pts[0].x, a.pts[0].y))
+            let fill = (0.35 + 0.65 * fmin(open / CRACK_HIER_PRIMARY, 1.0)) * (0.4 + 1.2 * hash2(id, 2, k.seed ^ 0x75)) * (1.0 - 0.8 * clean)
+            grime = lerp(1.0, fmin(fill, 1.3), gr)
+            amber = gr * (if hash2(id, 3, k.seed ^ 0x76) < 0.18 { 0.8 } else { 0.0 })
+        }
+        let arc: Vec<f32> = [0.0]
+        for i in 1..n { arc.push(arc[i - 1] + v2_dist2(a.pts[i], a.pts[i - 1]).sqrt()) }
+        let total = arc[n - 1]
+        let shut = 0.55 * (1.0 - fmin(gf, 1.0)) * h
+        let before: f32 = 0.0
+        for i in 0..n {
+            let along = 0.7 + 0.6 * crack_along(arc[i], 0.7, a.crack, k.seed ^ 0x72)
+            if h > 0.0 {
+                let slow = exact_exp(1.1 * (crack_along(arc[i], 3.5, a.crack, k.seed ^ 0x77) - 0.5))
+                along = lerp(along, along * slow * smoothstep(shut - 0.12, shut + 0.12, crack_along(arc[i], 5.0, a.crack, k.seed ^ 0x78)), h)
+            }
+            let w = open * along * (if a.end == .Free { 0.15 + 0.85 * fmin((total - arc[i]) / taper, 1.0) } else { 1.0 })
+            if i > 0 { out.push(CrackCut { a: a.pts[i - 1], b: a.pts[i], wa: before, wb: w, generation: a.generation.to_f32(), cup, grime, amber }) }
+            before = w
+        }
+    }
+    out
+}
+
+/// The profile of a film cupping toward a crack, summed from its edge.
+@inline
+priv fn crack_cup_sum(u: f32, lc: f32, l0: f32, tail: f32) -> f32 {
+    let a = fmin(u.abs(), lc)
+    (l0 * (1.0 + a / l0).ln() - tail * a) / (1.0 - tail) * crack_sign(u)
+}
+@derive(Copy) priv struct CrackSum { deep: f32, cup: f32, grime: f32, amber: f32, w: f32 }
+const CRACK_BAND: u64 = 16
+
+/// Cuts a network into a window of the canvas.
+pub fn crack_raster(net: CrackNetwork, k: Cracks, local: CrackLocal, f: Frame, px: f32) -> Vec<CrackPx> needs { std.tasks.Tasks } {
+    let cuts = crack_cuts(net, k)
+    let width = k.width() * 1e-3
+    let lc = 0.18 * k.island()
+    let l0 = 0.06 * k.island()
+    let hp = 0.5 * px
+    let fr = 0.75 * px
+    let sh = 0.4 * width
+    let tail = l0 / (l0 + lc)
+    let reach = fmax(lc, 0.5 * width * 1.8 + sh) + 1.5 * px
+    let w = f.w
+    let nb = div_ceil(f.h, CRACK_BAND)
+    let bins: Vec<Vec<u32>> = Vec.from_fn(nb) { _ => [] }
+    let widest: f32 = 0.0
+    for v in local.open { widest = fmax(widest, v) }
+    for i in 0..cuts.len() {
+        let s = cuts[i]
+        let ga = ((fmin(s.a.y, s.b.y) - reach) / px).floor().to_u64()
+        let gb = ((fmax(s.a.y, s.b.y) + reach) / px).floor().to_u64()
+        if gb < f.y0 || ga >= f.y0 + f.h { continue }
+        for b in ga.saturating_sub(f.y0) / CRACK_BAND..=umin((gb - f.y0) / CRACK_BAND, nb - 1) { bins[b].push(i.to_u32()) }
+    }
+    let out: Vec<CrackPx> = Vec.filled(w * f.h, CrackPx { cover: 0.0, shoulder: 0.0, dz: 0.0, grime: 1.0, amber: 0.0 })
+    std.tasks.par_for_chunks_mut(mut out, w * CRACK_BAND) { bi, band =>
+        let gy0 = f.y0 + bi * CRACK_BAND
+        let sum: Vec<CrackSum> = Vec.filled(band.len(), CrackSum { deep: 0.0, cup: 0.0, grime: 0.0, amber: 0.0, w: 0.0 })
+        for si in bins[bi] {
+            let s = cuts[si.to_u64()]
+            let xa = umax(((fmin(s.a.x, s.b.x) - reach) / px).floor().to_u64(), f.x0)
+            let xb = umin(((fmax(s.a.x, s.b.x) + reach) / px).ceil().to_u64(), f.x0 + w - 1)
+            let ya = umax(((fmin(s.a.y, s.b.y) - reach) / px).floor().to_u64(), gy0)
+            let yb = umin(((fmax(s.a.y, s.b.y) + reach) / px).ceil().to_u64(), gy0 + band.len() / w - 1)
+            if ya > yb || xa > xb { continue }
+            let ab = v2_sub(s.b, s.a)
+            let l2 = v2_dot(ab, ab)
+            // The farthest from the crack's middle that its gap and shoulders can reach.
+            let edge = (0.5 * width + sh) * fmax(s.wa, s.wb) * widest * 1.001 + 1.01 * fr
+            for y in ya..=yb {
+                let cy = (y.to_f32() + 0.5) * px
+                let four: ([f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4])
+                let near: u32 = 0
+                for x in xa..=xb {
+                    let j = (x - xa) & 3
+                    if j == 0 {
+                        let xs = crack_middles(x, px)
+                        let (tr, dd) = if l2 > 0.0 { crack_four(xs, cy, s.a, ab, l2) } else { let dx = xs - std.simd.f32x4.splat(s.a.x); (std.simd.f32x4.splat(0.0), dx * dx + std.simd.f32x4.splat(sq(cy - s.a.y))) }
+                        near = (dd <= std.simd.f32x4.splat(reach * reach)).bitmask()
+                        four = (std.simd.f32x4.to_array(tr), std.simd.f32x4.to_array(dd))
+                    }
+                    if (near >> j.to_u32()) & 1 == 0 { continue }
+                    let c = pt((x.to_f32() + 0.5) * px, cy)
+                    let t = fclamp(four.0[j], 0.0, 1.0)
+                    let d = four.1[j].sqrt()
+                    // The film's slope is steepest at the crack: no more than this, so most segments but the nearest add nothing.
+                    let steep = (1.0 / (1.0 + fmin(fmax(d - hp, 0.0), lc) / l0) - tail) / (1.0 - tail) * s.cup * 1.001 + 1e-4
+                    if d > edge && steep < sum[(y - gy0) * w + x - f.x0].cup { continue }
+                    let (rch, of) = crack_local_at(local, c)
+                    let vis = fclamp(rch - s.generation, 0.0, 1.0)
+                    if vis <= 0.0 { continue }
+                    let wf = lerp(s.wa, s.wb, t) * of * vis
+                    let core = crack_band_cover(d, width * wf, fr)
+                    let shd = crack_band_cover(d, width * wf + 2.0 * sh * wf, fr)
+                    let i = (y - gy0) * w + x - f.x0
+                    band[i].cover = fmax(band[i].cover, core)
+                    band[i].shoulder = fmax(band[i].shoulder, shd)
+                    let q = sum[i]
+                    q.deep = fmax(q.deep, wf * (core + 0.3 * (shd - core)))
+                    if vis * steep >= q.cup { q.cup = fmax(q.cup, vis * s.cup * fmax((crack_cup_sum(d + hp, lc, l0, tail) - crack_cup_sum(d - hp, lc, l0, tail)) / px, 0.0)) }
+                    if shd > 0.0 {
+                        q.grime += shd * s.grime
+                        q.amber += shd * s.amber
+                        q.w += shd
+                    }
+                    sum[i] = q
+                }
+            }
+        }
+        for i in 0..band.len() {
+            let q = sum[i]
+            band[i].dz = k.cupping_um * q.cup - k.depth_um * q.deep
+            if q.w > 0.0 {
+                band[i].grime = q.grime / q.w
+                band[i].amber = q.amber / q.w
+            }
+        }
+    }
+    out
+}
+
+/// Dries the painting and ages it: cracks through paint and ground, with the dirt and bloom in them.
+///
+/// A crack's way depends on every rounding before it, so the same seed gives the same cracks here every
+/// time, but not the ones another maths library would give.
+pub fn Canvas.crack(mut c: Canvas, k0: Cracks) needs { std.tasks.Tasks } {
+    c.dry()
+    let k = k0.fit(c.ground_um)
+    let px = c.px_mm()
+    let pitch = if c.linen is .Some(l) { pt(10.0 / l.warp_per_cm, 10.0 / l.weft_per_cm) } else { pt(10.0 / 14.0, 10.0 / 12.0) }
+    c.crack_along(k, crack_network(k, c.f.full_w.to_f32() * px, c.f.full_h.to_f32() * px, pitch))
+}
+/// Cuts a network already grown into a dry painting. `k` is fitted.
+pub fn Canvas.crack_along(mut c: Canvas, k: Cracks, net: CrackNetwork) needs { std.tasks.Tasks } {
+    let f = c.f
+    let px = c.px_mm()
+    let local = crack_local(c, k)
+    let r = crack_raster(net, k, local, f, px)
+    let raw = c.soak.is_some()
+    if raw {
+        for i in 0..r.len() {
+            let t = smoothstep(0.0, CRACK_RAW_FILM, c.film[i])
+            r[i].cover *= t
+            r[i].shoulder *= t
+            r[i].dz *= t
+        }
+    }
+    c.surf_gen += 1
+    for i in 0..r.len() { c.height[i] += r[i].dz }
+    let dirt = Pigment.from_appearance([0.065, 0.054, 0.042], [0.014, 0.012, 0.01])
+    let grime = Pigment.from_appearance([0.26, 0.22, 0.18], [0.045, 0.039, 0.032])
+    let amber = Pigment.from_appearance([0.62, 0.45, 0.2], [0.02, 0.016, 0.01])
+    let th = 2.5 * k.dirt
+    let gr = fclamp(k.grime, 0.0, 1.0)
+    let under = if c.soak is .Some(s) { s.fabric.color } else { CRACK_GROUND_WALL }
+    std.tasks.par_for_chunks_mut(mut c.px, f.w) { y, row =>
+        for x in 0..row.len() {
+            let q = r[y * f.w + x]
+            let a = fmin(q.cover + 0.25 * (q.shoulder - q.cover), 1.0)
+            if a <= 0.0 { continue }
+            let p = row[x]
+            let d = dirt.over(scale3(p, CRACK_SLOT), th)
+            if gr > 0.0 {
+                let fg = crack_local_wall(local, pt(((x + f.x0).to_f32() + 0.5) * px, ((y + f.y0).to_f32() + 0.5) * px))
+                let amt = th * q.grime
+                d = lerp3(d, amber.over(grime.over(scale3(lerp3(p, under, fg), CRACK_SLOT), amt * (1.0 - q.amber)), 0.6 * amt * q.amber), gr)
+            }
+            row[x] = lerp3(p, d, a)
+        }
+    }
+    if k.veil > 0.0 { crack_veil(mut c, k, px, raw) }
+}
+
+@derive(Copy) priv struct CrackLocalCell { reach: f32, open: f32, wall: f32 }
+priv fn crack_local(c: Canvas, k: Cracks) -> CrackLocal needs { std.tasks.Tasks } {
+    if k.vary <= 0.0 { return CrackLocal.uniform() }
+    let f = c.f
+    let px = c.px_mm()
+    let ground = k.ground()
+    let n = umax((1.0 / px).round().to_u64(), 2)
+    let gx0 = f.x0 / n
+    let gy0 = f.y0 / n
+    let nx = div_ceil(f.x0 + f.w, n) - gx0
+    let ny = div_ceil(f.y0 + f.h, n) - gy0
+    let cells: Vec<CrackLocalCell> = Vec.filled(nx * ny, CrackLocalCell { reach: 0.0, open: 0.0, wall: 0.0 })
+    std.tasks.par_for_chunks_mut(mut cells, nx) { j, row =>
+        let ya = umax((gy0 + j) * n, f.y0) - f.y0
+        let yb = umin((gy0 + j + 1) * n, f.y0 + f.h) - f.y0
+        for i in 0..row.len() {
+            let xa = umax((gx0 + i) * n, f.x0) - f.x0
+            let xb = umin((gx0 + i + 1) * n, f.x0 + f.w) - f.x0
+            let t: f32 = 0.0
+            let l: f32 = 0.0
+            let m: f32 = 0.0
+            for y in ya..yb {
+                for x in xa..xb {
+                    t += c.film[y * f.w + x] * COAT_UM
+                    l += luminance(c.px[y * f.w + x])
+                    m += 1.0
+                }
+            }
+            let tough = 2.0 * (1.0 - smoothstep(0.02, 0.25, l / m))
+            let thick = smoothstep(CRACK_THICK0_UM, CRACK_THICK1_UM, fmax(t / m - ground, 0.0))
+            let film = lerp(CRACK_PAINT_UM, 300.0, thick)
+            row[i] = CrackLocalCell {
+                reach: CRACK_GENERATIONS.to_f32() - k.vary * (tough + thick),
+                open: fclamp(1.0 + k.vary * (((ground + film) / fmax(ground + CRACK_PAINT_UM, 1.0)).sqrt() - 1.0), 0.7, 1.8),
+                wall: lerp(CRACK_WALL_THIN, CRACK_WALL_THICK, thick),
+            }
+        }
+    }
+    let out = CrackLocal { cell: n.to_f32() * px, o: pt((gx0 * n).to_f32() * px, (gy0 * n).to_f32() * px), nx, ny, reach: [], open: [], walls: [] }
+    for q in cells {
+        out.reach.push(q.reach)
+        out.open.push(q.open)
+        out.walls.push(q.wall)
+    }
+    out
+}
+
+/// The milky bloom old varnish takes, in patches of fine cracks.
+priv fn crack_veil(mut c: Canvas, k: Cracks, px: f32, raw: bool) needs { std.tasks.Tasks } {
+    let f = c.f
+    let patches = Fbm.new(k.seed.to_u32() ^ 0x81, 5, 120.0)
+    patches.set_persistence(0.6)
+    let cell = CRACK_VEIL_CELL
+    let line: f32 = 0.04
+    let seed = k.seed ^ 0x82
+    let milk: [f32; 3] = [0.52, 0.53, 0.55]
+    let mean = fmin(2.0 * line / cell, 1.0)
+    let resolve = 1.0 - smoothstep(0.5 * cell, 1.5 * cell, px)
+    let pixels = std.mem.take(mut c.px)
+    std.tasks.par_for_chunks_mut(mut pixels, f.w) { y, row =>
+        let gy = (y + f.y0).to_f32() * px + 0.5 * px
+        for x in 0..row.len() {
+            let gx = (x + f.x0).to_f32() * px + 0.5 * px
+            let patch = smoothstep(0.0, 0.45, patches.get(gx, gy)) * k.veil
+            if patch <= 0.0 { continue }
+            let lines = if resolve > 0.0 { lerp(mean, crack_band_cover(crack_voronoi(gx / cell, gy / cell, seed) * cell, line, 0.75 * px), resolve) } else { mean }
+            let a = CRACK_VEIL * patch * lines * (if raw { smoothstep(0.0, CRACK_RAW_FILM, c.film[y * f.w + x]) } else { 1.0 })
+            row[x] = lerp3(row[x], milk, a)
+        }
+    }
+    c.px = move pixels
+}
+/// The distance to the nearest edge of a Voronoi pattern of unit cells.
+priv fn crack_voronoi(x: f32, y: f32, seed: u64) -> f32 {
+    let cx = x.floor().to_i64()
+    let cy = y.floor().to_i64()
+    let at = pt(x, y)
+    let sites: [Pt; 9] = [pt(0.0, 0.0); 9]
+    let d1 = std.f32.MAX
+    let near: u64 = 0
+    for k in 0..9 {
+        let i = cx + (k % 3).to_i64() - 1
+        let j = cy + (k / 3).to_i64() - 1
+        sites[k] = pt(i.to_f32() + hash2(i, j, seed), j.to_f32() + hash2(i, j, seed ^ 0x5))
+        let dd = v2_dist2(sites[k], at)
+        if dd < d1 {
+            d1 = dd
+            near = k
+        }
+    }
+    let s1 = sites[near]
+    let d2 = std.f32.MAX
+    for k in 0..9 {
+        if k == near { continue }
+        let s = sites[k]
+        d2 = fmin(d2, v2_dot(v2_sub(pt((s.x + s1.x) * 0.5, (s.y + s1.y) * 0.5), at), v2_norm(v2_sub(s, s1))))
+    }
+    fmax(d2, 0.0)
+}
+
+test "cracks end on cracks or the border, stay on the canvas, and repeat" {
+    provide { std.tasks.PoolTasks } {
+        let k = Cracks { ground_um: .Some(250.0), ..Cracks.aged(4) }.fit(0.0)
+        let a = crack_network(k, 80.0, 60.0, pt(0.71, 0.83))
+        let ended: u64 = 0
+        let out: u64 = 0
+        for q in a.arms {
+            if q.end != .Free { ended += 1 }
+            for z in q.pts { if z.x < -1e-3 || z.y < -1e-3 || z.x > 80.001 || z.y > 60.001 { out += 1 } }
+        }
+        assert a.arms.len() > 50 && out == 0
+        assert ended * 10 > a.arms.len() * 7
+        let b = crack_network(k, 80.0, 60.0, pt(0.71, 0.83))
+        assert b.arms.len() == a.arms.len() && b.arms[40].pts == a.arms[40].pts
+    }
+}
+test "cracks darken and cut into the paint" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(120, 1.0, [0.7; 3], .None, Switches {})
+        c.set_size_mm(40.0)
+        c.crack(Cracks { ground_um: .Some(250.0), veil: 0.0, ..Cracks.aged(4) })
+        let deep: f32 = 0.0
+        let dark: f32 = 1.0
+        for i in 0..c.px.len() {
+            deep = fmin(deep, c.height[i])
+            dark = fmin(dark, c.px[i][0])
+        }
+        assert deep < -5.0
+        assert dark < 0.35
+    }
+}

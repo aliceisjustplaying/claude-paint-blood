@@ -1,0 +1,55 @@
+/// A local frame (origin, scale and "up") in which a group of brush gestures is written in its own
+/// coordinates: `u` across (+ right) and `v` up.
+namespace paint
+
+pub struct Hand {
+    /// Where local (0, 0) is, in canvas units.
+    pub at: Pt
+    /// Canvas units to a local unit: an object of height h drawn from v = 0 to v = 1 has size h.
+    pub size: f32
+    /// How far each control point strays, in local units.
+    pub tremor: f32 = 0.004
+    pub rng: Rng
+}
+/// One gesture in local coordinates: pressure at its ends, and how much of it is attack and release.
+pub struct Mark { pub pts: Vec<Pt>, pub p0: f32, pub p1: f32, pub attack: f32 = 0.1, pub release: f32 = 0.25 }
+
+pub fn Hand.new(at: Pt, size: f32, seed: u64) -> Hand { Hand { at, size, rng: Rng.new(seed) } }
+/// A local point on the canvas.
+pub fn Hand.p(h: Hand, u: f32, v: f32) -> Pt { pt(h.at.x + u * h.size, h.at.y - v * h.size) }
+/// Picks up a brush `width` local units wide, loaded with paint.
+pub fn Hand.take(mut h: Hand, tool: f32 -> Tool, width: f32, paint: Paint, load: f32) -> Held {
+    let held = Held.new(tool(width * h.size), h.rng.next_u64())
+    held.load(paint, load)
+    held
+}
+pub fn Hand.mark(mut h: Hand, mut c: Canvas, mut held: Held, m: Mark, clip: Clip) needs { std.tasks.Tasks } fails { PaintError } {
+    let pts: Vec<Pt> = Vec.with_capacity(m.pts.len())
+    for q in m.pts {
+        let du = h.rng.normal() * h.tremor
+        let dv = h.rng.normal() * h.tremor
+        pts.push(h.p(q.x + du, q.y + dv))
+    }
+    c.drag(mut held, Gesture { pts, p0: m.p0, p1: m.p1, attack: m.attack, release: m.release, swell: [] }, clip)?
+}
+/// A stroke with the usual attack and release.
+pub fn Hand.line(mut h: Hand, mut c: Canvas, mut held: Held, move pts: Vec<Pt>, p0: f32, p1: f32) needs { std.tasks.Tasks } fails { PaintError } {
+    h.mark(mut c, mut held, Mark { pts, p0, p1 }, .Open)?
+}
+/// A very short press at (u, v), `dir` radians from right, turning up.
+pub fn Hand.dab(mut h: Hand, mut c: Canvas, mut held: Held, u: f32, v: f32, len: f32, dir: f32, p: f32) needs { std.tasks.Tasks } fails { PaintError } {
+    let du = exact_sin_cos(dir).1 * len * 0.5
+    let dv = exact_sin(dir) * len * 0.5
+    h.mark(mut c, mut held, Mark { pts: [pt(u - du, v - dv), pt(u + du, v + dv)], p0: p, p1: p, attack: 0.0, release: 0.3 }, .Open)?
+}
+
+test "a hand's marks land where its frame says" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(200, 1.0, [0.8; 3], .None, Switches {})
+        let h = Hand.new(pt(500.0, 800.0), 400.0, 3)
+        let b = h.take({ w => Tool.round_sable(w) }, 0.05, Paint.body([0.1, 0.1, 0.1]), 1.0)
+        h.line(mut c, mut b, [pt(0.0, 0.2), pt(0.0, 0.8)], 0.8, 0.8)?
+        let on = c.wet.vol[(120 * 200 + 100)] + c.wet.vol[120 * 200 + 99] + c.wet.vol[120 * 200 + 101]
+        assert on > 0.0 && c.wet.vol[180 * 200 + 100] == 0.0 && c.wet.vol[120 * 200 + 40] == 0.0
+    }
+}

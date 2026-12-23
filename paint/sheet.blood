@@ -1,0 +1,773 @@
+/// A paper mask laid over the picture, and what moves loose pastel: a blade, a dusting brush, breath and a tap.
+namespace paint
+
+/// The mask: the pixels it covers, its thickness and tooth, and the pastel caught on it.
+@derive(keep.Keep)
+pub struct Sheet { pub over: Vec<bool>, pub caliper_um: f32, pub micro_um: f32, pub tone: [f32; 3], pub a: Vec<f32>, pub r: Vec<[f32; 3]> }
+
+pub const HOG_TIP_UM: f32 = 50.0
+pub const BRUSH_HOLDS_MG_MM3: f32 = 0.06
+const BRUSH_CRUMB_UM: f32 = 100.0
+const PASTEL_MG_MM3: f32 = 1.3
+const ADHESION_N: f32 = 5e-8
+const CRUMB_KG_M3: f32 = 1250.0
+const CRUMB_MAX_UM: f32 = 300.0
+const AIR_KG_M3: f32 = 1.2
+const AIR_NU: f32 = 1.5e-5
+const AIR_MFP_UM: f32 = 0.068
+const HEAP_CRUMB_UM: f32 = 100.0
+const HOP_SHARE: f32 = 0.2
+const JET_GROWTH: f32 = 0.09
+const LIFT_V0: f32 = 0.13
+const LIFT_V_PER_USTAR: f32 = 0.95
+const LIFT_V_CV: f32 = 0.21
+const LIFT_ANGLE_DEG: f32 = 14.9
+const LIFT_ANGLE_LOG_SD: f32 = 0.63
+const KARMAN: f32 = 0.41
+const JET_U_OVER_USTAR: f32 = 15.0
+const FINES_PATH_MM: f32 = 100.0
+const FLEX_MM: f32 = 4.0
+const PAPER_GXZ_MPA: f32 = 30.0
+const STEEL_PAPER_MU: f32 = 0.3
+const FIBER_JOINT_N: f32 = 3.0e-3
+const FIBER_WALL_MPA: f32 = 350.0
+const SHAVE_UM: f32 = 12.0
+const NAP_TOOTH: f32 = 1.9
+
+priv fn sheet_cover_left(coverage: f32, non_pastel: f32, before: f32, after: f32) -> f32 {
+    fclamp(non_pastel + fmax(coverage - non_pastel, 0.0) * particle_cover(after) / fmax(particle_cover(before), 1e-6), 0.0, coverage)
+}
+
+@inline priv fn air_cunningham(d_um: f32) -> f32 { 1.0 + AIR_MFP_UM / d_um * (2.514 + 0.8 * exact_exp(-0.55 * d_um / AIR_MFP_UM)) }
+/// The pressure of paper squeezed by a strain `e`.
+@inline priv fn sheet_chen(e: f32) -> f32 { 0.636 * (exact_exp(13.54 * e) - 1.0) }
+
+/// A particle's settling speed and relaxation time.
+priv fn air_settling(d_um: f32, rho: f32) -> (f32, f32) {
+    let d = d_um * 1e-6
+    let tau0 = rho * d * d * air_cunningham(d_um) / (18.0 * AIR_NU * AIR_KG_M3)
+    let v = tau0 * 9.81
+    for _ in 0..30 { v = tau0 * 9.81 / (1.0 + 0.15 * (v * d / AIR_NU).pow(0.687)) }
+    (v, v / 9.81)
+}
+priv fn air_brownian(d_um: f32) -> f32 { 1.380649e-23 * 293.0 * air_cunningham(d_um) / (3.0 * std.f32.PI * AIR_NU * AIR_KG_M3 * d_um * 1e-6) }
+priv fn air_fines_reach(diff: f32, tau_p: f32, vs: f32, us: f32) -> f32 {
+    let tp = tau_p * us * us / AIR_NU
+    fmin(diff + 4.5e-4 * tp * tp, 0.13) * us + vs
+}
+/// The friction speed that lifts a particle.
+priv fn air_shao_lu(d_um: f32, rho: f32) -> f32 {
+    let d = d_um * 1e-6
+    (0.0123 * (rho / AIR_KG_M3 * 9.81 * d + 3e-4 / (AIR_KG_M3 * d))).sqrt()
+}
+
+/// A jet of breath striking the sheet and spreading along it.
+@derive(Copy)
+priv struct AirJet { r_peak: f32, tau_max: f32, ut_heap: f32, ustar_max: f32 }
+@inline
+priv fn AirJet.ustar(j: AirJet, r: f32) -> f32 {
+    ((if r <= j.r_peak { j.tau_max * r / fmax(j.r_peak, 1e-6) } else { j.tau_max * (j.r_peak / r).pow(2.3) }) / AIR_KG_M3).sqrt()
+}
+priv fn AirJet.r_th(j: AirJet, q: f32) -> f32 { j.r_peak * fmax(j.ustar_max / (q * j.ut_heap), 1.0).pow(1.0 / 1.15) }
+/// The wind `r` mm out and `z` m up.
+@inline
+priv fn AirJet.wind(j: AirJet, r: f32, z: f32) -> f32 {
+    let z0 = HEAP_CRUMB_UM * 1e-6 / 30.0
+    if z <= z0 { return 0.0 }
+    let us = j.ustar(r)
+    let delta = JET_GROWTH * fmax(r, j.r_peak) * 1e-3
+    fmin(us / KARMAN * (z / z0).ln(), JET_U_OVER_USTAR * us) * fclamp((delta - z) / (0.5 * delta), 0.0, 1.0)
+}
+/// How far a crumb lifted `r0` mm out flies, in mm.
+priv fn AirJet.hop(j: AirJet, d_um: f32, rho: f32, v0: f32, angle: f32, r0: f32) -> f32 {
+    let d = d_um * 1e-6
+    let dt: f32 = 5e-5
+    let (sa, ca) = exact_sin_cos(angle)
+    let x: f32 = 0.0
+    let z = 0.5 * d
+    let vx = v0 * ca
+    let vz = v0 * sa
+    for _ in 0..10_000 {
+        let rx = vx - j.wind(r0 + x * 1e3, z)
+        let k = 18.0 * AIR_NU * AIR_KG_M3 * (1.0 + 0.15 * ((rx * rx + vz * vz).sqrt() * d / AIR_NU).pow(0.687)) / (rho * d * d)
+        vx -= k * rx * dt
+        vz -= (k * vz + 9.81) * dt
+        x += vx * dt
+        z += vz * dt
+        if z <= 0.5 * d && vz < 0.0 { break }
+    }
+    fmax(x, 0.0) * 1e3
+}
+
+const EDGE_N: u64 = 401
+/// The load per mm that sinks an edge of radius `r_um` by `d0` into paper `t_um` thick.
+priv fn edge_load(d0: f32, r_um: f32, t_um: f32, half: f32, h: f32) -> f32 {
+    let gph2 = PAPER_GXZ_MPA * t_um / 3.0 / (h * h)
+    let n = EDGE_N
+    let edge: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = -half + h * i.to_f32()
+        edge.push(d0 - x * x / (2.0 * r_um))
+    }
+    let w: Vec<f32> = Vec.from_fn(n) { i => fmax(edge[i], 0.0) }
+    let contact: Vec<bool> = Vec.from_fn(n) { i => edge[i] > 0.0 }
+    let a: Vec<f32> = Vec.filled(n, 0.0)
+    let b: Vec<f32> = Vec.filled(n, 1.0)
+    let c: Vec<f32> = Vec.filled(n, 0.0)
+    let rhs: Vec<f32> = Vec.filled(n, 0.0)
+    let dw: Vec<f32> = Vec.filled(n, 0.0)
+    for _ in 0..12 {
+        for _ in 0..8 {
+            for i in 0..n {
+                if i == 0 || i == n - 1 || contact[i] {
+                    a[i] = 0.0
+                    b[i] = 1.0
+                    c[i] = 0.0
+                    rhs[i] = 0.0
+                    continue
+                }
+                let grow = exact_exp(13.54 * (w[i] / t_um))
+                let ds = 0.636 * 13.54 * grow / t_um
+                a[i] = gph2
+                c[i] = gph2
+                b[i] = -2.0 * gph2 - ds
+                rhs[i] = -(gph2 * (w[i - 1] - 2.0 * w[i] + w[i + 1]) - 0.636 * (grow - 1.0))
+            }
+            for i in 1..n {
+                if b[i - 1].abs() >= 1e-12 {
+                    let m = a[i] / b[i - 1]
+                    b[i] -= m * c[i - 1]
+                    rhs[i] -= m * rhs[i - 1]
+                }
+            }
+            dw[n - 1] = rhs[n - 1] / b[n - 1]
+            for k in 1..n {
+                let i = n - 1 - k
+                dw[i] = (rhs[i] - c[i] * dw[i + 1]) / b[i]
+            }
+            for i in 1..n - 1 { if !contact[i] { w[i] = fmax(w[i] + dw[i], 0.0) } }
+        }
+        let changed = false
+        for i in 1..n - 1 {
+            let p = sheet_chen(w[i] / t_um) - gph2 * (w[i - 1] - 2.0 * w[i] + w[i + 1])
+            if !contact[i] && w[i] < edge[i] {
+                contact[i] = true
+                w[i] = edge[i]
+                changed = true
+            } else if contact[i] && p < 0.0 {
+                contact[i] = false
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let sum: f32 = 0.0
+    for i in 1..n - 1 { if contact[i] { sum += (sheet_chen(w[i] / t_um) - gph2 * (w[i - 1] - 2.0 * w[i] + w[i + 1])) * h } }
+    sum * 1e-3
+}
+/// How deep an edge of radius `r_um` sinks into paper `t_um` thick under `q` newtons per mm.
+pub fn edge_sink_um(q: f32, r_um: f32, t_um: f32) -> f32 {
+    let ell = t_um * (PAPER_GXZ_MPA / (3.0 * 8.6)).sqrt()
+    let half = fmax(6.0 * ell, 4.0 * (2.0 * r_um * t_um * 0.5).sqrt())
+    let h = 2.0 * half / (EDGE_N - 1).to_f32()
+    let lo: f32 = 0.0
+    let hi = t_um * 0.6
+    for _ in 0..30 {
+        let m = 0.5 * (lo + hi)
+        if m == lo || m == hi { break }
+        if edge_load(m, r_um, t_um, half, h) < q { lo = m } else { hi = m }
+    }
+    0.5 * (lo + hi)
+}
+
+/// One entry a pixel, the largest.
+priv fn sheet_dedup_max(mut v: Vec<Share>) {
+    v.sort_by { a, b => if a.i != b.i { a.i.cmp(b.i) } else { total_cmp(b.f, a.f) } }
+    v.dedup_by { a, b => a.i == b.i }
+}
+
+/// Lays a sheet over the picture where the mask is over a half.
+pub fn Canvas.lay_sheet(mut c: Canvas, m: Mask, caliper_um: f32, micro_um: f32, tone: [f32; 3]) fails { PaintError } {
+    if c.sheet.is_some() { fail PaintError { msg: "a sheet already lies on the picture: lift it first (lift_sheet())" } }
+    c.check_mask(m)?
+    let n = c.px.len()
+    let over: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n { over.push(m.data[c.f.whole_index(i)] > 0.5) }
+    c.sheet = .Some(Sheet { over: move over, caliper_um: fmax(caliper_um, 1.0), micro_um: fmax(micro_um, 0.1), tone, a: Vec.filled(n, 0.0), r: Vec.filled(n, [0.0; 3]) })
+}
+/// Takes the sheet off, with what it caught. False when there was none.
+pub fn Canvas.lift_sheet(mut c: Canvas) -> bool {
+    let had = c.sheet.is_some()
+    c.sheet = .None
+    had
+}
+pub fn Canvas.mean_micro_um(c: Canvas) -> Option<f32> {
+    if c.micro.len() == 0 { return .None }
+    let s: f32 = 0.0
+    for v in c.micro { s += v }
+    .Some(s / c.micro.len().to_f32())
+}
+pub fn Canvas.has_sheet(c: Canvas) -> bool { c.sheet.is_some() }
+@inline pub fn Canvas.sheet_over(c: Canvas, i: u64) -> bool { if c.sheet is .Some(s) { s.over[i] } else { false } }
+/// The same for a pixel of the whole canvas; false outside the window.
+pub fn Canvas.sheet_over_whole(c: Canvas, i: u64) -> bool {
+    let f = c.f
+    let x = i % f.full_w
+    let y = i / f.full_w
+    x >= f.x0 && y >= f.y0 && x < f.x0 + f.w && y < f.y0 + f.h && c.sheet_over((y - f.y0) * f.w + x - f.x0)
+}
+/// What a stick meets at pixel `i`: the picture, or the sheet over it.
+@inline
+pub fn Canvas.surface_point(c: Canvas, i: u64) -> SurfacePoint {
+    if c.sheet is .Some(s) { if s.over[i] { return SurfacePoint { h: c.height[i] + s.caliper_um, mu: s.micro_um, k: c.give_mpa_per_um() } } }
+    SurfacePoint { h: c.height[i], mu: c.micro_um(i), k: c.give_mpa_per_um() }
+}
+pub fn Canvas.sheet_catch(mut c: Canvas, caught: [Share], color: [f32; 3]) {
+    let Option.Some(s) = std.mem.replace(mut c.sheet, .None) else { return }
+    for g in caught {
+        let i = g.i
+        let q = particle_cover(g.f)
+        let old = s.a[i] * (1.0 - q)
+        let w = fmax(old + q, 1e-6)
+        for k in 0..3 { s.r[i][k] = fclamp((old * s.r[i][k] + q * color[k]) / w, 0.0, 1.0) }
+        s.a[i] = fmin(s.a[i] + (1.0 - s.a[i]) * q, 0.995)
+    }
+    c.sheet = .Some(move s)
+}
+@inline
+pub fn Canvas.sheet_seen(c: Canvas, i: u64) -> Option<[f32; 3]> {
+    let .Some(s) = c.sheet else { return .None }
+    if s.over[i] { .Some(haze(cover_over(s.tone, s.a[i], s.r[i]), 0.0)) } else { .None }
+}
+/// The window's pixel at whole-canvas pixel coordinates, if it has one.
+@inline
+pub fn Canvas.win_px(c: Canvas, x: f32, y: f32) -> Option<u64> {
+    let f = c.f
+    let xi = x.floor().to_i64() - f.x0.to_i64()
+    let yi = y.floor().to_i64() - f.y0.to_i64()
+    if xi >= 0 && yi >= 0 && xi < f.w.to_i64() && yi < f.h.to_i64() { .Some(yi.to_u64() * f.w + xi.to_u64()) } else { .None }
+}
+
+/// A place along a path in pixels, and the way it runs there.
+@derive(Copy)
+priv struct SheetStep { at: Pt, dir: Pt }
+priv fn sheet_walk(f: Frame, pts: [Pt]) -> Vec<SheetStep> {
+    let p: Vec<Pt> = Vec.with_capacity(pts.len())
+    for q in pts { p.push(pt(q.x * f.scale, q.y * f.scale)) }
+    let path: Vec<Pt> = if p.len() >= 2 { densify(p) } else { [p[0], p[0]] }
+    let arc = arclen(path)
+    let m = path.len()
+    let total = fmax(arc[m - 1], 1e-6)
+    let n = umax((total / 0.7).ceil().to_u64(), 1)
+    let j: u64 = 0
+    let last = pt(1.0, 0.0)
+    let out: Vec<SheetStep> = Vec.with_capacity(n + 1)
+    for t in 0..=n {
+        let dd = total * t.to_f32() / n.to_f32()
+        while j + 1 < m - 1 && arc[j + 1] < dd { j += 1 }
+        let k = umin(j + 1, m - 1)
+        let a = path[j]
+        let b = path[k]
+        let fr = fclamp((dd - arc[j]) / fmax(arc[k] - arc[j], 1e-6), 0.0, 1.0)
+        let l = dist(a, b)
+        if l > 1e-6 { last = pt((b.x - a.x) / l, (b.y - a.y) / l) }
+        out.push(SheetStep { at: pt(a.x + (b.x - a.x) * fr, a.y + (b.y - a.y) * fr), dir: last })
+    }
+    out
+}
+
+/// Whether pixel `i` has a drawing that can still be moved.
+@inline
+priv fn sheet_open(c: Canvas, q: DrawCell, i: u64) -> bool { q.film >= 0.0 && c.film[i] <= q.film + 1e-4 && c.wet.vol[i] <= 1e-5 && !c.sheet_over(i) }
+/// Takes loose pastel off a pixel down to `keep0` um, and returns how much came.
+priv fn sheet_take(mut q: DrawCell, mut px: [f32; 3], keep0: f32) -> f32 {
+    let split = q.optics is .Some(_)
+    let v = q.loose + q.bound
+    let keep = fmin(fmax(keep0, q.bound), v)
+    let ex = if split { q.loose - fmax(keep - q.bound, 0.0) } else { v - keep }
+    if ex <= (if split { 0.0 } else { 1e-6 }) { return 0.0 }
+    let loose = q.loose
+    let a0 = q.a
+    let r0 = q.reflectance()
+    q.loose = if split { fmax(q.loose - ex, 0.0) } else { q.loose - ex }
+    q.a = if split { sheet_cover_left(q.a, q.floor + q.non_pastel - q.non_pastel_floor, loose, q.loose) } else { fmax(sheet_cover_left(q.a, q.non_pastel, v, keep), fmin(q.floor, q.a)) }
+    px = q.repaint(px, a0, r0)
+    ex
+}
+/// How much of `v` um lies below a level `z_um` into a surface of roughness `mu`.
+@inline priv fn sheet_below(v: f32, mu: f32, z_um: f32) -> f32 { fmin(fmin(v, mu), mu * exact_exp(-fmax(z_um, 0.0) / mu)) }
+
+priv fn sheet_band_crumbs(mut c: Canvas, mut d: Drawing, band: [u64], vol: f32, col: [f32; 3], mut rng: Rng, dmax: f32, px_um2: f32) {
+    if vol <= 0.0 { return }
+    let bed: Vec<CrumbBed> = Vec.with_capacity(band.len())
+    for i in band { if !c.sheet_over(i) { bed.push(CrumbBed { i, g: 1.0, wet: c.wet.vol[i] > 1e-5 }) } }
+    if bed.len() > 0 { let _ = lay_crumbs(mut d.cells, c.film, mut c.px, bed, vol, col, mut rng, dmax, px_um2) }
+}
+
+@derive(Copy) priv struct EdgeSink { q: i32, um: f32 }
+priv fn edge_sink_cached(mut sinks: Vec<EdgeSink>, qk: i32, edge_um: f32, t_um: f32) -> f32 {
+    for s in sinks { if s.q == qk { return s.um } }
+    let um = edge_sink_um(qk.to_f32() / 50.0, edge_um, t_um)
+    sinks.push(EdgeSink { q: qk, um })
+    um
+}
+
+/// Scrapes pastel off paper with a blade `width` units wide. Returns the mm3 taken.
+pub fn Canvas.scrape_pastel(mut c: Canvas, width: f32, edge_um: f32, pts: [Pt], p0: f32, p1: f32, angle: Option<f32>) -> f32 {
+    let .Some(paper) = c.paper else { return 0.0 }
+    if pts.len() == 0 || !c.has_drawing() || !(width.is_finite() && width >= 1.0) { return 0.0 }
+    let s_mm = c.px_mm()
+    let t_um = paper.caliper_um()
+    let half = width * c.f.scale * 0.5
+    let px_um2 = sq(s_mm * 1000.0)
+    let reach = umax((FLEX_MM / (s_mm * 0.7)).ceil().to_u64(), 1)
+    let steps = sheet_walk(c.f, pts)
+    let n = umax(steps.len(), 2) - 1
+    let nb = umax((2.0 * half / 0.7).ceil().to_u64(), 2)
+    let d = c.take_drawing()
+    let taken: f32 = 0.0
+    let pushed: f32 = 0.0
+    let col: [f32; 3] = [0.0; 3]
+    let last_band: Vec<u64> = []
+    let dent: Vec<Share> = []
+    let napped: Vec<Share> = []
+    let sinks: Vec<EdgeSink> = []
+    let blade: Vec<u64> = []
+    for t in 0..steps.len() {
+        let at = steps[t].at
+        let dir = steps[t].dir
+        let e = if angle is .Some(a) { pt(exact_sin_cos(a).1, exact_sin(a)) } else { pt(-dir.y, dir.x) }
+        let q = (1.0 + 4.0 * fclamp(lerp(p0, p1, t.to_f32() / n.to_f32()), 0.0, 1.0)) / fmax(width * c.mm_per_unit, 0.5)
+        let sink = edge_sink_cached(mut sinks, (q * 50.0).round().to_i32(), fmax(edge_um, 1.0), t_um)
+        let shave: f32 = if q * 1000.0 > FIBER_WALL_MPA * 2.0 * edge_um { SHAVE_UM } else { 0.0 }
+        let nap = fclamp((STEEL_PAPER_MU * q * paper.fiber_um * 1e-3 - FIBER_JOINT_N) / FIBER_JOINT_N, 0.0, 1.0)
+        blade.clear()
+        for k in 0..=nb {
+            let u = -half + 2.0 * half * k.to_f32() / nb.to_f32()
+            if c.win_px(at.x + e.x * u, at.y + e.y * u) is .Some(i) { if blade.len() == 0 || blade[blade.len() - 1] != i { blade.push(i) } }
+        }
+        if blade.len() == 0 { continue }
+        for k in 0..blade.len() {
+            let i = blade[k]
+            if c.sheet_over(i) || c.wet.vol[i] > 1e-5 { continue }
+            let rest = std.f32.MIN
+            for j in k.saturating_sub(reach)..umin(k + reach + 1, blade.len()) { rest = fmax(rest, c.height[blade[j]]) }
+            let z = c.height[i] - (rest - sink)
+            if z <= 0.0 { continue }
+            let cl = d.cells[i]
+            if !cl.is_sealed(c.film[i]) {
+                let keep = sheet_below(cl.loose + cl.bound, c.micro_um(i), z + shave)
+                if shave > 0.0 {
+                    let cut = fmax(cl.bound - keep, 0.0)
+                    let a0 = cl.a
+                    let r0 = cl.reflectance()
+                    if cut > 0.0 { cl.free_bound(sheet_cover_left(cl.floor, cl.non_pastel_floor, cl.bound, cl.bound - cut), cut) }
+                    cl.bound -= cut
+                    cl.loose += cut
+                    if cl.optics is .Some(_) { c.px[i] = cl.repaint(c.px[i], a0, r0) }
+                }
+                let r = cl.r
+                let ex = sheet_take(mut cl, mut c.px[i], keep)
+                if ex > 0.0 {
+                    blend_into(mut pushed, mut col, ex * 0.35, r)
+                    taken += ex
+                }
+                d.cells[i] = cl
+            }
+            let resid = fmin(fmax(0.49 * z / t_um - 0.027, 0.0) * t_um, z) + shave
+            if resid > 0.0 { dent.push(Share { i, f: resid }) }
+            if nap > 0.0 { napped.push(Share { i, f: nap }) }
+        }
+        std.mem.swap(mut last_band, mut blade)
+    }
+    sheet_dedup_max(mut dent)
+    for q in dent {
+        c.height[q.i] -= q.f
+        if q.i < c.micro.len() { c.micro[q.i] = fmax(c.micro[q.i] - q.f, 0.5) }
+    }
+    sheet_dedup_max(mut napped)
+    for q in napped { if q.i < c.micro.len() { c.micro[q.i] *= 1.0 + (NAP_TOOTH - 1.0) * q.f } }
+    if dent.len() > 0 { c.surf_gen += 1 }
+    let rng = seed_xy(pts[0].x, pts[0].y, 0x5C2A)
+    sheet_band_crumbs(mut c, mut d, last_band, pushed, col, mut rng, CRUMB_MAX_UM, px_um2)
+    c.drawing = .Some(move d)
+    taken * px_um2 * 1e-9
+}
+
+/// Dusts loose pastel with a dry brush that already holds `held_mg`. Returns the mm3 it kept and the seconds.
+pub fn Canvas.dust_pastel(mut c: Canvas, width: f32, tip_um: f32, pts: [Pt], mut held_mg: f32, cap_mg: f32) -> (f32, f32) {
+    if pts.len() == 0 || !c.has_drawing() || !(width.is_finite() && width > 0.0) { return (0.0, 0.0) }
+    let s = c.f.scale
+    let s_mm = c.px_mm()
+    let w_um: f32 = if c.paper is .Some(p) { p.fiber_um } else { 30.0 }
+    let r = fmax(tip_um, 1.0)
+    let px_um2 = sq(s_mm * 1000.0)
+    let reach_um: f32 = if w_um * 0.5 >= r { std.f32.INFINITY } else { r - (r * r - w_um * w_um * 0.25).sqrt() }
+    let half = width * s * 0.5
+    let deep = fmax(2.0 / s_mm, 1.0).ceil().to_u64()
+    let steps = sheet_walk(c.f, pts)
+    let um_to_mg = px_um2 * 1e-9 * PASTEL_MG_MM3
+    let total_px = (umax(steps.len(), 1) - 1).to_f32() * 0.7
+    let nb = umax((2.0 * half / 0.7).ceil().to_u64(), 1)
+    let d = c.take_drawing()
+    let kept_um: f32 = 0.0
+    let ahead: f32 = 0.0
+    let col: [f32; 3] = [0.0; 3]
+    let last_band: Vec<u64> = []
+    let band: Vec<u64> = []
+    let front: Vec<u64> = []
+    let bed: Vec<CrumbBed> = []
+    let rng = seed_xy(pts[0].x, pts[0].y, 0xD057)
+    for q in steps {
+        let e = pt(-q.dir.y, q.dir.x)
+        band.clear()
+        front.clear()
+        for k in 0..=nb {
+            let u = -half + 2.0 * half * k.to_f32() / nb.to_f32()
+            for b in 0..deep {
+                if c.win_px(q.at.x + e.x * u - q.dir.x * b.to_f32(), q.at.y + e.y * u - q.dir.y * b.to_f32()) is .Some(i) { band.push(i) }
+            }
+            if c.win_px(q.at.x + e.x * u + q.dir.x * 0.5 / s_mm, q.at.y + e.y * u + q.dir.y * 0.5 / s_mm) is .Some(i) { front.push(i) }
+        }
+        std.slice.sort_u64(mut band)
+        band.dedup()
+        std.slice.sort_u64(mut front)
+        front.dedup()
+        band.retain { i => sheet_open(c, d.cells[i], i) || (d.cells[i].film < 0.0 && !c.sheet_over(i) && c.wet.vol[i] <= 1e-5) }
+        front.retain { i => !c.sheet_over(i) && c.wet.vol[i] <= 1e-5 }
+        for i in band {
+            let cl = d.cells[i]
+            if !sheet_open(c, cl, i) { continue }
+            let r1 = cl.r
+            let ex = sheet_take(mut cl, mut c.px[i], sheet_below(cl.loose + cl.bound, c.micro_um(i), reach_um))
+            if ex <= 0.0 { continue }
+            d.cells[i] = cl
+            let kept = ex * fclamp(1.0 - held_mg / fmax(cap_mg, 1e-9), 0.0, 1.0)
+            held_mg += kept * um_to_mg
+            kept_um += kept
+            blend_into(mut ahead, mut col, ex - kept, r1)
+        }
+        if front.len() > 0 && ahead > 0.0 {
+            let hmax = std.f32.MIN
+            for i in front { hmax = fmax(hmax, c.height[i]) }
+            bed.clear()
+            for i in front { bed.push(CrumbBed { i, g: 1.0 + (hmax - c.height[i]), wet: false }) }
+            let _ = lay_crumbs(mut d.cells, c.film, mut c.px, bed, ahead, col, mut rng, BRUSH_CRUMB_UM, px_um2)
+            ahead = 0.0
+        }
+        if band.len() > 0 { std.mem.swap(mut last_band, mut band) }
+    }
+    sheet_band_crumbs(mut c, mut d, last_band, ahead, col, mut rng, BRUSH_CRUMB_UM, px_um2)
+    c.drawing = .Some(move d)
+    (kept_um * px_um2 * 1e-9, total_px / s * c.mm_per_unit / 100.0 + 0.3)
+}
+
+const BLOW_NQ: u64 = 9
+const BLOW_SECTORS: u64 = 48
+const BLOW_HOP_GRID_MM: f32 = 0.5
+const BLOW_FINES: u64 = 5
+const BLOW_FINE_SIZES: [[f32; 2]; 5] = [[1.0, 2.0], [2.0, 5.0], [5.0, 10.0], [10.0, 15.0], [15.0, 20.0]]
+@derive(Copy) priv struct BlowSpot { i: u64, b: u64, wet: bool }
+/// The puff's frame: its centre and pixel in mm.
+@derive(Copy) priv struct BlowFrame { f: Frame, cx: f32, cy: f32, s_mm: f32 }
+@inline priv fn blow_bin(g: BlowFrame, r: f32) -> u64 { (r / g.s_mm).to_u64() }
+@inline priv fn blow_sector(wx: f32, wy: f32) -> u64 { umin(((wy.atan2(wx) + std.f32.PI) / std.f32.TAU * BLOW_SECTORS.to_f32()).to_u64(), BLOW_SECTORS - 1) }
+@inline priv fn blow_angle(k: u64, t: f32) -> f32 { (k.to_f32() + t) / BLOW_SECTORS.to_f32() * std.f32.TAU - std.f32.PI }
+priv fn blow_on(g: BlowFrame, r: f32, a: f32) -> bool {
+    let (sa, ca) = exact_sin_cos(a)
+    let px = g.cx + r * ca
+    let py = g.cy + r * sa
+    px >= g.f.x0.to_f32() * g.s_mm && px < (g.f.x0 + g.f.w).to_f32() * g.s_mm && py >= g.f.y0.to_f32() * g.s_mm && py < (g.f.y0 + g.f.h).to_f32() * g.s_mm
+}
+/// The window's pixels within `r` mm of the centre, as a box in whole-canvas pixels.
+priv fn blow_span(g: BlowFrame, r: f32) -> Rect {
+    let f = g.f
+    Rect.of(
+        umax(((g.cx - r) / g.s_mm).floor().to_u64(), f.x0), umax(((g.cy - r) / g.s_mm).floor().to_u64(), f.y0),
+        umin(((g.cx + r) / g.s_mm).floor().to_u64() + 1, f.x0 + f.w), umin(((g.cy + r) / g.s_mm).floor().to_u64() + 1, f.y0 + f.h),
+    )
+}
+@inline priv fn blow_ramp(q: f32) -> f32 { smoothstep(0.8, 1.25, q) }
+
+/// Blows on the drawing at a point from `h_mm` away, `u` m/s through an opening `d_mm` wide. Returns the mm3 blown off the picture.
+pub fn Canvas.blow_pastel(mut c: Canvas, x: f32, y: f32, h_mm: f32, u: f32, d_mm: f32) -> f32 needs { std.tasks.Tasks } {
+    if !c.has_drawing() || !(h_mm > 0.0 && u > 0.0 && d_mm > 0.0) { return 0.0 }
+    let f = c.f
+    let s_mm = c.px_mm()
+    let g = BlowFrame { f, cx: x * c.mm_per_unit, cy: y * c.mm_per_unit, s_mm }
+    let w_um: f32 = if c.paper is .Some(p) { p.fiber_um } else { 30.0 }
+    let px_um2 = sq(s_mm * 1000.0)
+    let hd = fmax(h_mm / d_mm, 6.0)
+    let tau_max = 44.6 * AIR_KG_M3 * u * u / (u * d_mm * 1e-3 / AIR_NU).sqrt() / (hd * hd)
+    let ut_fine = air_shao_lu(5.0, 2500.0)
+    let jet = AirJet { r_peak: 0.09 * h_mm, tau_max, ut_heap: air_shao_lu(HEAP_CRUMB_UM, CRUMB_KG_M3), ustar_max: (tau_max / AIR_KG_M3).sqrt() }
+    let r_out = jet.r_peak * fmax(tau_max / (AIR_KG_M3 * jet.ut_heap * jet.ut_heap), 1.0).pow(1.0 / 2.3)
+    let hops = blow_hops(jet, r_out)
+    let longest: f32 = 0.0
+    for h in hops { longest = fmax(longest, h.x) }
+    let nb = (fmax(fmax(1.56 * jet.r_th(0.8), r_out + longest), r_out + FINES_PATH_MM) / s_mm).to_u64() + 2
+    let ns = BLOW_SECTORS
+    let nq = BLOW_NQ
+    let d = c.take_drawing()
+    let gone: f32 = 0.0
+    let rolled: Vec<f32> = Vec.filled(ns * nq, 0.0)
+    let dep: Vec<f32> = Vec.filled(ns * nb, 0.0)
+    let fines: Vec<f32> = Vec.filled(ns * nb, 0.0)
+    let ccol_w: Vec<f32> = Vec.filled(ns, 0.0)
+    let ccol: Vec<[f32; 3]> = Vec.filled(ns, [0.0; 3])
+    let fcol_w: Vec<f32> = Vec.filled(ns, 0.0)
+    let fcol: Vec<[f32; 3]> = Vec.filled(ns, [0.0; 3])
+    let box = blow_span(g, r_out)
+    for py in box.y0..box.y1 {
+        for pxx in box.x0..box.x1 {
+            let i = (py - f.y0) * f.w + (pxx - f.x0)
+            let cl = d.cells[i]
+            if !sheet_open(c, cl, i) { continue }
+            let wx = (pxx.to_f32() + 0.5) * s_mm - g.cx
+            let wy = (py.to_f32() + 0.5) * s_mm - g.cy
+            let rr = (wx * wx + wy * wy).sqrt()
+            let us = jet.ustar(rr)
+            let mu = c.micro_um(i)
+            let v = cl.loose + cl.bound
+            let heap_goes = blow_ramp(us / jet.ut_heap)
+            let heap = fmin(fmax(v - mu, 0.0), cl.loose)
+            let pores = fmin(v, mu)
+            let z: f32 = if us > ut_fine { w_um / 2.105 * (us / ut_fine).ln() } else { 0.0 }
+            let r = cl.r
+            let ex = sheet_take(mut cl, mut c.px[i], (if z > 0.0 { sheet_below(pores, mu, z) } else { pores }) + (v - pores) - heap * heap_goes)
+            if ex <= 0.0 { continue }
+            d.cells[i] = cl
+            gone += ex
+            let k = blow_sector(wx, wy)
+            let crumbs = fmin(heap * heap_goes, ex)
+            if crumbs > 0.0 {
+                blend_into(mut ccol_w[k], mut ccol[k], crumbs, r)
+                let from = umin((rr / BLOW_HOP_GRID_MM).to_u64(), hops.len() / 9 - 1) * 9
+                for j in 0..nq {
+                    let lo = 0.8 + j.to_f32() * 0.45 / nq.to_f32()
+                    let hi = 0.8 + (j + 1).to_f32() * 0.45 / nq.to_f32()
+                    let sh = fmax(blow_ramp(fmin(us / jet.ut_heap, hi)) - blow_ramp(lo), 0.0) / fmax(heap_goes, 1e-9)
+                    if sh <= 0.0 { continue }
+                    let part = crumbs * sh
+                    let stop = 1.15 * jet.r_th(0.5 * (lo + hi))
+                    rolled[k * nq + j] += part * (1.0 - HOP_SHARE)
+                    for m in 0..9 {
+                        let hop = hops[from + m]
+                        if rr + hop.x < stop { rolled[k * nq + j] += part * HOP_SHARE * hop.y } else {
+                            let b = blow_bin(g, rr + hop.x)
+                            if b < nb { dep[k * nb + b] += part * HOP_SHARE * hop.y }
+                        }
+                    }
+                }
+            }
+            if ex > crumbs {
+                blend_into(mut fcol_w[k], mut fcol[k], ex - crumbs, r)
+                fines[k * nb + umin(blow_bin(g, rr), nb - 1)] += ex - crumbs
+            }
+        }
+    }
+    for k in 0..ns {
+        for j in 0..nq {
+            let v = rolled[k * nq + j]
+            if v <= 0.0 { continue }
+            let lo = 0.8 + j.to_f32() * 0.45 / nq.to_f32()
+            let hi = 0.8 + (j + 1).to_f32() * 0.45 / nq.to_f32()
+            let rt = jet.r_th(0.5 * (lo + hi))
+            for m in 0..8 {
+                let b = blow_bin(g, rt * (0.6 + (m.to_f32() + 0.5) / 8.0 * 0.25).pow(-1.0 / 1.15))
+                if b < nb { dep[k * nb + b] += v / 8.0 }
+            }
+        }
+    }
+    let depf = blow_fines(jet, fines, nb, s_mm)
+    let rng = seed_xy(x, y, 0xB10E)
+    let beds: Vec<Vec<BlowSpot>> = Vec.from_fn(ns) { _ => [] }
+    let masked: Vec<Vec<BlowSpot>> = Vec.from_fn(ns) { _ => [] }
+    let count: Vec<u32> = Vec.filled(ns * nb, 0)
+    let all = blow_span(g, nb.to_f32() * s_mm)
+    for py in all.y0..all.y1 {
+        for pxx in all.x0..all.x1 {
+            let wx = (pxx.to_f32() + 0.5) * s_mm - g.cx
+            let wy = (py.to_f32() + 0.5) * s_mm - g.cy
+            let b = blow_bin(g, (wx * wx + wy * wy).sqrt())
+            if b >= nb { continue }
+            let i = (py - f.y0) * f.w + (pxx - f.x0)
+            let k = blow_sector(wx, wy)
+            let spot = BlowSpot { i, b, wet: c.wet.vol[i] > 1e-5 }
+            if c.sheet_over(i) { masked[k].push(spot) } else { beds[k].push(spot) }
+            count[k * nb + b] += 1
+        }
+    }
+    for k in 0..ns {
+        let a = blow_angle(k, 0.5)
+        for b in 0..nb {
+            if count[k * nb + b] > 0 { continue }
+            let r = (b.to_f32() + 0.5) * s_mm
+            if !blow_on(g, r, a) { continue }
+            let i = (((g.cy + r * exact_sin(a)) / s_mm).to_u64() - f.y0) * f.w + (((g.cx + r * exact_sin_cos(a).1) / s_mm).to_u64() - f.x0)
+            let spot = BlowSpot { i, b, wet: c.wet.vol[i] > 1e-5 }
+            if c.sheet_over(i) { masked[k].push(spot) } else { beds[k].push(spot) }
+            count[k * nb + b] += 1
+        }
+    }
+    let laid: f32 = 0.0
+    let bed: Vec<CrumbBed> = []
+    let per_px: Vec<f32> = Vec.filled(nb, 0.0)
+    for k in 0..ns {
+        for b in 0..nb {
+            let n = count[k * nb + b].to_f32()
+            let r0 = b.to_f32() * s_mm
+            let r1 = (b + 1).to_f32() * s_mm
+            per_px[b] = if n == 0.0 { 0.0 } else if blow_on(g, r0, blow_angle(k, 0.0)) && blow_on(g, r0, blow_angle(k, 1.0)) && blow_on(g, r1, blow_angle(k, 0.0)) && blow_on(g, r1, blow_angle(k, 1.0)) { 1.0 / n } else { 1.0 / fmax(n, std.f32.PI * (2 * b + 1).to_f32() / ns.to_f32()) }
+        }
+        for pass in 0..1 + BLOW_FINES {
+            let col = if pass == 0 { ccol[k] } else { fcol[k] }
+            if (if pass == 0 { ccol_w[k] } else { fcol_w[k] }) <= 0.0 { continue }
+            let dmax = if pass == 0 { CRUMB_MAX_UM } else { fmax(BLOW_FINE_SIZES[pass - 1][1], CRUMB_MIN_UM) }
+            let row = if pass == 0 { k * nb } else { ((pass - 1) * ns + k) * nb }
+            bed.clear()
+            let v: f32 = 0.0
+            for q in beds[k] {
+                let part = (if pass == 0 { dep[row + q.b] } else { depf[row + q.b] }) * per_px[q.b]
+                if part > 0.0 {
+                    bed.push(CrumbBed { i: q.i, g: part, wet: q.wet })
+                    v += part
+                }
+            }
+            if v > 0.0 {
+                let _ = lay_crumbs(mut d.cells, c.film, mut c.px, bed, v, col, mut rng, dmax, px_um2)
+                laid += v
+            }
+            for q in masked[k] {
+                let part = (if pass == 0 { dep[row + q.b] } else { depf[row + q.b] }) * per_px[q.b]
+                if part > 0.0 { c.sheet_catch([Share { i: q.i, f: part }], col) }
+            }
+        }
+    }
+    c.drawing = .Some(move d)
+    fmax(gone - laid, 0.0) * px_um2 * 1e-9
+}
+/// Nine flights and their weights from each half mm out, as `x` mm and `y`.
+priv fn blow_hops(jet: AirJet, r_out: f32) -> Vec<Pt> needs { std.tasks.Tasks } {
+    let three: f32 = 3.0
+    let at: [f32; 3] = [-three.sqrt(), 0.0, three.sqrt()]
+    let wt: [f32; 3] = [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0]
+    let sl_v = (1.0 + LIFT_V_CV * LIFT_V_CV).ln().sqrt()
+    let out: Vec<Pt> = Vec.filled(((r_out / BLOW_HOP_GRID_MM).to_u64() + 2) * 9, pt(0.0, 0.0))
+    std.tasks.par_for_chunks_mut(mut out, 9) { o, row =>
+        let r0 = (o.to_f32() + 0.5) * BLOW_HOP_GRID_MM
+        let med = (LIFT_V0 + LIFT_V_PER_USTAR * jet.ustar(r0)) / (1.0 + LIFT_V_CV * LIFT_V_CV).sqrt()
+        for k in 0..9 {
+            let angle = fmin(LIFT_ANGLE_DEG * exact_exp(at[k % 3] * LIFT_ANGLE_LOG_SD), 89.0) * PER_DEG
+            row[k] = pt(jet.hop(HEAP_CRUMB_UM, CRUMB_KG_M3, med * exact_exp(at[k / 3] * sl_v), angle, r0), wt[k / 3] * wt[k % 3])
+        }
+    }
+    out
+}
+/// Where the fines of each size come down: size, sector, then distance.
+priv fn blow_fines(jet: AirJet, fines: [f32], nb: u64, s_mm: f32) -> Vec<f32> {
+    let ns = BLOW_SECTORS
+    let out: Vec<f32> = Vec.filled(BLOW_FINES * ns * nb, 0.0)
+    let path = (FINES_PATH_MM / s_mm).ceil().to_u64()
+    for o in 0..nb {
+        let any = false
+        for k in 0..ns { any = any || fines[k * nb + o] > 0.0 }
+        if !any { continue }
+        for sz in 0..BLOW_FINES {
+            let lo = BLOW_FINE_SIZES[sz][0]
+            let hi = BLOW_FINE_SIZES[sz][1]
+            let share = (hi * hi - lo * lo) / 399.0
+            let dia = (0.5 * (lo * lo + hi * hi)).sqrt()
+            let (vs, tau_p) = air_settling(dia, 2500.0)
+            let diff = 0.057 * (AIR_NU / air_brownian(dia)).pow(-2.0 / 3.0)
+            let q: f32 = 1.0
+            for b in o..umin(o + path, nb) {
+                let rb = (b.to_f32() + 0.5) * s_mm
+                let us = jet.ustar(rb)
+                let carry = JET_GROWTH * fmax(rb, jet.r_peak) * 1e-3 * JET_U_OVER_USTAR * us
+                let down = q * (1.0 - exact_exp(-air_fines_reach(diff, tau_p, vs, us) / fmax(carry, 1e-9) * s_mm * 1e-3))
+                q -= down
+                for k in 0..ns {
+                    let from = fines[k * nb + o]
+                    if from > 0.0 { out[(sz * ns + k) * nb + b] += from * share * down }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Taps the board so that loose crumbs feel `g` times gravity. Returns the mm3 shaken off.
+pub fn Canvas.tap_pastel(mut c: Canvas, g: f32) -> f32 {
+    if !c.has_drawing() || !(g > 0.0) { return 0.0 }
+    let d_c = (6.0 * ADHESION_N / (std.f32.PI * CRUMB_KG_M3 * 9.81 * g)).cbrt() * 1e6
+    let most = CRUMB_MAX_UM * CRUMB_MAX_UM
+    let share = fclamp((most - fmax(d_c * d_c, 25.0)) / (most - 25.0), 0.0, 1.0)
+    if share <= 0.0 { return 0.0 }
+    let d = c.take_drawing()
+    let gone: f32 = 0.0
+    for i in 0..c.px.len() {
+        let cl = d.cells[i]
+        if !sheet_open(c, cl, i) { continue }
+        let v = cl.loose + cl.bound
+        let heap = fmin(fmax(v - c.micro_um(i), 0.0), cl.loose)
+        if heap <= 0.0 { continue }
+        gone += sheet_take(mut cl, mut c.px[i], v - heap * share)
+        d.cells[i] = cl
+    }
+    c.drawing = .Some(move d)
+    gone * sq(c.px_mm() * 1000.0) * 1e-9
+}
+
+/// The pixels under a stick held still: 2 where it bears, 1 where crumbs would catch, 0 clear of it.
+@derive(Copy)
+pub struct StickContact { pub i: u64, pub level: u8 }
+pub fn Canvas.stick_contact(c: Canvas, stick: Stick, x: f32, y: f32, pose: Pose) -> Vec<StickContact> {
+    let out: Vec<StickContact> = []
+    let st = Seated.new()
+    if !c.seat_stick_into(stick, StrokePoint { x, y, pose, speed: 50.0 }, mut st) { return out }
+    for j in 0..st.under.len() {
+        let q = st.surf[j]
+        let b = st.under[j].f * 1000.0
+        let level: u8 = if seat_overlap(q.h - b + st.delta, q.mu, q.k, stick.hardness) > 0.0 { 2 } else if b - st.delta - q.h < CRUMB_UM { 1 } else { 0 }
+        out.push(StickContact { i: st.under[j].i, level })
+    }
+    out
+}
+
+test "loose pastel rubs off a fixed drawing under it, and a sheet masks" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(64, 1.0, [0.55; 3], .None, Switches {})
+        c.set_size_mm(64.0)
+        c.set_paper(Paper.drawing(4))
+        let _ = c.draw(Lead.graphite(6.0), hand_line([pt(100.0, 500.0), pt(900.0, 500.0)], [0.8], false, true, 0.0, 5), 0.0, 9)
+        c.fix_drawing(.None)?
+        let was = c.px.clone()
+        let pose = Pose { force: 3.0, alt: 60.0 * PER_DEG, az: 45.0 * PER_DEG, roll: 0.0 }
+        let st = Stick.round([0.7, 0.06, 0.02], 0.8, 12.0)
+        let line: [StrokePoint; 2] = [StrokePoint { x: 100.0, y: 500.0, pose, speed: 50.0 }, StrokePoint { x: 900.0, y: 500.0, pose, speed: 50.0 }]
+        let half = Mask.from_fn(c.f) { x, _ => if x < 500.0 { 1.0 } else { 0.0 } }
+        c.lay_sheet(half, 150.0, 8.0, [0.85; 3])?
+        assert (try c.lay_sheet(half, 150.0, 8.0, [0.85; 3])).is_err()
+        let _ = c.stick_stroke(mut st, line)
+        let masked: f32 = 0.0
+        let open: f32 = 0.0
+        for i in 0..was.len() {
+            let d = (c.px[i][2] - was[i][2]).abs()
+            if i % 64 < 32 { masked = fmax(masked, d) } else { open = fmax(open, d) }
+        }
+        assert masked == 0.0
+        assert open > 0.1
+        assert c.lift_sheet() && !c.has_sheet() && !c.lift_sheet()
+        let all = Mask.full(c.f)
+        for _ in 0..50 { c.erase(all, 1.0)? }
+        let left: f32 = 0.0
+        for i in 0..was.len() { for k in 0..3 { left = fmax(left, (c.px[i][k] - was[i][k]).abs()) } }
+        assert left < 2e-5
+    }
+}
+test "a blade sinks deeper the harder it is pressed" {
+    let a = edge_sink_um(0.5, 5.0, 150.0)
+    let b = edge_sink_um(2.0, 5.0, 150.0)
+    assert a > 0.0 && b > 1.2 * a && b < 90.0
+}

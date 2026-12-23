@@ -1,0 +1,178 @@
+/// `canvas{}`: the support, its ground, and the painting's beginning.
+namespace easel
+
+const CANVAS_HELP: str = "canvas{size=<mm>, aspect=<width / height>, linen=<threads per cm>, ground={{pile={{\"<tube>\", <parts>}, ...}, um=<µm>, apply=\"<knife|roller|brush>\"}, ...}, seed=<n>}\n  size: width in mm; aspect: width / height; linen: threads per cm (or {warp, weft});\n  ground: layers bottom first, each a pile of tubes, a thickness in µm and how it is put on (\"knife\", \"roller\" or \"brush\"; a knife takes texture=0..1)\n  or paper={grammage=, tone={{\"<tube>\", <parts>}, ...}, felt={cell=, depth=}|false, laid={per_cm=, chain=, deficit=}, ...} instead of linen: a sheet of paper (a ground is then optional)\n  or raw=\"cotton duck\" (or \"linen\") and no ground: the bare cloth (engine 3)"
+
+fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let .Some(o) = opt_table(l, 0)? else { fail bad(CANVAS_HELP) }
+    check_keys(l, o, ["size", "aspect", "linen", "paper", "ground", "seed", "raw"], "canvas")?
+    if s.has_canvas { fail bad("the canvas is already set up (canvas{} is the first chunk)") }
+    let .Some(mm0) = num(l, o, "size")? else { fail bad("canvas: size= (the width in mm)\n$CANVAS_HELP") }
+    let mm = check_range(mm0, 50.0, 5000.0, "canvas: size is the canvas width in mm, 50 to 5000")?
+    let .Some(aspect0) = num(l, o, "aspect")? else { fail bad("canvas: aspect= (width / height)\n$CANVAS_HELP") }
+    let aspect = check_range(aspect0, 0.2, 5.0, "canvas: aspect is width / height, between 0.2 and 5")?
+    let seed = opt_whole(l, o, "seed", "u64")? ?? 1
+    let sty = s.style.clone()
+    sty.name = "oil"
+    sty.width_mm = mm
+    let support = ""
+    let pv = field(l, o, "paper")
+    let c: paint.Canvas = if !(pv is .Nil) {
+        if !(pv is .Table(_)) { fail bad("canvas: paper= is a table of the sheet's make ({grammage=, tone=, felt=, ...}), got ${pv.kind_name()}") }
+        if !s.paper { fail bad("canvas: paper= needs the paper-and-pastel switch, which this painting doesn't have: its log's head has no ${quoted(PAPER_MARK)} line (it was begun before paper)") }
+        if !(field(l, o, "linen") is .Nil) { fail bad("canvas: a sheet of paper or linen, not both") }
+        if !(field(l, o, "raw") is .Nil) { fail bad("canvas: a sheet of paper or a raw canvas, not both") }
+        let (p, tone) = s.paper_of(l, pv, seed)?
+        let g = field(l, o, "ground")
+        sty.raw = tone
+        sty.ground = if g is .Nil { [] } else { s.ground_of(l, g)? }
+        support = "paper=${plain_num(p.grammage)} g/m²"
+        sty.prepare_paper(s.width, aspect, seed, p, .None)?
+    } else {
+        let .Some(threads) = pair(l, o, "linen")? else { fail bad("canvas: linen= (threads per cm: one number, or {warp, weft})${if s.paper { ", or paper= (a sheet of paper)" } else { "" }}\n$CANVAS_HELP") }
+        if !(threads.0 >= 4.0 && threads.0 <= 60.0 && threads.1 >= 4.0 && threads.1 <= 60.0) { fail bad("canvas: linen threads per cm, 4 to 60") }
+        let raw = fabric_of(l, o)?
+        let g = field(l, o, "ground")
+        support = "linen={${rust_f32(threads.0)}, ${rust_f32(threads.1)}}"
+        sty.linen = paint.Linen { warp_per_cm: threads.0, weft_per_cm: threads.1, ..paint.Linen.fine(1) }
+        if raw is .Some(cloth) {
+            sty.ground = []
+            sty.raw = cloth.color
+            support.push(", raw=${quoted(cloth.name)}")
+            let c = sty.prepare(s.width, aspect, seed, .None)?
+            c.raw_canvas(cloth.clone(), seed)?
+            c
+        } else {
+            sty.ground = s.ground_of(l, g)?
+            if s.ground_cache is .Some(at) { sty.prepare_cached(s.width, aspect, seed, .None, at.0, at.1)? } else { sty.prepare(s.width, aspect, seed, .None)? }
+        }
+    }
+    let h = c.f.height()
+    s.p.seed = seed
+    s.p.clock0 = c.clock()
+    s.p.clock = 0.0
+    s.p.piles = paint.Piles.new()
+    s.p.rng = paint.Rng.new(mixseed(seed, s.p.chunk, 0xC0FFEE)).state
+    c.set_hand_time(.Some(SLICE_MIN))
+    s.p.recording_ground = ground_signature(c)
+    s.canvas = move c
+    s.has_canvas = true
+    s.optics = []
+    s.frames_begin()
+    s.p.canvas_src = .Some("canvas${lua_text(l, o)?}")
+    s.p.setup = .Some("size=${plain_num(mm)}, aspect=${rust_f32(aspect)}, $support, seed=$seed")
+    let tall: lua.Value = if h == h.floor() { .Int(h.to_i64()) } else { .Num(h.to_f64()) }
+    l.set_global("W", .Int(1000))
+    l.set_global("H", tall)
+    l.ret(tall)
+}
+fn Studio.ground_of(s: Studio, l: lua.Lua, v: lua.Value) -> Vec<paint.Ground> fails { lua.LuaError } {
+    if !(v is .Table(_)) { fail bad("canvas: ground= (the layers, bottom first)\n$CANVAS_HELP") }
+    let out: Vec<paint.Ground> = []
+    let i: i64 = 1
+    while !(l.get_int(v, i) is .Nil) {
+        let t = l.get_int(v, i)
+        i += 1
+        if !(t is .Table(_)) { fail bad("canvas: each ground layer is a table\n$CANVAS_HELP") }
+        check_keys(l, t, ["pile", "um", "apply", "texture", "absorbent"], "ground layer")?
+        let p = field(l, t, "pile")
+        if !(p is .Table(_)) { fail bad("canvas: a ground layer needs pile={{tube, parts}, ...}\n$CANVAS_HELP") }
+        let (parts, _) = s.parts_of(l, p, "ground")?
+        let m = s.tubes.pile(move parts)
+        let .Some(um0) = num(l, t, "um")? else { fail bad("canvas: a ground layer needs um= (its thickness in µm)") }
+        let um = check_range(um0, 5.0, 400.0, "canvas: a ground layer is 5 to 400 µm thick")?
+        let texture = paint.fclamp(num_or(l, t, "texture", 0.3)?, 0.0, 1.0)
+        let how = opt_text(l, t, "apply")? ?? ""
+        let apply: paint.Apply = if how == "knife" { .Knife { texture } } else if how == "roller" { .Roller } else if how == "brush" { .Brush } else { fail bad("canvas: a ground layer's apply= is \"knife\", \"roller\" or \"brush\"") }
+        let absorbent: f32 = match field(l, t, "absorbent") {
+            .Nil => 0.0
+            .Bool(b) => if b { 1.0 } else { 0.0 }
+            .Int(n) => paint.fclamp(n.to_f32(), 0.0, 1.0)
+            .Num(n) if !n.is_nan() => paint.fclamp(n.to_f32(), 0.0, 1.0)
+            _ => fail bad("canvas: a ground layer's absorbent= is true or 0..1")
+        }
+        out.push(paint.Ground { color: m.color, hiding: m.hiding, paint: .Some(m.paint(0.0)), um, stiff: m.stiff, apply, absorbent })
+    }
+    if out.is_empty() { fail bad("canvas: ground= needs at least one layer\n$CANVAS_HELP") }
+    out
+}
+/// The sheet, and its colour.
+fn Studio.paper_of(s: Studio, l: lua.Lua, t: lua.Value, seed: u64) -> (paint.Paper, [f32; 3]) fails { lua.LuaError } {
+    check_keys(l, t, ["grammage", "fiber", "fiber_width", "thickness", "coarseness", "porosity", "floc", "floc_size", "press", "calender", "felt", "laid", "absorbent", "stiffness", "tone"], "paper")?
+    let p = paint.Paper.drawing(seed)
+    match field(l, t, "felt") {
+        .Nil => {}
+        .Bool(false) => p.felt = .None
+        .Table(id) => {
+            let f: lua.Value = .Table(id)
+            check_keys(l, f, ["cell", "depth"], "paper felt")?
+            let cell = num_or(l, f, "cell", 0.8)?
+            let depth = num_or(l, f, "depth", 20.0)?
+            if !cell.is_finite() || !depth.is_finite() { fail bad("paper: felt= cell and depth are numbers (mm, µm)") }
+            p.felt = .Some(paint.Felt { cell_mm: paint.fclamp(cell, 0.1, 5.0), depth_um: paint.fclamp(depth, 0.0, 200.0) })
+        }
+        _ => fail bad("paper: felt= {cell=mm, depth=µm}, or false for none")
+    }
+    match field(l, t, "laid") {
+        .Nil | .Bool(false) => p.laid = .None
+        .Table(id) => {
+            let f: lua.Value = .Table(id)
+            check_keys(l, f, ["per_cm", "chain", "deficit"], "paper laid")?
+            let per = num_or(l, f, "per_cm", 10.0)?
+            let chain = num_or(l, f, "chain", 25.0)?
+            let deficit = num_or(l, f, "deficit", 0.15)?
+            if !per.is_finite() || !chain.is_finite() || !deficit.is_finite() { fail bad("paper: laid= per_cm, chain and deficit are numbers") }
+            p.laid = .Some(paint.PaperLaid { per_cm: paint.fclamp(per, 2.0, 20.0), chain_mm: paint.fclamp(chain, 5.0, 60.0), deficit: paint.fclamp(deficit, 0.0, 0.5) })
+        }
+        _ => fail bad("paper: laid= {per_cm=, chain=mm, deficit=}")
+    }
+    p.grammage = paper_num(l, t, "grammage", p.grammage, 40.0, 600.0)?
+    p.fiber_mm = paper_num(l, t, "fiber", p.fiber_mm, 0.3, 10.0)?
+    p.fiber_um = paper_num(l, t, "fiber_width", p.fiber_um, 8.0, 60.0)?
+    p.thick_um = paper_num(l, t, "thickness", p.thick_um, 2.0, 30.0)?
+    p.coarseness = paper_num(l, t, "coarseness", p.coarseness, 0.04, 0.5)?
+    p.porosity = paper_num(l, t, "porosity", p.porosity, 0.2, 0.8)?
+    p.floc = paper_num(l, t, "floc", p.floc, 0.0, 1.0)?
+    p.floc_mm = paper_num(l, t, "floc_size", p.floc_mm, 0.2, 10.0)?
+    p.press = paper_num(l, t, "press", p.press, 0.3, 1.0)?
+    p.calender = paper_num(l, t, "calender", p.calender, 0.0, 1.0)?
+    p.absorbent = paper_num(l, t, "absorbent", p.absorbent, 0.0, 1.0)?
+    p.z_mpa = paper_num(l, t, "stiffness", p.z_mpa, 2.0, 500.0)?
+    let tv = field(l, t, "tone")
+    let tone = if tv is .Nil { paint.hex_rgb(0xe8e0cf) } else if tv is .Table(_) { s.tubes.dry_color(s.parts_of(l, tv, "paper tone")?.0) } else { fail bad("paper: tone= is parts of tubes ({{\"tube\", parts}, ...}), got ${tv.kind_name()}") }
+    (p, tone)
+}
+fn paper_num(l: lua.Lua, t: lua.Value, k: str, d: f32, lo: f32, hi: f32) -> f32 fails { lua.LuaError } { num_in(l, t, k, d, lo, hi, "paper: $k between ${rust_f32(lo)} and ${rust_f32(hi)}")? }
+/// A value written as Lua reads it: how a scratch canvas gets the painting's setup.
+fn lua_text(l: lua.Lua, v: lua.Value) -> str fails { lua.LuaError } {
+    match v {
+        .Nil => "nil"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(i) => "$i"
+        .Num(n) => if n.is_finite() { debug_f64(n) } else { fail bad("number can't be written as Lua") }
+        .Str(_) => {
+            let q = "\""
+            for b in l.bytes_of(v) {
+                if b == '"' { q.push("\\\"") } else if b == '\\' { q.push("\\\\") } else if b >= 32 && b <= 126 { push_char(mut q, b.to_u32()) } else { q.push("\\${pad0(b.to_u64(), 3)}") }
+            }
+            q.push("\"")
+            q
+        }
+        .Table(_) => {
+            let n: i64 = 0
+            while !(l.get_int(v, n + 1) is .Nil) { n += 1 }
+            let items: Vec<str> = []
+            for i in 1..n + 1 { items.push(lua_text(l, l.get_int(v, i))?) }
+            let keyed: Vec<(str, str)> = []
+            for k in l.keys(v) {
+                if k is .Int(i) { if i >= 1 && i <= n { continue } }
+                let name = if k is .Str(_) { l.text_of(k) } else { "" }
+                keyed.push((if is_name(name) { name } else { "[${lua_text(l, k)?}]" }, lua_text(l, l.get(v, k))?))
+            }
+            keyed.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+            for q in keyed { items.push("${q.0}=${q.1}") }
+            "{${std.text.join(items, ", ")}}"
+        }
+        _ => fail bad("${v.kind_name()} can't be written as Lua")
+    }
+}

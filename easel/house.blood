@@ -1,0 +1,270 @@
+/// Where the easel is and how it was set up: the studio folder, whether it is a painter's, and the box and
+/// width of a new painting.
+namespace easel
+
+pub const LIVE_WIDTH: u64 = 2400
+pub const SKETCH_WIDTH: u64 = 600
+pub const WIDTHS: [u64; 2] = [2400, 4800]
+/// The painter's studio has one painting.
+pub const PAINTING: str = "painting"
+
+pub struct House {
+    pub root: str
+    /// A painter's own studio: one painting, one box, no tools for scripts.
+    pub painter: bool
+    /// Its box; "" in a developer's.
+    pub box_name: str
+    /// This program's own file.
+    pub exe: str
+    /// This process runs a session a painter talks to.
+    pub serving: bool
+}
+
+/// Reads the setting beside the program (`studio`: "developer" or "painter <box>").
+pub fn House.load() -> House needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Trouble } {
+    let self_path = std.sys.Process.self_path() catch { e => fail trouble("easel: cannot locate its own executable: ${os_text(e)}") }
+    let exe = normalized(self_path)?
+    let bin = folder_of(exe)
+    let file = join(bin, "studio")
+    let h = House { root: "", painter: false, box_name: "", exe, serving: false }
+    if there(file) {
+        let words: Vec<str> = []
+        for w in read_file_text(file)?.replace("\n", " ").split(" ") { if w.trim() != "" { words.push(w.trim()) } }
+        if words.len() == 2 && words[0] == "painter" {
+            h.painter = true
+            h.box_name = if words[1] == "none" { paint.DEFAULT_BOX } else { words[1].clone() }
+            if paint.Palette.named_box(h.box_name) is .None { fail trouble("easel: invalid studio box") }
+            h.root = folder_of(bin)
+            return h
+        }
+        if !(words.len() == 1 && words[0] == "developer") { fail trouble("easel: invalid studio setting") }
+    }
+    h.root = developer_root(bin)?
+    h
+}
+fn developer_root(bin: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    if set_var("EASEL_ROOT") is .Some(r) { return normalized(r)? }
+    let here = working_dir()?
+    // The checkout it is used in, else the one the program lies in.
+    for from in [here.clone(), bin.clone()] {
+        let up: Vec<str> = from.split("/")
+        while up.len() > 1 {
+            let at = std.text.join(up, "/")
+            if there(join(at, "crates/easel/Cargo.toml")) || there(join(at, "port/easel/main.blood")) { return at }
+            let _ = up.try_pop()
+        }
+    }
+    here
+}
+/// An environment variable that isn't blank.
+pub fn set_var(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    if v.trim() == "" { .None } else { .Some(v.trim()) }
+}
+/// A setting file beside the program: its text and where it is.
+fn House.sibling(h: House, name: str) -> Option<(str, str)> needs { std.sys.Fs } fails { Trouble } {
+    let f = join(folder_of(h.exe), name)
+    if !there(f) { return .None }
+    .Some((read_file_text(f)?, f))
+}
+
+pub fn House.session_dir(h: House, name: str) -> str { "${h.root}/out/easel/$name" }
+pub fn House.log_path(h: House, name: str) -> str { "${h.root}/paintings/lua/$name.lua" }
+pub fn House.witness_path(h: House, name: str) -> str { "${h.session_dir(name)}/committed.lua" }
+
+/// The width a new painting gets.
+pub fn House.configured_width(h: House) -> u64 needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let a = if h.sibling("width")? is .Some(f) { width_in(f.0, f.1)? } else { 0 }
+    let b = if set_var("EASEL_WIDTH") is .Some(v) { width_in(v, "EASEL_WIDTH")? } else { 0 }
+    if a > 0 && b > 0 && a != b { fail trouble("the width file says $a but EASEL_WIDTH says $b: set one, or both the same") }
+    if a > 0 { a } else if b > 0 { b } else { LIVE_WIDTH }
+}
+fn width_in(v: str, from: str) -> u64 fails { Trouble } {
+    let n = std.num.parse_u64(v.trim()) ?? 0
+    if n == WIDTHS[0] || n == WIDTHS[1] { return n }
+    fail trouble("$from says width ${quoted(v.trim())}: want one of [2400, 4800]")
+}
+pub fn House.width_for(h: House, name: str, log: Option<str>) -> u64 needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    if log is .Some(text) { return if logged_sketch(text) { SKETCH_WIDTH } else { logged_width(text)? } }
+    if name.starts_with("sketch") { SKETCH_WIDTH } else { h.configured_width()? }
+}
+
+/// The box the setup asks for, and who says so.
+fn House.configured_box(h: House) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    if h.painter { return .Some((h.box_name.clone(), "the studio setting")) }
+    let file = h.sibling("box")?
+    if file is .Some(f) {
+        let name = f.0.trim()
+        if name.is_empty() || name.contains("\n") { fail trouble("${f.1} holds one line, the name of a box (it holds ${quoted(f.0)})") }
+        if set_var("EASEL_BOX") is .Some(e) { if e != name { fail trouble("${f.1} says box ${quoted(name)} but EASEL_BOX says ${quoted(e)}: set one, or both the same") } }
+        return .Some((name, f.1.clone()))
+    }
+    if set_var("EASEL_BOX") is .Some(e) { .Some((e, "EASEL_BOX")) } else { .None }
+}
+fn House.find_box(h: House, name: str) -> paint.Palette fails { Trouble } {
+    if h.painter && name != h.box_name { fail trouble("this studio paints from its own box only; nothing ran") }
+    if paint.Palette.named_box(name) is .Some(b) { return b }
+    let all: Vec<str> = []
+    for b in paint.Palette.box_names() { all.push(quoted(b)) }
+    fail trouble("this easel has no box ${quoted(name)} (its boxes: ${std.text.join(all, ", ")})")
+}
+/// The tubes and switches a log was painted with, or a new painting's.
+pub fn House.box_for(h: House, log: Option<str>) -> paint.Palette needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let configured = h.configured_box()?
+    let .Some(text) = log else {
+        // Every switch is on, and the material is the plain one.
+        return h.find_box(if configured is .Some(c) { c.0.clone() } else { paint.Palette.fallback_box() })?
+    }
+    let logged = logged_box(text)?
+    let name = if logged is .Some(n) { n.clone() } else { paint.DEFAULT_BOX.clone() }
+    if configured is .Some(c) {
+        if c.0 != name {
+            if h.painter { fail trouble("the log wasn't painted from this studio's box; nothing ran") }
+            let says = if logged is .Some(n) { "the log was painted from the box ${quoted(n)} (its $BOX_MARK line)" } else { "the log names no box, so it was painted from the default box ${quoted(name)}" }
+            fail trouble("$says, but ${c.1} says ${quoted(c.0)}: a painting is replayed with the box it was painted from; nothing ran")
+        }
+    }
+    let engine = logged_engine(text)?
+    if engine != 9 { fail trouble("the log is engine $engine's${if head_has(text, ENGINE_MARK) { "" } else { " (its head names no engine, which means engine 1)" }}, and this easel paints with engine 9 only: replay it with the easel it was painted with; nothing ran") }
+    if head_has(text, "--@ adaptive-sweep") { fail trouble("the log's adaptive sweep switch requires engine 5") }
+    if head_has(text, "--@ work-tiles") { fail trouble("the log asks for quarter work tiles (--@ work-tiles quarter), but only engine 5 paints with them") }
+    let b = h.find_box(name)?
+    b.material = logged_material(text)?
+    b.drain = head_has(text, "--@ drain")
+    for i in 0..FLAGS.len() { set_flag(mut b, i, head_has(text, FLAGS[i])) }
+    b
+}
+
+// ---- the head of a log: the `--@` lines before its first chunk
+
+pub const MARK: str = "--@ chunk"
+pub const BOX_MARK: str = "--@ box"
+pub const ENGINE_MARK: str = "--@ engine"
+pub const WIDTH_MARK: str = "--@ width"
+pub const MATERIAL_MARK: str = "--@ material"
+pub const PAPER_MARK: str = "--@ paper"
+const SKETCH_MARK: str = "--@ sketch"
+/// Switches with a line of their own, in the order a log writes them.
+pub const FLAGS: [str; 15] = [
+    "--@ knife-skim", "--@ palette-carried-paint", "--@ limbs-join-nearest", "--@ reload-finite", "--@ blend-feather", "--@ brush-skim", "--@ blend-at-masks"
+    "--@ glaze-film", "--@ liquid-film-levels", "--@ sealed-drawing-guide", "--@ drawing-optics", "--@ rag-lift", "--@ full-palette-refuses", "--@ pastel-current-heap", "--@ calls-agree"
+]
+fn set_flag(mut p: paint.Palette, i: u64, v: bool) {
+    match i {
+        0 => p.knife_skim = v, 1 => p.carried_paint = v, 2 => p.limbs_join_nearest = v, 3 => p.reload_finite = v, 4 => p.blend_feather = v
+        5 => p.brush_skim = v, 6 => p.blend_at_masks = v, 7 => p.glaze_film = v, 8 => p.liquid_film_levels = v, 9 => p.sealed_drawing_guide = v
+        10 => p.drawing_optics = v, 11 => p.rag_lift = v, 12 => p.full_palette_refuses = v, 13 => p.pastel_current_heap = v, _ => p.calls_agree = v
+    }
+}
+fn get_flag(p: paint.Palette, i: u64) -> bool {
+    match i {
+        0 => p.knife_skim, 1 => p.carried_paint, 2 => p.limbs_join_nearest, 3 => p.reload_finite, 4 => p.blend_feather
+        5 => p.brush_skim, 6 => p.blend_at_masks, 7 => p.glaze_film, 8 => p.liquid_film_levels, 9 => p.sealed_drawing_guide
+        10 => p.drawing_optics, 11 => p.rag_lift, 12 => p.full_palette_refuses, 13 => p.pastel_current_heap, _ => p.calls_agree
+    }
+}
+/// The head a painting's log starts with.
+pub fn log_head(name: str, t: paint.Palette, width: u64, paper: bool) -> str {
+    let s = "-- easel session ${quoted(name)}: a painting replayed chunk by chunk.\n-- Each ${quoted(MARK)} line starts one chunk as it was run at the easel.\n"
+    if t.name != paint.DEFAULT_BOX { s.push("$BOX_MARK ${t.name}\n") }
+    s.push("$ENGINE_MARK 9\n")
+    for i in 0..FLAGS.len() { if get_flag(t, i) { s.push("${FLAGS[i]}\n") } }
+    if width == SKETCH_WIDTH { s.push("$SKETCH_MARK\n") }
+    if width == WIDTHS[1] { s.push("$WIDTH_MARK $width\n") }
+    if t.drain { s.push("--@ drain\n") }
+    if paper { s.push("$PAPER_MARK\n") }
+    if t.material != 0 { s.push("$MATERIAL_MARK ${t.material}\n") }
+    s
+}
+fn head_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let t = l.trim()
+        if t.starts_with(MARK) { break }
+        out.push(t)
+    }
+    out
+}
+/// Whether the head has this line, or one that starts with it and a space.
+pub fn head_has(text: str, mark: str) -> bool {
+    for l in head_lines(text) { if l == mark || l.starts_with("$mark ") { return true } }
+    false
+}
+/// What follows `mark`, which the head may give once.
+fn head_value(text: str, mark: str, dup: str) -> Option<(str, str)> fails { Trouble } {
+    let found: Option<(str, str)> = .None
+    for l in head_lines(text) {
+        if !l.starts_with(mark) { continue }
+        if found is .Some(_) { fail trouble(dup) }
+        let rest = l[mark.len()..].clone()
+        found = .Some((if rest.starts_with(" ") { rest.trim() } else { "" }, l.clone()))
+    }
+    found
+}
+pub fn logged_sketch(text: str) -> bool { head_has(text, SKETCH_MARK) }
+pub fn logged_paper(text: str) -> bool { head_has(text, PAPER_MARK) }
+pub fn logged_box(text: str) -> Option<str> fails { Trouble } {
+    let .Some(v) = head_value(text, BOX_MARK, "the log names its box twice ($BOX_MARK lines)")? else { return .None }
+    if v.0.is_empty() { fail trouble("the log's line ${quoted(v.1)} names no box ($BOX_MARK <name>)") }
+    .Some(v.0.clone())
+}
+/// 1 when the log doesn't say.
+pub fn logged_engine(text: str) -> u64 fails { Trouble } {
+    let .Some(v) = head_value(text, ENGINE_MARK, "the log names its engine twice ($ENGINE_MARK lines)")? else { return 1 }
+    let n = std.num.parse_u64(v.0) ?? 0
+    if n == 0 { fail trouble("the log's line ${quoted(v.1)} names no engine ($ENGINE_MARK <number>)") }
+    n
+}
+pub fn logged_material(text: str) -> u32 fails { Trouble } {
+    let .Some(v) = head_value(text, MATERIAL_MARK, "the log names its material twice ($MATERIAL_MARK lines)")? else { return 0 }
+    if v.0 != "1" { fail trouble("the log's line ${quoted(v.1)} names no material this easel has ($MATERIAL_MARK <1 to 1>)") }
+    1
+}
+pub fn logged_width(text: str) -> u64 fails { Trouble } {
+    let .Some(v) = head_value(text, WIDTH_MARK, "the log names its width twice ($WIDTH_MARK lines)")? else { return LIVE_WIDTH }
+    let n = std.num.parse_u64(v.0) ?? 0
+    if n != WIDTHS[0] && n != WIDTHS[1] { fail trouble("the log's line ${quoted(v.1)} names no width this easel paints at ($WIDTH_MARK <2400|4800>)") }
+    n
+}
+/// The chunks of a log, without their mark lines.
+pub fn parse_program(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let on = false
+    for l in text.lines() {
+        if l.trim_start().starts_with(MARK) {
+            if on { push_chunk(mut out, cur) }
+            cur.clear()
+            on = true
+        } else if on { cur.push_str(l); cur.push_byte('\n') }
+    }
+    if on { push_chunk(mut out, cur) }
+    out
+}
+fn push_chunk(mut out: Vec<str>, b: std.bytes.Bytes) { let t = (b.to_str() ?? "").trim_end(); if t.trim() != "" { out.push(t) } }
+
+test "a log's head comes back as the box it was painted from" {
+    provide { std.sys.Host } {
+        let h = House { root: "/x", painter: false, box_name: "", exe: "/x/bin/easel", serving: false }
+        let b = h.box_for(.None)?
+        let text = "${log_head("p", b, 600, true)}\n--@ chunk 1\nx = 1\n\n  --@ chunk 2\n\n--@ chunk 3\ny = 2  \n"
+        assert parse_program(text) == ["x = 1", "y = 2"] && logged_sketch(text) && logged_paper(text) && logged_width(text)? == 2400
+        let back = h.box_for(.Some(text.clone()))?
+        assert log_head("p", back, 600, true) == log_head("p", b, 600, true)
+        let old = h.box_for(.Some(text.replace("--@ rag-lift\n", "")))?
+        assert !old.rag_lift && old.knife_skim
+        let r: Result<paint.Palette, Trouble> = try h.box_for(.Some("--@ engine 8\n--@ chunk 1\nx=1\n"))
+        if r is .Err(e) { assert e.msg.contains("engine 8's") && e.msg.contains("engine 9 only") } else { assert false }
+        let r2: Result<paint.Palette, Trouble> = try h.box_for(.Some("--@ chunk 1\nx=1\n"))
+        if r2 is .Err(e) { assert e.msg.contains("names no engine") } else { assert false }
+    }
+}
+
+/// Where grounds laid by brush are kept between paintings, under this program's mark.
+pub fn House.ground_cache(h: House) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let set = set_var("EASEL_GROUND_CACHE")
+    if set == Option.Some("off") { return .None }
+    let dir = if set is .Some(d) { d.clone() } else if set_var("XDG_CACHE_HOME") is .Some(d) { join(d, "claude-paint/grounds-blood") } else if set_var("HOME") is .Some(d) { join(d, ".cache/claude-paint/grounds-blood") } else { return .None }
+    let b: Vec<u8> = std.sys.Fs.read(h.exe) ?? []
+    if b.is_empty() { .None } else { .Some((dir, hex_pad(fnv1a(b), 16))) }
+}

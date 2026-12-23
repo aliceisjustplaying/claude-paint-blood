@@ -1,0 +1,274 @@
+/// Covering an area with many small touches of a brush tip.
+namespace paint
+
+pub struct Stipple {
+    pub tool: Tool
+    pub pressure: [f32; 2] = [0.4, 0.75]
+    pub coverage: Field = .Const(1.0)
+    /// The paint's colour, hiding, stiffness and jitter, when there is no `pile`.
+    pub color: ColorField = .Const([0.5, 0.5, 0.5])
+    pub hiding: f32 = 0.4
+    pub stiff: f32 = 0.3
+    pub jitter: [f32; 2] = [0.015, 0.004]
+    pub mix_jitter: f32 = 0.05
+    pub pile: Option<Piled> = .None
+    pub thinner: f32 = 0.0
+    pub dip_every: u64 = 24
+    pub load: f32 = 0.5
+    pub wipe: f32 = 0.5
+    /// How far each touch drags, and which way; any way if there is no angle.
+    pub drag: f32 = 0.0
+    pub drag_angle: Option<f32> = .None
+    pub twist: f32 = 0.3
+    /// How much touches gather, and in clumps of what size.
+    pub cluster: f32 = 0.15
+    pub clump: Option<f32> = .None
+    /// How much lighter touches get where coverage is thin.
+    pub feather: f32 = 0.6
+    pub clip: bool = false
+    pub limit: Option<view Mask> = .None
+}
+pub fn Stipple.new(tool: Tool) -> Stipple from {} { Stipple { tool } }
+pub fn Stipple.set_dips(mut s: Stipple, every: u64, load: f32, wipe: f32) {
+    s.dip_every = umax(every, 1)
+    s.load = load
+    s.wipe = wipe
+}
+priv fn Stipple.paint_for(s: Stipple, color: [f32; 3], mut rng: Rng) -> Paint {
+    let lab = to_oklab(color)
+    lab[0] += rng.normal() * s.jitter[0]
+    lab[1] += rng.normal() * s.jitter[1]
+    lab[2] += rng.normal() * s.jitter[1]
+    Paint.new(from_oklab(lab), s.hiding, s.stiff)
+}
+
+/// One planned touch. A tile's first of every `dip_every` dips, in the paint wanted at `color_at`.
+priv struct StipplePlan { touch: Touch, rect: Option<Rect>, dips: bool, color_at: Pt, dip: Option<Paint>, dip_seed: u64, want: [f32; 3] }
+/// Where touches may go: `r` of the mask, at most `most` thick, one draw in each `g` units.
+@derive(Copy)
+priv struct StippleGrid { r: Rect, most: f32, g: f32, inv: f32 }
+
+priv fn stipple_cover(mask: Mask, sp: Stipple, x: f32, y: f32) -> f32 { fmax(sp.coverage.at(x, y) * mask.data[mask.f.index(x, y)], 0.0) }
+/// The part of the mask that holds anything.
+priv fn stipple_bounds(mask: Mask) -> Option<Rect> {
+    let f = mask.f
+    let b: Option<Rect> = .None
+    for y in 0..f.h {
+        let row = y * f.w
+        let x0: u64 = 0
+        while x0 < f.w && !(mask.data[row + x0] > 0.0) { x0 += 1 }
+        if x0 == f.w { continue }
+        let x1 = f.w
+        while !(mask.data[row + x1 - 1] > 0.0) { x1 -= 1 }
+        bounds_grow(mut b, Rect.of(x0, y, x1, y + 1))
+    }
+    b
+}
+/// The thickest coverage among every `step`th pixel each way.
+priv fn stipple_peak(mask: Mask, sp: Stipple, b: Rect, step: u64) -> f32 needs { std.tasks.Tasks } {
+    let inv = 1.0 / mask.f.scale
+    let rows: Vec<u64> = []
+    let y = b.y0
+    while y < b.y1 {
+        rows.push(y)
+        y += step
+    }
+    let peaks = std.tasks.par_map_dynamic(rows, 8) { y =>
+        let m: f32 = 0.0
+        let x = b.x0
+        while x < b.x1 {
+            if mask.data[y * mask.f.w + x] > 0.0 { m = fmax(m, stipple_cover(mask, sp, (x.to_f32() + 0.5) * inv, (y.to_f32() + 0.5) * inv)) }
+            x += step
+        }
+        m
+    }
+    let m: f32 = 0.0
+    for p in peaks { m = fmax(m, p) }
+    m
+}
+@overflow(wrap)
+priv fn stipple_row(mask: Mask, sp: Stipple, n: Fbm, q: StippleGrid, j: u64, seed: u64) -> Vec<Pt> {
+    let rng = Rng.new(seed ^ (j * 0x9E37_79B9_7F4A_7C15) ^ 0x57_1BB1E)
+    let x0 = q.r.x0.to_f32() * q.inv
+    let y0 = q.r.y0.to_f32() * q.inv
+    let x1 = q.r.x1.to_f32() * q.inv
+    let y1 = q.r.y1.to_f32() * q.inv
+    let out: Vec<Pt> = []
+    for i in 0..((x1 - x0) / q.g).ceil().to_u64() + 1 {
+        let x = x0 + (i.to_f32() + rng.f()) * q.g
+        let y = y0 + (j.to_f32() + rng.f()) * q.g
+        let keep = rng.f()
+        if x >= x1 || y >= y1 { continue }
+        let c = stipple_cover(mask, sp, x, y)
+        if c <= 0.0 { continue }
+        let k = fmax((1.0 - sp.cluster) + sp.cluster * 2.0 * exact_pow(n.get01(x, y), 1.5) * 1.6, 0.0)
+        if keep < c / q.most * k { out.push(pt(x, y)) }
+    }
+    out
+}
+@derive(Copy)
+priv struct StippleKey { key: u64, at: Pt }
+
+/// A tile's touches, to and fro in small patches so that neighbours share a dip.
+@overflow(wrap)
+priv fn stipple_tile(mask: Mask, sp: Stipple, pts: [Pt], ti: u64, tw: u64, tile: f32, g: f32, seed: u64) -> Vec<StipplePlan> {
+    let f = mask.f
+    let rng = Rng.new(seed ^ 0x7111E ^ (ti * 0xD1B5_4A32_D192_ED03))
+    let cell = fmax(g * sp.dip_every.to_f32().sqrt(), sp.tool.width * 2.0)
+    let tx = (ti % tw).to_f32() * tile
+    let ty = (ti / tw).to_f32() * tile
+    let keys: Vec<StippleKey> = Vec.with_capacity(pts.len())
+    for p in pts {
+        let row = fmax((p.y - ty) / cell, 0.0).to_u64()
+        let col = fmax((p.x - tx) / cell, 0.0).to_u64()
+        if row % 2 == 1 { col = 1000 - umin(col, 1000) }
+        keys.push(StippleKey { key: (row << 40) | (col << 24) | (rng.next_u64() & 0xFF_FFFF), at: p })
+    }
+    keys.sort_by { a, b => a.key.cmp(b.key) }
+    let n = keys.len()
+    let out: Vec<StipplePlan> = Vec.with_capacity(n)
+    for k in 0..n {
+        let at = keys[k].at
+        let cv = stipple_cover(mask, sp, at.x, at.y)
+        let dips = k % sp.dip_every == 0
+        let color_at = at
+        if dips {
+            let end = umin(k + sp.dip_every, n)
+            let sx: f32 = 0.0
+            let sy: f32 = 0.0
+            for i in k..end {
+                sx += keys[i].at.x
+                sy += keys[i].at.y
+            }
+            color_at = pt(sx / (end - k).to_f32(), sy / (end - k).to_f32())
+        }
+        let a = rng.range(0.0, std.f32.TAU)
+        if sp.drag_angle is .Some(d) { a = d + rng.normal() * 0.2 }
+        let len = sp.drag * rng.range(0.4, 1.6)
+        let pressure = rng.range(sp.pressure[0], sp.pressure[1]) * (1.0 - sp.feather * (1.0 - fmin(cv, 1.0)))
+        let (sa, ca) = exact_sin_cos(a)
+        let twist = rng.normal() * sp.twist
+        let touch = Touch { at, pressure, drag: pt(ca * len, sa * len), twist, angle: rng.range(0.0, std.f32.TAU) }
+        out.push(StipplePlan { touch, rect: touch_footprint(sp.tool, touch, f.scale, f.w, f.h) ?? .None, dips, color_at, dip: .None, dip_seed: 0, want: [0.0; 3] })
+    }
+    out
+}
+
+priv fn count_up(n: u64) -> Vec<u64> { Vec.from_fn(n) { i => i } }
+
+/// Stipples `mask`.
+pub fn Canvas.stipple(mut c: Canvas, mask: Mask, sp: Stipple, seed: u64) needs { std.tasks.Tasks } fails { PaintError } {
+    let piles = Piles.new()
+    let dip = NoDip {}
+    c.stipple_with(mut piles, mask, sp, seed, mut dip, { _ => {} })?
+}
+/// The same, with what `work_with` takes besides.
+@overflow(wrap)
+pub fn Canvas.stipple_with<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mask, sp: Stipple, seed: u64, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    sp.tool.validate()?
+    c.check_mask(mask)?
+    if sp.limit is .Some(l) { c.check_mask(l)? }
+    let f = mask.f
+    let .Some(b) = stipple_bounds(mask) else { return }
+    let inv = 1.0 / f.scale
+    let step = fmax((fmin(sp.tool.width * 0.5, 1.0) * f.scale).floor(), 1.0).to_u64()
+    let most = stipple_peak(mask, sp, b, step)
+    if most <= 1e-4 && step > 1 { most = stipple_peak(mask, sp, b, 1) }
+    most *= 1.15
+    if most <= 1e-4 { return }
+    let r = 0.4 * sp.tool.width
+    let g = fmax((std.f32.PI * r * r / most).sqrt(), 0.3 * inv)
+    let clumps = Fbm.new((seed.to_u32() * 2654435761) ^ 0x5717, 3, fmax(sp.clump ?? (sp.tool.width * 4.0), inv))
+    let grid = StippleGrid { r: b, most, g, inv }
+    let lines = count_up(((b.y1.to_f32() * inv - b.y0.to_f32() * inv) / g).ceil().to_u64() + 1)
+    let rows = std.tasks.par_map_dynamic(lines, 8) { j => stipple_row(mask, sp, clumps, grid, j, seed) }
+
+    let tile = stipple_tile_size(sp, f)?
+    let tw = umax((f.width() / tile).ceil().to_u64(), 1)
+    let th = umax((f.height() / tile).ceil().to_u64(), 1)
+    let spots: Vec<Vec<Pt>> = Vec.filled(tw * th, [])
+    let any = false
+    for row in rows { for p in row {
+        any = true
+        spots[umin((p.y / tile).to_u64(), th - 1) * tw + umin((p.x / tile).to_u64(), tw - 1)].push(p)
+    } }
+    if !any { return }
+    let tiles = std.tasks.par_map_dynamic(count_up(tw * th), 1) { t => stipple_tile(mask, sp, spots[t], t, tw, tile, g, seed) }
+
+    let prng = Rng.new(seed ^ 0xD1B)
+    let secs: Vec<f64> = Vec.with_capacity(tiles.len())
+    let ids: Vec<u32> = Vec.with_capacity(tiles.len())
+    let rects: Vec<Option<Rect>> = Vec.filled(tiles.len(), .None)
+    for t in 0..tiles.len() {
+        let was = c.tally.secs
+        for k in 0..tiles[t].len() {
+            c.tally.touch()
+            if tiles[t][k].rect is .Some(q) { bounds_grow(mut rects[t], q) }
+            if tiles[t][k].dips {
+                stipple_dip(mut tiles[t][k], sp, mut prng)
+                piles.trip(mut c.tally, tiles[t][k].want)
+            }
+        }
+        ids.push(tiles[t].len().to_u32())
+        secs.push(c.tally.secs - was)
+    }
+    let turns = Rng.new(seed ^ 0xFA5E)
+    let pass = Pass { tw, th, order: checkerboard_order(tw, th, mut turns), asked: false, rects: move rects, secs: move secs, ids: move ids, slice: c.hand_slice_secs() }
+    let both = clip_product(mask, sp.limit, sp.clip)
+    c.stipple_paint(move pass, StippleTiles { tiles, sp, seed, clip: clip_of(mask, sp.limit, sp.clip, both) }, mut dip, hook)?
+}
+priv fn Canvas.stipple_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: StippleTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    c.paint_pass(move pass, dip.takes(), w, { sf, un, t, first, win => stipple_paint_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
+}
+/// Tiles large enough that a touch reaches no further than the next one.
+priv fn stipple_tile_size(sp: Stipple, f: Frame) -> f32 fails { PaintError } {
+    let at = pt(f.width() * 0.5, f.height() * 0.5)
+    let big = Touch { at, pressure: fmax(sp.pressure[1], sp.pressure[0]), drag: pt(sp.drag * 2.0, sp.drag * 2.0) }
+    let far = std.u64.MAX / 8
+    let .Some(.Some(r)) = touch_footprint(sp.tool, big, f.scale, far, far) else { fail PaintError { msg: "non-finite touch footprint (touch or tool parameters)" } }
+    let x = at.x * f.scale
+    let y = at.y * f.scale
+    let reach = fmax(fmax(x - r.x0.to_f32(), r.x1.to_f32() - x), fmax(y - r.y0.to_f32(), r.y1.to_f32() - y)) * (1.0 / f.scale)
+    fmax(fmax(2.0 * reach + 4.0 * (1.0 / f.scale), sp.tool.width * 12.0), 16.0)
+}
+priv fn stipple_dip(mut p: StipplePlan, sp: Stipple, mut prng: Rng) {
+    if sp.pile is .Some(q) {
+        p.want = q.pile.color
+        p.dip_seed = prng.next_u64()
+        let rng = Rng.new(p.dip_seed)
+        let paint = q.palette.remix(q.pile, sp.mix_jitter, mut rng).laid(q.medium)
+        p.dip = .Some(if sp.thinner > 0.0 { paint.with_thinner(sp.thinner) } else { paint })
+    } else {
+        p.want = sp.color.at(p.color_at.x, p.color_at.y)
+        let rng = Rng.new(prng.next_u64())
+        p.dip = .Some(sp.paint_for(p.want, mut rng))
+    }
+}
+
+priv struct StippleTiles { tiles: [Vec<StipplePlan>], sp: view Stipple, seed: u64, clip: Clip }
+impl TilePainter for StippleTiles {
+    fn tile(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> Option<Rect> {
+        let dip = NoDip {}
+        stipple_paint_tile(me, mut sf, un, t, first, mut dip, mut win)
+    }
+}
+@overflow(wrap)
+priv fn stipple_paint_tile<D: Dipper>(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut dip: D, mut win: Window) -> Option<Rect> {
+    let held = Held.new(me.sp.tool, me.seed ^ 0x5717 ^ (t * 0x9E37_79B9))
+    let changed: Option<Rect> = .None
+    let id = first
+    for p in me.tiles[t] {
+        if p.dip is .Some(paint) {
+            held.wipe(me.sp.wipe)
+            if dip.takes() {
+                let got = dip.dip(held, [Share { i: 0, f: 1.0 }], p.dip_seed)
+                held.load(got, me.sp.load)
+            } else {
+                held.load(paint, me.sp.load)
+            }
+        }
+        if p.rect.is_some() { changed = bounds_union(changed, touch_on(mut sf, un, mut held, p.touch, me.clip, id, mut win)) }
+        id += 1
+    }
+    changed
+}

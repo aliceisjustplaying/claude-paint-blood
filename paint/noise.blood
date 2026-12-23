@@ -1,0 +1,395 @@
+/// Noise in canvas units: fractal Perlin noise, ridged and billowed octaves, domain warping,
+/// Worley cells, stretching, and uneven placement along a line.
+///
+/// Perlin and its fractal sum are the `noise` crate's (0.9), bit for bit. A noise owns its tables,
+/// 256 bytes an octave.
+namespace paint
+
+/// Gradient noise over a table shuffled by `seed`.
+@derive(keep.Keep)
+pub struct Perlin { pub seed: u32, pub p: [u8; 256] }
+
+/// The state of Marsaglia's xorshift, as `rand_xorshift` seeds and steps it.
+@derive(Copy)
+struct NoiseXor { x: u32, y: u32, z: u32, w: u32 }
+priv fn NoiseXor.next(mut r: NoiseXor) -> u32 {
+    let t = r.x ^ (r.x << 11)
+    r.x = r.y
+    r.y = r.z
+    r.z = r.w
+    r.w = r.w ^ (r.w >> 19) ^ (t ^ (t >> 8))
+    r.w
+}
+/// Uniform in 0..n, drawn as `rand` 0.8 draws an index below `n`.
+@overflow(wrap)
+priv fn NoiseXor.below(mut r: NoiseXor, n: u32) -> u64 {
+    let zone = (n << n.leading_zeros()) - 1
+    loop {
+        let m = r.next().to_u64() * n.to_u64()
+        if m.to_u32() <= zone { break m >> 32 }
+    }
+}
+pub fn Perlin.new(seed: u32) -> Perlin {
+    let r = NoiseXor { x: 1, y: seed, z: seed, w: seed }
+    let p: [u8; 256] = [0; 256]
+    for i in 0..256 { p[i] = i.to_u8() }
+    for k in 1..256 {
+        let i = 256 - k
+        let j = r.below((i + 1).to_u32())
+        let t = p[i]
+        p[i] = p[j]
+        p[j] = t
+    }
+    Perlin { seed, p }
+}
+
+/// The cell a coordinate is in. A whole number at or below 0 belongs to the cell under it.
+@inline(always)
+@overflow(wrap)
+priv fn noise_cell(x: f64) -> i64 {
+    let t = x.to_i64()
+    if x <= 0.0 { t - 1 } else { t }
+}
+@inline(always) priv fn noise_curve(t: f64) -> f64 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+@inline(always) priv fn noise_mix(a: f64, b: f64, t: f64) -> f64 { b * t + a * (1.0 - t) }
+@inline(always) priv fn noise_flip(x: f64, on: bool) -> f64 { if on { -x } else { x } }
+@inline(always) priv fn noise_corner2(h: u8, x: f64, y: f64) -> f64 { noise_flip(x, (h & 1) != 0) + noise_flip(y, (h & 2) != 0) }
+
+@overflow(wrap)
+pub fn Perlin.get2(n: Perlin, x: f64, y: f64) -> f64 {
+    let cx = noise_cell(x)
+    let cy = noise_cell(y)
+    let dx = x - cx.to_f64()
+    let dy = y - cy.to_f64()
+    let a0 = n.p[(cx & 255).to_u64()].to_u64()
+    let a1 = n.p[((cx + 1) & 255).to_u64()].to_u64()
+    let y0 = (cy & 255).to_u64()
+    let y1 = ((cy + 1) & 255).to_u64()
+    let g00 = noise_corner2(n.p[(a0 ^ y0) & 255], dx, dy)
+    let g10 = noise_corner2(n.p[(a1 ^ y0) & 255], dx - 1.0, dy)
+    let g01 = noise_corner2(n.p[(a0 ^ y1) & 255], dx, dy - 1.0)
+    let g11 = noise_corner2(n.p[(a1 ^ y1) & 255], dx - 1.0, dy - 1.0)
+    let u = noise_curve(dx)
+    let v = noise_curve(dy)
+    dclamp(noise_mix(noise_mix(g00, g01, v), noise_mix(g10, g11, v), u) * NOISE_SCALE2, -1.0, 1.0)
+}
+const NOISE_SCALE2: f64 = 2.0 / 1.41421356237309504880
+const NOISE_SCALE3: f64 = 1.1547005383792515
+
+/// Bits 0 and 1 flip the first and second of the two coordinates; 0 to 3 take x and y, 4 to 7 x
+/// and z, 8 to 11 y and z. The last four repeat others.
+const NOISE_EDGE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 9, 11]
+@inline(always)
+priv fn noise_corner3(h: u8, x: f64, y: f64, z: f64) -> f64 {
+    let e = NOISE_EDGE[(h & 15).to_u64()]
+    noise_flip(if e < 8 { x } else { y }, (e & 1) != 0) + noise_flip(if e < 4 { y } else { z }, (e & 2) != 0)
+}
+@overflow(wrap)
+pub fn Perlin.get3(n: Perlin, x: f64, y: f64, z: f64) -> f64 {
+    let cx = noise_cell(x)
+    let cy = noise_cell(y)
+    let cz = noise_cell(z)
+    let dx = x - cx.to_f64()
+    let dy = y - cy.to_f64()
+    let dz = z - cz.to_f64()
+    let a0 = n.p[(cx & 255).to_u64()].to_u64()
+    let a1 = n.p[((cx + 1) & 255).to_u64()].to_u64()
+    let y0 = (cy & 255).to_u64()
+    let y1 = ((cy + 1) & 255).to_u64()
+    let z0 = (cz & 255).to_u64()
+    let z1 = ((cz + 1) & 255).to_u64()
+    let b00 = n.p[(a0 ^ y0) & 255].to_u64()
+    let b10 = n.p[(a1 ^ y0) & 255].to_u64()
+    let b01 = n.p[(a0 ^ y1) & 255].to_u64()
+    let b11 = n.p[(a1 ^ y1) & 255].to_u64()
+    let ex = dx - 1.0
+    let ey = dy - 1.0
+    let ez = dz - 1.0
+    let u = noise_curve(dx)
+    let v = noise_curve(dy)
+    let w = noise_curve(dz)
+    let g00 = noise_mix(noise_corner3(n.p[(b00 ^ z0) & 255], dx, dy, dz), noise_corner3(n.p[(b00 ^ z1) & 255], dx, dy, ez), w)
+    let g01 = noise_mix(noise_corner3(n.p[(b01 ^ z0) & 255], dx, ey, dz), noise_corner3(n.p[(b01 ^ z1) & 255], dx, ey, ez), w)
+    let g10 = noise_mix(noise_corner3(n.p[(b10 ^ z0) & 255], ex, dy, dz), noise_corner3(n.p[(b10 ^ z1) & 255], ex, dy, ez), w)
+    let g11 = noise_mix(noise_corner3(n.p[(b11 ^ z0) & 255], ex, ey, dz), noise_corner3(n.p[(b11 ^ z1) & 255], ex, ey, ez), w)
+    dclamp(noise_mix(noise_mix(g00, g01, v), noise_mix(g10, g11, v), u) * NOISE_SCALE3, -1.0, 1.0)
+}
+
+/// Fractal Perlin noise, about -1 to 1. Each octave has twice the frequency and `persistence` of the
+/// strength of the one before.
+@derive(keep.Keep)
+pub struct Fbm { pub src: Vec<Perlin>, pub inv_period: f64, pub persistence: f64, scale: f64 }
+
+/// Compiler-rt's `powi`, which rounds as it does.
+priv fn noise_powi(x: f64, n: u64) -> f64 {
+    let r: f64 = 1.0
+    let a = x
+    let b = n
+    loop {
+        if (b & 1) == 1 { r *= a }
+        b = b / 2
+        if b == 0 { break r }
+        a *= a
+    }
+}
+priv fn fbm_scale(persistence: f64, octaves: u64) -> f64 {
+    let s: f64 = 0.0
+    for k in 1..=octaves { s += noise_powi(persistence, k) }
+    1.0 / s
+}
+/// One table an octave, their seeds `step` apart.
+@overflow(wrap)
+priv fn noise_tables(seed: u32, step: u32, n: u64) -> Vec<Perlin> {
+    let v: Vec<Perlin> = Vec.with_capacity(n)
+    for i in 0..n { v.push(Perlin.new(seed + i.to_u32() * step)) }
+    v
+}
+pub fn Fbm.new(seed: u32, octaves: u64, period: f32) -> Fbm {
+    let n = uclamp(octaves, 1, 32)
+    Fbm { src: noise_tables(seed, 1, n), inv_period: 1.0 / period.to_f64(), persistence: 0.5, scale: fbm_scale(0.5, n) }
+}
+pub fn Fbm.set_persistence(mut f: Fbm, p: f64) {
+    f.persistence = p
+    f.scale = fbm_scale(p, f.src.len())
+}
+pub fn Fbm.get(f: Fbm, x: f32, y: f32) -> f32 {
+    let u = x.to_f64() * f.inv_period
+    let v = y.to_f64() * f.inv_period
+    let sum: f64 = 0.0
+    let a = f.persistence
+    for p in f.src {
+        sum += p.get2(u, v) * a
+        a *= f.persistence
+        u *= 2.0
+        v *= 2.0
+    }
+    (sum * f.scale).to_f32()
+}
+@inline(always) priv fn noise_01(v: f32) -> f32 { fclamp(v * 0.5 + 0.5, 0.0, 1.0) }
+/// The same, 0 to 1.
+@inline pub fn Fbm.get01(f: Fbm, x: f32, y: f32) -> f32 { noise_01(f.get(x, y)) }
+
+/// What each octave does to the noise: nothing, sharp ridges at its zeros, or round lumps between them.
+@derive(keep.Keep, Copy, Eq)
+pub enum Fold { Plain, Ridged, Billow }
+
+/// A weighted mean of folded octaves, which can leave out those too fine to see.
+@derive(keep.Keep)
+pub struct Octaves { pub src: Vec<Perlin>, pub inv_period: f64, pub persistence: f32 = 0.5, pub fold: Fold }
+
+@overflow(wrap)
+pub fn Octaves.new(seed: u32, octaves: u64, period: f32, fold: Fold) -> Octaves {
+    Octaves { src: noise_tables(seed * 7919, 1013, umax(octaves, 1)), inv_period: 1.0 / period.to_f64(), fold }
+}
+pub fn Octaves.ridged(seed: u32, octaves: u64, period: f32) -> Octaves { Octaves.new(seed, octaves, period, .Ridged) }
+pub fn Octaves.billow(seed: u32, octaves: u64, period: f32) -> Octaves { Octaves.new(seed, octaves, period, .Billow) }
+
+/// How many octaves show at `footprint` units, and how much of the last one.
+priv fn Octaves.count(o: Octaves, footprint: f32) -> (u64, f32) {
+    let n = o.src.len()
+    if footprint <= 0.0 { return (n, 1.0) }
+    let k = fmax(1.0 / o.inv_period.to_f32() / (2.0 * footprint), 1.0).log2()
+    let whole = umin(k.floor().to_u64() + 1, n)
+    if whole < n { (whole + 1, k.fract()) } else { (n, 1.0) }
+}
+@inline
+priv fn Octaves.sum_lod(o: Octaves, footprint: f32, sample: (Perlin, f64) -> f64) -> f32 {
+    let (n, last) = o.count(footprint)
+    let f = o.inv_period
+    let a: f32 = 1.0
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    for i in 0..n {
+        let w = if i + 1 == n { a * last } else { a }
+        let v = sample(o.src[i], f).to_f32()
+        sum += w * (match o.fold {
+            .Plain => v
+            .Ridged => sq(1.0 - fmin(v.abs(), 1.0))
+            .Billow => fmin(v.abs(), 1.0)
+        })
+        norm += w
+        f *= 2.0
+        a *= o.persistence
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+pub fn Octaves.get(o: Octaves, x: f32, y: f32) -> f32 { o.get_lod(x, y, 0.0) }
+pub fn Octaves.get_lod(o: Octaves, x: f32, y: f32, footprint: f32) -> f32 { o.sum_lod(footprint, { p, f => p.get2(x.to_f64() * f, y.to_f64() * f) }) }
+pub fn Octaves.get3(o: Octaves, at: [f32; 3], footprint: f32) -> f32 {
+    o.sum_lod(footprint, { p, f => p.get3(at[0].to_f64() * f, at[1].to_f64() * f, at[2].to_f64() * f) })
+}
+
+/// Moves points by up to about `amount` units, so what is read there bends and swirls.
+@derive(keep.Keep)
+pub struct Warp { wx: Fbm, wy: Fbm, pub amount: f32, pub twice: bool = false }
+@overflow(wrap)
+pub fn Warp.new(seed: u32, period: f32, amount: f32) -> Warp { Warp { wx: Fbm.new(seed + 4001, 3, period), wy: Fbm.new(seed + 4002, 3, period), amount } }
+pub fn Warp.at(w: Warp, x: f32, y: f32) -> (f32, f32) {
+    let u = x
+    let v = y
+    if w.twice {
+        u = x + w.amount * 0.6 * w.wx.get(x + 5.2, y + 1.3)
+        v = y + w.amount * 0.6 * w.wy.get(x - 8.3, y + 2.8)
+    }
+    (x + w.amount * w.wx.get(u, v), y + w.amount * w.wy.get(u + 3.7, v - 9.1))
+}
+pub fn Warp.fbm(w: Warp, n: Fbm, x: f32, y: f32) -> f32 {
+    let (u, v) = w.at(x, y)
+    n.get(u, v)
+}
+
+/// Stretches what is read along an angle (radians).
+@derive(keep.Keep, Copy)
+pub struct Aniso { c: f32, s: f32, inv: f32 }
+pub fn Aniso.new(angle: f32, stretch: f32) -> Aniso {
+    let (s, c) = exact_sin_cos(angle)
+    Aniso { c, s, inv: 1.0 / fmax(stretch, 1e-3) }
+}
+@inline pub fn Aniso.at(a: Aniso, x: f32, y: f32) -> (f32, f32) { ((x * a.c + y * a.s) * a.inv, -x * a.s + y * a.c) }
+pub fn Aniso.fbm(a: Aniso, n: Fbm, x: f32, y: f32) -> f32 {
+    let (u, v) = a.at(x, y)
+    n.get(u, v)
+}
+
+/// Any noise a painter can make: a kind, read through a stretch and then a warp.
+@derive(keep.Keep)
+pub enum NoiseSource {
+    Fbm { n: Fbm, warp: Option<Warp> = .None, stretch: Option<Aniso> = .None }
+    Octaves { n: Octaves, warp: Option<Warp> = .None, stretch: Option<Aniso> = .None }
+}
+priv fn noise_bend(x: f32, y: f32, warp: Option<Warp>, stretch: Option<Aniso>) -> (f32, f32) {
+    let (u, v) = if stretch is .Some(a) { a.at(x, y) } else { (x, y) }
+    if warp is .Some(w) { w.at(u, v) } else { (u, v) }
+}
+/// About -1 to 1; ridged and billowed noise 0 to 1.
+pub fn NoiseSource.get(s: NoiseSource, x: f32, y: f32) -> f32 {
+    match s {
+        .Fbm { n, warp, stretch } => {
+            let (u, v) = noise_bend(x, y, warp, stretch)
+            n.get(u, v)
+        }
+        .Octaves { n, warp, stretch } => {
+            let (u, v) = noise_bend(x, y, warp, stretch)
+            n.get(u, v)
+        }
+    }
+}
+/// Halved and raised to 0 to 1.
+pub fn NoiseSource.get01(s: NoiseSource, x: f32, y: f32) -> f32 { noise_01(s.get(x, y)) }
+
+@inline
+@overflow(wrap)
+priv fn noise_hash3(a: i32, b: i32, c: i32, seed: u32) -> u32 {
+    let h = (seed * 0x9E37_79B9) ^ (a.to_u32() * 0x85EB_CA6B) ^ (b.to_u32() * 0xC2B2_AE35) ^ (c.to_u32() * 0x27D4_EB2F)
+    h ^= h >> 15
+    h = h * 0x2C1B_3C6D
+    h ^= h >> 12
+    h = h * 0x297A_2D39
+    h ^ (h >> 15)
+}
+@inline(always) priv fn noise_unit(h: u32) -> f32 { (h >> 8).to_f32() / 16_777_216.0 }
+
+/// The nearest and second nearest feature points to a place, the nearest one's own number, and
+/// where it is.
+@derive(Copy)
+pub struct Cell { pub f1: f32, pub f2: f32, pub id: u32, pub at: Pt }
+/// 0 on the line between two cells.
+pub fn Cell.edge(c: Cell) -> f32 { c.f2 - c.f1 }
+/// A number of the cell's own, 0 to 1.
+pub fn Cell.rand(c: Cell) -> f32 { noise_unit(c.id) }
+
+/// Cells around scattered points, one to a square of side `period`. `jitter` 0 sets them on a grid.
+@derive(keep.Keep, Copy)
+pub struct Worley { pub seed: u32, pub period: f32, pub jitter: f32 = 1.0 }
+pub fn Worley.new(seed: u32, period: f32) -> Worley { Worley { seed, period } }
+pub fn Worley.set_jitter(mut w: Worley, j: f32) { w.jitter = fclamp(j, 0.0, 1.0) }
+priv fn Worley.point(w: Worley, i: i32, j: i32) -> (f32, f32) {
+    let h = noise_hash3(i, j, 0, w.seed)
+    let x = 0.5 + w.jitter * (noise_unit(noise_hash3(i, j, 0, w.seed ^ 0x1111 ^ h)) - 0.5)
+    let y = 0.5 + w.jitter * (noise_unit(noise_hash3(i, j, 0, w.seed ^ 0x2222 ^ h)) - 0.5)
+    (i.to_f32() + x, j.to_f32() + y)
+}
+/// How far a point `f` of the way across its square is from the square `d` along.
+priv fn noise_gap(f: f32, d: i32) -> f32 {
+    if d == 0 { 0.0 } else if d > 0 { d.to_f32() - f } else { f - (d + 1).to_f32() }
+}
+@overflow(wrap)
+pub fn Worley.get(w: Worley, x: f32, y: f32) -> Cell {
+    let u = x / w.period
+    let v = y / w.period
+    let ci = u.floor().to_i32()
+    let cj = v.floor().to_i32()
+    let fu = u - ci.to_f32()
+    let fv = v - cj.to_f32()
+    let c = Cell { f1: std.f32.MAX, f2: std.f32.MAX, id: 0, at: pt(0.0, 0.0) }
+    let ring: i32 = 0
+    while ring <= 3 {
+        let dj = -ring
+        while dj <= ring {
+            // Only the ring's own squares: every one on its top and bottom rows, else the two ends.
+            let step: i32 = if ring == 0 || dj == ring || dj == -ring { 1 } else { 2 * ring }
+            let di = -ring
+            while di <= ring {
+                let near = true
+                if ring > 1 { near = sq(noise_gap(fu, di)) + sq(noise_gap(fv, dj)) < c.f2 * c.f2 }
+                if near {
+                    let (px, py) = w.point(ci + di, cj + dj)
+                    let d = (sq(px - u) + sq(py - v)).sqrt()
+                    if d < c.f1 {
+                        c = Cell { f1: d, f2: c.f1, id: noise_hash3(ci + di, cj + dj, 0, w.seed ^ 0xABCD), at: pt(px * w.period, py * w.period) }
+                    } else if d < c.f2 { c.f2 = d }
+                }
+                di += step
+            }
+            dj += 1
+        }
+        ring += 1
+    }
+    c
+}
+
+/// `n` places from `lo` to `hi`, unevenly spaced (`irregular`) and gathered in groups (`clump`).
+pub fn uneven(n: u64, lo: f32, hi: f32, irregular: f32, clump: f32, seed: u32) -> Vec<f32> {
+    if n == 0 { return [] }
+    if n == 1 { return [0.5 * (lo + hi)] }
+    let gaps: Vec<f32> = Vec.with_capacity(n - 1)
+    for i in 0..n - 1 {
+        let z = (-2.0 * fmax(uneven_draw(i, 1, seed), 1e-6).ln()).sqrt() * exact_sin_cos(std.f32.TAU * uneven_draw(i, 2, seed)).1
+        gaps.push(exact_exp(irregular * 0.8 * z))
+    }
+    if clump > 0.0 {
+        let group = 2 + (uneven_draw(0, 9, seed) * 2.0).to_u64()
+        let k = (uneven_draw(0, 8, seed) * group.to_f32()).to_u64()
+        for i in 0..n - 1 {
+            k += 1
+            gaps[i] *= if k % group == 0 || uneven_draw(i, 7, seed) < 0.15 { 1.0 + 2.5 * clump } else { 1.0 - 0.7 * clump }
+        }
+    }
+    let total: f32 = 0.0
+    for g in gaps { total += g }
+    let t = lo
+    let out: Vec<f32> = Vec.with_capacity(n)
+    out.push(t)
+    for g in gaps {
+        t += g / total * (hi - lo)
+        out.push(t)
+    }
+    out
+}
+priv fn uneven_draw(i: u64, s: i32, seed: u32) -> f32 { noise_unit(noise_hash3(i.to_i32(), s, 17, seed)) }
+
+/// `v`, up to `amount` of itself more or less, by the number `i`.
+pub fn vary(v: f32, amount: f32, i: u64, seed: u32) -> f32 { v * (1.0 + amount * (2.0 * noise_unit(noise_hash3(i.to_i32(), 3, 5, seed)) - 1.0)) }
+/// A number for a pair of integers, 0 to 1.
+pub fn rand01(i: i32, j: i32, seed: u32) -> f32 { noise_unit(noise_hash3(i, j, 11, seed)) }
+
+test "a Worley cell finds its nearest feature" {
+    let c = Worley.new(15, 1.0).get(-0.029999733, 0.7669997)
+    assert c.id == 409115953
+    assert (c.f1 - 1.1241378).abs() < 1e-5
+}
+test "uneven places keep both ends and their order" {
+    let v = uneven(12, 10.0, 90.0, 0.6, 0.3, 4)
+    assert v.len() == 12 && v[0] == 10.0 && (v[11] - 90.0).abs() < 1e-3
+    for i in 1..12 { assert v[i] > v[i - 1] }
+}

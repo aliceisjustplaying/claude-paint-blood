@@ -1,0 +1,435 @@
+/// Looks: small pictures of the canvas, whole or cropped, in values, squinted at, as edges, lit, with a grid or masks.
+namespace easel
+
+pub struct View {
+    pub crop: Option<[f32; 4]> = .None
+    pub value: bool = false
+    pub squint: bool = false
+    pub edges: bool = false
+    pub mirror: bool = false
+    pub size: Option<u64> = .None
+    /// 0: a step that suits.
+    pub grid: Option<f32> = .None
+    pub light: Option<(f32, f32)> = .None
+    pub palette: bool = false
+    pub mask: Vec<str> = []
+    pub overlays: Vec<paint.Mask> = []
+}
+const LOOK_ARGS: str = "--crop x0,y0,x1,y1 --mode value,squint,edges,mirror,relief,gallery --light azimuth,elevation --grid [step] --size N --mask name[,name] | --palette"
+const RAKING: (f32, f32) = (135.0, 25.0)
+/// Pixels a unit, at most.
+const LOOK_SCALE: f32 = 2.4
+const HARD: [f32; 3] = [1.0, 0.26, 0.0]
+const SOFT: [f32; 3] = [0.03, 0.3, 1.0]
+const HARD_PX: f32 = 1.0
+const SOFT_PX: f32 = 3.0
+const FAINT: f32 = 0.04
+const CLEAR: f32 = 0.25
+
+/// The lights a display shows a look in besides its own.
+pub struct DisplayPreset { pub name: str, pub folder: str, pub light: (f32, f32) }
+pub const DISPLAY_PRESETS: [DisplayPreset; 2] = [
+    DisplayPreset { name: "gallery", folder: ".gallery", light: GALLERY_LIGHT }
+    DisplayPreset { name: "relief", folder: ".relief", light: RAKING }
+]
+
+/// Reads arguments one by one.
+pub struct Args { pub v: Vec<str>, pub at: u64 }
+pub fn Args.new(v: [str]) -> Args { Args { v: v.to_vec(), at: 0 } }
+pub fn Args.next(mut a: Args) -> Option<str> { if a.at < a.v.len() { a.at += 1; .Some(a.v[a.at - 1].clone()) } else { .None } }
+pub fn Args.value(mut a: Args, err: str) -> str fails { Trouble } { if a.next() is .Some(v) { v } else { fail trouble(err) } }
+/// Numbers between commas.
+pub fn parse_f32s(s: str) -> Option<Vec<f32>> {
+    let out: Vec<f32> = []
+    for t in s.split(",") { if parse_num(t.trim()) is .Some(v) { out.push(v.to_f32()) } else { return .None } }
+    .Some(out)
+}
+fn parse_num(t: str) -> Option<f64> {
+    let r: Result<f64, std.Malformed> = try std.num.parse_f64(if t.starts_with("+") { t[1..].clone() } else { t.clone() })
+    if r is .Ok(v) { .Some(v) } else { .None }
+}
+pub fn parse_finite(s: str, n: u64) -> Option<Vec<f32>> {
+    let .Some(v) = parse_f32s(s) else { return .None }
+    if v.len() != n { return .None }
+    for x in v { if !x.is_finite() { return .None } }
+    .Some(v.clone())
+}
+pub fn light_of(s: str) -> (f32, f32) fails { Trouble } {
+    let .Some(p) = parse_f32s(s) else { fail trouble("light $s: want azimuth,elevation in degrees") }
+    if p.len() != 2 || !p[0].is_finite() || !(p[1] >= 0.0 && p[1] <= 90.0) { fail trouble("light $s: want azimuth,elevation in degrees (elevation 0 to 90)") }
+    (p[0], p[1])
+}
+fn sorted_crop(p: [f32]) -> [f32; 4] { [paint.fmin(p[0], p[2]), paint.fmin(p[1], p[3]), paint.fmax(p[0], p[2]), paint.fmax(p[1], p[3])] }
+
+pub fn View.parse(args: [str]) -> View fails { Trouble } {
+    let v = View {}
+    let cur = Args.new(args)
+    while cur.next() is .Some(a) {
+        let needs = "$a needs a value"
+        if a == "--crop" {
+            let s = cur.value(needs)?
+            let .Some(p) = parse_finite(s, 4) else { fail trouble("--crop $s: want four numeric canvas-unit coordinates x0,y0,x1,y1 (opposite corners, not width/height or pixels); example: --crop 100,100,200,200") }
+            v.crop = .Some(sorted_crop(p))
+        } else if a == "--mode" {
+            for m0 in cur.value(needs)?.split(",") {
+                let m = m0.trim()
+                if m == "normal" || m == "" {}
+                else if m == "value" || m == "gray" { v.value = true }
+                else if m == "squint" || m == "blur" { v.squint = true }
+                else if m == "edges" || m == "edge" { v.edges = true }
+                else if m == "mirror" { v.mirror = true }
+                else if m == "relief" || m == "raking" { if v.light is .None { v.light = .Some(RAKING) } }
+                else if m == "gallery" { if v.light is .None { v.light = .Some(GALLERY_LIGHT) } }
+                else { fail trouble("--mode $m: normal, value, squint, edges, mirror, relief, gallery (comma-separated)") }
+            }
+        }
+        else if a == "--value" { v.value = true }
+        else if a == "--squint" { v.squint = true }
+        else if a == "--mirror" { v.mirror = true }
+        else if a == "--light" { v.light = .Some(light_of(cur.value(needs)?) catch { Trouble { msg } => fail trouble("--$msg") }) }
+        else if a == "--size" {
+            let n = std.num.parse_u64(cur.value(needs)?) ?? std.u64.MAX
+            if n == std.u64.MAX { fail trouble("--size N (px)") }
+            v.size = .Some(n)
+        } else if a == "--grid" {
+            v.grid = .Some(0.0)
+            if cur.at < cur.v.len() { if parse_num(cur.v[cur.at]) is .Some(s) {
+                cur.at += 1
+                if !(s > 0.0) { fail trouble("--grid step: want > 0 units") }
+                v.grid = .Some(s.to_f32())
+            } }
+        }
+        else if a == "--palette" { v.palette = true }
+        else if a == "--mask" {
+            for name in cur.value(needs)?.split(",") {
+                if name.trim().is_empty() { fail trouble("--mask needs a mask name (or several, comma-separated)") }
+                v.mask.push(name.trim())
+            }
+        }
+        else { fail trouble("look: unknown argument ${quoted(a)} ($LOOK_ARGS)") }
+    }
+    if v.palette && (v.crop.is_some() || v.value || v.squint || v.edges || v.mirror || v.light.is_some() || v.size.is_some() || v.grid.is_some() || !v.mask.is_empty()) { fail trouble("look: --palette takes no other option") }
+    if (v.value || v.edges) && v.light is .None { v.light = .Some(GALLERY_LIGHT) }
+    v
+}
+/// Whether the display shows this look in its own lights too.
+pub fn View.display_eligible(v: View) -> bool { !(v.value || v.squint || v.edges || v.mirror || v.light.is_some() || v.palette || !v.mask.is_empty()) }
+
+/// Canvas units to picture pixels and back.
+@derive(Copy)
+struct LookMap { s: f32, px0: f32, py0: f32, kx: f32, ky: f32, ow: u64, mirror: bool }
+fn LookMap.to(m: LookMap, x: f32, y: f32) -> (f32, f32) {
+    let ox = (x * m.s - m.px0) * m.kx
+    (if m.mirror { m.ow.to_f32() - ox } else { ox }, (y * m.s - m.py0) * m.ky)
+}
+fn LookMap.back(m: LookMap, ox0: f32, oy: f32) -> (f32, f32) {
+    let ox = if m.mirror { m.ow.to_f32() - ox0 } else { ox0 }
+    ((ox / m.kx + m.px0) / m.s, (oy / m.ky + m.py0) / m.s)
+}
+
+/// A picture being drawn on, in light.
+struct Img { w: u64, h: u64, px: Vec<[f32; 3]> }
+fn Img.blend(mut g: Img, x: i64, y: i64, c: [f32; 3], a0: f32) {
+    if x < 0 || y < 0 || x >= g.w.to_i64() || y >= g.h.to_i64() || !(a0 > 0.0) { return }
+    let a = paint.fmin(a0, 1.0)
+    let i = y.to_u64() * g.w + x.to_u64()
+    for q in 0..3 { g.px[i][q] += (c[q] - g.px[i][q]) * a }
+}
+fn Img.block(mut g: Img, x0: i64, y0: i64, x1: i64, y1: i64, c: [f32; 3], a: f32) { for y in y0..y1 { for x in x0..x1 { g.blend(x, y, c, a) } } }
+/// Letters on a dark plate; gives its width.
+fn Img.text(mut g: Img, x: i64, y: i64, s: str, fs: i64, c: [f32; 3]) -> i64 {
+    let n: i64 = 0
+    for _c in s.chars() { n += 1 }
+    let w = n * 4 * fs + fs
+    g.block(x, y, x + w, y + 7 * fs, [0.0; 3], 0.62)
+    let i: i64 = 0
+    for ch in s.chars() {
+        let rows = glyph(ch)
+        for row in 0..5u64 {
+            for col in 0..3u64 {
+                if rows[row] & (4u8 >> col.to_u8()) != 0 {
+                    let gx = x + fs + (i * 4 + col.to_i64()) * fs
+                    let gy = y + fs + row.to_i64() * fs
+                    g.block(gx, gy, gx + fs, gy + fs, c, 1.0)
+                }
+            }
+        }
+        i += 1
+    }
+    w
+}
+/// 3 by 5 letters, a row in three bits.
+const GLYPH_KEYS: str = "0123456789-+.,:;'=/()#_?ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const GLYPH_ROWS: [[u8; 5]; 50] = [
+    [7,5,5,5,7], [2,6,2,2,7], [7,1,7,4,7], [7,1,3,1,7], [5,5,7,1,1], [7,4,7,1,7], [7,4,7,5,7], [7,1,1,2,2], [7,5,7,5,7], [7,5,7,1,7]
+    [0,0,7,0,0], [0,2,7,2,0], [0,0,0,0,2], [0,0,0,2,4], [0,2,0,2,0], [0,2,0,2,4], [2,2,0,0,0], [0,7,0,7,0], [1,1,2,4,4], [1,2,2,2,1], [4,2,2,2,4], [5,7,5,7,5], [0,0,0,0,7], [7,1,2,0,2]
+    [2,5,7,5,5], [6,5,6,5,6], [3,4,4,4,3], [6,5,5,5,6], [7,4,6,4,7], [7,4,6,4,4], [3,4,5,5,3], [5,5,7,5,5], [7,2,2,2,7], [1,1,1,5,2], [5,5,6,5,5], [4,4,4,4,7], [5,7,7,5,5], [6,5,5,5,5], [2,5,5,5,2]
+    [6,5,6,4,4], [2,5,5,6,3], [6,5,6,5,5], [3,4,2,1,6], [7,2,2,2,2], [5,5,5,5,7], [5,5,5,5,2], [5,5,7,7,5], [5,5,2,5,5], [5,5,2,2,2], [7,1,2,4,7]
+]
+fn glyph(c0: u32) -> [u8; 5] {
+    let c = if c0 >= 'a' && c0 <= 'z' { c0 - 32 } else { c0 }
+    for i in 0..GLYPH_KEYS.len() { if GLYPH_KEYS.byte(i).to_u32() == c { return GLYPH_ROWS[i] } }
+    [0; 5]
+}
+
+fn nice_step(min: f32) -> f32 {
+    let p: f32 = 10.0f32.pow(paint.fmax(min, 1e-3).log10().floor())
+    loop {
+        for m in [1.0f32, 2.0, 2.5, 5.0] { if m * p >= min { return m * p } }
+        p *= 10.0
+    }
+}
+fn units_text(v: f32) -> str { if (v - v.round()).abs() < 1e-3 { "${v.round().to_i64()}" } else { fixed(v.to_f64(), 1) } }
+fn ticks(lo: f32, hi: f32, st: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let k = (lo / st).ceil()
+    while k * st <= hi { out.push(k * st); k += 1.0 }
+    out
+}
+fn grid_line(mut g: Img, x: i64, y: i64, a: f32) {
+    if x < 0 || y < 0 || x >= g.w.to_i64() || y >= g.h.to_i64() { return }
+    let c: [f32; 3] = if paint.luminance(g.px[y.to_u64() * g.w + x.to_u64()]) > 0.16 { [0.0, 0.01, 0.03] } else { [0.75, 0.92, 1.0] }
+    g.blend(x, y, c, a)
+}
+fn draw_grid(mut g: Img, m: LookMap, step: f32, fs: i64) fails { Trouble } {
+    let ppu = m.s * m.kx
+    if step > 0.0 && step * m.s * paint.fmin(m.kx, m.ky) < 1.0 { fail trouble("--grid ${rust_f32(step)}: lines closer than a pixel of this look; want at least ${fixed((1.0 / (m.s * paint.fmin(m.kx, m.ky))).to_f64(), 2)} units") }
+    let major = if step > 0.0 { step } else { nice_step(90.0 / ppu) }
+    let minor: f32 = 0.0
+    for d in [5.0f32, 4.0, 2.0] { if major / d * ppu >= 14.0 { minor = major / d; break } }
+    let (u0, v0) = m.back(0.0, 0.0)
+    let (u1, v1) = m.back(g.w.to_f32(), g.h.to_f32())
+    let (ua, ub, va, vb) = (paint.fmin(u0, u1), paint.fmax(u0, u1), paint.fmin(v0, v1), paint.fmax(v0, v1))
+    for pass in 0..2u64 {
+        let st = if pass == 0 { minor } else { major }
+        if st == 0.0 { continue }
+        let alpha: f32 = if pass == 0 { 0.2 } else { 0.55 }
+        let wide: i64 = if pass == 1 && fs >= 3 { 2 } else { 1 }
+        for u in ticks(ua, ub, st) { let x = m.to(u, 0.0).0.floor().to_i64(); for d in 0..wide { for y in 0..g.h.to_i64() { grid_line(mut g, x + d, y, alpha) } } }
+        for v in ticks(va, vb, st) { let y = m.to(0.0, v).1.floor().to_i64(); for d in 0..wide { for x in 0..g.w.to_i64() { grid_line(mut g, x, y + d, alpha) } } }
+    }
+    let ink: [f32; 3] = [0.95, 0.95, 0.85]
+    let xs = ticks(ua, ub, major)
+    if m.mirror { xs.reverse() }
+    let last: i64 = -1000
+    for u in xs {
+        let x = m.to(u, 0.0).0.round().to_i64() + 3
+        if x > last && x < g.w.to_i64() - 2 * fs { last = x + g.text(x, 2, units_text(u), fs, ink) + 4 * fs }
+    }
+    last = 7 * fs + 4
+    for v in ticks(va, vb, major) {
+        let y = m.to(0.0, v).1.round().to_i64() + 3
+        if y > last && y < g.h.to_i64() - 16 * fs { let _ = g.text(2, y, units_text(v), fs, ink); last = y + 9 * fs }
+    }
+    let legend = if minor > 0.0 { "GRID ${units_text(major)} / ${units_text(minor)} UNITS" } else { "GRID ${units_text(major)} UNITS" }
+    let _ = g.text(2, g.h.to_i64() - 7 * fs - 2, legend, fs, ink)
+}
+fn draw_masks(mut g: Img, m: LookMap, masks: [paint.Mask]) {
+    let colors: [[f32; 3]; 3] = [[1.0, 0.15, 0.65], [0.0, 0.85, 1.0], [0.85, 1.0, 0.1]]
+    for i in 0..masks.len() {
+        let c = colors[i % 3]
+        // One pixel more on each side, for the outline at the edge.
+        let w = g.w + 2
+        let a: Vec<f32> = Vec.with_capacity(w * (g.h + 2))
+        for y in 0..g.h + 2 { for x in 0..w { let (u, v) = m.back(x.to_f32() - 0.5, y.to_f32() - 0.5); a.push(paint.fclamp(masks[i].sample(u, v), 0.0, 1.0)) } }
+        for y in 0..g.h {
+            for x in 0..g.w {
+                let j = (y + 1) * w + x + 1
+                g.blend(x.to_i64(), y.to_i64(), c, 0.14 * a[j])
+                let inside = a[j] >= 0.5
+                if (a[j - 1] >= 0.5) != inside || (a[j + 1] >= 0.5) != inside || (a[j - w] >= 0.5) != inside || (a[j + w] >= 0.5) != inside { g.blend(x.to_i64(), y.to_i64(), c, 0.9) }
+            }
+        }
+    }
+}
+/// Writes labels on a finished picture; `x` and `y` are shares of its size.
+pub fn label_picture(mut p: Picture, labels: [(f32, f32, str)]) {
+    let g = Img { w: p.w, h: p.h, px: Vec.from_fn(p.w * p.h) { i => [p.rgb[i * 3].to_f32() / 255.0, p.rgb[i * 3 + 1].to_f32() / 255.0, p.rgb[i * 3 + 2].to_f32() / 255.0] } }
+    let fs = paint.umax(p.w / 520, 1).to_i64()
+    for l in labels { let _ = g.text((l.0 * p.w.to_f32()).to_i64() + 2, (l.1 * p.h.to_f32()).to_i64(), l.2, fs, [0.96, 0.95, 0.9]) }
+    for i in 0..g.px.len() { for q in 0..3 { p.rgb[i * 3 + q] = (paint.fclamp(g.px[i][q], 0.0, 1.0) * 255.0).round().to_u8() } }
+}
+
+/// The canvas pixels a view shows, whole-canvas.
+fn crop_bounds(f: paint.Frame, v: View) -> paint.Rect fails { Trouble } {
+    let all = f.rect()
+    let .Some(c) = v.crop else { return all }
+    let r = paint.Rect.of(crop_px(f, c[0], all.x0, all.x1), crop_px(f, c[1], all.y0, all.y1), crop_px(f, c[2], all.x0, all.x1), crop_px(f, c[3], all.y0, all.y1))
+    if r.is_empty() { fail trouble("--crop is empty or outside the canvas") }
+    r
+}
+fn crop_px(f: paint.Frame, u: f32, lo: u64, hi: u64) -> u64 { paint.uclamp((u * f.scale).round().to_u64(), lo, hi) }
+/// "; scale 2.4000 x 2.4000 px/unit" for a crop, else nothing.
+pub fn crop_scale(f: paint.Frame, v: View, w: u64, h: u64) -> str fails { Trouble } {
+    if v.crop is .None { return "" }
+    let r = crop_bounds(f, v)?
+    "; scale ${fixed((w.to_f32() * f.scale / r.w().to_f32()).to_f64(), 4)} x ${fixed((h.to_f32() * f.scale / r.h().to_f32()).to_f64(), 4)} px/unit"
+}
+fn look_size(f: paint.Frame, v: View, r: paint.Rect) -> u64 fails { Trouble } {
+    let long = paint.umax(r.w(), r.h())
+    if r.is_empty() { fail trouble("look: canvas is empty") }
+    let shown = if f.scale > LOOK_SCALE { paint.umax((long.to_f32() * LOOK_SCALE / f.scale).round().to_u64(), 1) } else { long }
+    if v.crop is .Some(_) { paint.umin(shown, paint.uclamp(v.size ?? 1200, 1, 1200)) } else { paint.uclamp(v.size ?? 1000, 1, 1600) }
+}
+fn render_at_size(f: paint.Frame, v: View, px: [[f32; 3]], r: paint.Rect, size: u64) -> Picture needs { std.tasks.Tasks } fails { Trouble } {
+    let own = paint.Rect.of(r.x0 - f.x0, r.y0 - f.y0, r.x1 - f.x0, r.y1 - f.y0)
+    let cw = r.w()
+    let ch = r.h()
+    let (ow, oh) = (cw, ch)
+    if paint.umax(cw, ch) > size {
+        let k = size.to_f32() / paint.umax(cw, ch).to_f32()
+        ow = paint.umax((cw.to_f32() * k).round().to_u64(), 1)
+        oh = paint.umax((ch.to_f32() * k).round().to_u64(), 1)
+    }
+    let g = Img { w: ow, h: oh, px: if ow == cw && oh == ch { Vec.from_fn(cw * ch) { i => px[(own.y0 + i / cw) * f.w + own.x0 + i % cw] } } else { average_linear(px, f.w, own, ow, oh) } }
+    if v.squint { g.px = look_blur(g.px, ow, oh, paint.fmax(paint.umax(ow, oh).to_f32() * 0.012, 2.0)) }
+    if v.value { for p in mut g.px { let y = paint.luminance(p); p = [y, y, y] } }
+    if v.edges { g.px = look_edges(g.px, ow, oh) }
+    if v.mirror { for y in 0..oh { for x in 0..ow / 2 { let a = g.px[y * ow + x]; g.px[y * ow + x] = g.px[y * ow + ow - 1 - x]; g.px[y * ow + ow - 1 - x] = a } } }
+    let m = LookMap { s: f.scale, px0: r.x0.to_f32(), py0: r.y0.to_f32(), kx: ow.to_f32() / cw.to_f32(), ky: oh.to_f32() / ch.to_f32(), ow, mirror: v.mirror }
+    draw_masks(mut g, m, v.overlays)
+    if v.grid is .Some(step) { draw_grid(mut g, m, step, if paint.umax(ow, oh) >= 1500 { 3 } else { 2 })? }
+    picture_of(g.px, ow)
+}
+/// A look at `px`, which fill the window `f`. A whole canvas is made smaller until its PNG is no more than 3 MB.
+pub fn render_pixels(f: paint.Frame, v: View, px: [[f32; 3]]) -> (Picture, Vec<u8>) needs { std.tasks.Tasks } fails { Trouble } {
+    if f.w * f.h != px.len() { fail trouble("look: optical pixels do not match the captured frame") }
+    let r = crop_bounds(f, v)?
+    let size = look_size(f, v, r)?
+    loop {
+        let p = render_at_size(f, v, px, r, size)?
+        let png = p.png()?
+        if v.crop is .None && png.len() > 3_000_000 { size = paint.umax(paint.umax(p.w, p.h) * 4 / 5, 1); continue }
+        return (p, png)
+    }
+}
+/// The look itself, at its first size, without the limit.
+pub fn render_picture(c: paint.Canvas, v: View) -> Picture needs { std.tasks.Tasks } fails { Trouble } {
+    let r = crop_bounds(c.f, v)?
+    render_at_size(c.f, v, seen_for(c, v.light), r, look_size(c.f, v, r)?)?
+}
+pub fn render_canvas(c: paint.Canvas, v: View) -> (Picture, Vec<u8>) needs { std.tasks.Tasks } fails { Trouble } { render_pixels(c.f, v, seen_for(c, v.light))? }
+/// From optics worked out before: only the crop is lit.
+pub fn render_prepared(o: paint.PreparedOptics, v: View) -> (Picture, Vec<u8>) needs { std.tasks.Tasks } fails { Trouble } {
+    let f = o.frame()
+    let .Some(l) = v.light else { return render_pixels(f, v, o.color())? }
+    if o.prepared_light(l.0, l.1) is .Some(px) { return render_pixels(f, v, px)? }
+    let r = crop_bounds(f, v)?
+    let .Some(own) = f.clip(r) else { fail trouble("look: canvas is empty") }
+    render_pixels(f.window(r), v, o.lit_region(own, l.0, l.1, 1.0))?
+}
+
+fn lightness(y: f32) -> f32 {
+    let d: f32 = 6.0 / 29.0
+    1.16 * (if y > d * d * d { y.cbrt() } else { y / (3.0 * d * d) + 4.0 / 29.0 }) - 0.16
+}
+/// How sharp each edge is: orange for hard, blue for soft.
+fn look_edges(img: [[f32; 3]], w: u64, h: u64) -> Vec<[f32; 3]> {
+    let l: Vec<[f32; 3]> = Vec.from_fn(img.len()) { i => { let v = lightness(paint.luminance(img[i])); [v, v, v] } }
+    let s1: f32 = 1.4142135
+    let s2: f32 = 3.4641016
+    let fine = look_grad(look_blur(l, w, h, 1.0), w, h)
+    let g = look_grad(look_blur(l, w, h, 5.0), w, h)
+    let bg: Vec<[f32; 3]> = Vec.from_fn(img.len()) { i => { let v = paint.luminance(img[i]) * 0.12; [v, v, v] } }
+    let out = bg.clone()
+    let strength: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let (gx, gy) = g[y * w + x]
+            let m = gx.hypot(gy)
+            if !(m > 0.0) { continue }
+            let dx: i64 = if gx.abs() >= 0.4142 * gy.abs() { if gx < 0.0 { -1 } else { 1 } } else { 0 }
+            let dy: i64 = if gy.abs() >= 0.4142 * gx.abs() { if gy < 0.0 { -1 } else { 1 } } else { 0 }
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            if m < grad_at(g, w, h, xi + dx, yi + dy) || m <= grad_at(g, w, h, xi - dx, yi - dy) { continue }
+            let sharpest: f32 = 0.0
+            for k in -3i64..4 {
+                let u = (xi.to_f32() + k.to_f32() * gx / m).round().to_i64()
+                let v = (yi.to_f32() + k.to_f32() * gy / m).round().to_i64()
+                sharpest = paint.fmax(sharpest, grad_at(fine, w, h, u, v))
+            }
+            let r = sharpest / m
+            let width: f32 = if r > 1.0 { paint.fmax((s2 * s2 - r * r * s1 * s1) / (r * r - 1.0), 0.0).sqrt() } else { std.f32.INFINITY }
+            let wd = paint.fmin(width, 3.0 * s2)
+            let a = paint.fclamp((m * (6.2831855 * (wd * wd + s2 * s2)).sqrt() - FAINT) / (CLEAR - FAINT), 0.0, 1.0)
+            if !(a > 0.0) { continue }
+            let t = paint.fclamp((width - HARD_PX) / (SOFT_PX - HARD_PX), 0.0, 1.0)
+            for py in y.saturating_sub(1)..paint.umin(y + 2, h) {
+                for px in x.saturating_sub(1)..paint.umin(x + 2, w) {
+                    let j = py * w + px
+                    if a <= strength[j] { continue }
+                    strength[j] = a
+                    for q in 0..3 { let c = HARD[q] + (SOFT[q] - HARD[q]) * t; out[j][q] = bg[j][q] + (c - bg[j][q]) * a }
+                }
+            }
+        }
+    }
+    out
+}
+fn look_grad(b: [[f32; 3]], w: u64, h: u64) -> Vec<(f32, f32)> {
+    Vec.from_fn(w * h) { i => {
+        let x = i % w
+        let y = i / w
+        ((b[y * w + paint.umin(x + 1, w - 1)][0] - b[y * w + x.saturating_sub(1)][0]) * 0.5, (b[paint.umin(y + 1, h - 1) * w + x][0] - b[y.saturating_sub(1) * w + x][0]) * 0.5)
+    } }
+}
+fn grad_at(g: [(f32, f32)], w: u64, h: u64, x: i64, y: i64) -> f32 {
+    if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() { return 0.0 }
+    let (gx, gy) = g[y.to_u64() * w + x.to_u64()]
+    gx.hypot(gy)
+}
+/// Three box blurs, close to a Gaussian of deviation `r`; the box is cut off at the edges.
+fn look_blur(img: [[f32; 3]], w: u64, h: u64, r: f32) -> Vec<[f32; 3]> {
+    let k = paint.umax((r * 0.6).round().to_u64(), 1)
+    let a = img.to_vec()
+    let b: Vec<[f32; 3]> = Vec.filled(w * h, [0.0; 3])
+    for _i in 0..3 {
+        for y in 0..h { slide(a, mut b, y * w, 1, w, k) }
+        for x in 0..w { slide(b, mut a, x, w, h, k) }
+    }
+    a
+}
+fn slide(src: [[f32; 3]], mut dst: [[f32; 3]], from: u64, step: u64, n: u64, k: u64) {
+    let s: [f64; 3] = [0.0; 3]
+    for i in 0..paint.umin(k, n - 1) + 1 { for q in 0..3 { s[q] += src[from + i * step][q].to_f64() } }
+    for i in 0..n {
+        let inv = 1.0 / (paint.umin(i + k, n - 1) - i.saturating_sub(k) + 1).to_f64()
+        for q in 0..3 { dst[from + i * step][q] = (s[q] * inv).to_f32() }
+        if i + k + 1 < n { for q in 0..3 { s[q] += src[from + (i + k + 1) * step][q].to_f64() } }
+        if i >= k { for q in 0..3 { s[q] -= src[from + (i - k) * step][q].to_f64() } }
+    }
+}
+
+test "crops are cut where the reference cuts them, and edges tell hard from soft" {
+    provide { std.tasks.PoolTasks } {
+        let f = paint.Frame.new(100, 60, 0.1)
+        let px: Vec<[f32; 3]> = Vec.from_fn(6000) { i => [i.to_f32() / 6000.0, 0.2, 0.3] }
+        let (p, png) = render_pixels(f, View.parse(["--crop", "100,100,300,300"])?, px)?
+        assert p.w == 20 && p.h == 20 && read_picture(png)?.rgb == p.rgb
+        let want: Vec<[f32; 3]> = Vec.from_fn(400) { i => px[(10 + i / 20) * 100 + 10 + i % 20] }
+        assert p.rgb == picture_of(want, 20).rgb
+        let hard = peak_edge(false)?
+        let soft = peak_edge(true)?
+        assert hard[0] > 200 && hard[2] < 60 && soft[2] > 200 && soft[0] < 60
+        let g = render_pixels(paint.Frame.new(200, 60, 1.0), View.parse(["--grid", "--mode", "mirror"])?, Vec.filled(12000, [0.4f32, 0.4, 0.4]))?
+        assert g.0.w == 200
+        let bad_view: Result<View, Trouble> = try View.parse(["--mode", "upside"])
+        assert bad_view.is_err()
+    }
+}
+/// The strongest colour along a middle row over an edge.
+fn peak_edge(soft: bool) -> [u8; 3] needs { std.tasks.Tasks } fails { Trouble } {
+    let px: Vec<[f32; 3]> = Vec.from_fn(12000) { i => { let x = i % 200; let v: f32 = if soft { 0.05 + 0.55 * paint.fclamp((x.to_f32() - 70.0) / 60.0, 0.0, 1.0) } else if x < 100 { 0.05 } else { 0.6 }; [v, v, v] } }
+    let (p, _) = render_pixels(paint.Frame.new(200, 60, 1.0), View.parse(["--mode", "edges"])?, px)?
+    let best: [u8; 3] = [0; 3]
+    let gap: u64 = 0
+    for x in 0..200 {
+        let i = (30 * 200 + x) * 3
+        let a = p.rgb[i].to_u64()
+        let b = p.rgb[i + 2].to_u64()
+        let d = if a > b { a - b } else { b - a }
+        if d >= gap { gap = d; best = [p.rgb[i], p.rgb[i + 1], p.rgb[i + 2]] }
+    }
+    best
+}

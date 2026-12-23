@@ -1,0 +1,667 @@
+/// Time and drying: the painting clock, oxidation, and wet-film baking.
+namespace paint
+
+pub const SET_TIME: f32 = 900.0
+pub const GEL: f32 = 0.15
+const DRYING_GRAB: f32 = 2.0
+
+/// One pixel's drying: the wet film's cure, its levelling, and the film beneath setting.
+@derive(Copy, Eq)
+pub struct DryPx { pub cure: f32, pub lev: f32, pub seen: f32, pub sub: f32, pub srate: f32, pub th: f32 }
+@inline fn DryPx.all(d: DryPx) -> [f32; 6] { [d.cure, d.lev, d.seen, d.sub, d.srate, d.th] }
+impl keep.Keep for DryPx {
+    fn same(a: DryPx, b: DryPx) -> bool { a.all().same(b.all()) }
+    fn twin(d: DryPx) -> DryPx fails { keep.Bad } { d }
+    fn save(d: DryPx, mut out: keep.Out) { d.all().save(mut out) }
+    fn load(mut r: keep.In) -> DryPx fails { keep.Bad } {
+        let v: [f32; 6] = keep.Keep.load(mut r)?
+        DryPx { cure: v[0], lev: v[1], seen: v[2], sub: v[3], srate: v[4], th: v[5] }
+    }
+}
+pub const DRY_FRESH: DryPx = DryPx { cure: 0.0, lev: SET_TIME, seen: 0.0, sub: 1.0, srate: 0.0, th: 0.0 }
+
+/// How freely paint this cured still moves.
+@inline pub fn drying_fluid(cure: f32) -> f32 { 1.0 - smoothstep(0.0, GEL, cure) }
+@inline priv fn drying_set_tack(s: f32) -> f32 { if s >= 1.0 { 0.0 } else { 1.0 - smoothstep(GEL, 1.0, s) } }
+/// Fluidity and tack under a hair.
+@inline pub fn drying_feel(vol: f32, cure: f32, sub: f32) -> (f32, f32) {
+    let own: f32 = if vol > 1e-3 { smoothstep(0.5 * GEL, GEL, cure) } else { 0.0 }
+    (drying_fluid(cure), fmax(own, drying_set_tack(sub)))
+}
+/// Tacky paint grabs in patches.
+pub fn drying_stick(x: f32, y: f32, rb: f32, seed: u64, tack: f32) -> f32 {
+    if tack <= 0.0 { return 1.0 }
+    let l = 3.0 * fmax(rb, 1.0)
+    fmax(1.0 + tack * (2.2 * smoothstep(0.3, 0.7, vnoise(x / l, y / l, seed ^ 0x5717_c1c5)) - 1.1), 0.0)
+}
+@inline pub fn drying_grab(tack: f32) -> f32 { 1.0 + DRYING_GRAB * tack }
+
+pub const TOUCH_DRY_MIN: f32 = 1440.0
+/// Minutes a coat takes to be touch-dry at a drying rate of 1.
+pub const TOUCH_DRY_MIN_3: f32 = 3600.0
+/// Coats a brushstroke lays.
+pub const STROKE: f32 = 1.5
+/// The share of its time to touch-dry that paint stays open.
+pub const OPEN_SHARE: f32 = 0.6
+const DRYING_THICK: f32 = 0.7
+const DRYING_FAT: f32 = 0.6
+/// How far a film's thickness is averaged, in mm.
+pub const FILM_MM: f32 = 1.25
+
+@inline priv fn pace_open() -> f32 { TOUCH_DRY_MIN / TOUCH_DRY_MIN_3 * GEL / OPEN_SHARE }
+@inline priv fn pace_set() -> f32 { TOUCH_DRY_MIN / TOUCH_DRY_MIN_3 * (1.0 - GEL) / (1.0 - OPEN_SHARE) }
+/// A film's cure `dt` minutes on, at rate `r`.
+@inline
+pub fn pace_age(c: f32, dt: f32, r: f32) -> f32 {
+    if c >= GEL { return c + dt * r * pace_set() }
+    let to_gel = (GEL - c) / (r * pace_open())
+    if dt <= to_gel { c + dt * r * pace_open() } else { GEL + (dt - to_gel) * r * pace_set() }
+}
+/// Minutes until a film this cured is touch-dry.
+pub fn pace_to_dry(c: f32, r: f32) -> f32 {
+    if c >= GEL { return fmax(1.0 - c, 0.0) / (r * pace_set()) }
+    (GEL - c) / (r * pace_open()) + (1.0 - GEL) / (r * pace_set())
+}
+/// How lean a film dries: its stiffness, and the packed share of drained paint.
+@inline
+pub fn drying_lean_of(drain: bool, hd: [f32; 10]) -> f32 { if drain { hd[1] + (1.0 - fclamp(hd[1], 0.0, 1.0)) * fclamp(hd[7], 0.0, 1.0) } else { hd[1] } }
+/// Cure gained per minute by a film `vol` coats thick.
+pub fn drying_rate(vol: f32, stiff: f32, drying: f32) -> f32 {
+    fmax(drying, 0.01) / (TOUCH_DRY_MIN * fmax(exact_pow(fmax(vol, 0.0), DRYING_THICK), 0.5) * (1.0 + DRYING_FAT * (1.0 - fclamp(stiff, 0.0, 1.0))))
+}
+
+/// How dry paint is under a finger.
+@derive(Copy, Eq)
+pub enum Stage { Open, Setting, Tacky, Dry }
+
+/// Buffers a wait reuses from step to step.
+pub struct DryScratch {
+    pub settle: SettleScratch
+    mid: Vec<f32>
+    v: Vec<f32>
+    m: Vec<f32>
+    bv: Vec<f32>
+    bm: Vec<f32>
+    th: Vec<f32>
+    add: Vec<f32>
+    stiff: Vec<f32>
+    sets: Vec<f32>
+    fluid: Vec<f32>
+    oil: Vec<f32>
+    rates: Vec<f32>
+    cover: Vec<f32>
+    prev: Vec<f32>
+    transport: Vec<Transfer>
+    pub flow: FlowScratch
+}
+pub fn DryScratch.new() -> DryScratch {
+    DryScratch {
+        settle: SettleScratch.new(), mid: [], v: [], m: [], bv: [], bm: [], th: [], add: [], stiff: [], sets: [], fluid: [], oil: [], rates: [],
+        cover: [], prev: [], transport: [], flow: FlowScratch.new(),
+    }
+}
+
+/// Minutes the painting has stood.
+pub fn Canvas.clock(c: Canvas) -> f64 { c.wet.now }
+
+/// Lets `minutes` pass: solvent leaves and spreads, films level, cure and set.
+pub fn Canvas.wait(mut c: Canvas, minutes: f32) needs { std.tasks.Tasks } fails { PaintError } {
+    let dt = fmax(minutes, 0.0)
+    if !dt.is_finite() { fail PaintError { msg: "Canvas::wait: minutes must be finite (got inf); use dry() to wait until touch-dry" } }
+    let k = DryScratch.new()
+    if c.wet.has_solvent(c.f.w) {
+        c.wait_on_grid(mut k, dt)
+        return
+    }
+    let start = c.wet.now
+    c.age_from(mut k, dt, false, start + dt.to_f64())
+    c.wet.now += dt.to_f64()
+    c.skin_advance(start, c.wet.now)
+}
+/// Starts every pixel's drying record.
+priv fn Canvas.ensure_dry(mut c: Canvas) {
+    let n = c.f.w * c.f.h
+    if c.wet.dry.len() != n { c.wet.dry = Vec.filled(n, DRY_FRESH) }
+}
+/// A wait while solvent is about, in steps that fall on fixed marks of the clock, so that waits
+/// split differently come out alike.
+priv fn Canvas.wait_on_grid(mut c: Canvas, mut k: DryScratch, dt: f32) needs { std.tasks.Tasks } {
+    if dt > 0.0 {
+        c.ensure_dry()
+        c.absorb_with(mut k, true)
+        c.level_open(mut k)
+    }
+    let start = c.wet.now
+    let end = start + dt.to_f64()
+    let t = start
+    let aged = start
+    let px2 = sq(c.px_mm())
+    let solvent: Vec<u64> = []
+    for i in 0..c.wet.solv.len() { if c.wet.solv[i] > 0.0 { solvent.push(i) } }
+    while t < end {
+        let ticks: f64 = if c.peak_mobility(solvent) * 0.25 / px2 <= 0.0025 { 4.0 } else { FLOW_TICKS.to_f64() }
+        let next = dmin(((t * ticks).floor() + 1.0) / ticks, end)
+        c.evaporate_indices((next - t).to_f32(), mut solvent)
+        if next == dmin(aged.floor() + 1.0, end) {
+            c.age_from(mut k, (next - aged).to_f32(), true, next)
+            aged = next
+        }
+        c.spread(mut k.flow, (next - t).to_f32(), mut solvent)
+        t = next
+        c.wet.now = t
+        if solvent.len() == 0 {
+            if end > aged { c.age_from(mut k, (end - aged).to_f32(), true, end) }
+            break
+        }
+    }
+    c.wet.now = end
+    c.skin_advance(start, end)
+}
+priv fn Canvas.wait_out_solvent(mut c: Canvas, mut k: DryScratch) needs { std.tasks.Tasks } {
+    while c.wet.has_solvent(c.f.w) {
+        let step = (c.wet.now.floor() + 1.0 - c.wet.now).to_f32()
+        c.wait_on_grid(mut k, if step > 0.0 { step } else { 1.0 })
+    }
+}
+
+/// The dirty rectangle, inside the canvas.
+priv fn Canvas.wet_box(c: Canvas) -> Option<Rect> {
+    let .Some(d) = c.wet.dirty else { return .None }
+    .Some(Rect.of(d.x0, d.y0, umin(d.x1, c.f.w), umin(d.y1, c.f.h)))
+}
+priv fn Canvas.age_from(mut c: Canvas, mut k: DryScratch, dt: f32, flow: bool, end: f64) needs { std.tasks.Tasks } {
+    let w = c.f.w
+    c.ensure_dry()
+    c.absorb_with(mut k, flow)
+    if dt > 0.0 { c.level_open(mut k) }
+    let low: f32 = if flow { std.f32.MIN_POSITIVE } else { 1e-5 }
+    if c.wet_box() is .Some(b) {
+        let drain = c.on.drain
+        let step = par_step(b.w() * b.h(), w)
+        let whole = if step == w { w } else { umax(b.h() * w, 1) }
+        let vol: [f32] = c.wet.vol
+        let hide: [[f32; 10]] = c.wet.hide
+        std.tasks.par_for_chunks_mut(mut c.wet.dry[b.y0 * w..b.y1 * w], whole) { q, part =>
+            for j in 0..part.len() / w {
+                let at = (b.y0 + q * (whole / w) + j) * w
+                for x in b.x0..b.x1 {
+                    let i = at + x
+                    if vol[i] >= low {
+                        let p = part[j * w + x]
+                        part[j * w + x].cure = pace_age(p.cure, dt, drying_rate(p.th, drying_lean_of(drain, hide[i]), hide[i][2]))
+                    }
+                }
+            }
+        }
+    }
+    if c.wet.tacky is .Some(b) {
+        let left = false
+        for y in b.y0..b.y1 {
+            for x in b.x0..b.x1 {
+                let i = y * w + x
+                if c.wet.dry[i].sub < 1.0 {
+                    c.wet.dry[i].sub += dt * c.wet.dry[i].srate
+                    left = left || c.wet.dry[i].sub < 1.0
+                }
+            }
+        }
+        if !left { c.wet.tacky = .None }
+    }
+    c.bake(mut k, false, end)
+}
+
+/// Each wet pixel's film averaged over about `FILM_MM`, for the rectangle, into `k.th`.
+priv fn Canvas.film_thickness(c: Canvas, mut k: DryScratch, b: Rect) needs { std.tasks.Tasks } {
+    let w = c.f.w
+    if b.is_empty() {
+        k.th.clear()
+        return
+    }
+    let q = FILM_MM / c.px_mm()
+    let r = umax((0.5 * ((1.0 + 6.0 * q * q).sqrt() - 1.0)).round().to_u64(), 1)
+    let pad = 2 * r
+    let ex = Rect.of(b.x0.saturating_sub(pad), b.y0.saturating_sub(pad), umin(b.x1 + pad, w), umin(b.y1 + pad, c.f.h))
+    let ew = ex.w()
+    let eh = ex.h()
+    vec_refill(mut k.v, ew * eh, 0.0)
+    vec_refill(mut k.m, ew * eh, 0.0)
+    for y in 0..eh {
+        let row = c.wet.vol.view_of()[(ex.y0 + y) * w + ex.x0..(ex.y0 + y) * w + ex.x1]
+        for x in 0..ew {
+            if row[x] >= 1e-5 {
+                k.v[y * ew + x] = row[x]
+                k.m[y * ew + x] = 1.0
+            }
+        }
+    }
+    k.settle.blur.twice(k.v, ew, eh, r, mut k.mid, mut k.bv)
+    k.settle.blur.twice(k.m, ew, eh, r, mut k.mid, mut k.bm)
+    let bw = b.w()
+    vec_refill(mut k.th, bw * b.h(), 0.0)
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = (y - ex.y0) * ew + x - ex.x0
+            if k.m[i] > 0.0 { k.th[(y - b.y0) * bw + x - b.x0] = k.bv[i] / fmax(k.bm[i], 1e-6) }
+        }
+    }
+}
+
+pub fn Canvas.drying_at(c: Canvas, x: f32, y: f32) -> Stage { c.stage_at_index(c.f.index(x, y)) }
+pub fn Canvas.stages(c: Canvas) -> Vec<Stage> { Vec.from_fn(c.f.w * c.f.h) { i => c.stage_at_index(i) } }
+/// The shares of the kept part that are open, setting, tacky and dry.
+pub fn Canvas.stage_shares(c: Canvas) -> [f64; 4] {
+    let n: [f64; 4] = [0.0; 4]
+    let k = c.keep
+    for y in k.y0..k.y1 {
+        for x in k.x0..k.x1 {
+            let s: u64 = match c.stage_at_index(y * c.f.w + x) {
+                .Open => 0
+                .Setting => 1
+                .Tacky => 2
+                .Dry => 3
+            }
+            n[s] += 1.0
+        }
+    }
+    let t = dmax(n[0] + n[1] + n[2] + n[3], 1.0)
+    [n[0] / t, n[1] / t, n[2] / t, n[3] / t]
+}
+pub fn Canvas.stage_at_index(c: Canvas, i: u64) -> Stage {
+    let p = if c.wet.dry.len() > 0 { c.wet.dry[i] } else { DRY_FRESH }
+    if c.wet.vol[i] >= 1e-3 { return if p.cure < 0.5 * GEL { .Open } else { .Setting } }
+    if p.sub < 1.0 { .Tacky } else { .Dry }
+}
+
+/// Waits until everything is touch-dry.
+pub fn Canvas.dry(mut c: Canvas) needs { std.tasks.Tasks } {
+    let k = DryScratch.new()
+    if c.wet.has_solvent(c.f.w) { c.wait_out_solvent(mut k) }
+    if c.wet.dirty.is_some() { c.ensure_dry() }
+    if c.wet.dry.len() > 0 { c.absorb_with(mut k, false) }
+    c.level_open(mut k)
+    let w = c.f.w
+    let left: f32 = 0.0
+    if c.wet_box() is .Some(b) {
+        let rows: Vec<f32> = Vec.filled(b.h(), 0.0)
+        let step = if b.w() * b.h() >= SURFACE_PAR_MIN { 1 } else { umax(b.h(), 1) }
+        std.tasks.par_for_chunks_mut(mut rows, step) { q, part =>
+            for j in 0..part.len() {
+                for x in b.x0..b.x1 {
+                    let i = (b.y0 + q * step + j) * w + x
+                    if c.wet.vol[i] >= 1e-5 {
+                        let p = c.wet.dry[i]
+                        let hd = c.wet.hide[i]
+                        part[j] = fmax(part[j], pace_to_dry(p.cure, drying_rate(p.th, drying_lean_of(c.on.drain, hd), hd[2])))
+                    }
+                }
+            }
+        }
+        for m in rows { left = fmax(left, m) }
+    }
+    if c.wet.tacky is .Some(b) {
+        for y in b.y0..b.y1 {
+            for x in b.x0..b.x1 {
+                let p = c.wet.dry[y * w + x]
+                if p.sub < 1.0 {
+                    left = fmax(left, (1.0 - p.sub) / fmax(p.srate, 1e-9))
+                    c.wet.dry[y * w + x].sub = 1.0
+                }
+            }
+        }
+        c.wet.tacky = .None
+    }
+    let start = c.wet.now
+    c.bake(mut k, true, start)
+    c.wet.now += left.to_f64()
+    c.skin_advance(start, c.wet.now)
+}
+
+/// Reads what strokes did since the last look into the drying records: worked paint levels anew,
+/// and new or thicker films dry by their new thickness.
+priv fn Canvas.absorb_with(mut c: Canvas, mut k: DryScratch, flow: bool) needs { std.tasks.Tasks } {
+    let .Some(b) = c.wet_box() else {
+        c.wet.mark = c.wet.current
+        return
+    }
+    let w = c.f.w
+    let mark = c.wet.mark
+    let par = b.w() * b.h() >= SURFACE_PAR_MIN
+    let rows: Vec<u8> = Vec.filled(b.h(), 0)
+    let step = if par { 1 } else { umax(b.h(), 1) }
+    std.tasks.par_for_chunks_mut(mut rows, step) { q, part =>
+        for j in 0..part.len() {
+            for x in b.x0..b.x1 {
+                let i = (b.y0 + q * step + j) * w + x
+                let v = c.wet.vol[i]
+                if v >= 1e-5 && (c.wet.touched[i] > mark || c.wet.stroke[i] > mark || c.wet.dry[i].seen != v || c.wet.dry[i].th <= 0.0) {
+                    part[j] = 1
+                    break
+                }
+            }
+        }
+    }
+    if (rows.any { r => r > 0 }) { c.film_thickness(mut k, b) } else { k.th.clear() }
+    let bw = b.w()
+    let whole = if par { w } else { umax(b.h() * w, 1) }
+    let vol: [f32] = c.wet.vol
+    let touched: [u32] = c.wet.touched
+    let stroke: [u32] = c.wet.stroke
+    let th: [f32] = k.th
+    std.tasks.par_for_chunks_mut(mut c.wet.dry[b.y0 * w..b.y1 * w], whole) { q, part =>
+        for j in 0..part.len() / w {
+            let y = q * (whole / w) + j
+            for x in b.x0..b.x1 {
+                let i = (b.y0 + y) * w + x
+                let v = vol[i]
+                let p = part[j * w + x]
+                if !(v >= 1e-5) {
+                    if !(flow && v > 0.0) { part[j * w + x] = DryPx { cure: 0.0, lev: SET_TIME, seen: 0.0, th: 0.0, ..p } }
+                    continue
+                }
+                let worked = touched[i] > mark || stroke[i] > mark || p.seen != v
+                if worked { p.lev = SET_TIME * drying_fluid(p.cure) }
+                if worked || p.th <= 0.0 { p.th = th[y * bw + x - b.x0] }
+                p.seen = v
+                part[j * w + x] = p
+            }
+        }
+    }
+    c.wet.mark = c.wet.current
+}
+
+priv fn Canvas.clear_bare_solvent(mut c: Canvas, ex: Rect) {
+    for y in ex.y0..ex.y1 { for i in y * c.f.w + ex.x0..y * c.f.w + ex.x1 { if c.wet.vol[i] == 0.0 { c.wet.solv[i] = 0.0 } } }
+}
+/// The dirty rectangle and 2 mm around it.
+priv fn Canvas.bake_box(c: Canvas, b: Rect) -> Rect {
+    let pad = umax((2.0 / c.px_mm()).ceil().to_u64(), 2)
+    Rect.of(b.x0.saturating_sub(pad), b.y0.saturating_sub(pad), umin(b.x1 + pad, c.f.w), umin(b.y1 + pad, c.f.h))
+}
+
+/// Levels fresh films under their own weight, once, carrying their pigment along.
+priv fn Canvas.level_open(mut c: Canvas, mut k: DryScratch) needs { std.tasks.Tasks } {
+    let .Some(b) = c.wet_box() else { return }
+    let w = c.f.w
+    let ex = c.bake_box(b)
+    let open = false
+    for y in ex.y0..ex.y1 {
+        for i in y * w + ex.x0..y * w + ex.x1 {
+            if c.wet.vol[i] >= 1e-5 && c.wet.dry[i].lev > 0.0 {
+                open = true
+                break
+            }
+        }
+        if open { break }
+    }
+    if !open { return }
+    let ew = ex.w()
+    let n = ew * ex.h()
+    let drain = c.on.drain
+    vec_fit(mut k.add, n)
+    vec_fit(mut k.stiff, n)
+    vec_fit(mut k.sets, n)
+    vec_fit(mut k.fluid, if drain { n } else { 0 })
+    for y in ex.y0..ex.y1 {
+        for x in ex.x0..ex.x1 {
+            let i = y * w + x
+            let j = (y - ex.y0) * ew + x - ex.x0
+            k.add[j] = if c.wet.vol[i] >= 1e-5 { c.wet.vol[i] * COAT_UM } else { 0.0 }
+            k.stiff[j] = c.wet.hide[i][1]
+            k.sets[j] = c.wet.dry[i].lev
+            if drain { k.fluid[j] = 1.0 - fclamp(c.wet.hide[i][7], 0.0, 1.0) }
+        }
+    }
+    k.transport.clear()
+    let film = SettleFilm { add: k.add, stiff: k.stiff, sets: k.sets, fluid: if drain { Option.Some(k.fluid.view_of()) } else { Option.None } }
+    let t = c.settle_with_transport(mut k.settle, ex, film, mut k.transport)
+    c.transport_settled(ex, k.add, t, k.transport)
+    for y in ex.y0..ex.y1 {
+        for x in ex.x0..ex.x1 {
+            let i = y * w + x
+            let j = (y - ex.y0) * ew + x - ex.x0
+            if k.add[j] > 0.0 {
+                c.wet.vol[i] = t[j] / COAT_UM
+                c.wet.dry[i].seen = c.wet.vol[i]
+                c.wet.dry[i].lev = 0.0
+            }
+        }
+    }
+}
+/// Moves pigment, oil and cure with the film that levelled.
+pub fn Canvas.transport_settled(mut c: Canvas, ex: Rect, add: [f32], t: [f32], transport: [Transfer]) {
+    let w = c.f.w
+    let ew = ex.w()
+    let volumes = std.slice.to_vec(add)
+    let packed: Vec<f32> = Vec.from_fn(add.len()) { j => add[j] * c.wet.hide[(ex.y0 + j / ew) * w + ex.x0 + j % ew][7] }
+    let timed = c.wet.dry.len() > 0
+    for q in transport {
+        let i = (ex.y0 + q.from / ew) * w + ex.x0 + q.from % ew
+        let j = (ex.y0 + q.to / ew) * w + ex.x0 + q.to % ew
+        let prop = if c.on.drain { take_from(mut c.wet.hide[i], volumes[q.from], q.um) } else { fluid_of(c.wet.hide[i]) }
+        let volume = volumes[q.to] + q.um
+        let weight = q.um / volume
+        if timed { c.wet.dry[j].cure += (c.wet.dry[i].cure - c.wet.dry[j].cure) * weight }
+        let source = std.mem.replace(mut c.wet.lat[i], Latent.empty())
+        c.wet.lat[j].blend_color(source, weight)
+        c.wet.lat[j].blend_parts(source, weight)
+        c.wet.lat[i] = move source
+        for h in 0..10 { c.wet.hide[j][h] += (prop[h] - c.wet.hide[j][h]) * weight }
+        volumes[q.from] -= q.um
+        volumes[q.to] = volume
+    }
+    for j in 0..t.len() { if t[j] > 0.0 { c.wet.hide[(ex.y0 + j / ew) * w + ex.x0 + j % ew][7] = packed[j] / t[j] } }
+}
+
+/// Turns gelled films (or, with `all`, every film) into dry paint: the surface rises, the colour
+/// is laid over what was there, gloss and absorbency change.
+pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs { std.tasks.Tasks } {
+    let .Some(b) = c.wet_box() else { return }
+    let w = c.f.w
+    let ex = c.bake_box(b)
+    let ew = ex.w()
+    let eh = ex.h()
+    let n = ew * eh
+    let timed = c.wet.dry.len() > 0
+    let any = false
+    for y in ex.y0..ex.y1 {
+        if any { break }
+        for i in y * w + ex.x0..y * w + ex.x1 {
+            if c.wet.vol[i] >= 1e-5 && (all || (timed && c.wet.dry[i].cure >= GEL)) {
+                any = true
+                break
+            }
+        }
+    }
+    if !any {
+        if all {
+            c.wet.dirty = .None
+            for y in ex.y0..ex.y1 { for i in y * w + ex.x0..y * w + ex.x1 { if c.wet.vol[i] < 1e-5 { c.wet.vol[i] = 0.0 } } }
+            c.clear_bare_solvent(ex)
+        }
+        return
+    }
+    let drain = c.on.drain
+    vec_refill(mut k.add, n, 0.0)
+    vec_refill(mut k.oil, n, 1.0)
+    vec_refill(mut k.rates, if all { 0 } else { n }, 0.0)
+    for y in 0..eh {
+        for x in 0..ew {
+            let i = (ex.y0 + y) * w + ex.x0 + x
+            let v = c.wet.vol[i]
+            if !(v >= 1e-5 && (all || (timed && c.wet.dry[i].cure >= GEL))) { continue }
+            let j = y * ew + x
+            let hd = c.wet.hide[i]
+            k.add[j] = v * COAT_UM
+            k.oil[j] = if drain { surface_oil(hd) * PACKED_OIL / fmax(hd[5], 0.05) } else { hd[4] }
+            if !all { k.rates[j] = drying_rate(c.wet.dry[i].th, drying_lean_of(drain, hd), hd[2]) * pace_set() }
+            c.height[i] += k.add[j]
+            let coats = k.add[j] / COAT_UM
+            c.gloss[i] += (smoothstep(0.15, 1.3, k.oil[j]) - c.gloss[i]) * smoothstep(0.05, 0.6, coats)
+            c.absorb[i] *= exact_exp(-coats / 0.4)
+        }
+    }
+    c.surf_gen += 1
+    if all { c.wet.dirty = .None }
+    bake_cover(c.wet, w, ex, mut k.cover, mut k.prev)
+    c.bake_colors(ex, k.add, k.cover)
+    for y in 0..eh {
+        for x in 0..ew {
+            let i = (ex.y0 + y) * w + ex.x0 + x
+            let j = y * ew + x
+            if c.wet.vol[i] < 1e-5 {
+                if all {
+                    c.wet.vol[i] = 0.0
+                    c.wet.cover[i] = 1.0
+                }
+                continue
+            }
+            if k.add[j] <= 0.0 { continue }
+            c.film[i] += k.add[j] / COAT_UM
+            c.wet.vol[i] = 0.0
+            c.wet.cover[i] = 1.0
+        }
+    }
+    c.clear_bare_solvent(ex)
+    if c.skins() {
+        for j in 0..n {
+            if k.add[j] > 0.0 {
+                let i = (ex.y0 + j / ew) * w + ex.x0 + j % ew
+                c.skin_bake(i, k.add[j], if timed { c.wet.dry[i].cure } else { 0.0 }, end)
+            }
+        }
+    }
+    if !timed { return }
+    for y in 0..eh {
+        let x0: u64 = 0
+        let x1: u64 = 0
+        for x in ex.x0..ex.x1 {
+            let j = y * ew + x - ex.x0
+            if k.add[j] <= 0.0 { continue }
+            let i = (ex.y0 + y) * w + x
+            let p = c.wet.dry[i]
+            let q = DryPx { cure: 0.0, lev: SET_TIME, seen: 0.0, sub: 1.0, srate: p.srate, th: 0.0 }
+            if !(all || p.cure >= 1.0) {
+                q.sub = p.cure
+                q.srate = k.rates[j]
+                if x1 == 0 { x0 = x }
+                x1 = x + 1
+            }
+            c.wet.dry[i] = q
+        }
+        if x1 > 0 { bounds_grow(mut c.wet.tacky, Rect.of(x0, ex.y0 + y, x1, ex.y0 + y + 1)) }
+    }
+}
+/// How much of each pixel its film covers, gaps between covered neighbours closed.
+priv fn bake_cover(wet: Wet, w: u64, ex: Rect, mut cv: Vec<f32>, mut prev: Vec<f32>) {
+    let ew = ex.w()
+    let eh = ex.h()
+    vec_fit(mut cv, ew * eh)
+    let partial = false
+    for y in 0..eh {
+        for x in 0..ew {
+            let i = (ex.y0 + y) * w + ex.x0 + x
+            let v: f32 = if wet.vol[i] >= 1e-5 { wet.cover[i] } else { 0.0 }
+            partial = partial || (v > 0.0 && v < 1.0)
+            cv[y * ew + x] = v
+        }
+    }
+    if !partial { return }
+    for _ in 0..2 {
+        vec_fit(mut prev, ew * eh)
+        let _ = std.slice.copy_from(mut prev, cv)
+        for y in 1..umax(eh, 1) - 1 {
+            for x in 1..umax(ew, 1) - 1 {
+                let j = y * ew + x
+                let v = prev[j]
+                if v >= 1.0 || v <= 0.0 { continue }
+                v = fmax(v, fmin(prev[j - 1], prev[j + 1]))
+                v = fmax(v, fmin(prev[j - ew], prev[j + ew]))
+                v = fmax(v, fmin(prev[j - ew - 1], prev[j + ew + 1]))
+                cv[j] = fmax(v, fmin(prev[j - ew + 1], prev[j + ew - 1]))
+            }
+        }
+    }
+}
+/// Lays the films `add` (um) over the picture's colours.
+priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) needs { std.tasks.Tasks } {
+    let w = c.f.w
+    let ew = ex.w()
+    let px_um = c.px_mm() * 1000.0
+    let par = ew * ex.h() >= SURFACE_PAR_MIN
+    if c.on.glaze_film {
+        if c.backing.len() == 0 { c.backing = Vec.from_fn(c.f.h) { _ => BackingRow.new(w) } }
+        let px: [[f32; 3]] = c.px
+        let lat: [Latent] = c.wet.lat
+        let hide: [[f32; 10]] = c.wet.hide
+        let step = if par { 1 } else { ex.h() }
+        std.tasks.par_for_chunks_mut(mut c.backing[ex.y0..ex.y1], step) { q, rows =>
+            for j in 0..rows.len() {
+                let y = q * step + j
+                for x in ex.x0..ex.x1 {
+                    let at = y * ew + x - ex.x0
+                    if add[at] <= 0.0 { continue }
+                    let i = (ex.y0 + y) * w + x
+                    let ti = add[at] / COAT_UM
+                    let layer = rows[j].get(x).under(px[i]).over_wet(lat[i], hide[i][0], ti, bead_cover(cover[at], ti, px_um))
+                    rows[j].set(x, layer)
+                }
+            }
+        }
+        for y in 0..ex.h() { for x in ex.x0..ex.x1 { if add[y * ew + x - ex.x0] > 0.0 { c.px[(ex.y0 + y) * w + x] = c.backing[ex.y0 + y].color_at(x) } } }
+        return
+    }
+    let lat: [Latent] = c.wet.lat
+    let hide: [[f32; 10]] = c.wet.hide
+    let step = if par { w } else { ex.h() * w }
+    std.tasks.par_for_chunks_mut(mut c.px[ex.y0 * w..ex.y1 * w], step) { q, part =>
+        for j in 0..part.len() {
+            let x = j % w
+            if x < ex.x0 || x >= ex.x1 { continue }
+            let at = (q * step + j) / w * ew + x - ex.x0
+            if add[at] <= 0.0 { continue }
+            let i = ex.y0 * w + q * step + j
+            let ti = add[at] / COAT_UM
+            part[j] = over_latent(lat[i], hide[i][0], part[j], ti, bead_cover(cover[at], ti, px_um), false)
+        }
+    }
+}
+/// Dries a brushed ground: it settles as a priming does, and leaves gloss and absorbency to
+/// `ground_finish`.
+pub fn Canvas.dry_ground(mut c: Canvas) needs { std.tasks.Tasks } {
+    let .Some(b) = c.wet_box() else { return }
+    let w = c.f.w
+    let ex = c.bake_box(b)
+    let ew = ex.w()
+    let n = ew * ex.h()
+    let k = DryScratch.new()
+    c.film_thickness(mut k, b)
+    let left: f32 = 0.0
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = y * w + x
+            if c.wet.vol[i] >= 1e-5 { left = fmax(left, pace_to_dry(0.0, drying_rate(k.th[(y - b.y0) * b.w() + x - b.x0], c.wet.hide[i][1], c.wet.hide[i][2]))) }
+        }
+    }
+    let add: Vec<f32> = Vec.filled(n, 0.0)
+    let stiff: Vec<f32> = Vec.filled(n, 0.5)
+    for j in 0..n {
+        let i = (ex.y0 + j / ew) * w + ex.x0 + j % ew
+        if c.wet.vol[i] >= 1e-5 {
+            add[j] = c.wet.vol[i] * COAT_UM
+            stiff[j] = c.wet.hide[i][1]
+        }
+    }
+    let t = c.settle(ex, add, stiff)
+    bake_cover(c.wet, w, ex, mut k.cover, mut k.prev)
+    let films: Vec<f32> = Vec.from_fn(n) { j => if add[j] > 0.0 { fmax(t[j], 1e-30) } else { 0.0 } }
+    c.bake_colors(ex, films, k.cover)
+    for j in 0..n {
+        let i = (ex.y0 + j / ew) * w + ex.x0 + j % ew
+        if add[j] > 0.0 { c.film[i] += t[j] / COAT_UM }
+        c.wet.vol[i] = 0.0
+        c.wet.cover[i] = 1.0
+        c.wet.solv[i] = 0.0
+    }
+    c.wet.dirty = .None
+    c.wet.now += left.to_f64()
+}

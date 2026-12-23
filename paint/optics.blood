@@ -1,0 +1,299 @@
+/// The painting under a lamp: slopes shade, ridges cast shadows, wet paint shines.
+namespace paint
+
+const DEGREE: f32 = 0.017_453_292
+
+/// A surface (um at each pixel) ready to be lit from any side.
+pub struct PreparedLighting {
+    w: u64
+    h: u64
+    um_px: f32
+    hi: f32
+    lo: f32
+    /// The surface smoothed a little, which casts and catches shadows, and its highest point.
+    shade_surface: Vec<f32>
+    shade_hi: f32
+    surface: Vec<f32>
+}
+pub fn PreparedLighting.new(move surface: Vec<f32>, w: u64, h: u64, um_px: f32) -> PreparedLighting needs { std.tasks.Tasks } {
+    let hi = std.f32.MIN
+    let lo = std.f32.MAX
+    for v in surface {
+        hi = fmax(v, hi)
+        lo = fmin(v, lo)
+    }
+    let shade_surface = box_blur(surface, w, h, 1)
+    let shade_hi = std.f32.MIN
+    for v in shade_surface { shade_hi = fmax(v, shade_hi) }
+    PreparedLighting { w, h, um_px, hi, lo, shade_surface: move shade_surface, shade_hi, surface: move surface }
+}
+/// The surface's normal at a pixel, steep slopes softened; `k` is 0.5 / um per pixel.
+@inline
+pub fn PreparedLighting.normal(l: PreparedLighting, x: u64, y: u64, k: f32) -> [f32; 3] {
+    let z: [f32] = l.surface
+    let row = y * l.w
+    let dx0 = (z[row + umin(x + 1, l.w - 1)] - z[row + x.saturating_sub(1)]) * k
+    let dy0 = (z[umin(y + 1, l.h - 1) * l.w + x] - z[y.saturating_sub(1) * l.w + x]) * k
+    let g = (dx0 * dx0 + dy0 * dy0).sqrt()
+    let soft = 1.0 / (1.0 + g / 1.2)
+    let dx = dx0 * soft
+    let dy = dy0 * soft
+    let m = (dx * dx + dy * dy + 1.0).sqrt()
+    [-dx / m, -dy / m, 1.0 / m]
+}
+
+/// A lamp over a surface, and the way from any pixel towards it, a step a pixel.
+struct Lamp {
+    dir: [f32; 3]
+    /// Half way between the lamp and the eye.
+    half: [f32; 3]
+    grazing: bool
+    rise: f32
+    ambient: f32
+    strength: f32
+    steps: Vec<LampStep>
+}
+@derive(Copy)
+struct LampStep { rise: f32, x: f32, y: f32 }
+
+/// `azimuth` turns anticlockwise from the right; `elevation` is 0 (in the canvas's plane, lighting
+/// only slopes turned to it) to 90 (overhead, casting no shadow).
+priv fn PreparedLighting.lamp(l: PreparedLighting, azimuth: f32, elevation0: f32, strength: f32) -> Lamp {
+    let ambient = lerp(0.3, 0.55, smoothstep(10.0, 55.0, elevation0))
+    let elevation = fclamp(elevation0, 0.0, 90.0)
+    let overhead = elevation >= 90.0
+    let grazing = elevation <= 1e-3
+    let az = azimuth * DEGREE
+    let el = elevation * DEGREE
+    let d: [f32; 3] = if overhead { [0.0, 0.0, 1.0] } else if grazing { [exact_sin_cos(az).1, -exact_sin(az), 0.0] } else { [exact_sin_cos(el).1 * exact_sin_cos(az).1, -exact_sin_cos(el).1 * exact_sin(az), exact_sin(el)] }
+    let rise: f32 = if overhead || grazing { 0.0 } else { el.to_f64().tan().to_f32() * l.um_px }
+    let m = (d[0] * d[0] + d[1] * d[1]).sqrt()
+    let march = m > 1e-6 && (rise > 0.0 || grazing)
+    let far = l.w + l.h
+    let n: u64 = if !march { 0 } else if grazing { far } else { umin(umax(((l.hi - l.lo) / rise).ceil().to_u64(), 1), far) }
+    let sx: f32 = if march { d[0] / m } else { 0.0 }
+    let sy: f32 = if march { d[1] / m } else { 0.0 }
+    let hz = d[2] + 1.0
+    let hm = (d[0] * d[0] + d[1] * d[1] + hz * hz).sqrt()
+    Lamp {
+        dir: d, half: [d[0] / hm, d[1] / hm, hz / hm], grazing, rise, ambient, strength,
+        steps: Vec.from_fn(n) { i =>
+            let s = (i + 1).to_f32()
+            LampStep { rise: rise * s, x: sx * s, y: sy * s }
+        },
+    }
+}
+@inline
+priv fn lamp_round(v: f32) -> u64 {
+    let whole = v.to_u64()
+    if v - whole.to_f32() >= 0.5 { whole + 1 } else { whole }
+}
+/// How much of the lamp pixel `x`, `y` sees past the ridges, of which none in its way is above `top`.
+priv fn PreparedLighting.open(l: PreparedLighting, a: Lamp, top: f32, x: u64, y: u64) -> f32 {
+    let z: [f32] = l.shade_surface
+    let h0 = z[y * l.w + x]
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    let w = l.w.to_f32()
+    let h = l.h.to_f32()
+    let lit: f32 = 1.0
+    for s in a.steps {
+        let ray = h0 + s.rise
+        if ray >= top || lit == 0.0 { break }
+        let px = fx + s.x
+        let py = fy + s.y
+        if px < 0.0 || py < 0.0 || px >= w || py >= h { break }
+        let over = z[umin(lamp_round(py), l.h - 1) * l.w + umin(lamp_round(px), l.w - 1)] - ray
+        if over > 0.0 { lit = if a.grazing { 0.0 } else { fmin(lit, 1.0 - fmin(over / (0.5 * a.rise), 1.0)) } }
+    }
+    lit
+}
+const LAMP_TILE: u64 = 32
+/// For each tile of pixels, the highest point that could stand between any of them and the lamp. For a `few` pixels it
+/// isn't worth looking: the highest of all does.
+priv fn PreparedLighting.tops(l: PreparedLighting, a: Lamp, few: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let tw = div_ceil(l.w, LAMP_TILE)
+    let th = div_ceil(l.h, LAMP_TILE)
+    let n = a.steps.len()
+    if few || n == 0 || n > 1024 { return Vec.filled(tw * th, l.shade_hi) }
+    let own: Vec<f32> = Vec.filled(tw * th, std.f32.MIN)
+    std.tasks.par_for_chunks_mut(mut own, tw) { ty, row =>
+        for y in ty * LAMP_TILE..umin((ty + 1) * LAMP_TILE, l.h) {
+            let z = l.shade_surface.view_of()[y * l.w..(y + 1) * l.w]
+            for tx in 0..tw {
+                let hi = row[tx]
+                for v in z[tx * LAMP_TILE..umin((tx + 1) * LAMP_TILE, l.w)] { hi = fmax(v, hi) }
+                row[tx] = hi
+            }
+        }
+    }
+    let far = a.steps[n - 1]
+    let tile = LAMP_TILE.to_f32()
+    // Tiles from a pixel's own to the farthest its way reaches, a pixel more for rounding.
+    let west = ((fmax(-far.x, 0.0) + 2.0) / tile).ceil().to_u64()
+    let east = ((fmax(far.x, 0.0) + 2.0) / tile).ceil().to_u64()
+    let north = ((fmax(-far.y, 0.0) + 2.0) / tile).ceil().to_u64()
+    let south = ((fmax(far.y, 0.0) + 2.0) / tile).ceil().to_u64()
+    Vec.from_fn(tw * th) { i =>
+        let hi = std.f32.MIN
+        for ty in (i / tw).saturating_sub(north)..umin(i / tw + south + 1, th) {
+            for tx in (i % tw).saturating_sub(west)..umin(i % tw + east + 1, tw) { hi = fmax(own[ty * tw + tx], hi) }
+        }
+        hi
+    }
+}
+/// Shades `row`, the colours from pixel `x0`, `y` on.
+priv fn PreparedLighting.shade_row(l: PreparedLighting, a: Lamp, tops: [f32], wet: [f32], x0: u64, y: u64, mut row: [[f32; 3]]) {
+    let at = y * l.w
+    let tw = div_ceil(l.w, LAMP_TILE)
+    let high: [f32] = tops[(y / LAMP_TILE) * tw..(y / LAMP_TILE + 1) * tw]
+    let z: [f32] = l.surface.view_of()[at..at + l.w]
+    let up: [f32] = l.surface.view_of()[y.saturating_sub(1) * l.w..(y.saturating_sub(1) + 1) * l.w]
+    let down: [f32] = l.surface.view_of()[umin(y + 1, l.h - 1) * l.w..(umin(y + 1, l.h - 1) + 1) * l.w]
+    let low: [f32] = l.shade_surface.view_of()[at..at + l.w]
+    let damp: [f32] = wet[at..at + l.w]
+    let first: f32 = if a.steps.len() > 0 { a.steps[0].rise } else { 0.0 }
+    let k = std.simd.f32x4.splat(0.5 / l.um_px)
+    let one = std.simd.f32x4.splat(1.0)
+    let none = std.simd.f32x4.splat(0.0)
+    let j: u64 = 0
+    while j < row.len() {
+        let x = x0 + j
+        // Four pixels at a time, but where one has no neighbour.
+        if x == 0 || x + 5 > l.w || j + 4 > row.len() {
+            row[j] = l.shade(a, high[x / LAMP_TILE], wet[at + x], x, y, row[j])
+            j += 1
+            continue
+        }
+        let dx0 = (std.simd.f32x4.load_slice(z, x + 1) - std.simd.f32x4.load_slice(z, x - 1)) * k
+        let dy0 = (std.simd.f32x4.load_slice(down, x) - std.simd.f32x4.load_slice(up, x)) * k
+        let g = std.simd.f32x4.sqrt(dx0 * dx0 + dy0 * dy0)
+        let soft = one / (one + g / std.simd.f32x4.splat(1.2))
+        let dx = dx0 * soft
+        let dy = dy0 * soft
+        let m = std.simd.f32x4.sqrt(dx * dx + dy * dy + one)
+        let n0 = -dx / m
+        let n1 = -dy / m
+        let n2 = one / m
+        let ndl = std.simd.f32x4.max(n0 * std.simd.f32x4.splat(a.dir[0]) + n1 * std.simd.f32x4.splat(a.dir[1]) + n2 * std.simd.f32x4.splat(a.dir[2]), none)
+        let lit = one
+        if a.steps.len() > 0 {
+            let top = fmax(high[x / LAMP_TILE], high[(x + 3) / LAMP_TILE])
+            let shut = (std.simd.f32x4.load_slice(low, x) + std.simd.f32x4.splat(first) < std.simd.f32x4.splat(top)).bitmask()
+            if shut != 0 {
+                let see: [f32; 4] = [1.0; 4]
+                for q in 0..4u64 { if (shut >> q.to_u32()) & 1 != 0 { see[q] = l.open(a, top, x + q, y) } }
+                lit = std.simd.f32x4.from_array(see)
+            }
+        }
+        let direct = if a.grazing { ndl * lit } else { ndl * lit / std.simd.f32x4.splat(a.dir[2]) }
+        let diffuse = std.simd.f32x4.min(std.simd.f32x4.splat(a.ambient) + std.simd.f32x4.splat(1.0 - a.ambient) * direct, std.simd.f32x4.splat(1.6))
+        let shade = std.simd.f32x4.max(one + std.simd.f32x4.splat(a.strength) * (diffuse - one), none)
+        let ndh = std.simd.f32x4.max(n0 * std.simd.f32x4.splat(a.half[0]) + n1 * std.simd.f32x4.splat(a.half[1]) + n2 * std.simd.f32x4.splat(a.half[2]), none)
+        let e2 = ndh * ndh
+        let e4 = e2 * e2
+        let e8 = e4 * e4
+        let e16 = e8 * e8
+        let shine = std.simd.f32x4.splat(0.02) + std.simd.f32x4.splat(0.10) * std.simd.f32x4.min(std.simd.f32x4.load_slice(damp, x) * std.simd.f32x4.splat(4.0), one)
+        let spec = shine * (e8 * (e16 * e16)) * lit
+        let sh = std.simd.f32x4.to_array(shade)
+        let sp = std.simd.f32x4.to_array(spec)
+        for q in 0..4u64 {
+            let p = row[j + q]
+            row[j + q] = [fmax(p[0] * sh[q] + sp[q], 0.0), fmax(p[1] * sh[q] + sp[q], 0.0), fmax(p[2] * sh[q] + sp[q], 0.0)]
+        }
+        j += 4
+    }
+}
+priv fn PreparedLighting.shade(l: PreparedLighting, a: Lamp, top: f32, wet: f32, x: u64, y: u64, p: [f32; 3]) -> [f32; 3] {
+    let n = l.normal(x, y, 0.5 / l.um_px)
+    let ndl = fmax(n[0] * a.dir[0] + n[1] * a.dir[1] + n[2] * a.dir[2], 0.0)
+    let lit = l.open(a, top, x, y)
+    let direct = if a.grazing { ndl * lit } else { ndl * lit / a.dir[2] }
+    let diffuse = fmin(a.ambient + (1.0 - a.ambient) * direct, 1.6)
+    let shade = fmax(1.0 + a.strength * (diffuse - 1.0), 0.0)
+    let ndh = fmax(n[0] * a.half[0] + n[1] * a.half[1] + n[2] * a.half[2], 0.0)
+    let e8 = sq(sq(sq(ndh)))
+    let spec = (0.02 + 0.10 * fmin(wet * 4.0, 1.0)) * (e8 * sq(sq(e8))) * lit
+    [fmax(p[0] * shade + spec, 0.0), fmax(p[1] * shade + spec, 0.0), fmax(p[2] * shade + spec, 0.0)]
+}
+/// The colours of a rectangle (end exclusive) as the lamp shows them. The whole surface still
+/// casts its shadows.
+pub fn PreparedLighting.lit_region(l: PreparedLighting, color: [[f32; 3]], wet: [f32], r: Rect, azimuth: f32, elevation: f32, strength: f32) -> Vec<[f32; 3]> needs { std.tasks.Tasks } requires r.x0 <= r.x1 && r.x1 <= l.w {
+    let w = r.w()
+    let out: Vec<[f32; 3]> = Vec.filled(w * r.h(), [0.0; 3])
+    if out.len() == 0 { return out }
+    let a = l.lamp(azimuth, elevation, strength)
+    let tops = l.tops(a, out.len() * 16 < l.w * l.h)
+    std.tasks.par_for_chunks_mut(mut out, div_ceil(4096, w) * w) { q, part =>
+        for j in 0..part.len() / w {
+            let y = r.y0 + q * div_ceil(4096, w) + j
+            for x in 0..w { part[j * w + x] = color[y * l.w + r.x0 + x] }
+            l.shade_row(a, tops, wet, r.x0, y, mut part[j * w..(j + 1) * w])
+        }
+    }
+    out
+}
+pub fn PreparedLighting.lit(l: PreparedLighting, color: [[f32; 3]], wet: [f32], azimuth: f32, elevation: f32, strength: f32) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    l.lit_region(color, wet, Rect.of(0, 0, l.w, l.h), azimuth, elevation, strength)
+}
+/// The same over colours that aren't needed again.
+pub fn PreparedLighting.lit_owned(l: PreparedLighting, move color: Vec<[f32; 3]>, wet: [f32], azimuth: f32, elevation: f32, strength: f32) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    let a = l.lamp(azimuth, elevation, strength)
+    let tops = l.tops(a, false)
+    std.tasks.par_for_chunks_mut(mut color, l.w) { y, row => l.shade_row(a, tops, wet, 0, y, mut row) }
+    color
+}
+
+/// A view kept at full strength, and the lamp (azimuth, elevation) it was lit by.
+struct PreparedView { azimuth: f32, elevation: f32, px: Vec<[f32; 3]> }
+/// A canvas as it looked at one moment, ready to be lit.
+pub struct PreparedOptics { f: Frame, px: Vec<[f32; 3]>, wet: Vec<f32>, lighting: PreparedLighting, view_lit: Option<PreparedView> }
+pub fn PreparedOptics.new(f: Frame, um_px: f32, move color: Vec<[f32; 3]>, move surface: Vec<f32>, move wet: Vec<f32>) -> PreparedOptics needs { std.tasks.Tasks } {
+    PreparedOptics { f, px: move color, wet: move wet, lighting: PreparedLighting.new(move surface, f.w, f.h, um_px), view_lit: .None }
+}
+pub fn PreparedOptics.frame(o: PreparedOptics) -> Frame { o.f }
+pub fn PreparedOptics.dimensions(o: PreparedOptics) -> (u64, u64) { (o.f.w, o.f.h) }
+pub fn PreparedOptics.color(o: PreparedOptics) -> [[f32; 3]] { o.px }
+/// Keeps the full-strength view by a lamp, for a caller that needs the whole frame now and crops
+/// of it later.
+pub fn PreparedOptics.with_light(move o: PreparedOptics, azimuth: f32, elevation: f32) -> PreparedOptics needs { std.tasks.Tasks } {
+    o.view_lit = .Some(PreparedView { azimuth, elevation, px: o.seen_lit(azimuth, elevation, 1.0) })
+    o
+}
+pub fn PreparedOptics.prepared_light(o: PreparedOptics, azimuth: f32, elevation: f32) -> Option<[[f32; 3]]> {
+    if o.view_lit is .Some(v) { if v.azimuth == azimuth && v.elevation == elevation { return .Some(v.px.view_of()) } }
+    .None
+}
+pub fn PreparedOptics.seen_lit(o: PreparedOptics, azimuth: f32, elevation: f32, strength: f32) -> Vec<[f32; 3]> needs { std.tasks.Tasks } { o.lighting.lit(o.px, o.wet, azimuth, elevation, strength) }
+pub fn PreparedOptics.lit_region(o: PreparedOptics, r: Rect, azimuth: f32, elevation: f32, strength: f32) -> Vec<[f32; 3]> needs { std.tasks.Tasks } { o.lighting.lit_region(o.px, o.wet, r, azimuth, elevation, strength) }
+
+/// The canvas seen under a lamp.
+pub fn Canvas.seen_lit(c: Canvas, azimuth: f32, elevation: f32, strength: f32) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    PreparedLighting.new(c.wet_surface(), c.f.w, c.f.h, c.px_mm() * 1000.0).lit_owned(c.seen(), c.wet.vol, azimuth, elevation, strength)
+}
+pub fn Canvas.prepare_optics(c: Canvas) -> PreparedOptics needs { std.tasks.Tasks } { PreparedOptics.new(c.f, c.px_mm() * 1000.0, c.seen(), c.wet_surface(), c.wet.vol.clone()) }
+
+test "four pixels at a time shade as one does, from every side" {
+    provide { std.tasks.PoolTasks } {
+        let (w, h) = (83u64, 71u64)
+        let bumps: Vec<f32> = Vec.from_fn(w * h) { i => (vnoise((i % w).to_f32() / 5.0, (i / w).to_f32() / 7.0, 3) * 90.0) + (if i % 97 == 0 { 60.0 } else { 0.0 }) }
+        let l = PreparedLighting.new(move bumps, w, h, 40.0)
+        let color: Vec<[f32; 3]> = Vec.from_fn(w * h) { i => [(i % 7).to_f32() / 7.0, 0.4, (i % 5).to_f32() / 5.0] }
+        let wet: Vec<f32> = Vec.from_fn(w * h) { i => (i % 11).to_f32() / 30.0 }
+        for (az, el) in [(135.0f32, 25.0f32), (115.0, 55.0), (-40.0, 6.0), (0.0, 90.0), (250.0, 0.0), (90.0, 1.0)] {
+            let a = l.lamp(az, el, 1.0)
+            let got = l.lit(color, wet, az, el, 1.0)
+            let part = l.lit_region(color, wet, Rect.of(9, 11, 60, 50), az, el, 1.0)
+            let few = l.lit_region(color, wet, Rect.of(20, 30, 29, 33), az, el, 1.0)
+            let same = true
+            for i in 0..w * h {
+                let want = l.shade(a, l.shade_hi, wet[i], i % w, i / w, color[i])
+                for q in 0..3 { same = same && want[q].to_bits() == got[i][q].to_bits() }
+            }
+            for i in 0..part.len() { same = same && part[i] == got[(11 + i / 51) * w + 9 + i % 51] }
+            for i in 0..few.len() { same = same && few[i] == got[(30 + i / 9) * w + 20 + i % 9] }
+            assert same
+        }
+    }
+}

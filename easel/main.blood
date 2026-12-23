@@ -1,0 +1,90 @@
+/// easel: a live Lua painting session over the claude-paint engine.
+namespace easel
+
+const USAGE_HEAD: str = "easel: a live painting session (see notes/easel_guide.md)\n\n"
+const USAGE_A: str = "  easel do '<lua>'  |  easel do -f chunk.lua  |  easel do - (stdin)     [--look] also looks afterwards
+  easel look [--crop x0,y0,x1,y1] [--mode value,squint,edges,mirror,relief,gallery] [--light az,el] [--grid [step]] [--size 1000] [--mask name[,name]]
+             [--survey]   the whole canvas at full detail, in tiles
+             [--compare <earlier look png>]   that look beside this one
+             [--ref <picture>]   the motif (a photo or study in the studio) beside the canvas, same view
+             [--hold <knife or pile> --at x,y]   (speculative) the loaded knife held up to the canvas there
+             [--hold <stick> --at x,y [--pose force,alt,azimuth[,roll] | --side direction]]   with paper and pastel: where a pastel stick held there would touch
+  easel look --palette   the palette board: every heap knifed out thick and smeared thin across a black stripe
+  easel probe --at x,y | --crop x0,y0,x1,y1   the paint there: color and value (sRGB 0-255), in gallery light too, and its drying"
+const USAGE_B: str = "  easel status        chunks, width, canvas
+  easel globals       the painting's globals, one a line: chunk that last set it, name, what it holds"
+const USAGE_C: str = "  easel frames on|off save a look after every chunk"
+const USAGE_DEV: str = "  easel run <file.lua> [--out path.png] [--light az,el | --gallery] [--look] [--state-digest digests.txt]
+                      replay at its width and write the PNG
+      [--checkpoint-out path.ckpt]   export the final finishable state after success
+      [--frames-every <s> --frames-dir <dir> [--frame-width 1000]]   and a frame per <s> of hand time
+      [--width <px>]   replay narrower, a preview for development (not the painting)
+  easel finish <save> <out.png> [--log painting.lua] [--coats C] [--no-varnish] [--no-cracks] [--relief]
+                      finish a closed session's save (out/easel/<name>/live.ckpt) without a replay
+  easel render-checkpoint <save.ckpt[.zst]> <out.png> [--mode color|gallery|relief] [--look] [--log painting.lua]
+                      render saved state without replay or aging (default gallery; --look uses look sizing)
+  easel tubes [--markdown]   the tubes in the box a new painting takes (--markdown: as a table)
+
+  A new painting takes its box from a file `box` next to this executable, else EASEL_BOX,
+  else the default tube box; its log names the box (a line \"--@ box <name>\"), and every
+  replay of the log uses that box.
+
+  A new painting is 2400 px wide, or the width in a file `width` next to this executable,
+  else EASEL_WIDTH (2400 or 4800); a log
+  painted at another width names it (a line \"--@ width <px>\"), and every replay uses it.
+
+  -s <name> (or EASEL_SESSION) picks the session; default: the last opened."
+
+fn usage(h: House) -> str {
+    if h.painter { return "$USAGE_HEAD  easel open          start or reattach; replays paintings/lua/painting.lua if it exists\n$USAGE_A\n  easel log           the painting so far (= paintings/lua/painting.lua)\n$USAGE_B\n  easel save [path] [--light az,el | --gallery]   the canvas as a PNG inside the studio (default out/easel/painting/painting.png), lit on its relief if asked\n$USAGE_C\n  easel close         end the session (the log stays)\n  easel note '<text>' | easel note - (stdin)    append a dated entry to notes/journal.md\n  easel tubes [--markdown]   the tubes in the box (--markdown: as a table)" }
+    "$USAGE_HEAD  easel open <name>    start or reattach; replays paintings/lua/<name>.lua if it exists\n                      (a new session named sketch... is a sketch, 600px)\n$USAGE_A\n  easel log           the session so far (= paintings/lua/<name>.lua)\n$USAGE_B\n  easel save [path] [--light az,el | --gallery]   the canvas as a PNG inside the studio (default out/easel/<name>/<name>.png), lit on its relief if asked\n$USAGE_C\n  easel check         replay the log from scratch and compare with the live canvas\n  easel close         end the session (the log stays)\n  easel note '<text>' | easel note - (stdin)    append a dated entry to notes/journal.md\n$USAGE_DEV"
+}
+
+/// The session named with `-s`, or by the environment; those words are taken out.
+fn take_session(h: House, mut args: Vec<str>) -> Option<str> needs { std.sys.Env } fails { Trouble } {
+    if h.painter {
+        for a in args { if a == "-s" || a == "--session" || a.starts_with("--session=") { fail trouble("easel: no option ${quoted(a)}: this studio has one painting, there are no sessions to pick\n\n${usage(h)}") } }
+        return .Some(PAINTING)
+    }
+    let name = std.sys.Env.var("EASEL_SESSION")
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    let taken = false
+    while i < args.len() {
+        if !taken && (args[i] == "-s" || args[i] == "--session") && i + 1 < args.len() { name = .Some(args[i + 1].clone()); taken = true; i += 2; continue }
+        rest.push(args[i].clone())
+        i += 1
+    }
+    args = move rest
+    name
+}
+
+fn dispatch() needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys } fails { Trouble } {
+    let h = House.load()?
+    let args = std.os.args()
+    let who = take_session(h, mut args)?
+    if args.is_empty() { say("${usage(h)}\n"); return }
+    let cmd = args[0].clone()
+    let rest = args.slice(1, args.len())
+    if cmd == "open" { open_session(h, rest)? }
+    else if cmd == "serve" { serve(h, rest)? }
+    else if cmd == "session" && rest.len() == 1 { work(h, rest[0])? }
+    else if cmd == "check-log" && rest.len() == 1 { check_log(h, rest[0])? }
+    else if cmd == "run" { run(h, rest)? }
+    else if cmd == "render-checkpoint" { render_checkpoint(h, rest)? }
+    else if cmd == "finish" { finish(h, rest)? }
+    else if cmd == "note" { note(h, rest, who)? }
+    else if cmd == "lock-journal" { lock_journal(h)? }
+    else if cmd == "hash-probe" { hash_probe() }
+    else if cmd == "tubes" { tubes(h, rest)? }
+    else if cmd == "help" || cmd == "-h" || cmd == "--help" { say("${usage(h)}\n") }
+    else if has(["do", "look", "probe", "log", "status", "globals", "save", "frames", "close", "check"], cmd) { client(h, cmd, rest, who)? }
+    else { fail trouble("easel: no command ${quoted(cmd)}\n\n${usage(h)}") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys } {
+        try { dispatch()? } catch { Trouble { msg } => { log_line(msg); return 1 } }
+    }
+    0
+}

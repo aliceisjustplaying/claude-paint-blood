@@ -1,0 +1,299 @@
+/// The library functions by number, and which name each has in which table.
+namespace lua
+
+pub const N_USER_OP: u32 = 0x80000000
+pub const N_CALL_USER: u32 = 0x80000001
+pub const N_IPAIRS_NEXT: u32 = 0x80000002
+pub const N_CODES_STRICT: u32 = 0x80000003
+pub const N_CODES_LAX: u32 = 0x80000004
+pub const N_STR_ADD: u32 = 0x80000005
+pub const N_STR_SUB: u32 = 0x80000006
+pub const N_STR_MUL: u32 = 0x80000007
+pub const N_STR_MOD: u32 = 0x80000008
+pub const N_STR_POW: u32 = 0x80000009
+pub const N_STR_DIV: u32 = 0x8000000a
+pub const N_STR_IDIV: u32 = 0x8000000b
+pub const N_STR_UNM: u32 = 0x8000000c
+pub const N_BASE_ASSERT: u32 = 0x8000000d
+pub const N_BASE_ERROR: u32 = 0x8000000e
+pub const N_BASE_GETMETATABLE: u32 = 0x8000000f
+pub const N_BASE_IPAIRS: u32 = 0x80000010
+pub const N_BASE_LOAD: u32 = 0x80000011
+pub const N_BASE_NEXT: u32 = 0x80000012
+pub const N_BASE_PAIRS: u32 = 0x80000013
+pub const N_BASE_PCALL: u32 = 0x80000014
+pub const N_BASE_WARN: u32 = 0x80000015
+pub const N_BASE_RAWEQUAL: u32 = 0x80000016
+pub const N_BASE_RAWLEN: u32 = 0x80000017
+pub const N_BASE_RAWGET: u32 = 0x80000018
+pub const N_BASE_RAWSET: u32 = 0x80000019
+pub const N_BASE_SELECT: u32 = 0x8000001a
+pub const N_BASE_SETMETATABLE: u32 = 0x8000001b
+pub const N_BASE_TONUMBER: u32 = 0x8000001c
+pub const N_BASE_TOSTRING: u32 = 0x8000001d
+pub const N_BASE_TYPE: u32 = 0x8000001e
+pub const N_BASE_XPCALL: u32 = 0x8000001f
+pub const N_STRING_BYTE: u32 = 0x80000020
+pub const N_STRING_CHAR: u32 = 0x80000021
+pub const N_STRING_FIND: u32 = 0x80000022
+pub const N_STRING_FORMAT: u32 = 0x80000023
+pub const N_STRING_GMATCH: u32 = 0x80000024
+pub const N_STRING_GSUB: u32 = 0x80000025
+pub const N_STRING_LEN: u32 = 0x80000026
+pub const N_STRING_LOWER: u32 = 0x80000027
+pub const N_STRING_MATCH: u32 = 0x80000028
+pub const N_STRING_REP: u32 = 0x80000029
+pub const N_STRING_REVERSE: u32 = 0x8000002a
+pub const N_STRING_SUB: u32 = 0x8000002b
+pub const N_STRING_UPPER: u32 = 0x8000002c
+pub const N_STRING_PACK: u32 = 0x8000002d
+pub const N_STRING_PACKSIZE: u32 = 0x8000002e
+pub const N_STRING_UNPACK: u32 = 0x8000002f
+pub const N_TABLE_CONCAT: u32 = 0x80000030
+pub const N_TABLE_CREATE: u32 = 0x80000031
+pub const N_TABLE_INSERT: u32 = 0x80000032
+pub const N_TABLE_PACK: u32 = 0x80000033
+pub const N_TABLE_UNPACK: u32 = 0x80000034
+pub const N_TABLE_REMOVE: u32 = 0x80000035
+pub const N_TABLE_MOVE: u32 = 0x80000036
+pub const N_TABLE_SORT: u32 = 0x80000037
+pub const N_MATH_ABS: u32 = 0x80000038
+pub const N_MATH_ACOS: u32 = 0x80000039
+pub const N_MATH_ASIN: u32 = 0x8000003a
+pub const N_MATH_ATAN: u32 = 0x8000003b
+pub const N_MATH_CEIL: u32 = 0x8000003c
+pub const N_MATH_COS: u32 = 0x8000003d
+pub const N_MATH_DEG: u32 = 0x8000003e
+pub const N_MATH_EXP: u32 = 0x8000003f
+pub const N_MATH_TOINTEGER: u32 = 0x80000040
+pub const N_MATH_FLOOR: u32 = 0x80000041
+pub const N_MATH_FMOD: u32 = 0x80000042
+pub const N_MATH_FREXP: u32 = 0x80000043
+pub const N_MATH_ULT: u32 = 0x80000044
+pub const N_MATH_LDEXP: u32 = 0x80000045
+pub const N_MATH_LOG: u32 = 0x80000046
+pub const N_MATH_MAX: u32 = 0x80000047
+pub const N_MATH_MIN: u32 = 0x80000048
+pub const N_MATH_MODF: u32 = 0x80000049
+pub const N_MATH_RAD: u32 = 0x8000004a
+pub const N_MATH_SIN: u32 = 0x8000004b
+pub const N_MATH_SQRT: u32 = 0x8000004c
+pub const N_MATH_TAN: u32 = 0x8000004d
+pub const N_MATH_TYPE: u32 = 0x8000004e
+pub const N_MATH_RANDOM: u32 = 0x8000004f
+pub const N_MATH_RANDOMSEED: u32 = 0x80000050
+pub const N_UTF8_OFFSET: u32 = 0x80000051
+pub const N_UTF8_CODEPOINT: u32 = 0x80000052
+pub const N_UTF8_CHAR: u32 = 0x80000053
+pub const N_UTF8_LEN: u32 = 0x80000054
+pub const N_UTF8_CODES: u32 = 0x80000055
+
+priv const LIB_NAMES: [(str, str, u32); 73] = [
+    ("_G", "assert", N_BASE_ASSERT)
+    ("_G", "error", N_BASE_ERROR)
+    ("_G", "getmetatable", N_BASE_GETMETATABLE)
+    ("_G", "ipairs", N_BASE_IPAIRS)
+    ("_G", "load", N_BASE_LOAD)
+    ("_G", "next", N_BASE_NEXT)
+    ("_G", "pairs", N_BASE_PAIRS)
+    ("_G", "pcall", N_BASE_PCALL)
+    ("_G", "warn", N_BASE_WARN)
+    ("_G", "rawequal", N_BASE_RAWEQUAL)
+    ("_G", "rawlen", N_BASE_RAWLEN)
+    ("_G", "rawget", N_BASE_RAWGET)
+    ("_G", "rawset", N_BASE_RAWSET)
+    ("_G", "select", N_BASE_SELECT)
+    ("_G", "setmetatable", N_BASE_SETMETATABLE)
+    ("_G", "tonumber", N_BASE_TONUMBER)
+    ("_G", "tostring", N_BASE_TOSTRING)
+    ("_G", "type", N_BASE_TYPE)
+    ("_G", "xpcall", N_BASE_XPCALL)
+    ("string", "byte", N_STRING_BYTE)
+    ("string", "char", N_STRING_CHAR)
+    ("string", "find", N_STRING_FIND)
+    ("string", "format", N_STRING_FORMAT)
+    ("string", "gmatch", N_STRING_GMATCH)
+    ("string", "gsub", N_STRING_GSUB)
+    ("string", "len", N_STRING_LEN)
+    ("string", "lower", N_STRING_LOWER)
+    ("string", "match", N_STRING_MATCH)
+    ("string", "rep", N_STRING_REP)
+    ("string", "reverse", N_STRING_REVERSE)
+    ("string", "sub", N_STRING_SUB)
+    ("string", "upper", N_STRING_UPPER)
+    ("string", "pack", N_STRING_PACK)
+    ("string", "packsize", N_STRING_PACKSIZE)
+    ("string", "unpack", N_STRING_UNPACK)
+    ("table", "concat", N_TABLE_CONCAT)
+    ("table", "create", N_TABLE_CREATE)
+    ("table", "insert", N_TABLE_INSERT)
+    ("table", "pack", N_TABLE_PACK)
+    ("table", "unpack", N_TABLE_UNPACK)
+    ("table", "remove", N_TABLE_REMOVE)
+    ("table", "move", N_TABLE_MOVE)
+    ("table", "sort", N_TABLE_SORT)
+    ("math", "abs", N_MATH_ABS)
+    ("math", "acos", N_MATH_ACOS)
+    ("math", "asin", N_MATH_ASIN)
+    ("math", "atan", N_MATH_ATAN)
+    ("math", "ceil", N_MATH_CEIL)
+    ("math", "cos", N_MATH_COS)
+    ("math", "deg", N_MATH_DEG)
+    ("math", "exp", N_MATH_EXP)
+    ("math", "tointeger", N_MATH_TOINTEGER)
+    ("math", "floor", N_MATH_FLOOR)
+    ("math", "fmod", N_MATH_FMOD)
+    ("math", "frexp", N_MATH_FREXP)
+    ("math", "ult", N_MATH_ULT)
+    ("math", "ldexp", N_MATH_LDEXP)
+    ("math", "log", N_MATH_LOG)
+    ("math", "max", N_MATH_MAX)
+    ("math", "min", N_MATH_MIN)
+    ("math", "modf", N_MATH_MODF)
+    ("math", "rad", N_MATH_RAD)
+    ("math", "sin", N_MATH_SIN)
+    ("math", "sqrt", N_MATH_SQRT)
+    ("math", "tan", N_MATH_TAN)
+    ("math", "type", N_MATH_TYPE)
+    ("math", "random", N_MATH_RANDOM)
+    ("math", "randomseed", N_MATH_RANDOMSEED)
+    ("utf8", "offset", N_UTF8_OFFSET)
+    ("utf8", "codepoint", N_UTF8_CODEPOINT)
+    ("utf8", "char", N_UTF8_CHAR)
+    ("utf8", "len", N_UTF8_LEN)
+    ("utf8", "codes", N_UTF8_CODES)
+]
+/// Puts the libraries in place, as the easel's prelude leaves them.
+pub fn Lua.open_libs(mut l: Lua) {
+    let g: Value = .Table(l.globals)
+    let loaded: Value = .Table(l.loaded)
+    l.set_str(loaded, "_G", g)
+    for lib in ["table", "string", "math", "utf8"] {
+        let t = l.table(0, 16)
+        l.set_str(g, lib, t)
+        l.set_str(loaded, lib, t)
+    }
+    for (lib, name, id) in LIB_NAMES {
+        let t = l.get_str(loaded, lib)
+        l.set_str(t, name, .Native(id))
+    }
+    l.set_str(g, "_G", g)
+    let version = l.str("Lua 5.5")
+    l.set_str(g, "_VERSION", version)
+    let math = l.get_str(g, "math")
+    l.set_str(math, "pi", .Num(3.141592653589793))
+    l.set_str(math, "huge", .Num(std.f64.from_bits(0x7ff0000000000000)))
+    l.set_str(math, "maxinteger", .Int(std.i64.MAX))
+    l.set_str(math, "mininteger", .Int(std.i64.MIN))
+    let pattern = l.bytes(b"[\x00-\x7F\xC2-\xFD][\x80-\xBF]*")
+    let utf8 = l.get_str(g, "utf8")
+    l.set_str(utf8, "charpattern", pattern)
+    let meta = l.table(0, 9)
+    let events: [str; 8] = ["__add", "__sub", "__mul", "__mod", "__pow", "__div", "__idiv", "__unm"]
+    for i in 0..8 { l.set_str(meta, events[i], .Native(N_STR_ADD + i.to_u32())) }
+    let string = l.get_str(g, "string")
+    l.set_str(meta, "__index", string)
+    if meta is .Table(t) { l.string_meta = t }
+    let _ = l.seed_random(SEED.to_u64(), 0)
+}
+/// Where a library function stands among object keys of a table: functions the prelude makes, then
+/// the host's, then everything made later, then the plain library functions by name.
+pub fn native_rank(id: u32) -> (u64, str) {
+    let early: [u32; 9] = [N_MATH_RANDOM, N_MATH_RANDOMSEED, N_BASE_NEXT, N_BASE_PAIRS, N_STRING_GMATCH, N_BASE_SETMETATABLE, N_BASE_LOAD, N_BASE_TOSTRING, N_STRING_FORMAT]
+    for i in 0..9 { if early[i] == id { return (i, "") } }
+    for (lib, name, n) in LIB_NAMES { if n == id { return (3, if lib == "_G" { name.clone() } else { "$lib.$name" }) } }
+    (4, "")
+}
+
+/// Runs library function `id` in its frame; gives how many results it left on top.
+pub fn Lua.run_native(mut l: Lua, id: u32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    if id < BUILTIN { return l.run_host(.Call(id), host)? }
+    match id {
+        N_CALL_USER => l.run_call_user(host)?
+        N_IPAIRS_NEXT => l.ipairs_next(host)?
+        N_CODES_STRICT => l.codes_next(true, host)?
+        N_CODES_LAX => l.codes_next(false, host)?
+        N_STR_ADD => l.str_arith(TM_ADD, host)?
+        N_STR_SUB => l.str_arith(TM_SUB, host)?
+        N_STR_MUL => l.str_arith(TM_MUL, host)?
+        N_STR_MOD => l.str_arith(TM_MOD, host)?
+        N_STR_POW => l.str_arith(TM_POW, host)?
+        N_STR_DIV => l.str_arith(TM_DIV, host)?
+        N_STR_IDIV => l.str_arith(TM_IDIV, host)?
+        N_STR_UNM => l.str_arith(TM_UNM, host)?
+        N_BASE_ASSERT => l.base_assert(host)?
+        N_BASE_ERROR => l.base_error(host)?
+        N_BASE_GETMETATABLE => l.base_getmetatable(host)?
+        N_BASE_IPAIRS => l.base_ipairs(host)?
+        N_BASE_LOAD => l.base_load(host)?
+        N_BASE_NEXT => l.base_next(host)?
+        N_BASE_PAIRS => l.base_pairs(host)?
+        N_BASE_PCALL => l.base_pcall(host)?
+        N_BASE_WARN => l.base_warn(host)?
+        N_BASE_RAWEQUAL => l.base_rawequal(host)?
+        N_BASE_RAWLEN => l.base_rawlen(host)?
+        N_BASE_RAWGET => l.base_rawget(host)?
+        N_BASE_RAWSET => l.base_rawset(host)?
+        N_BASE_SELECT => l.base_select(host)?
+        N_BASE_SETMETATABLE => l.base_setmetatable(host)?
+        N_BASE_TONUMBER => l.base_tonumber(host)?
+        N_BASE_TOSTRING => l.base_tostring(host)?
+        N_BASE_TYPE => l.base_type(host)?
+        N_BASE_XPCALL => l.base_xpcall(host)?
+        N_STRING_BYTE => l.str_byte(host)?
+        N_STRING_CHAR => l.str_char(host)?
+        N_STRING_FIND => l.str_find(host)?
+        N_STRING_FORMAT => l.str_format(host)?
+        N_STRING_GMATCH => l.str_gmatch(host)?
+        N_STRING_GSUB => l.str_gsub(host)?
+        N_STRING_LEN => l.str_len(host)?
+        N_STRING_LOWER => l.str_lower(host)?
+        N_STRING_MATCH => l.str_match(host)?
+        N_STRING_REP => l.str_rep(host)?
+        N_STRING_REVERSE => l.str_reverse(host)?
+        N_STRING_SUB => l.str_sub(host)?
+        N_STRING_UPPER => l.str_upper(host)?
+        N_STRING_PACK => l.str_pack(host)?
+        N_STRING_PACKSIZE => l.str_packsize(host)?
+        N_STRING_UNPACK => l.str_unpack(host)?
+        N_TABLE_CONCAT => l.tab_concat(host)?
+        N_TABLE_CREATE => l.tab_create(host)?
+        N_TABLE_INSERT => l.tab_insert(host)?
+        N_TABLE_PACK => l.tab_pack(host)?
+        N_TABLE_UNPACK => l.tab_unpack(host)?
+        N_TABLE_REMOVE => l.tab_remove(host)?
+        N_TABLE_MOVE => l.tab_move(host)?
+        N_TABLE_SORT => l.tab_sort(host)?
+        N_MATH_ABS => l.math_abs(host)?
+        N_MATH_ACOS => l.math_acos(host)?
+        N_MATH_ASIN => l.math_asin(host)?
+        N_MATH_ATAN => l.math_atan(host)?
+        N_MATH_CEIL => l.math_ceil(host)?
+        N_MATH_COS => l.math_cos(host)?
+        N_MATH_DEG => l.math_deg(host)?
+        N_MATH_EXP => l.math_exp(host)?
+        N_MATH_TOINTEGER => l.math_tointeger(host)?
+        N_MATH_FLOOR => l.math_floor(host)?
+        N_MATH_FMOD => l.math_fmod(host)?
+        N_MATH_FREXP => l.math_frexp(host)?
+        N_MATH_ULT => l.math_ult(host)?
+        N_MATH_LDEXP => l.math_ldexp(host)?
+        N_MATH_LOG => l.math_log(host)?
+        N_MATH_MAX => l.math_max(host)?
+        N_MATH_MIN => l.math_min(host)?
+        N_MATH_MODF => l.math_modf(host)?
+        N_MATH_RAD => l.math_rad(host)?
+        N_MATH_SIN => l.math_sin(host)?
+        N_MATH_SQRT => l.math_sqrt(host)?
+        N_MATH_TAN => l.math_tan(host)?
+        N_MATH_TYPE => l.math_type(host)?
+        N_MATH_RANDOM => l.math_random(host)?
+        N_MATH_RANDOMSEED => l.math_randomseed(host)?
+        N_UTF8_OFFSET => l.utf8_offset(host)?
+        N_UTF8_CODEPOINT => l.utf8_codepoint(host)?
+        N_UTF8_CHAR => l.utf8_char(host)?
+        N_UTF8_LEN => l.utf8_len(host)?
+        N_UTF8_CODES => l.utf8_codes(host)?
+        _ => 0
+    }
+}

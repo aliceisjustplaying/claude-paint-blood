@@ -1,0 +1,312 @@
+/// What a host uses to run Lua.
+///
+/// Host functions, and everything about `User` values, go through one closure that each running
+/// function takes: `host: (mut Lua, Ask) -> Result<(), LuaError>`. It may use any service and may
+/// call Lua again. Write it once, in a function that calls itself for nested calls:
+///
+///     fn Studio.run(mut s: Studio, mut l: lua.Lua, f: lua.Value, args: [lua.Value]) -> lua.Value
+///         needs { std.tasks.Tasks } fails { lua.LuaError } {
+///         l.call(f, args) { k, ask => try s.answer(mut k, ask) }?
+///     }
+///
+/// `answer` reads its arguments with `l.arg(i)`, gives results with `l.ret(v)`, and says
+/// `l.decline()` when a `User` value has no such operation (Lua then raises its own error).
+///
+/// A `Lua` is plain owned data: `l.clone()` is a snapshot, and assigning it back is a rollback.
+namespace lua
+
+/// The easel runs with `tick_every: 200000`.
+@derive(Copy, bind.Pack)
+pub struct Limits {
+    /// Bytes the values may take before a chunk is refused.
+    pub max_bytes: u64 = 2147483648
+    /// Loop rounds, jumps and calls between two `Ask.Tick`s; 0 for none.
+    pub tick_every: u64 = 10000
+}
+
+@derive(Copy, Eq)
+pub enum Op { Add, Sub, Mul, Mod, Pow, Div, IDiv, BAnd, BOr, BXor, Shl, Shr, Unm, BNot, Concat, Len, Eq, Lt, Le }
+
+/// What Lua asks of the host.
+@derive(Copy, Eq)
+pub enum Ask {
+    /// `Native(id)` was called.
+    Call(u32)
+    /// `arg(0)[arg(1)]` of a `User`; methods are answered with a `Native`.
+    Index
+    /// `arg(0)[arg(1)] = arg(2)` of a `User`.
+    SetIndex
+    /// The `User` `arg(0)` was called with the other arguments.
+    CallUser
+    /// The text of the `User` `arg(0)`.
+    ToString
+    /// An operator; at least one of `arg(0)`, `arg(1)` is a `User`.
+    Op(Op)
+    /// The type name of the `User` `arg(0)` for messages; "userdata" if declined.
+    Name
+    /// Every `tick_every` instructions, with the line the outermost chunk is at. Failing stops it.
+    Tick(u64)
+}
+
+/// An error on its way out. A host makes one with `LuaError.new(text)`.
+pub struct LuaError {
+    /// The error value: what `pcall` gives the painter. `Nil` in one the host made.
+    pub value: Value
+    pub message: str
+    /// The lines of Lua's traceback, innermost first, without its heading.
+    pub traceback: str
+    pub kind: ErrKind = .Runtime
+}
+pub fn LuaError.new(message: str) -> LuaError { LuaError { value: .Nil, message: message.clone(), traceback: "", kind: .Runtime } }
+
+pub fn Lua.new(limits: Limits) -> Lua {
+    let ss = Strings.new()
+    let names = Names.new(mut ss)
+    let tm = tm_names(mut ss)
+    let bottom = Frame { func: 0, base: 1, top: 1, pc: 0, kb: 0, ub: 0, proto: NONE, extra: 0, want: 0, flags: FR_BASE }
+    let l = Lua {
+        limits, stack: Vec.filled(1024, .Nil), top: 1, cur: bottom, frames: [], ss: move ss, tabs: [], free_tabs: [], fns: [], free_fns: [], fnups: [], ups: [], free_ups: [], open: [], tbc: []
+        protos: [], code: [], lines: [], consts: [], iters: [], free_iters: [], errs: [], free_errs: [], globals: 0, loaded: 0, string_meta: NONE, names, tm: move tm, serial: 0, metas: [], walks: [], rng: [0, 0, 0, 0]
+        depth: 0, budget: if limits.tick_every == 0 { std.i64.MAX } else { limits.tick_every.to_i64() }, used: 0, gc_at: 8000000, capped: false, in_chunk: false, declined: false, overflowing: false, pins: [], temps: [], last: .Nil, live: [], dead_code: 0, fbuf: [], buf: []
+    }
+    l.globals = l.new_table()
+    l.loaded = l.new_table()
+    l.open_libs()
+    l.top = 1
+    l
+}
+
+/// Compiles text. `name` is Lua's chunk name (`chunk 3` shows as `[string "chunk 3"]`).
+pub fn Lua.load(mut l: Lua, source: [u8], name: str) -> Value fails { LuaError } {
+    let n = l.ss.intern(name)
+    match move l.compile_value(source, n) {
+        .Ok(f) => {
+            l.keep(f)
+            f
+        }
+        .Err(m) => fail LuaError { value: .Nil, message: move m, traceback: "", kind: .Syntax }
+    }
+}
+
+/// Calls `f` and gives its first result. Allocates nothing itself. The result is safe from the
+/// collector until the next call.
+pub fn Lua.call(mut l: Lua, f: Value, args: [Value], host: (mut Lua, Ask) -> Result<(), LuaError>) -> Value fails { LuaError } {
+    let at = l.top
+    let keep = l.cur
+    let frames = l.frames.len()
+    let depth = l.depth
+    if l.enter_quick(f, args) {
+        if !l.run_fast() {
+            let r = try l.exec(host)
+            if move r is .Err(e) { fail l.host_failed(at, keep, frames, depth, e, host) }
+        }
+        l.depth = depth
+    } else { l.host_call(at, f, args, 1, host)? }
+    let v = l.stack[at]
+    l.top = at
+    l.last = v
+    v
+}
+/// Sets up a plain Lua function to run; false if it needs the general way.
+@inline
+priv fn Lua.enter_quick(mut l: Lua, f: Value, args: [Value]) -> bool {
+    let .Fn(i) = f else { return false }
+    let c = l.fns[i]
+    if c.proto >= PROTO_PAIRS || l.depth + 1 >= MAX_DEPTH { return false }
+    let at = l.top
+    let p = l.protos[c.proto].entry
+    let params = p.params.to_u64()
+    if p.vararg || args.len() > params || at + 280 + p.size.to_u64() > l.stack.len() { return false }
+    set_args(mut l.stack.slice_mut(at, at + 1 + params), f, args)
+    l.frames.push(l.cur)
+    let func = at.to_u32()
+    l.cur = Frame { func, base: func + 1, top: func + 1 + p.size.to_u32(), pc: p.code, kb: p.k, ub: c.up, proto: c.proto, extra: 0, want: 1, flags: FR_FRESH }
+    l.top = at + 1 + params
+    l.depth += 1
+    true
+}
+@inline
+priv fn set_args(mut st: [Value], f: Value, args: [Value]) {
+    st[0] = f
+    for i in 1..st.len() { st[i] = if i - 1 < args.len() { args[i - 1] } else { .Nil } }
+}
+/// Runs a chunk of a painting, as the easel's prelude does: also fails if a metatable holds `__gc`
+/// or `__mode` afterwards.
+pub fn Lua.run_chunk(mut l: Lua, f: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    l.walks.clear()
+    let was = l.in_chunk
+    l.in_chunk = true
+    l.depth += 1
+    let r = try l.call(f, [], host)
+    l.depth -= 1
+    l.in_chunk = was
+    match move r {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !(e.value is .User { .. }) { e.traceback = CHUNK_TRACE.clone() }
+            fail e
+        }
+    }
+    l.check_metatables()?
+}
+/// Calls `f` and puts all its results in `out`, replacing what was there.
+pub fn Lua.call_into(mut l: Lua, f: Value, args: [Value], mut out: Vec<Value>, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    let at = l.top
+    l.host_call(at, f, args, -1, host)?
+    out.clear()
+    for i in at..l.top {
+        out.push(l.stack[i])
+        l.keep(l.stack[i])
+    }
+    l.top = at
+}
+
+// ---- inside a host call
+pub fn Lua.nargs(l: Lua) -> u64 { l.cur.extra.to_u64() }
+/// An argument, or `Nil` past the last.
+pub fn Lua.arg(l: Lua, i: u64) -> Value { if i < l.cur.extra.to_u64() { l.stack[l.cur.base.to_u64() + i] } else { .Nil } }
+pub fn Lua.ret(mut l: Lua, v: Value) { l.push(v) }
+pub fn Lua.decline(mut l: Lua) { l.declined = true }
+/// The line now running in the function `level` calls up (1: the caller of the host function), 0 if none.
+pub fn Lua.line_at(l: Lua, level: u64) -> u64 { if l.frame_at(level) is .Some(f) { l.frame_line(f).to_u64() } else { 0 } }
+
+// ---- globals and tables (raw: no metamethods)
+pub fn Lua.globals(l: Lua) -> Value { .Table(l.globals) }
+pub fn Lua.get_global(l: Lua, name: str) -> Value { l.get_str(.Table(l.globals), name) }
+pub fn Lua.set_global(mut l: Lua, name: str, v: Value) { l.set_str(.Table(l.globals), name, v) }
+pub fn Lua.table(mut l: Lua, n_array: u64, n_hash: u64) -> Value {
+    let t: Value = .Table(l.sized_table(n_array.to_u32(), n_hash.to_u32()))
+    l.keep(t)
+    t
+}
+pub fn Lua.sequence(mut l: Lua, items: [Value]) -> Value {
+    let t = l.sized_table(items.len().to_u32(), 0)
+    for i in 0..items.len() { l.tabs[t].arr[i] = items[i] }
+    l.keep(.Table(t))
+    .Table(t)
+}
+/// `Nil` if `t` is no table or has no such key.
+pub fn Lua.get(l: Lua, t: Value, k: Value) -> Value { if t is .Table(h) { l.tabs[h].get(l.ss, k) } else { .Nil } }
+pub fn Lua.get_str(l: Lua, t: Value, k: str) -> Value {
+    let .Table(h) = t else { return .Nil }
+    let s = l.ss.find(k)
+    if s == NONE { .Nil } else { l.tabs[h].get_str(l.ss, s) }
+}
+pub fn Lua.get_int(l: Lua, t: Value, i: i64) -> Value { if t is .Table(h) { l.tabs[h].get_int(i) } else { .Nil } }
+/// Fails for a nil or NaN key, or if `t` is no table.
+pub fn Lua.set(mut l: Lua, t: Value, k: Value, v: Value) fails { LuaError } {
+    let .Table(h) = t else { fail LuaError.new("attempt to index a ${t.type_name()} value") }
+    if k is .Nil { fail LuaError.new("table index is nil") }
+    if k is .Num(x) && x.is_nan() { fail LuaError.new("table index is NaN") }
+    l.used += l.tabs[h].set(mut l.ss, k, v)
+}
+pub fn Lua.set_str(mut l: Lua, t: Value, k: str, v: Value) {
+    let s = l.ss.intern(k)
+    if t is .Table(h) { l.used += l.tabs[h].set(mut l.ss, .Str(s), v) }
+}
+pub fn Lua.set_int(mut l: Lua, t: Value, i: i64, v: Value) { if t is .Table(h) { l.used += l.tabs[h].set(mut l.ss, .Int(i), v) } }
+/// `#t` without metamethods.
+pub fn Lua.len(mut l: Lua, t: Value) -> u64 { if t is .Table(h) { l.tabs[h].length() } else { 0 } }
+/// The keys in the order `pairs` walks them.
+pub fn Lua.keys(l: Lua, t: Value) -> Vec<Value> { if t is .Table(h) { l.keys_of(h) } else { [] } }
+pub fn Lua.metatable(l: Lua, v: Value) -> Value {
+    let m = l.meta_of(v)
+    if m == NONE { .Nil } else { .Table(m) }
+}
+/// `mt` is a table or `Nil`.
+pub fn Lua.set_metatable(mut l: Lua, t: Value, mt: Value) { if t is .Table(h) { l.tabs[h].meta = if mt is .Table(m) { m } else { NONE } } }
+
+// ---- text
+pub fn Lua.str(mut l: Lua, s: str) -> Value { l.bytes(s) }
+pub fn Lua.bytes(mut l: Lua, s: [u8]) -> Value {
+    let v: Value = .Str(l.ss.intern(s))
+    l.keep(v)
+    v
+}
+/// The bytes of a string value; empty for any other.
+pub fn Lua.bytes_of(l: Lua, v: Value) -> [u8] from { l } { if v is .Str(s) { l.ss.get(s) } else { l.ss.data[0..0] } }
+/// A string value as text, bad UTF-8 replaced; empty for any other.
+pub fn Lua.text_of(l: Lua, v: Value) -> str { if v is .Str(s) { l.lossy(s) } else { "" } }
+/// `tostring(v)`, with metamethods.
+pub fn Lua.to_text(mut l: Lua, v: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) -> str fails { LuaError } {
+    let s = l.show(v, host)?
+    l.lossy(s)
+}
+
+// ---- values
+/// "integer", "number", or `type_name`: mlua's names, as in "error converting Lua ... to ...".
+pub fn Value.kind_name(v: Value) -> str { if v is .Int(_) { "integer" } else { v.type_name() } }
+/// Where a Lua function was written: its chunk's name and first line. `None` for others.
+pub fn Lua.function_info(l: Lua, f: Value) -> Option<(str, u64)> {
+    let .Fn(i) = f else { return .None }
+    let p = l.fns[i].proto
+    if p >= PROTO_PAIRS { return .Some(("prelude.lua", if p == PROTO_PAIRS { 140 } else { 175 })) }
+    .Some((l.lossy(l.protos[p].source), l.protos[p].line.to_u64()))
+}
+
+// ---- memory
+/// Keeps a value the host holds outside Lua. Pins count: one `unpin` for each `pin`.
+pub fn Lua.pin(mut l: Lua, v: Value) { l.pins.push(v) }
+pub fn Lua.unpin(mut l: Lua, v: Value) { if l.pins.find_index({ p => value_same(p, v) }) is .Some(i) { let _ = l.pins.try_remove(i) } }
+/// The `User` values the last `gc` reached.
+pub fn Lua.live_users(l: Lua) -> [Value] from { l } { l.live }
+pub fn Lua.used(l: Lua) -> u64 { (l.used + l.ss.made).to_u64() }
+/// Whether the last failure was the memory limit; cleared by `clear_capped`.
+pub fn Lua.capped(l: Lua) -> bool { l.capped }
+pub fn Lua.clear_capped(mut l: Lua) { l.capped = false }
+
+pub fn Lua.to_bytes(l: Lua) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    l.pack(mut out)
+    out.view_of().to_vec()
+}
+pub fn Lua.from_bytes(data: [u8]) -> Option<Lua> {
+    try {
+        let r = bind.reader(data)?
+        let l: Lua = bind.Pack.unpack(data, mut r)?
+        bind.finished(data, r)?
+        .Some(move l)
+    } catch {
+        Malformed { .. } => .None
+        bind.TooLarge { .. } => .None
+    }
+}
+priv fn Lua.host_call(mut l: Lua, at: u64, f: Value, args: [Value], want: i32, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    l.need(args.len() + 1)?
+    l.push(f)
+    for a in args { l.push(a) }
+    let keep = l.cur
+    let frames = l.frames.len()
+    let depth = l.depth
+    let r = try l.call_at(at, want, host)
+    match move r {
+        .Ok(_) => {}
+        .Err(e) => fail l.host_failed(at, keep, frames, depth, e, host)
+    }
+}
+/// An error reached the host's call: makes it the host's kind, and puts the state back.
+@cold
+priv fn Lua.host_failed(mut l: Lua, at: u64, keep: Frame, frames: u64, depth: u32, e: LuaError, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
+    // the state is still as where the error was raised
+    let out = l.to_host(e, host)
+    l.cur = keep
+    l.frames.truncate(frames)
+    l.depth = depth
+    let left = l.close_failed(at, LuaError { value: e.value, message: "", traceback: "", kind: .Runtime }, host)
+    l.top = at
+    l.overflowing = false
+    if !value_same(left.value, e.value) {
+        let v = left.value
+        out.message = try { l.to_text(v, host)? } catch { LuaError { .. } => "" }
+    }
+    l.last = out.value
+    out
+}
+/// Holds on to something the host made for as long as the host call now running.
+@inline
+priv fn Lua.keep(mut l: Lua, v: Value) { if l.cur.flags & FR_NATIVE != 0 { l.temps.push(v) } else { l.last = v } }
+/// Lets go of what the host made since `mark` was taken in this host call, for long loops.
+pub fn Lua.temps_mark(l: Lua) -> u64 { l.temps.len() }
+pub fn Lua.temps_release(mut l: Lua, mark: u64) { l.temps.truncate(mark) }
+/// What the easel's prelude shows below a chunk, and for an error it passes on.
+const CHUNK_TRACE: str = "\t[C]: in ?\n\t[C]: in upvalue 'error'\n\t[string \"prelude.lua\"]:375: in function <[string \"prelude.lua\"]:373>"

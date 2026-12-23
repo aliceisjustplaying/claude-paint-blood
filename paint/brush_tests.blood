@@ -1,0 +1,205 @@
+/// What strokes, passes, knives and spatter must keep to. Several are the reference's own tests.
+namespace paint
+
+priv fn test_canvas(w: u64) -> Canvas needs { std.tasks.Tasks } {
+    let c = Canvas.new(w, 1.0, hex_rgb(0xc8b89a), .None, Switches {})
+    c.set_linen(Linen.fine(3))
+    c
+}
+priv fn test_held(t: Tool, seed: u64, color: u32, thinner: f32) -> Held {
+    let h = Held.new(t, seed)
+    h.load(Paint.body(hex_rgb(color)).with_thinner(thinner), 0.8)
+    h
+}
+priv fn test_box(c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32) -> Mask needs { std.tasks.Tasks } {
+    Mask.from_fn(c.f.whole(), { x, y => if x >= x0 && x < x1 && y >= y0 && y < y1 { 1.0 } else { 0.0 } })
+}
+priv fn test_work(c: Canvas) -> Handling from {} {
+    Handling { color: .Const([0.1, 0.2, 0.4]), length: [30.0, 60.0], angle: .Const(0.5), clip: true, ..Handling.new(Tool.filbert(24.0)) }
+}
+
+test "a stroke or a large touch only moves paint about" {
+    provide { std.tasks.PoolTasks } {
+        let tools: [Tool; 6] = [Tool.round_sable(3.0), Tool.hog_flat(12.0), Tool.filbert(9.0), Tool.fan(14.0), Tool.rigger(0.8), Tool.badger(20.0)]
+        for i in 0..6 {
+            let c = test_canvas(400)
+            let under = test_held(Tool.filbert(20.0), 2, 0x304060, 0.0)
+            c.drag(mut under, Gesture { p0: 0.9, p1: 0.9, ..Gesture.line(pt(300.0, 480.0), pt(700.0, 520.0)) }, .Open)?
+            let h = test_held(tools[i], 5, 0xd0c060, 0.0)
+            let before = c.wet_total() + h.carried().0
+            c.drag(mut h, Gesture { p1: 0.5, ..Gesture.new([pt(250.0, 450.0), pt(500.0, 540.0), pt(750.0, 470.0)]) }, .Open)?
+            assert (c.wet_total() + h.carried().0 - before).abs() <= before * 2e-3
+            // Hairs this thick plough straight into their neighbours.
+            let big = test_held(Tool { bristles: 12, ..Tool.filbert(200.0) }, 7, 0x903020, 0.0)
+            let held = c.wet_total() + big.carried().0
+            c.press(mut big, Touch { at: pt(500.0, 500.0), pressure: 0.9, drag: pt(60.0, 30.0) }, .Open)?
+            assert (c.wet_total() + big.carried().0 - held).abs() <= held * 2e-3
+        }
+    }
+}
+test "thinned paint leaves no more solvent than it carried" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(300)
+        let h = test_held(Tool.round_sable(30.0), 5, 0x903020, 0.5)
+        let (paint, solvent) = h.carried()
+        c.drag(mut h, Gesture.line(pt(200.0, 500.0), pt(800.0, 520.0)), .Open)?
+        let (p, s) = h.carried()
+        assert (c.wet_total() + p - paint).abs() <= paint * 2e-3
+        assert (c.solvent_total() + s - solvent).abs() <= solvent * 2e-3
+        assert c.solvent_total() > 0.0
+    }
+}
+test "tiles side by side paint what tiles in turn do" {
+    provide { std.tasks.PoolTasks } { test_same(test_worked(true)?, test_worked(false)?) }
+}
+priv fn test_same(one: Canvas, many: Canvas) {
+    assert one.wet.vol.len() == many.wet.vol.len()
+    let off: u64 = 0
+    for i in 0..one.wet.vol.len() {
+        if one.wet.vol[i] != many.wet.vol[i] || one.wet.stroke[i] != many.wet.stroke[i] || one.wet.lat[i].mask != many.wet.lat[i].mask { off += 1 }
+        for k in 0..48 { if one.wet.lat[i].color[k] != many.wet.lat[i].color[k] { off += 1 } }
+    }
+    assert off == 0 && one.wet_total() > 0.0
+    assert one.tally == many.tally && one.wet.dirty == many.wet.dirty
+}
+priv fn test_worked(in_turn: bool) -> Canvas needs { std.tasks.Tasks } fails { PaintError } {
+    let c = test_canvas(200)
+    let hd = test_work(c)
+    hd.tool = Tool.filbert(16.0)
+    let piles = Piles.new()
+    let same = SamePaint { color: [0.1, 0.2, 0.4], in_turn }
+    hd.jitter = [0.0, 0.0]
+    c.work_with(mut piles, test_box(c, 100.0, 100.0, 900.0, 900.0), hd, 5, mut same, { _ => {} })?
+    c
+}
+/// Hands over one paint, one tile at a time or not.
+priv struct SamePaint { color: [f32; 3], in_turn: bool }
+impl Dipper for SamePaint {
+    fn takes(me: SamePaint) -> bool { me.in_turn }
+    fn dip(mut me: SamePaint, held: Held, sources: [Share], seed: u64) -> Paint { Paint.new(from_oklab(to_oklab(me.color)), 0.85, 0.8) }
+}
+test "a stroke stays inside the footprint its tile is cut to" {
+    provide { std.tasks.PoolTasks } {
+        let tools: [Tool; 5] = [Tool.round_sable(12.0), Tool.hog_flat(40.0), Tool.filbert(30.0), Tool { point: 1.0, ..Tool.round_sable(8.0) }, Tool.fan(50.0)]
+        for i in 0..5 {
+            let c = test_canvas(300)
+            let h = test_held(tools[i], 9 + i, 0x304060, 0.0)
+            let g = Gesture.new([pt(300.0, 600.0), pt(500.0, 420.0), pt(650.0, 560.0)])
+            let s = c.f.scale
+            let planned = footprint_planned(h.tool, g.pts, g.shake, g.orient, s, 300, 300)? ?? Rect.of(0, 0, 0, 0)
+            let exact = footprint_exact(h, g, 1, s, 300, 300)? ?? Rect.of(0, 0, 300, 300)
+            assert planned.meet(exact) == Option.Some(exact)
+            c.drag(mut h, g, .Open)?
+            let out: u64 = 0
+            for k in 0..c.wet.vol.len() {
+                let x = k % 300
+                let y = k / 300
+                if c.wet.vol[k] > 0.0 && (x < exact.x0 || x >= exact.x1 || y < exact.y0 || y >= exact.y1) { out += 1 }
+            }
+            assert out == 0
+        }
+    }
+}
+test "clipped work stays inside its mask and a filled pass leaves nothing bare" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(200)
+        let m = test_box(c, 300.0, 300.0, 700.0, 700.0)
+        let hd = test_work(c)
+        hd.fill = true
+        c.work(m, hd, 8)?
+        let outside: u64 = 0
+        let bare: u64 = 0
+        for i in 0..m.data.len() {
+            if m.data[i] == 0.0 && c.wet.vol[i] > 1e-6 { outside += 1 }
+            if m.data[i] > 0.5 && c.wet.vol[i] < 0.001 { bare += 1 }
+        }
+        assert outside == 0 && bare < 40
+    }
+}
+test "a capped pass lays no more than its film" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(200, 1.0, [0.8; 3], .None, Switches {})
+        let hd = test_work(c)
+        hd.film = .Some(0.3)
+        c.work(test_box(c, 200.0, 200.0, 800.0, 800.0), hd, 8)?
+        let most: f32 = 0.0
+        for v in c.wet.vol { most = fmax(most, v) }
+        assert most > 0.1 && most < 0.32
+        assert c.film_pass.is_none()
+    }
+}
+test "bad numbers are refused in words" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(60)
+        let h = Held.new(Tool { pickup: 2.0, ..Tool.filbert(9.0) }, 1)
+        let said: str = ""
+        try { c.drag(mut h, Gesture.line(pt(1.0, 1.0), pt(9.0, 9.0)), .Open)? } catch { PaintError { msg } => { said = msg } }
+        assert said.starts_with("invalid tool: want pickup in 0..=1")
+        let small = Mask.empty(Frame.new(9, 9, 0.009))
+        try { c.work(small, test_work(c), 1)? } catch { PaintError { msg } => { said = msg } }
+        assert said == "mask 9x9 does not match canvas 60x60 (build masks with canvas.frame())"
+        assert c.wet_total() == 0.0
+    }
+}
+test "spatter lands near where it is flicked, and spends the brush" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(300)
+        let h = test_held(Tool.hog_flat(30.0), 3, 0x101418, 0.5)
+        let before = h.carried().0
+        let n = c.spatter(mut h, Spatter { at: pt(200.0, 500.0), toward: pt(400.0, 0.0), spread: 0.4, force: 0.8, seed: 4 }, .Open)?
+        assert n > 50 && h.carried().0 < before && c.wet_um(100.0, 100.0) == 0.0
+    }
+}
+test "hand time dries the paint a slice at a time" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(120)
+        c.set_hand_time(.Some(0.5))
+        let seen: u64 = 0
+        let piles = Piles.new()
+        let dip = NoDip {}
+        c.work_with(mut piles, test_box(c, 100.0, 100.0, 900.0, 900.0), test_work(c), 5, mut dip, { _ => seen += 1 })?
+        assert seen > 0
+        c.clock_hand_min({ _ => seen += 1 })?
+        assert c.hand_owed_secs() < 1e-6 && (c.clock() - c.tally.minutes()).abs() < 1e-3
+    }
+}
+/// How light a white knife stroke shows over dark paint.
+priv fn test_knifed(skim: bool, dried: bool) -> f32 needs { std.tasks.Tasks } {
+    let c = Canvas.new(300, 1.0, hex_rgb(0xe8e0d0), .None, Switches { knife_skim: skim, drain: false, brush_skim: false, glaze_film: false })
+    let k = Knife.new(120.0)
+    for i in 0..4 {
+        let x = 350.0 + 100.0 * i.to_f32()
+        k.load(Paint.body(hex_rgb(0x1c2430)), 1.0)
+        c.knife(mut k, [pt(x, 250.0), pt(x, 750.0)], KnifePull { p0: 0.45, p1: 0.45, angle: .Some(0.0), lift: 0.1 })
+    }
+    if dried { c.dry() }
+    k.wipe()
+    k.load(Paint.body(hex_rgb(0xf2ece0)), 1.0)
+    c.knife(mut k, [pt(500.0, 350.0), pt(500.0, 650.0)], KnifePull { p0: 0.05, p1: 0.05, angle: .Some(0.0), lift: 0.1 })
+    let sum: f32 = 0.0
+    for y in 126..174 { for x in 141..159 { sum += luminance(c.seen_at(y * 300 + x)) } }
+    sum / (48.0 * 18.0)
+}
+test "a skimming knife keeps its light on wet dark paint" {
+    provide { std.tasks.PoolTasks } {
+        // The reference gives 0.8425, 0.4652 and 0.1083.
+        let light = test_knifed(true, false)
+        assert (light - 0.4652).abs() < 1e-3
+        assert (test_knifed(true, true) - 0.8425).abs() < 1e-3
+        assert (test_knifed(false, false) - 0.1083).abs() < 1e-3
+    }
+}
+test "saved pixels are the kept part, dithered" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(200, 1.0, [0.5; 3], .Some(Crop { x0: 200.0, y0: 300.0, x1: 600.0, y1: 700.0, margin: 50.0 }), Switches {})
+        let p = c.save_pixels()
+        assert p.w == 80 && p.h == 80 && p.data.len() == 80 * 80 * 3
+        let lo: u8 = 255
+        let hi: u8 = 0
+        for v in p.data {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        assert hi > lo && hi - lo <= 3
+    }
+}

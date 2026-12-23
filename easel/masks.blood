@@ -1,0 +1,436 @@
+/// Masks Lua holds. The newest stay as pixels; older ones pack their flat stretches.
+namespace easel
+
+/// Bytes of masks kept as pixels.
+pub const HOT_BYTES: u64 = 100663296
+const BLOCK: u64 = 64
+
+@derive(keep.Keep)
+enum MaskStore {
+    Dense(Vec<f32>)
+    /// For each `BLOCK` pixels: where they start in `pixels`, or FLAT and the value's bits.
+    Packed { blocks: Vec<(u32, u32)>, pixels: Vec<f32> }
+}
+const FLAT: u32 = 0xFFFF_FFFF
+
+@derive(keep.Keep)
+pub struct MaskBox { pub f: paint.Frame, store: MaskStore, area: Option<f64> }
+pub fn MaskBox.new(move m: paint.Mask) -> MaskBox {
+    let paint.Mask { f, data } = move m
+    MaskBox { f, store: .Dense(move data), area: .None }
+}
+pub fn MaskBox.is_packed(b: MaskBox) -> bool { b.store is .Packed { .. } }
+/// A copy to change.
+pub fn MaskBox.pixels(b: MaskBox) -> paint.Mask {
+    match b.store {
+        .Dense(d) => paint.Mask { f: b.f, data: d.clone() }
+        .Packed { blocks, pixels } => {
+            let n = b.f.w * b.f.h
+            let data: Vec<f32> = Vec.with_capacity(n)
+            for q in blocks {
+                let len = paint.umin(BLOCK, n - data.len())
+                if q.0 == FLAT { let v = f32.from_bits(q.1); for _i in 0..len { data.push(v) } }
+                else { for i in q.0.to_u64()..q.0.to_u64() + len { data.push(pixels[i]) } }
+            }
+            paint.Mask { f: b.f, data }
+        }
+    }
+}
+@inline pub fn MaskBox.px(b: MaskBox, i: u64) -> f32 {
+    match b.store {
+        .Dense(d) => d[i]
+        .Packed { blocks, pixels } => {
+            let q = blocks[i / BLOCK]
+            if q.0 == FLAT { f32.from_bits(q.1) } else { pixels[q.0.to_u64() + i % BLOCK] }
+        }
+    }
+}
+/// Its value at a place, between pixels.
+pub fn MaskBox.sample(b: MaskBox, x: f32, y: f32) -> f32 { paint.mask_sample_with(b.f, x, y, { i => b.px(i) }) }
+/// Square units covered.
+pub fn MaskBox.area(b: MaskBox) -> f64 {
+    if b.area is .Some(a) { return a }
+    let sum: f64 = 0.0
+    for i in 0..b.f.w * b.f.h { sum += b.px(i).to_f64() }
+    sum / (b.f.scale.to_f64() * b.f.scale.to_f64())
+}
+fn MaskBox.pack(mut b: MaskBox) {
+    let .Dense(d) = b.store else { return }
+    let blocks: Vec<(u32, u32)> = []
+    let pixels: Vec<f32> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let to = paint.umin(at + BLOCK, d.len())
+        // Bits, so that signed zeros and NaNs come back as they were.
+        let first = d[at].to_bits()
+        let flat = true
+        for i in at..to { if d[i].to_bits() != first { flat = false; break } }
+        if flat { blocks.push((FLAT, first)) }
+        else {
+            // A noisy mask is smaller as it is.
+            if pixels.len() + to - at > d.len() * 3 / 4 { return }
+            blocks.push((pixels.len().to_u32(), 0))
+            for i in at..to { pixels.push(d[i]) }
+        }
+        at = to
+    }
+    b.store = .Packed { blocks, pixels }
+}
+fn MaskBox.unpack(mut b: MaskBox) { if b.is_packed() { let m = b.pixels(); b.store = .Dense(move m.data) } }
+
+/// Gives a mask to Lua: `l.ret(s.give_mask(mut l, m))`.
+pub fn Studio.give_mask(mut s: Studio, mut l: lua.Lua, move m: paint.Mask) -> lua.Value {
+    s.make_room(mut l, m.data.len() * 4)
+    let v = s.held.masks.give(mut l, MASK, MaskBox.new(move m))
+    s.cool_masks(HOT_BYTES)
+    v
+}
+/// Packs all but the newest `limit` bytes of masks.
+pub fn Studio.cool_masks(mut s: Studio, limit: u64) {
+    let total: u64 = 0
+    let n = s.held.masks.at.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if s.held.masks.at[i].v.is_packed() { continue }
+        let bytes = s.held.masks.at[i].v.f.w * s.held.masks.at[i].v.f.h * 4
+        total += bytes
+        if total > limit && (k > 0 || limit == 0) && bytes >= 65536 { s.held.masks.at[i].v.pack() }
+    }
+}
+/// The mask a value holds, copied. The painter is told what else to give.
+pub fn Studio.mask_of(s: Studio, v: lua.Value) -> paint.Mask fails { lua.LuaError } {
+    if v is .User { kind, id } { if kind == MASK { return s.held.masks.at[s.held.masks.find(id)?].v.pixels() } }
+    fail bad("want a mask, got ${v.kind_name()}; use rect(100,100,200,200) or convert a drawn outline with o:mask() (closed), o:below()/o:above() (open), or o:band(10). Call the method: o.mask is not a mask")
+}
+/// A mask to paint through: 0 to 1.
+pub fn Studio.paint_mask_of(s: Studio, v: lua.Value) -> paint.Mask fails { lua.LuaError } {
+    let m = s.mask_of(v)?
+    for q in mut m.data { q = if q > 1.0 { 1.0 } else if q < 0.0 { 0.0 } else { q } }
+    m
+}
+
+test "a packed mask reads the same" {
+    let f = paint.Frame.new(133, 17, 0.75)
+    let m = paint.Mask { f, data: Vec.filled(133 * 17, 0.0) }
+    for i in 64..128 { m.data[i] = 0.25 }
+    for i in 128..193 { m.data[i] = -0.0 }
+    m.data[260] = f32.from_bits(1)
+    m.data[2260] = 0.85
+    let b = MaskBox.new(m.clone())
+    let area = b.area()
+    b.pack()
+    assert b.is_packed() && b.area() == area
+    let same = true
+    let back = b.pixels()
+    for i in 0..m.data.len() { if back.data[i].to_bits() != m.data[i].to_bits() || b.px(i).to_bits() != m.data[i].to_bits() { same = false } }
+    assert same
+    let noisy = MaskBox.new(paint.Mask { f, data: Vec.from_fn(133 * 17) { i => i.to_f32() } })
+    noisy.pack()
+    assert !noisy.is_packed()
+}
+
+// ---- commands: masks and noise
+
+pub const MASK_NAMES: [Native; 11] = [
+    Native { name: "everywhere", id: MASKS + 0 }
+    Native { name: "noise", id: MASKS + 1 }
+    Native { name: "worley", id: MASKS + 2 }
+    Native { name: "mask", id: MASKS + 3 }
+    Native { name: "ellipse", id: MASKS + 4 }
+    Native { name: "rect", id: MASKS + 5 }
+    Native { name: "poly", id: MASKS + 6 }
+    Native { name: "below", id: MASKS + 7 }
+    Native { name: "above", id: MASKS + 8 }
+    Native { name: "ribbon", id: MASKS + 9 }
+    Native { name: "lose", id: MASKS + 10 }
+]
+pub const MASK_METHODS: [Native; 14] = [
+    Native { name: "at", id: MASKS + 20 }
+    Native { name: "area", id: MASKS + 21 }
+    Native { name: "invert", id: MASKS + 22 }
+    Native { name: "blur", id: MASKS + 23 }
+    Native { name: "roughen", id: MASKS + 24 }
+    Native { name: "offset", id: MASKS + 25 }
+    Native { name: "grow", id: MASKS + 26 }
+    Native { name: "shrink", id: MASKS + 27 }
+    Native { name: "rim", id: MASKS + 28 }
+    Native { name: "band", id: MASKS + 29 }
+    Native { name: "distance", id: MASKS + 30 }
+    Native { name: "soften", id: MASKS + 31 }
+    Native { name: "times", id: MASKS + 32 }
+    Native { name: "map", id: MASKS + 33 }
+]
+pub const NOISE_METHODS: [Native; 2] = [Native { name: "at", id: MASKS + 60 }, Native { name: "at01", id: MASKS + 61 }]
+pub const WORLEY_METHODS: [Native; 1] = [Native { name: "at", id: MASKS + 70 }]
+
+fn Studio.masks(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    match n {
+        1 => {
+            let v = s.held.noises.give(mut l, NOISE, noise_of(l, opt_table(l, 0)?)?)
+            l.ret(v)
+        }
+        2 => {
+            let w = paint.Worley.new(1, 40.0)
+            if opt_table(l, 0)? is .Some(o) {
+                check_keys(l, o, ["seed", "period", "jitter"], "worley")?
+                w.seed = (opt_whole(l, o, "seed", "u32")? ?? 1).to_u32()
+                w.period = num_or(l, o, "period", 40.0)?
+                if num(l, o, "jitter")? is .Some(j) { w.set_jitter(j) }
+            }
+            let v = s.held.worleys.give(mut l, WORLEY, w)
+            l.ret(v)
+        }
+        10 => s.lose(mut l)?
+        20 => {
+            let i = s.held.masks.find(self_id(l, MASK)?)?
+            let at = pt_args(l)?
+            ret_f32(mut l, s.held.masks.at[i].v.sample(at.x, at.y))
+        }
+        21 => {
+            let i = s.held.masks.find(self_id(l, MASK)?)?
+            let a = s.held.masks.at[i].v.area()
+            s.held.masks.at[i].v.area = .Some(a)
+            l.ret(.Num(a))
+        }
+        60 | 61 => {
+            let id = self_id(l, NOISE)?
+            let at = pt_args(l)?
+            let i = s.held.noises.find(id)?
+            ret_f32(mut l, if n == 61 { s.held.noises.at[i].v.get01(at.x, at.y) } else { s.held.noises.at[i].v.get(at.x, at.y) })
+        }
+        70 => {
+            let id = self_id(l, WORLEY)?
+            let at = pt_args(l)?
+            let c = s.held.worleys.at[s.held.worleys.find(id)?].v.get(at.x, at.y)
+            for q in [c.f1, c.f2, c.edge(), c.rand()] { ret_f32(mut l, q) }
+        }
+        _ => {
+            let m = if n < 20 { s.shape_mask(mut l, n)? } else { s.changed_mask(mut l, n)? }
+            let v = s.give_mask(mut l, move m)
+            l.ret(v)
+        }
+    }
+}
+/// The masks made from nothing.
+fn Studio.shape_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let shape = paint.Shape.new()
+    match n {
+        0 => {
+            s.forbid_in_callback("everywhere")?
+            return paint.Mask.full(s.frame()?)
+        }
+        3 => {
+            let f = arg_fn(l, 0)?
+            return s.eval_mask(mut l, s.frame()?, f)?
+        }
+        4 => {
+            let at = paint.pt(arg_f32(l, 0)?, arg_f32(l, 1)?)
+            let rx = arg_f32(l, 2)?
+            let ry = opt_f32(l, 3)? ?? rx
+            s.shape_begin("ellipse")?
+            shape.ellipse(at.x, at.y, rx, ry)
+        }
+        5 => {
+            let q: [f32; 4] = [0.0; 4]
+            for i in 0..4 { q[i] = arg_f32(l, i)? }
+            s.shape_begin("rect")?
+            shape.rect(q[0], q[1], q[2], q[3])
+        }
+        6 => {
+            s.shape_begin("poly")?
+            let pts = points(l, l.arg(0))?
+            if pts.len() < 3 { fail bad("poly: needs at least three points") }
+            if arg_bool(l, 1) { shape.smooth_poly(pts) } else { shape.poly(pts) }
+        }
+        7 => {
+            let bottom = opt_f32(l, 1)?
+            s.shape_begin("below")?
+            let c = s.curve_of(mut l, l.arg(0), s.canvas.f.width())?
+            shape.below(c, bottom ?? s.canvas.f.height() + 1.0)
+        }
+        8 => {
+            s.shape_begin("above")?
+            let c = s.curve_of(mut l, l.arg(0), s.canvas.f.width())?
+            shape.below(c, s.canvas.f.height() + 1.0)
+            return (paint.Mask.from_shape(s.canvas.f, move shape)).invert()
+        }
+        9 => {
+            s.shape_begin("ribbon")?
+            let pts = points(l, l.arg(0))?
+            let w = l.arg(1)
+            let ws = match w {
+                .Table(_) => f32s_of(l, w)?
+                .Num(k) => Vec.filled(pts.len(), k.to_f32())
+                .Int(k) => Vec.filled(pts.len(), k.to_f32())
+                _ => fail bad("ribbon: widths: want one width or a table of one per point, got ${w.kind_name()}")
+            }
+            if ws.len() != pts.len() || pts.len() < 2 { fail bad("ribbon: needs >= 2 points and one width per point (or one width)") }
+            shape.ribbon(pts, ws)
+        }
+        _ => fail bad("no such command")
+    }
+    paint.Mask.from_shape(s.canvas.f, move shape)
+}
+fn Studio.shape_begin(s: Studio, name: str) fails { lua.LuaError } {
+    s.forbid_in_callback(name)?
+    s.need_canvas()?
+}
+pub fn Studio.frame(s: Studio) -> paint.Frame fails { lua.LuaError } {
+    s.need_canvas()?
+    s.canvas.f
+}
+/// The masks made from the one a method was called on.
+fn Studio.changed_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let id = self_id(l, MASK)?
+    match n {
+        22 => {
+            s.forbid_in_callback("mask:invert")?
+            s.pixels_of(id)?.invert()
+        }
+        23 => {
+            let r = arg_f32(l, 1)?
+            s.forbid_in_callback("mask:blur")?
+            s.pixels_of(id)?.blur(r)
+        }
+        24 => {
+            let amount = arg_f32(l, 1)?
+            let period = opt_f32(l, 2)? ?? 40.0
+            let seed = opt_arg_whole(l, 3, "u32")? ?? 1
+            let edge = opt_f32(l, 4)? ?? 0.0
+            s.forbid_in_callback("mask:roughen")?
+            s.pixels_of(id)?.roughen(seed.to_u32(), period, amount, edge)
+        }
+        25 | 26 | 27 => {
+            let d = arg_f32(l, 1)?
+            s.forbid_in_callback(if n == 25 { "mask:offset" } else if n == 26 { "mask:grow" } else { "mask:shrink" })?
+            let m = s.pixels_of(id)?
+            if n == 25 { m.offset(d) } else if n == 26 { m.dilate(d) } else { m.erode(d) }
+        }
+        28 => {
+            let w = arg_f32(l, 1)?
+            let soft = opt_f32(l, 2)? ?? 1.0
+            s.forbid_in_callback("mask:rim")?
+            s.pixels_of(id)?.rim(w, soft)
+        }
+        29 => {
+            let lo = arg_f32(l, 1)?
+            let hi = arg_f32(l, 2)?
+            let soft = opt_f32(l, 3)? ?? 1.0
+            s.forbid_in_callback("mask:band")?
+            s.pixels_of(id)?.band(lo, hi, soft)
+        }
+        30 => {
+            s.forbid_in_callback("mask:distance")?
+            s.pixels_of(id)?.distance()
+        }
+        31 => {
+            let w = arg_f32(l, 1)?
+            s.forbid_in_callback("mask:soften")?
+            let m = s.pixels_of(id)?
+            if s.tubes.blend_at_masks { m.soften_graded({ _, _ => w }) } else { m.soften({ _, _ => w }) }
+        }
+        32 => {
+            s.forbid_in_callback("mask:times")?
+            let g = l.arg(1)
+            let by = if is_fn(g) { s.eval_mask(mut l, s.held.masks.at[s.held.masks.find(id)?].v.f, g)? } else { s.mask_of(g)? }
+            s.pixels_of(id)?.mul(by)
+        }
+        33 => {
+            let f = arg_fn(l, 1)?
+            s.forbid_in_callback("mask:map")?
+            let m = s.pixels_of(id)?
+            s.in_callback += 1
+            let r: Result<(), lua.LuaError> = try s.map_pixels(mut l, f, mut m)
+            s.in_callback -= 1
+            if move r is .Err(e) { fail e }
+            m
+        }
+        _ => fail bad("no such command")
+    }
+}
+fn Studio.pixels_of(s: Studio, id: u32) -> paint.Mask fails { lua.LuaError } { s.held.masks.at[s.held.masks.find(id)?].v.pixels() }
+fn Studio.map_pixels(mut s: Studio, mut l: lua.Lua, f: lua.Value, mut m: paint.Mask) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    for i in 0..m.data.len() {
+        if i & 63 == 0 { s.check_deadline()? }
+        let v = s.call(mut l, f, [.Num(m.data[i].to_f64())])?
+        m.data[i] = as_f32(l, v)?
+    }
+}
+/// A mask from a function of a place, called at the middle of every pixel.
+pub fn Studio.eval_mask(mut s: Studio, mut l: lua.Lua, f: paint.Frame, g: lua.Value) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.forbid_in_callback("mask")?
+    let m = paint.Mask.empty(f)
+    s.in_callback += 1
+    let r: Result<(), lua.LuaError> = try s.fill_pixels(mut l, g, mut m)
+    s.in_callback -= 1
+    if move r is .Err(e) { fail e }
+    m
+}
+fn Studio.fill_pixels(mut s: Studio, mut l: lua.Lua, g: lua.Value, mut m: paint.Mask) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let f = m.f
+    for y in 0..f.h {
+        let yu = paint.mask_mid(f, y).to_f64()
+        for x in 0..f.w {
+            let i = y * f.w + x
+            if i & 63 == 0 { s.check_deadline()? }
+            let v = s.call(mut l, g, [.Num(paint.mask_mid(f, x).to_f64()), .Num(yu)])?
+            m.data[i] = paint.fclamp(as_f32(l, v)?, 0.0, 1.0)
+        }
+    }
+}
+/// The top of a shape: points, or a function of x read every 4 units.
+pub fn Studio.curve_of(mut s: Studio, mut l: lua.Lua, v: lua.Value, w: f32) -> Vec<paint.Pt> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if v is .Table(_) { return points(l, v)? }
+    if !is_fn(v) { fail bad("the curve: want points {{x, y}, ...} or {x1, y1, x2, y2, ...}, or a function(x) giving y; got ${v.kind_name()}") }
+    let out: Vec<paint.Pt> = Vec.with_capacity(251)
+    for i in 0..251 {
+        let x = w * i.to_f32() / 250.0
+        let y = s.call(mut l, v, [.Num(x.to_f64())])?
+        out.push(paint.pt(x, as_f32(l, y)?))
+    }
+    out
+}
+@overflow(wrap)
+fn noise_of(l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource fails { lua.LuaError } {
+    let .Some(o) = t else { return .Fbm { n: paint.Fbm.new(1, 4, 200.0) } }
+    check_keys(l, o, ["seed", "octaves", "period", "persistence", "kind", "warp", "stretch"], "noise")?
+    let seed = (opt_whole(l, o, "seed", "u32")? ?? 1).to_u32()
+    let octaves = opt_whole(l, o, "octaves", "usize")? ?? 4
+    let period = num_or(l, o, "period", 200.0)?
+    let keep: Option<f64> = .None
+    let pv = field(l, o, "persistence")
+    if !(pv is .Nil) {
+        keep = l.to_num(pv)
+        if keep is .None { fail unfit(l, pv, "f64") }
+    }
+    let kind = opt_text(l, o, "kind")? ?? "fbm"
+    if !(kind == "fbm" || kind == "ridged" || kind == "billow" || kind == "plain") { fail bad("noise kind ${quoted(kind)}: fbm, ridged, billow or plain") }
+    let warp: Option<paint.Warp> = .None
+    if opt_part(l, o, "warp")? is .Some(q) {
+        let w = paint.Warp.new(seed + 17, item_f32(l, q, 1)?, item_f32(l, q, 2)?)
+        w.twice = item(l, q, 3).truthy()
+        warp = .Some(move w)
+    }
+    let stretch: Option<paint.Aniso> = if pair(l, o, "stretch")? is .Some(p) { .Some(paint.Aniso.new(p.0, p.1)) } else { .None }
+    if kind == "fbm" {
+        let n = paint.Fbm.new(seed, octaves, period)
+        if keep is .Some(p) { n.set_persistence(p) }
+        return .Fbm { n, warp, stretch }
+    }
+    let n = paint.Octaves.new(seed, octaves, period, if kind == "ridged" { .Ridged } else if kind == "billow" { .Billow } else { .Plain })
+    if keep is .Some(p) { n.persistence = p.to_f32() }
+    .Octaves { n, warp, stretch }
+}
+/// `mask + mask`, `mask * mask`, `mask - mask`, `-mask`.
+fn Studio.mask_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) fails { lua.LuaError } {
+    let (name, meta) = match op { .Add => ("mask + mask", "__add"), .Mul => ("mask * mask", "__mul"), .Sub => ("mask - mask", "__sub"), .Unm => ("-mask", "__unm"), _ => { l.decline(); return } }
+    left_is(l, MASK, meta)?
+    s.forbid_in_callback(name)?
+    let a = s.mask_of(l.arg(0))?
+    let m = if op is .Unm { a.invert() } else {
+        let b = s.mask_of(l.arg(1))?
+        match op { .Add => a.union(b), .Mul => a.mul(b), _ => a.subtract(b) }
+    }
+    let v = s.give_mask(mut l, move m)
+    l.ret(v)
+}

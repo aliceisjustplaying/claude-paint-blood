@@ -1,0 +1,97 @@
+/// Kubelka-Munk pigments (Curtis et al. 1997, 5.1).
+namespace paint
+
+@inline pub fn ks_of(v: f32) -> f32 {
+    let r = fclamp(v, 0.002, 0.995)
+    (1.0 - r) * (1.0 - r) / (2.0 * r)
+}
+pub fn hiding_of(r: f32, s: f32) -> f32 {
+    let k = s * ks_of(r)
+    let p = Pigment { k: [k, k, k], s: [s, s, s] }
+    fclamp(p.over([0.0; 3], 1.0)[0] / fmax(p.over([1.0; 3], 1.0)[0], 1e-6), 0.0, 1.0)
+}
+pub fn scatter_for(r: f32, hiding: f32) -> f32 {
+    let h = fclamp(hiding, 1e-4, 0.9995)
+    let lo: f32 = -9.0
+    let hi: f32 = 9.0
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi)
+        if hiding_of(r, exact_exp(mid)) < h { lo = mid } else { hi = mid }
+    }
+    exact_exp(0.5 * (lo + hi))
+}
+/// K and S from how a layer looks on white and on black.
+pub fn ks_from_appearance(white: f32, black: f32) -> (f32, f32) {
+    let rw = fclamp(white, 0.004, 0.996)
+    let rb = fclamp(black, 0.001, rw - 0.002)
+    let a = 0.5 * (rw + (rb - rw + 1.0) / rb)
+    let b = fmax(a * a - 1.0, 1e-8).sqrt()
+    let z = (b * b - (a - rw) * (a - 1.0)) / (b * (1.0 - rw))
+    let s = fmax(0.5 * ((z + 1.0) / fmax(z - 1.0, 1e-8)).ln() / b, 0.0)
+    (s * (a - 1.0), s)
+}
+/// Reflectance and transmittance of a layer `x` thick.
+@inline
+pub fn layer1(k: f32, s: f32, x: f32) -> (f32, f32) {
+    if s < 1e-6 { return (0.0, exact_exp(-k * x)) }
+    let a = 1.0 + k / s
+    let b = fmax(a * a - 1.0, 0.0).sqrt()
+    if b < 1e-3 {
+        let sx = s * x
+        return (sx / (1.0 + a * sx), 1.0 / (1.0 + a * sx))
+    }
+    let bsx = fmin(b * s * x, 40.0)
+    if bsx < 1e-3 {
+        let c = a * bsx + b
+        return (bsx / c, b / c)
+    }
+    let em = exact_exp(-bsx)
+    let em2 = em * em
+    let sh2 = 1.0 - em2
+    let c2 = a * sh2 + b * (1.0 + em2)
+    (sh2 / c2, 2.0 * b * em / c2)
+}
+
+@derive(Copy)
+pub struct Pigment { pub k: [f32; 3], pub s: [f32; 3] }
+
+pub fn Pigment.from_appearance(on_white: [f32; 3], on_black: [f32; 3]) -> Pigment {
+    let p = Pigment { k: [0.0; 3], s: [0.0; 3] }
+    for i in 0..3 {
+        let q = ks_from_appearance(on_white[i], on_black[i])
+        p.k[i] = q.0
+        p.s[i] = q.1
+    }
+    p
+}
+@inline
+pub fn Pigment.masstone(r: [f32; 3], scatter: f32) -> Pigment {
+    let s = fmax(scatter, 1e-6)
+    Pigment { k: [s * ks_of(r[0]), s * ks_of(r[1]), s * ks_of(r[2])], s: [s, s, s] }
+}
+pub fn Pigment.masstone_color(p: Pigment) -> [f32; 3] {
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        if p.s[i] >= 1e-9 {
+            let a = 1.0 + p.k[i] / p.s[i]
+            out[i] = a - fmax(a * a - 1.0, 0.0).sqrt()
+        }
+    }
+    out
+}
+pub fn Pigment.with_hiding(color: [f32; 3], hiding: f32) -> Pigment { Pigment.from_appearance(color, scale3(color, hiding)) }
+pub fn Pigment.transparent(color: [f32; 3]) -> Pigment { Pigment.with_hiding(color, 0.06) }
+pub fn Pigment.varnish(color: [f32; 3]) -> Pigment { Pigment.with_hiding(color, 0.004) }
+pub fn Pigment.semi(color: [f32; 3]) -> Pigment { Pigment.with_hiding(color, 0.45) }
+pub fn Pigment.opaque(color: [f32; 3]) -> Pigment { Pigment.with_hiding(color, 0.92) }
+/// This pigment `x` thick over `sub`.
+@inline
+pub fn Pigment.over(p: Pigment, sub: [f32; 3], x: f32) -> [f32; 3] {
+    if x <= 0.0 { return sub }
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        let (r, t) = layer1(p.k[i], p.s[i], x)
+        out[i] = r + t * t * sub[i] / fmax(1.0 - r * sub[i], 1e-6)
+    }
+    out
+}

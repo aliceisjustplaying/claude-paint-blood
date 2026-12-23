@@ -1,0 +1,636 @@
+/// Solids seen from the front as depth, direction and light: x right, y down, z towards the viewer.
+namespace paint
+
+@inline(always) pub fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+@inline(always) pub fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+@inline(always) pub fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+@inline(always) pub fn v3_along(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { [a[0] + b[0] * t, a[1] + b[1] * t, a[2] + b[2] * t] }
+@inline(always) pub fn v3_len(a: [f32; 3]) -> f32 { v3_dot(a, a).sqrt() }
+@inline pub fn unit(a: [f32; 3]) -> [f32; 3] {
+    let l = fmax(v3_len(a), 1e-12)
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+@inline pub fn v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+
+/// The light on a form: a source, light from all round, and light thrown back up.
+@derive(keep.Keep, Copy)
+pub struct Light {
+    /// Towards the source.
+    pub dir: [f32; 3]
+    pub ambient: f32 = 0.15
+    pub bounce: f32 = 0.25
+    pub bounce_dir: [f32; 3]
+    /// How fast a shadow's edge softens away from what casts it.
+    pub penumbra: f32 = 0.06
+    /// How far shadows reach, in units.
+    pub reach: f32 = 400.0
+    /// What stands more than this in front casts no shadow behind.
+    pub thickness: f32 = 1e9
+    /// Whether parts cast shadows on each other.
+    pub across_parts: bool = true
+}
+/// Light from (`x`, `y`) on the canvas and `front` towards the viewer.
+pub fn Light.new(x: f32, y: f32, front: f32) -> Light {
+    let dir = unit([x, y, front])
+    Light { dir, bounce_dir: unit([-dir[0] * 0.7, 0.8, 0.3]) }
+}
+pub fn Light.set_bounce(mut l: Light, amount: f32, from: [f32; 3]) {
+    l.bounce = amount
+    l.bounce_dir = unit(from)
+}
+@inline
+pub fn Light.shade(l: Light, n: [f32; 3], cast: f32) -> Shade {
+    let turn = v3_dot(n, l.dir)
+    let direct = fmax(turn, 0.0) * (1.0 - cast)
+    let bounce = fmax(v3_dot(n, l.bounce_dir), 0.0) * (1.0 - fmin(direct, 1.0))
+    let sky = fclamp(0.5 - 0.5 * n[1], 0.0, 1.0)
+    Shade { turn, direct, cast, bounce, sky, value: fclamp(l.ambient * sky + (1.0 - l.ambient) * direct + l.bounce * bounce, 0.0, 1.0) }
+}
+/// How a place is lit: how far it faces the light, how much reaches it, how far it is in shadow,
+/// what bounces back, how much sky it sees, and all of it together.
+@derive(keep.Keep, Copy, Eq)
+pub struct Shade { pub turn: f32 = 0.0, pub direct: f32 = 0.0, pub cast: f32 = 0.0, pub bounce: f32 = 0.0, pub sky: f32 = 0.0, pub value: f32 = 0.0 }
+/// 1 in the light and 0 in shade, over a width of `soft`.
+pub fn Shade.lit(s: Shade, soft: f32) -> f32 {
+    if soft <= 0.0 { return if s.direct > 0.0 { 1.0 } else { 0.0 } }
+    smoothstep(-soft * 0.5, soft * 0.5, s.direct - soft * 0.5)
+}
+/// How much of a thing `dist` away the air has taken.
+pub fn aerial(dist: f32, visibility: f32) -> f32 { 1.0 - exact_exp(-fmax(dist, 0.0) / fmax(visibility, 1e-6)) }
+
+/// Where a line of sight meets a solid.
+@derive(Copy)
+pub struct SolidHit { pub z: f32, pub n: [f32; 3], pub facet: u32 }
+
+/// A solid as the distance to its surface.
+@derive(keep.Keep)
+pub enum Sdf {
+    Ellipsoid { c: [f32; 3], r: [f32; 3] }
+    Block { c: [f32; 3], half: [f32; 3], round: f32 }
+    Plane { at: [f32; 3], n: [f32; 3] }
+    Union { of: Vec<Sdf>, k: f32 }
+    Inter { of: Vec<Sdf>, k: f32 }
+    /// The first without the second.
+    Subtract { of: Vec<Sdf>, k: f32 }
+    Turn { body: Vec<Sdf>, c: [f32; 3], m: [[f32; 3]; 3] }
+    Rough { body: Vec<Sdf>, amp: f32, period: f32, noise: Perlin, ridged: bool }
+    Facet { body: Vec<Sdf>, id: u32 }
+}
+
+@inline
+priv fn sdf_smin(a: f32, b: f32, k: f32) -> (f32, f32) {
+    if k <= 0.0 { return if a < b { (a, 0.0) } else { (b, 1.0) } }
+    let h = fclamp(0.5 + 0.5 * (a - b) / k, 0.0, 1.0)
+    (b + (a - b) * (1.0 - h) - k * h * (1.0 - h), h)
+}
+priv fn sdf_fold(of: Vec<Sdf>, p: [f32; 3], k: f32, sign: f32) -> (f32, u32) {
+    let (d, id) = of[0].eval(p)
+    for i in 1..of.len() {
+        let (e, eid) = of[i].eval(p)
+        let (m, h) = sdf_smin(sign * d, sign * e, k)
+        d = sign * m
+        if h > 0.5 { id = eid }
+    }
+    (d, id)
+}
+
+pub fn Sdf.ellipsoid(c: [f32; 3], r: [f32; 3]) -> Sdf { Sdf.Ellipsoid { c, r } }
+pub fn Sdf.block(c: [f32; 3], size: [f32; 3], round: f32) -> Sdf { Sdf.Block { c, half: [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5], round } }
+/// Everything behind a plane facing `n`.
+pub fn Sdf.half_space(at: [f32; 3], n: [f32; 3]) -> Sdf { Sdf.Plane { at, n: unit(n) } }
+/// Cuts off what is past a plane, the cut face numbered `facet`.
+pub fn Sdf.cut(move s: Sdf, at: [f32; 3], n: [f32; 3], facet: u32, round: f32) -> Sdf { Sdf.Inter { of: [move s, (Sdf.half_space(at, n)).facet(facet)], k: round } }
+pub fn Sdf.union(move s: Sdf, move o: Sdf, smooth: f32) -> Sdf { Sdf.Union { of: [move s, move o], k: smooth } }
+pub fn Sdf.subtract(move s: Sdf, move o: Sdf, smooth: f32) -> Sdf { Sdf.Subtract { of: [move s, move o], k: smooth } }
+pub fn Sdf.rough(move s: Sdf, amp: f32, period: f32, seed: u32, ridged: bool) -> Sdf { Sdf.Rough { body: [move s], amp, period, noise: Perlin.new(seed), ridged } }
+pub fn Sdf.facet(move s: Sdf, id: u32) -> Sdf { Sdf.Facet { body: [move s], id } }
+priv fn mat_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let m: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0..3 { for j in 0..3 { m[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] } }
+    m
+}
+/// Turned about `c`: round the upright axis, then tipped, then rolled.
+pub fn Sdf.turn(move s: Sdf, c: [f32; 3], yaw: f32, pitch: f32, roll: f32) -> Sdf {
+    let (sy, cy) = exact_sin_cos(yaw)
+    let (sp, cp) = exact_sin_cos(pitch)
+    let (sr, cr) = exact_sin_cos(roll)
+    let ry: [[f32; 3]; 3] = [[cy, 0.0, -sy], [0.0, 1.0, 0.0], [sy, 0.0, cy]]
+    let rp: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, cp, sp], [0.0, -sp, cp]]
+    let rr: [[f32; 3]; 3] = [[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]]
+    Sdf.Turn { body: [move s], c, m: mat_mul(rr, mat_mul(rp, ry)) }
+}
+
+/// The distance to the surface, negative inside, and the facet nearest.
+pub fn Sdf.eval(s: Sdf, p: [f32; 3]) -> (f32, u32) {
+    match s {
+        .Ellipsoid { c, r } => {
+            let q = v3_sub(p, c)
+            let k0 = v3_len([q[0] / r[0], q[1] / r[1], q[2] / r[2]])
+            let k1 = v3_len([q[0] / (r[0] * r[0]), q[1] / (r[1] * r[1]), q[2] / (r[2] * r[2])])
+            (if k1 > 1e-9 { k0 * (k0 - 1.0) / k1 } else { fmin(fmin(-r[0], r[1]), r[2]) }, 0)
+        }
+        .Block { c, half, round } => {
+            let q = v3_sub(p, c)
+            let r = fmin(fmin(fmin(round, half[0]), half[1]), half[2])
+            let d: [f32; 3] = [q[0].abs() - half[0] + r, q[1].abs() - half[1] + r, q[2].abs() - half[2] + r]
+            let ax: u64 = if d[0] >= d[1] && d[0] >= d[2] { 0 } else if d[1] >= d[2] { 1 } else { 2 }
+            let out = v3_len([fmax(d[0], 0.0), fmax(d[1], 0.0), fmax(d[2], 0.0)]) + fmin(fmax(fmax(d[0], d[1]), d[2]), 0.0) - r
+            (out, 1 + 2 * ax.to_u32() + if q[ax] < 0.0 { 1 } else { 0 })
+        }
+        .Plane { at, n } => (v3_dot(v3_sub(p, at), n), 0)
+        .Union { of, k } => sdf_fold(of, p, k, 1.0)
+        .Inter { of, k } => sdf_fold(of, p, k, -1.0)
+        .Subtract { of, k } => {
+            let (a, ia) = of[0].eval(p)
+            let (b, ib) = of[1].eval(p)
+            let (d, h) = sdf_smin(-a, b, k)
+            (-d, if h > 0.5 { ib } else { ia })
+        }
+        .Turn { body, c, m } => {
+            let q = v3_sub(p, c)
+            let t: [f32; 3] = [0.0; 3]
+            for j in 0..3 { t[j] = m[0][j] * q[0] + m[1][j] * q[1] + m[2][j] * q[2] + c[j] }
+            body[0].eval(t)
+        }
+        .Rough { body, amp, period, noise, ridged } => {
+            let (d, id) = body[0].eval(p)
+            if d > amp * 2.0 { return (d - amp, id) }
+            (d - amp * sdf_grain(noise, p, period, ridged), id)
+        }
+        .Facet { body, id } => (body[0].eval(p).0, id)
+    }
+}
+priv fn sdf_grain(noise: Perlin, p: [f32; 3], period: f32, ridged: bool) -> f32 {
+    let s = (1.0 / period).to_f64()
+    let n: f64 = 0.0
+    let a: f64 = 1.0
+    let f: f64 = 1.0
+    for o in 0..4 {
+        let v = noise.get3(p[0].to_f64() * s * f, p[1].to_f64() * s * f + 31.7 * o.to_f64(), p[2].to_f64() * s * f)
+        n += a * if ridged { 0.5 - v.abs() } else { v }
+        a *= 0.5
+        f *= 2.03
+    }
+    n.to_f32()
+}
+/// The box the surface is in: its least and greatest corners.
+pub fn Sdf.aabb(s: Sdf) -> ([f32; 3], [f32; 3]) {
+    match s {
+        .Ellipsoid { c, r } => (v3_sub(c, r), v3_add(c, r))
+        .Block { c, half, .. } => (v3_sub(c, half), v3_add(c, half))
+        .Plane { .. } => ([-1e6; 3], [1e6; 3])
+        .Union { of, k } => {
+            let (lo, hi) = of[0].aabb()
+            for i in 1..of.len() {
+                let (a, b) = of[i].aabb()
+                for j in 0..3 {
+                    lo[j] = fmin(lo[j], a[j]) - k
+                    hi[j] = fmax(hi[j], b[j]) + k
+                }
+            }
+            (lo, hi)
+        }
+        .Inter { of, .. } => {
+            let (lo, hi) = of[0].aabb()
+            for i in 1..of.len() {
+                let (a, b) = of[i].aabb()
+                for j in 0..3 {
+                    lo[j] = fmax(lo[j], a[j])
+                    hi[j] = fmin(hi[j], b[j])
+                }
+            }
+            (lo, hi)
+        }
+        .Subtract { of, .. } => of[0].aabb()
+        .Facet { body, .. } => body[0].aabb()
+        .Turn { body, c, m } => {
+            let (lo, hi) = body[0].aabb()
+            for j in 0..3 { if lo[j].abs() >= 1e6 || hi[j].abs() >= 1e6 { return ([-1e6; 3], [1e6; 3]) } }
+            let a: [f32; 3] = [std.f32.INFINITY; 3]
+            let b: [f32; 3] = [-std.f32.INFINITY; 3]
+            for k in 0..8 {
+                let q = v3_sub([if (k & 1) == 0 { lo[0] } else { hi[0] }, if (k & 2) == 0 { lo[1] } else { hi[1] }, if (k & 4) == 0 { lo[2] } else { hi[2] }], c)
+                for i in 0..3 {
+                    let v = c[i] + v3_dot(m[i], q)
+                    a[i] = fmin(a[i], v)
+                    b[i] = fmax(b[i], v)
+                }
+            }
+            (a, b)
+        }
+        .Rough { body, amp, .. } => {
+            let (lo, hi) = body[0].aabb()
+            let a: [f32; 3] = [amp * 1.5; 3]
+            (v3_sub(lo, a), v3_add(hi, a))
+        }
+    }
+}
+/// The solid moved by `d`.
+pub fn Sdf.shifted(move s: Sdf, d: [f32; 3]) -> Sdf {
+    match move s {
+        .Ellipsoid { c, r } => .Ellipsoid { c: v3_add(c, d), r }
+        .Block { c, half, round } => .Block { c: v3_add(c, d), half, round }
+        .Plane { at, n } => .Plane { at: v3_add(at, d), n }
+        .Union { of, k } => .Union { of: sdf_shift(move of, d), k }
+        .Inter { of, k } => .Inter { of: sdf_shift(move of, d), k }
+        .Subtract { of, k } => .Subtract { of: sdf_shift(move of, d), k }
+        .Turn { body, c, m } => .Turn { body: sdf_shift(move body, d), c: v3_add(c, d), m }
+        .Rough { body, amp, period, noise, ridged } => .Rough { body: sdf_shift(move body, d), amp, period, noise, ridged }
+        .Facet { body, id } => .Facet { body: sdf_shift(move body, d), id }
+    }
+}
+priv fn sdf_shift(move of: Vec<Sdf>, d: [f32; 3]) -> Vec<Sdf> {
+    let out: Vec<Sdf> = []
+    for s in move of { out.push((move s).shifted(d)) }
+    out
+}
+/// The way the surface faces near `p`, from samples `h` apart.
+pub fn Sdf.normal(s: Sdf, p: [f32; 3], h: f32) -> [f32; 3] {
+    let g: [f32; 3] = [0.0; 3]
+    for e in SDF_CORNERS { g = v3_along(g, e, s.eval(v3_along(p, e, h)).0) }
+    unit(g)
+}
+const SDF_CORNERS: [[f32; 3]; 4] = [[1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, 1.0]]
+
+@inline(always) priv fn Sdf.depth(s: Sdf, x: f32, y: f32, z: f32) -> f32 { s.eval([x, y, z]).0 }
+priv fn Sdf.found(s: Sdf, x: f32, y: f32, z: f32) -> Option<SolidHit> { .Some(SolidHit { z, n: s.normal([x, y, z], 0.08), facet: s.eval([x, y, z]).1 }) }
+/// The first surface met looking back from `front` to `back` at (x, y).
+pub fn Sdf.hit_z(s: Sdf, x: f32, y: f32, front: f32, back: f32) -> Option<SolidHit> {
+    if s is .Ellipsoid { c, r } {
+        let u = (x - c[0]).to_f64() / r[0].to_f64()
+        let v = (y - c[1]).to_f64() / r[1].to_f64()
+        let e = 1.0 - u * u - v * v
+        if e < 0.0 { return .None }
+        let z = c[2] + (r[2].to_f64() * e.sqrt()).to_f32()
+        return .Some(SolidHit { z, n: unit([(x - c[0]) / (r[0] * r[0]), (y - c[1]) / (r[1] * r[1]), (z - c[2]) / (r[2] * r[2])]), facet: 0 })
+    }
+    let eps: f32 = 0.02
+    let z = front
+    let prev = front
+    let steps: u64 = 0
+    loop {
+        let d = s.depth(x, y, z)
+        if d >= 0.0 && d < eps {
+            // Close enough: a few steps of Newton's method settle it.
+            for _ in 0..4 {
+                if d.abs() < 1e-4 { break }
+                let g = (s.depth(x, y, z + 0.05) - s.depth(x, y, z - 0.05)) / 0.1
+                if g < 1e-4 { break }
+                let zn = z - fclamp(d / g, -4.0, 4.0)
+                let dn = s.depth(x, y, zn)
+                if dn.abs() >= d.abs() { break }
+                z = zn
+                d = dn
+            }
+            return s.found(x, y, z)
+        }
+        if d < 0.0 {
+            // Stepped through: halve back to the surface.
+            let lo = prev
+            let hi = z
+            for _ in 0..24 {
+                let m = 0.5 * (lo + hi)
+                if m == lo || m == hi { break }
+                if !(s.depth(x, y, m) < 0.0) { lo = m } else { hi = m }
+            }
+            return s.found(x, y, 0.5 * (lo + hi))
+        }
+        steps += 1
+        prev = z
+        z -= fmax(d * 0.8, if steps < 160 { eps * 0.5 } else { 0.25 })
+        if z < back { return .None }
+    }
+}
+
+/// A surface given by its height towards the viewer, sampled every `step` units over an area
+/// (left, top, right, bottom). Not a number where there is nothing.
+@derive(keep.Keep)
+pub struct Relief { pub area: [f32; 4], pub step: f32, pub nx: u64, pub ny: u64, pub z: Vec<f32>, pub facet: u32 = 0 }
+pub fn Relief.at(g: Relief, x: f32, y: f32) -> Option<f32> {
+    let fx = (x - g.area[0]) / g.step
+    let fy = (y - g.area[1]) / g.step
+    if fx < 0.0 || fy < 0.0 || fx > (g.nx - 1).to_f32() || fy > (g.ny - 1).to_f32() { return .None }
+    let i = umin(fx.to_u64(), g.nx - 2)
+    let j = umin(fy.to_u64(), g.ny - 2)
+    let tx = fx - i.to_f32()
+    let ty = fy - j.to_f32()
+    let k = j * g.nx + i
+    let a = g.z[k]
+    let b = g.z[k + 1]
+    let c = g.z[k + g.nx]
+    let d = g.z[k + g.nx + 1]
+    if a.is_nan() || b.is_nan() || c.is_nan() || d.is_nan() {
+        let n = g.z[k + if tx < 0.5 { 0 } else { 1 } + if ty < 0.5 { 0 } else { g.nx }]
+        return if n.is_nan() { Option.None } else { Option.Some(n) }
+    }
+    .Some((a * (1.0 - tx) + b * tx) * (1.0 - ty) + (c * (1.0 - tx) + d * tx) * ty)
+}
+/// The slope from what is known on either side of `z`.
+priv fn relief_slope(a: Option<f32>, b: Option<f32>, z: f32) -> f32 {
+    let e: f32 = 0.3
+    if a is .Some(p) {
+        if b is .Some(q) { return (p - q) / (2.0 * e) }
+        return (p - z) / e
+    }
+    if b is .Some(q) { (z - q) / e } else { 0.0 }
+}
+priv fn Relief.hit(g: Relief, x: f32, y: f32) -> Option<SolidHit> {
+    let .Some(z) = g.at(x, y) else { return .None }
+    let sx = relief_slope(g.at(x + 0.3, y), g.at(x - 0.3, y), z)
+    let sy = relief_slope(g.at(x, y + 0.3), g.at(x, y - 0.3), z)
+    .Some(SolidHit { z, n: unit([-sx, -sy, 1.0]), facet: g.facet })
+}
+
+/// What a form can be made of.
+@derive(keep.Keep)
+pub enum Solid { Body(Sdf), Relief(Relief) }
+/// Left, top, right and bottom.
+pub fn Solid.bounds(s: Solid) -> [f32; 4] {
+    match s {
+        .Body(b) => sdf_bounds(b)
+        .Relief(g) => g.area
+    }
+}
+pub fn sdf_bounds(s: Sdf) -> [f32; 4] {
+    let (lo, hi) = s.aabb()
+    [lo[0], lo[1], hi[0], hi[1]]
+}
+
+/// What a form shows at a place: which part and facet, how far towards the viewer, which way it
+/// faces, how far away it is said to be, and its light.
+@derive(Copy)
+pub struct Sample { pub part: u32, pub facet: u32, pub z: f32, pub n: [f32; 3], pub dist: f32, pub shade: Shade }
+/// The way down the slope, as an angle on the canvas.
+pub fn Sample.fall(s: Sample) -> f32 { fall_angle(s.n) }
+pub fn Sample.across(s: Sample) -> f32 { fall_angle(s.n) - std.f32.PI / 2.0 }
+pub fn fall_angle(n: [f32; 3]) -> f32 {
+    let dx = -n[1] * n[0]
+    let dy = 1.0 - n[1] * n[1]
+    if dx.abs() + dy.abs() < 1e-5 { std.f32.PI / 2.0 } else { dy.atan2(dx) }
+}
+
+/// One pixel of a form. Part 0 is nothing.
+@derive(keep.Keep, Copy)
+pub struct FormPx { pub z: f32, pub n: [f32; 3], pub dist: f32, pub part: u32, pub facet: u32 }
+pub const FORM_NONE: FormPx = FormPx { z: -std.f32.INFINITY, n: [0.0, 0.0, 1.0], dist: 0.0, part: 0, facet: 0 }
+
+@derive(keep.Keep)
+pub struct Form { pub f: Frame, pub px: Vec<FormPx>, pub cast: Vec<f32>, pub lit: Option<Light> = .None, pub parts: u32 = 0 }
+pub fn Form.new(f: Frame) -> Form { Form { f, px: Vec.filled(f.w * f.h, FORM_NONE), cast: Vec.filled(f.w * f.h, 0.0) } }
+
+/// The pixels a box covers, a little over.
+pub fn form_box(f: Frame, b: [f32; 4]) -> Rect {
+    let x1 = umin(fmax((b[2] * f.scale).ceil(), 0.0).to_u64().saturating_add(1), f.w)
+    let y1 = umin(fmax((b[3] * f.scale).ceil(), 0.0).to_u64().saturating_add(1), f.h)
+    Rect { x0: umin(fmax((b[0] * f.scale).floor(), 0.0).to_u64(), f.w), y0: umin(fmax((b[1] * f.scale).floor(), 0.0).to_u64(), f.h), x1, y1 }
+}
+/// Adds a solid in front of or behind what is there by its z, and gives its part's number. It is
+/// said to be `at + per_z * z` away.
+pub fn Form.add(mut fo: Form, s: Solid, at: f32, per_z: f32) -> u32 needs { std.tasks.Tasks } {
+    fo.parts += 1
+    fo.lit = .None
+    let id = fo.parts
+    let f = fo.f
+    let r = form_box(f, s.bounds())
+    if r.is_empty() { return id }
+    let front: f32 = 0.0
+    let back: f32 = 0.0
+    if s is .Body(b) {
+        let (lo, hi) = b.aabb()
+        front = hi[2] + 1.0
+        back = lo[2] - 1.0
+    }
+    std.tasks.par_for_chunks_mut(mut fo.px[r.y0 * f.w..r.y1 * f.w], f.w) { j, row =>
+        let y = mask_mid(f, r.y0 + j)
+        for i in r.x0..r.x1 {
+            let x = mask_mid(f, i)
+            let hit = match s {
+                .Body(b) => b.hit_z(x, y, front, back)
+                .Relief(g) => g.hit(x, y)
+            }
+            if hit is .Some(h) { if h.z > row[i].z { row[i] = FormPx { z: h.z, n: h.n, dist: at + per_z * h.z, part: id, facet: h.facet } } }
+        }
+    }
+    id
+}
+
+/// Lights the form, with the shadows its parts cast.
+pub fn Form.light(mut fo: Form, l: Light) needs { std.tasks.Tasks } {
+    let f = fo.f
+    fo.lit = .Some(l)
+    let flat = (l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1]).sqrt()
+    if flat < 1e-3 {
+        for c in mut fo.cast { c = 0.0 }
+        return
+    }
+    let sx = l.dir[0] / flat
+    let sy = l.dir[1] / flat
+    let rise = l.dir[2] / flat
+    let step = 1.0 / f.scale
+    // Depths alone, so that a step along a shadow reads four bytes. Nothing is infinitely far back.
+    let top = -std.f32.INFINITY
+    let zs: Vec<f32> = Vec.with_capacity(fo.px.len())
+    for p in fo.px {
+        zs.push(p.z)
+        top = fmax(top, p.z)
+    }
+    let px = fo.px.view_of()
+    let wide = f.width()
+    let high = f.height()
+    std.tasks.par_for_chunks_mut(mut fo.cast, f.w) { j, row =>
+        let y = mask_mid(f, j)
+        for i in 0..row.len() {
+            let me = px[j * f.w + i]
+            row[i] = 0.0
+            if me.part == 0 { continue }
+            let x = mask_mid(f, i)
+            let z0 = me.z + 0.3
+            let t = step * 1.5
+            let dark: f32 = 0.0
+            while t < l.reach {
+                let ray = z0 + rise * t
+                let qx = x + sx * t
+                let qy = y + sy * t
+                if (rise >= 0.0 && ray > top) || qx < 0.0 || qy < 0.0 || qx >= wide || qy >= high { break }
+                let q = f.index(qx, qy)
+                let over = zs[q] - ray
+                let soft = l.penumbra * t + 0.3
+                if over > -soft && over < l.thickness && (l.across_parts || px[q].part == me.part) {
+                    dark = fmax(dark, 0.5 + 0.5 * over / soft)
+                    if dark >= 1.0 { break }
+                }
+                t += step
+            }
+            row[i] = smoothstep(0.0, 1.0, dark)
+        }
+    }
+}
+
+/// Lights the form, with `cast` saying how far each place is in shadow, 0 to 1.
+pub fn Form.light_given(mut fo: Form, l: Light, cast: (f32, f32, Sample) -> f32 from {}) needs { std.tasks.Tasks } {
+    fo.lit = .None
+    let data = form_cast_all(fo, cast)
+    fo.cast = move data
+    fo.lit = .Some(l)
+}
+priv fn form_cast_all(fo: Form, cast: (f32, f32, Sample) -> f32 from {}) -> Vec<f32> needs { std.tasks.Tasks } {
+    let data: Vec<f32> = Vec.with_capacity(fo.px.len())
+    scope {
+        let bands = Vec.new_linear()
+        for b in 0..div_ceil(fo.f.h, 4) { bands.push_linear(fork { form_cast_band(fo, b * 4 * fo.f.w, cast) }) }
+        bands.drain_with({ move t => data.append_copy(std.tasks.Task.join_ok(move t)) })
+    }
+    data
+}
+priv fn form_cast_band(fo: Form, from: u64, cast: (f32, f32, Sample) -> f32 from {}) -> Vec<f32> {
+    let w = fo.f.w
+    let v: Vec<f32> = Vec.filled(umin(fo.px.len() - from, 4 * w), 0.0)
+    for i in 0..v.len() {
+        let k = from + i
+        if fo.sample_i(k) is .Some(s) { v[i] = fclamp(cast(mask_mid(fo.f, k % w), mask_mid(fo.f, k / w), s), 0.0, 1.0) }
+    }
+    v
+}
+
+/// What pixel `i` shows.
+@inline
+pub fn Form.sample_i(fo: Form, i: u64) -> Option<Sample> {
+    let p = fo.px[i]
+    if p.part == 0 { return .None }
+    .Some(Sample { part: p.part, facet: p.facet, z: p.z, n: p.n, dist: p.dist, shade: if fo.lit is .Some(l) { l.shade(p.n, fo.cast[i]) } else { Shade {} } })
+}
+pub fn Form.sample(fo: Form, x: f32, y: f32) -> Option<Sample> {
+    if x >= 0.0 && y >= 0.0 && x < fo.f.width() && y < fo.f.height() { fo.sample_i(fo.f.index(x, y)) } else { .None }
+}
+pub fn Form.shade(fo: Form, x: f32, y: f32) -> Shade { if fo.sample(x, y) is .Some(s) { s.shade } else { Shade {} } }
+pub fn Form.fall(fo: Form, x: f32, y: f32) -> f32 { if fo.sample(x, y) is .Some(s) { s.fall() } else { std.f32.PI / 2.0 } }
+pub fn Form.across(fo: Form, x: f32, y: f32) -> f32 { fo.fall(x, y) - std.f32.PI / 2.0 }
+pub fn Form.part(fo: Form, x: f32, y: f32) -> u32 { if fo.sample(x, y) is .Some(s) { s.part } else { 0 } }
+pub fn Form.dist(fo: Form, x: f32, y: f32, far: f32) -> f32 { if fo.sample(x, y) is .Some(s) { s.dist } else { far } }
+
+/// `g` of what each pixel shows, 0 where there is nothing.
+pub fn Form.mask(fo: Form, g: Sample -> f32 from {}) -> Mask needs { std.tasks.Tasks } {
+    let f = fo.f
+    let data: Vec<f32> = Vec.with_capacity(f.w * f.h)
+    scope {
+        let bands = Vec.new_linear()
+        for b in 0..div_ceil(f.h, MASK_ROWS) { bands.push_linear(fork { form_mask_band(fo, b, g) }) }
+        bands.drain_with({ move t => data.append_copy(std.tasks.Task.join_ok(move t)) })
+    }
+    Mask { f, data: move data }
+}
+priv fn form_mask_band(fo: Form, b: u64, g: Sample -> f32 from {}) -> Vec<f32> {
+    let from = b * MASK_ROWS * fo.f.w
+    let v: Vec<f32> = Vec.filled(umin(fo.f.w * fo.f.h - from, MASK_ROWS * fo.f.w), 0.0)
+    for i in 0..v.len() { if fo.sample_i(from + i) is .Some(s) { v[i] = g(s) } }
+    v
+}
+/// The outline of some parts, faded over the width `soft` gives for what is there.
+pub fn Form.silhouette(fo: Form, parts: [u32], soft: Sample -> f32 from {}) -> Mask needs { std.tasks.Tasks } {
+    let inside: Vec<bool> = Vec.filled(fo.px.len(), false)
+    for i in 0..inside.len() {
+        for p in parts { if fo.px[i].part != 0 && p == fo.px[i].part { inside[i] = true } }
+    }
+    soften_region(fo.f, inside, fo.mask(soft).data)
+}
+
+/// Where the form turns by more than about `turn` radians or steps by `step` units within `span`.
+pub fn Form.edges(fo: Form, turn: f32, step: f32, span: f32) -> Mask needs { std.tasks.Tasks } {
+    let f = fo.f
+    let k = fmax((span * f.scale).round(), 1.0).to_i64()
+    let m = Mask.empty(f)
+    std.tasks.par_for_chunks_mut(mut m.data, f.w) { y, row => for x in 0..row.len() { row[x] = fo.edge_at(x.to_i64(), y.to_i64(), k, turn, step) } }
+    m
+}
+priv fn Form.edge_at(fo: Form, x: i64, y: i64, k: i64, turn: f32, step: f32) -> f32 {
+    let f = fo.f
+    let w = f.w.to_i64()
+    let h = f.h.to_i64()
+    if fo.px[(y * w + x).to_u64()].part == 0 { return 0.0 }
+    let e: f32 = 0.0
+    let ways: [(i64, i64); 4] = [(k, 0), (0, k), (k, k), (k, -k)]
+    for way in ways {
+        let (dx, dy) = way
+        if x - dx < 0 || x + dx >= w || y - dy < 0 || y - dy >= h || y + dy < 0 || y + dy >= h { continue }
+        let a = fo.px[((y - dy) * w + x - dx).to_u64()]
+        let b = fo.px[((y + dy) * w + x + dx).to_u64()]
+        if a.part == 0 || b.part == 0 { continue }
+        if a.part != b.part {
+            e = 1.0
+            continue
+        }
+        let ux = (2 * dx).to_f32() / f.scale
+        let uy = (2 * dy).to_f32() / f.scale
+        let dz = b.z - a.z
+        let ang = fclamp(v3_dot(a.n, b.n), -1.0, 1.0).acos()
+        let run = (ux * ux + uy * uy).sqrt()
+        let sa = -(a.n[0] * ux + a.n[1] * uy) / fmax(a.n[2], 0.2)
+        let sb = -(b.n[0] * ux + b.n[1] * uy) / fmax(b.n[2], 0.2)
+        e = fmax(e, smoothstep(turn * 0.7, turn * 1.3, ang * run / fmax((run * run + dz * dz).sqrt(), 1e-6)))
+        e = fmax(e, smoothstep(step * 0.7, step * 1.3, (dz - 0.5 * (sa + sb)).abs()))
+    }
+    e
+}
+/// How sharply the form bulges (or, negative, hollows) at a place.
+pub fn Form.bend(fo: Form, x: f32, y: f32, span: f32) -> f32 {
+    let best: f32 = 0.0
+    for k in 0..2 {
+        let dx: f32 = if k == 0 { span } else { 0.0 }
+        let dy: f32 = if k == 0 { 0.0 } else { span }
+        let .Some(a) = fo.sample(x - dx, y - dy) else { continue }
+        let .Some(b) = fo.sample(x + dx, y + dy) else { continue }
+        if a.part != b.part { continue }
+        let p: [f32; 3] = [2.0 * dx, 2.0 * dy, b.z - a.z]
+        let v = v3_dot(p, v3_sub(b.n, a.n)) / fmax(v3_len(p), 1e-6)
+        if v.abs() > best.abs() { best = v }
+    }
+    best
+}
+/// The angle an edge at a place runs.
+pub fn Form.edge_angle(fo: Form, x: f32, y: f32, span: f32) -> f32 {
+    let half = std.f32.PI / 2.0
+    let l = fo.sample(x - span, y)
+    let r = fo.sample(x + span, y)
+    let u = fo.sample(x, y - span)
+    let d = fo.sample(x, y + span)
+    if l is .Some(sl) {
+        if r is .Some(sr) {
+            if u is .Some(su) {
+                if d is .Some(sd) {
+                    let flat = v3_dot(sl.n, sr.n) < v3_dot(su.n, sd.n)
+                    let a = if flat { sl } else { su }
+                    let b = if flat { sr } else { sd }
+                    if a.part != b.part || (a.z - b.z).abs() > span * 2.0 { return (sd.z - su.z).atan2(sr.z - sl.z) + half }
+                    let c = v3_cross(a.n, b.n)
+                    return if c[0].abs() + c[1].abs() < 1e-5 { 0.0 } else { c[1].atan2(c[0]) }
+                }
+            }
+        }
+    }
+    (has(d) - has(u)).atan2(has(r) - has(l)) + half
+}
+priv fn has(s: Option<Sample>) -> f32 { if s is .Some(_) { 1.0 } else { 0.0 } }
+
+test "a ball is lit from its light's side and shades what is behind it" {
+    provide { std.tasks.PoolTasks } {
+        let fo = Form.new(Frame.new(200, 200, 0.2))
+        let wall = fo.add(.Body(Sdf.block([500.0, 500.0, -200.0], [900.0, 900.0, 40.0], 2.0)), 0.0, 0.0)
+        let ball = fo.add(.Body(Sdf.ellipsoid([500.0, 500.0, 0.0], [150.0, 150.0, 150.0])), 3.0, 0.5)
+        fo.light(Light.new(-1.0, -1.0, 1.0))
+        assert fo.part(500.0, 500.0) == ball && fo.part(100.0, 100.0) == wall && fo.part(20.0, 20.0) == 0
+        assert fo.shade(420.0, 420.0).value > fo.shade(590.0, 590.0).value + 0.3
+        assert fo.shade(760.0, 760.0).cast > 0.8 && fo.shade(200.0, 200.0).cast < 0.1
+        assert (fo.dist(500.0, 500.0, 0.0) - 78.0).abs() < 0.5
+        let s = fo.silhouette([ball], { _ => 0.4 })
+        assert s.sample(500.0, 500.0) == 1.0 && s.sample(500.0, 330.0) == 0.0
+    }
+}
+test "solids cut, joined and turned" {
+    let b = Sdf.block([0.0, 0.0, 0.0], [20.0, 20.0, 20.0], 0.0)
+    assert b.eval([15.0, 0.0, 0.0]).0 == 5.0 && b.eval([15.0, 0.0, 0.0]).1 == 1 && b.eval([0.0, -15.0, 0.0]).1 == 4
+    let t = (b.clone()).turn([0.0, 0.0, 0.0], std.f32.PI / 4.0, 0.0, 0.0)
+    assert (t.eval([14.142, 0.0, 0.0]).0).abs() < 0.01
+    let c = (b.clone()).cut([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10, 0.0)
+    assert (c.eval([8.0, 0.0, 0.0]).0 - 3.0).abs() < 1e-5 && c.eval([8.0, 0.0, 0.0]).1 == 10
+    assert ((move b).shifted([100.0, 0.0, 0.0])).eval([115.0, 0.0, 0.0]).0 == 5.0
+}

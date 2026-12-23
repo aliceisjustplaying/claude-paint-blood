@@ -1,0 +1,188 @@
+/// The hand's ledger: marks counted as planned, and an estimate of the time they take.
+namespace paint
+
+const PACE_FITTS_A: f64 = 0.1
+const PACE_FITTS_B: f64 = 0.122
+const PACE_STEER_B: f64 = 0.11
+const PACE_TUNNEL: f64 = 4.0
+const PACE_TUNNEL_MIN_MM: f64 = 3.0
+const PACE_V_MAX: f64 = 400.0
+const PACE_HOP_MIN_W: f64 = 2.0
+const PACE_DWELL: f64 = 0.08
+const PACE_TAP_MIN: f64 = 0.16666666666666666
+pub const PACE_RELOAD: f64 = 2.5
+pub const PACE_REMIX: f64 = 20.0
+pub const PACE_WIPE: f64 = 2.0
+pub const PACE_DABS_PER_RELOAD: f64 = 8.0
+const PACE_PENCIL_MM_S: f64 = 40.0
+const PACE_PENCIL_LINE: f64 = 0.3
+const PACE_GLAZE_MM2_S: f64 = 1875.0
+
+@derive(Copy, Eq, keep.Keep)
+pub struct Tally {
+    pub strokes: u64 = 0
+    pub touches: u64 = 0
+    pub length_mm: f64 = 0.0
+    pub reloads: f64 = 0.0
+    pub remixes: u64 = 0
+    pub wipes: u64 = 0
+    pub lines: u64 = 0
+    pub secs: f64 = 0.0
+    /// How much of `secs` the painting's clock has already passed.
+    pub clocked: f64 = 0.0
+}
+
+const PILES_KEPT: u64 = 16
+const PILES_SAME: f32 = 0.035
+
+/// The colours mixed on the palette, the latest last, as OKLab.
+@derive(keep.Keep)
+pub struct Piles { pub piles: Vec<[f32; 3]> }
+pub fn Piles.new() -> Piles { Piles { piles: [] } }
+
+/// Dips into a colour. True when it had to be mixed.
+pub fn Piles.dip(mut p: Piles, c: [f32; 3]) -> bool {
+    let l = to_oklab(c)
+    let i = p.piles.len()
+    while i > 0 {
+        i -= 1
+        let q = p.piles[i]
+        if (sq(q[0] - l[0]) + sq(q[1] - l[1]) + sq(q[2] - l[2])).sqrt() < PILES_SAME {
+            for k in i..p.piles.len() - 1 { p.piles[k] = p.piles[k + 1] }
+            p.piles[p.piles.len() - 1] = q
+            return false
+        }
+    }
+    let n = p.piles.len()
+    if n < PILES_KEPT {
+        p.piles.push(l)
+    } else {
+        for k in 0..n - 1 { p.piles[k] = p.piles[k + 1] }
+        p.piles[n - 1] = l
+    }
+    true
+}
+pub fn Piles.trip(mut p: Piles, mut t: Tally, c: [f32; 3]) { if p.dip(c) { t.remix() } else { t.reload(1.0) } }
+pub fn Piles.knife(mut p: Piles, mut t: Tally, c: [f32; 3]) {
+    p.dip(c)
+    t.knife()
+}
+
+priv fn tally_mark_mm(tool: Tool, mm_per_unit: f32) -> f64 {
+    let w = tool.width.to_f64() * mm_per_unit.to_f64()
+    dmax(if tool.kind is .Rigger { 0.5 * w } else { w }, 0.05)
+}
+/// How long a stroke takes: aiming, then steering it.
+pub fn stroke_secs(len_mm: f64, w_mm: f64) -> f64 {
+    let hop = dmax(len_mm, PACE_HOP_MIN_W * w_mm)
+    let aim = PACE_FITTS_A + PACE_FITTS_B * (1.0 + hop / (2.0 * w_mm)).log2()
+    let tunnel = dmax(PACE_TUNNEL * w_mm, PACE_TUNNEL_MIN_MM)
+    aim + dmax(PACE_STEER_B * len_mm / tunnel, len_mm / PACE_V_MAX)
+}
+pub fn touch_secs() -> f64 { dmax(PACE_FITTS_A + PACE_FITTS_B * (2.5f64).log2() + PACE_DWELL, PACE_TAP_MIN) }
+
+pub fn Tally.stroke(mut t: Tally, tool: Tool, pts: [Pt], mm_per_unit: f32) {
+    let len = path_length(pts).to_f64() * mm_per_unit.to_f64()
+    t.strokes += 1
+    t.length_mm += len
+    t.secs += stroke_secs(len, tally_mark_mm(tool, mm_per_unit))
+}
+pub fn Tally.touch(mut t: Tally) {
+    t.touches += 1
+    t.secs += touch_secs()
+}
+pub fn Tally.reload(mut t: Tally, n: f64) {
+    t.reloads += n
+    t.secs += n * PACE_RELOAD
+}
+pub fn Tally.remix(mut t: Tally) {
+    t.remixes += 1
+    t.secs += PACE_REMIX + PACE_RELOAD
+}
+pub fn Tally.knife(mut t: Tally) {
+    t.remixes += 1
+    t.secs += PACE_REMIX
+}
+pub fn Tally.wipe(mut t: Tally) {
+    t.wipes += 1
+    t.secs += PACE_WIPE
+}
+pub fn Tally.draw(mut t: Tally, lines: u64, mm: f64) {
+    t.lines += lines
+    t.secs += lines.to_f64() * PACE_PENCIL_LINE + dmax(mm, 0.0) / PACE_PENCIL_MM_S
+}
+pub fn Tally.glaze(mut t: Tally, area_mm2: f64) { t.secs += dmax(area_mm2, 0.0) / PACE_GLAZE_MM2_S }
+/// What was done after `b`.
+pub fn Tally.since(t: Tally, b: Tally) -> Tally {
+    Tally {
+        strokes: t.strokes - b.strokes, touches: t.touches - b.touches, length_mm: t.length_mm - b.length_mm, reloads: t.reloads - b.reloads,
+        remixes: t.remixes - b.remixes, wipes: t.wipes - b.wipes, lines: t.lines - b.lines, secs: t.secs - b.secs, clocked: t.clocked - b.clocked,
+    }
+}
+pub fn Tally.minutes(t: Tally) -> f64 { t.secs / 60.0 }
+pub fn Tally.to_words(t: Tally) -> [u64; 9] {
+    [t.strokes, t.touches, t.remixes, t.wipes, t.lines, t.length_mm.to_bits(), t.reloads.to_bits(), t.secs.to_bits(), t.clocked.to_bits()]
+}
+/// The tally those words hold, unless a number in them isn't finite.
+pub fn Tally.from_words(w: [u64; 9]) -> Option<Tally> {
+    let t = Tally {
+        strokes: w[0], touches: w[1], remixes: w[2], wipes: w[3], lines: w[4],
+        length_mm: std.f64.from_bits(w[5]), reloads: std.f64.from_bits(w[6]), secs: std.f64.from_bits(w[7]), clocked: std.f64.from_bits(w[8]),
+    }
+    if t.length_mm.is_finite() && t.reloads.is_finite() && t.secs.is_finite() && t.clocked.is_finite() { .Some(t) } else { .None }
+}
+/// "12 strokes (3.4 m of path), 0 touches, ...: 5.6 min"
+pub fn Tally.to_text(t: Tally) -> str {
+    let s: str = "${t.strokes} strokes ("
+    s.push_f64_ties_even(t.length_mm / 1000.0, 1)
+    s.push(" m of path), ${t.touches} touches, ")
+    s.push_f64_ties_even(t.reloads, 0)
+    s.push(" reloads, ${t.remixes} piles mixed, ${t.wipes} wipes, ${t.lines} pencil lines: ")
+    s.push_f64_ties_even(t.minutes(), 1)
+    s.push(" min")
+    s
+}
+
+/// Lets the paint dry while the hand works, `slice_min` minutes at a time; none stops the clock.
+pub fn Canvas.set_hand_time(mut c: Canvas, slice_min: Option<f32>) {
+    c.hand_slice = .None
+    if slice_min is .Some(s) { if s.is_finite() && s > 0.0 { c.hand_slice = .Some(s) } }
+    c.tally.clocked = c.tally.secs
+}
+pub fn Canvas.hand_slice_secs(c: Canvas) -> Option<f64> { if c.hand_slice is .Some(m) { .Some(m.to_f64() * 60.0) } else { .None } }
+/// Hand time not yet on the clock.
+pub fn Canvas.hand_owed_secs(c: Canvas) -> f64 { if c.hand_slice.is_none() { 0.0 } else { dmax(c.tally.secs - c.tally.clocked, 0.0) } }
+pub fn Canvas.now_min(c: Canvas) -> f64 { c.clock() + c.hand_owed_secs() / 60.0 }
+/// Puts the hand time owed onto the clock, and says how many minutes it was. `hook` sees the canvas
+/// after each slice of hand time (the easel records frames there).
+pub fn Canvas.clock_hand_min(mut c: Canvas, hook: (view Canvas) -> ()) -> f64 needs { std.tasks.Tasks } fails { PaintError } {
+    let owed = c.hand_owed_secs()
+    if owed > 0.0 { c.hand_pass(owed, hook)? }
+    owed / 60.0
+}
+pub fn Canvas.hand_pass(mut c: Canvas, secs: f64, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    c.wait((secs / 60.0).to_f32())?
+    c.tally.clocked += secs
+    hook(c)
+}
+
+test "Piles remembers sixteen colours and moves a used one to the end" {
+    let p = Piles.new()
+    let t = Tally {}
+    p.trip(mut t, [0.5, 0.1, 0.1])
+    p.trip(mut t, [0.1, 0.1, 0.5])
+    p.trip(mut t, [0.5, 0.1, 0.1])
+    assert t.remixes == 2 && t.reloads == 1.0 && t.secs == 2.0 * 22.5 + 2.5
+    assert p.piles[1][0] == to_oklab([0.5, 0.1, 0.1])[0]
+    for i in 0..16 { assert p.dip([0.02 + 0.06 * i.to_f32(), 0.9, 0.02]) || i > 0 }
+    assert p.piles.len() <= 16
+}
+test "Tally survives its words and says itself" {
+    let t = Tally {}
+    t.stroke(Tool.filbert(10.0), [pt(0.0, 0.0), pt(100.0, 0.0)], 0.7)
+    t.touch()
+    t.draw(2, 80.0)
+    assert Tally.from_words(t.to_words()) == Option.Some(t)
+    assert t.to_text() == "1 strokes (0.1 m of path), 1 touches, 0 reloads, 0 piles mixed, 0 wipes, 2 pencil lines: 0.1 min"
+    assert Tally.from_words([0, 0, 0, 0, 0, 0, 0, std.f64.INFINITY.to_bits(), 0]).is_none()
+}

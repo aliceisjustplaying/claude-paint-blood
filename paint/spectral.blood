@@ -1,0 +1,90 @@
+/// Spectral reflectances, 380 to 750 nm in steps of 10 (after spectral.js 3.0; see the data file).
+namespace paint
+
+pub const SPECTRAL_N: u64 = 38
+
+/// K and S per wavelength.
+@derive(Copy)
+pub struct SpectralPigment { pub k: [f32; 38], pub s: [f32; 38] }
+
+pub fn spectrum_from_rgb(c: [f32; 3]) -> [f32; 38] {
+    let w = fmin(fmin(c[0], c[1]), c[2])
+    let r = c[0] - w
+    let g = c[1] - w
+    let b = c[2] - w
+    let wts: [f64; 7] = [
+        w.to_f64(), fmin(g, b).to_f64(), fmin(r, b).to_f64(), fmin(r, g).to_f64(),
+        fmax(fmin(r - b, r - g), 0.0).to_f64(), fmax(fmin(g - b, g - r), 0.0).to_f64(), fmax(fmin(b - g, b - r), 0.0).to_f64(),
+    ]
+    let acc: [f64; 38] = [0.0; 38]
+    for k in 0..7 {
+        let wk = wts[k]
+        if wk != 0.0 { for i in 0..38 { acc[i] += wk * SPECTRAL_BASE[k][i] } }
+    }
+    let out: [f32; 38] = [0.0; 38]
+    for i in 0..38 { out[i] = fmax(acc[i].to_f32(), 1e-6) }
+    out
+}
+
+@inline
+pub fn spectrum_to_rgb(r: [f32; 38]) -> [f32; 3] {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    for i in 0..38 {
+        let ri = r[i].to_f64()
+        x += SPECTRAL_CMF[0][i] * ri
+        y += SPECTRAL_CMF[1][i] * ri
+        z += SPECTRAL_CMF[2][i] * ri
+    }
+    x = x.to_f32().to_f64()
+    y = y.to_f32().to_f64()
+    z = z.to_f32().to_f64()
+    let out: [f32; 3] = [0.0; 3]
+    for k in 0..3 { out[k] = fmax((XYZ_RGB[k][0] * x + XYZ_RGB[k][1] * y + XYZ_RGB[k][2] * z).to_f32(), 0.0) }
+    out
+}
+
+@inline pub fn spectral_ks(v: f32) -> f32 {
+    let r = fclamp(v, 1e-6, 1.0)
+    (1.0 - r) * (1.0 - r) / (2.0 * r)
+}
+@inline pub fn spectral_km(ks: f32) -> f32 {
+    let q = fmax(ks, 0.0)
+    1.0 / (1.0 + q + (q * (q + 2.0)).sqrt())
+}
+pub fn SpectralPigment.masstone(c: [f32; 3], scatter: f32) -> SpectralPigment {
+    let s = fmax(scatter, 1e-6)
+    let p = SpectralPigment { k: spectrum_from_rgb(c), s: [s; 38] }
+    for w in 0..38 { p.k[w] = s * spectral_ks(p.k[w]) }
+    p
+}
+pub fn SpectralPigment.from_appearance(on_white: [f32; 3], on_black: [f32; 3]) -> SpectralPigment {
+    let p = SpectralPigment { k: spectrum_from_rgb(on_white), s: spectrum_from_rgb(on_black) }
+    for w in 0..38 {
+        let q = ks_from_appearance(p.k[w], p.s[w])
+        p.k[w] = q.0
+        p.s[w] = q.1
+    }
+    p
+}
+pub fn SpectralPigment.with_hiding(c: [f32; 3], hiding: f32) -> SpectralPigment { SpectralPigment.from_appearance(c, scale3(c, hiding)) }
+pub fn SpectralPigment.varnish(c: [f32; 3]) -> SpectralPigment { SpectralPigment.with_hiding(c, 0.004) }
+pub fn SpectralPigment.scaled(p: SpectralPigment, a: f32) -> SpectralPigment {
+    let q = p
+    for w in 0..38 {
+        q.k[w] *= a
+        q.s[w] *= a
+    }
+    q
+}
+pub fn SpectralPigment.over_spectrum(p: SpectralPigment, sub: [f32; 38], x: f32) -> [f32; 38] {
+    let out = sub
+    if x <= 0.0 { return out }
+    for w in 0..38 {
+        let (r, t) = layer1(p.k[w], p.s[w], x)
+        out[w] = r + t * t * sub[w] / fmax(1.0 - r * sub[w], 1e-6)
+    }
+    out
+}
+pub fn SpectralPigment.over(p: SpectralPigment, sub: [f32; 3], x: f32) -> [f32; 3] { spectrum_to_rgb(p.over_spectrum(spectrum_from_rgb(sub), x)) }

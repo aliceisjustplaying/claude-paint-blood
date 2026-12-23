@@ -1,0 +1,233 @@
+/// The collector: marks what is reachable and frees the rest, all at once.
+namespace lua
+
+@inline(always)
+pub fn Lua.maybe_gc(mut l: Lua) fails { LuaError } { if l.used + l.ss.made > l.gc_at { l.gc_now()? } }
+@cold
+priv fn Lua.gc_now(mut l: Lua) fails { LuaError } {
+    l.gc()
+    if l.used > l.limits.max_bytes.to_i64() { l.out_of_memory()? }
+}
+/// A table grew past the limit: collects, and fails if that isn't enough.
+@cold
+pub fn Lua.over_limit(mut l: Lua) fails { LuaError } {
+    l.gc()
+    if l.used > l.limits.max_bytes.to_i64() { l.out_of_memory()? }
+}
+@cold
+pub fn Lua.out_of_memory(mut l: Lua) fails { LuaError } {
+    l.capped = true
+    fail LuaError { value: .Str(l.ss.intern("not enough memory")), message: "", traceback: "", kind: .Memory }
+}
+/// Refuses `n` more bytes if they would pass the limit.
+pub fn Lua.can_use(mut l: Lua, n: u64) fails { LuaError } { if l.used + n.to_i64() > l.limits.max_bytes.to_i64() { l.out_of_memory()? } }
+
+priv struct Marks { strs: Vec<bool>, tabs: Vec<bool>, fns: Vec<bool>, ups: Vec<bool>, protos: Vec<bool>, errs: Vec<bool>, todo: Vec<Value>, users: Set<u64>, live: Vec<Value> }
+@inline
+priv fn Marks.add(mut m: Marks, v: Value) {
+    match v {
+        .Str(s) => m.strs[s] = true
+        .Table(t) => if !m.tabs[t] {
+            m.tabs[t] = true
+            m.todo.push(v)
+        }
+        .Fn(f) => if !m.fns[f] {
+            m.fns[f] = true
+            m.todo.push(v)
+        }
+        .User { kind, id } => if kind == ERROR_KIND { m.errs[id] = true } else if m.users.insert(kind.to_u64() << 32 | id.to_u64()) { m.live.push(v) }
+        _ => {}
+    }
+}
+priv fn Lua.mark_proto(l: Lua, mut m: Marks, p: u32) {
+    if m.protos[p] { return }
+    m.protos[p] = true
+    let q = l.protos[p]
+    m.strs[q.source] = true
+    for i in 0..q.n_k { m.add(l.consts[q.k + i]) }
+    for u in q.ups { if u.name != NONE { m.strs[u.name] = true } }
+    for v in q.locals { m.strs[v.name] = true }
+    for c in q.protos { l.mark_proto(mut m, c) }
+}
+
+/// Frees what nothing reaches. Reachable: globals, running functions, pins, and what the host
+/// made during the host calls now running.
+pub fn Lua.gc(mut l: Lua) {
+    let m = Marks { strs: Vec.filled(l.ss.objs.len(), false), tabs: Vec.filled(l.tabs.len(), false), fns: Vec.filled(l.fns.len(), false), ups: Vec.filled(l.ups.len(), false), protos: Vec.filled(l.protos.len(), false), errs: Vec.filled(l.errs.len(), false), todo: [], users: Set.new(), live: [] }
+    for i in 0..23 { m.strs[i] = true }
+    for s in l.tm { m.strs[s] = true }
+    let n = l.names
+    for s in [n.env, n.brk, n.global, n.name, n.pairs, n.metatable, n.tostring, n.n, n.empty, n.gc, n.mode] { m.strs[s] = true }
+    m.add(.Table(l.globals))
+    m.add(.Table(l.loaded))
+    if l.string_meta != NONE { m.add(.Table(l.string_meta)) }
+    for v in l.pins { m.add(v) }
+    for v in l.temps { m.add(v) }
+    m.add(l.last)
+    let lim = umax(l.top, l.cur.top.to_u64())
+    for f in l.frames { lim = umax(lim, f.top.to_u64()) }
+    lim = umin(lim, l.stack.len())
+    for i in 0..lim { m.add(l.stack[i]) }
+    for i in lim..l.stack.len() { l.stack[i] = .Nil }
+    if l.cur.is_lua() { l.mark_proto(mut m, l.cur.proto) }
+    for f in l.frames { if f.is_lua() { l.mark_proto(mut m, f.proto) } }
+    while m.todo.try_pop() is .Some(v) {
+        match v {
+            .Table(t) => {
+                let tb = l.tabs[t]
+                if tb.meta != NONE { m.add(.Table(tb.meta)) }
+                for x in tb.arr { m.add(x) }
+                for nd in tb.nodes {
+                    // a dead key stays as a place in its chain: its string must not be reused
+                    if !(nd.val is .Nil) {
+                        m.add(nd.key)
+                        m.add(nd.val)
+                    }
+                }
+            }
+            .Fn(f) => {
+                let c = l.fns[f]
+                if c.proto >= PROTO_PAIRS {
+                    let it = l.iters[c.up]
+                    m.add(it.a)
+                    m.add(it.b)
+                    for x in it.keys { m.add(x) }
+                } else {
+                    l.mark_proto(mut m, c.proto)
+                    for i in c.up..c.up + c.n {
+                        let u = l.fnups[i]
+                        m.ups[u] = true
+                        if l.ups[u].at == CLOSED { m.add(l.ups[u].v) }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    l.sweep(mut m)
+    l.live = std.mem.take(mut m.live)
+    l.gc_at = l.used + (if l.used > 8000000 { l.used } else { 8000000 })
+}
+priv fn dead_key(k: Value, m: Marks) -> bool { match k { .Str(s) => !m.strs[s], .Table(t) => !m.tabs[t], .Fn(f) => !m.fns[f], _ => false } }
+priv fn Lua.sweep(mut l: Lua, mut m: Marks) {
+    for u in l.open { m.ups[u] = true }
+    // walks and metatables seen are weak
+    l.walks.retain { w => m.tabs[w.t] }
+    l.metas.retain { t => m.tabs[t] }
+    let used: i64 = 0
+    for i in 0..l.tabs.len() {
+        if l.tabs[i].serial == 0 { continue }
+        if !m.tabs[i] {
+            l.tabs[i] = Table.new(0)
+            l.free_tabs.push(i.to_u32())
+            continue
+        }
+        // entries without a value: Lua turns their keys into dead ones, which match nothing
+        for j in 0..l.tabs[i].nodes.len() {
+            if l.tabs[i].nodes[j].val is .Nil && dead_key(l.tabs[i].nodes[j].key, m) { l.tabs[i].nodes[j].key = .User { kind: ERROR_KIND, id: NONE } }
+        }
+        used += l.tabs[i].bytes()
+    }
+    let ups: Vec<u32> = Vec.with_capacity(l.fnups.len())
+    for i in 0..l.fns.len() {
+        let c = l.fns[i]
+        if c.serial == 0 { continue }
+        if !m.fns[i] {
+            if c.proto >= PROTO_PAIRS {
+                l.iters[c.up] = Iter { keys: [], a: .Nil, b: .Nil, i: 0, last: 0, done: true }
+                l.free_iters.push(c.up)
+            }
+            l.fns[i].serial = 0
+            l.free_fns.push(i.to_u32())
+            continue
+        }
+        used += 48 + c.n.to_i64() * 8
+        if c.proto < PROTO_PAIRS {
+            l.fns[i].up = ups.len().to_u32()
+            for k in c.up..c.up + c.n { ups.push(l.fnups[k]) }
+        }
+    }
+    l.fnups = move ups
+    // running functions know their upvalues by place
+    if l.cur.is_lua() { l.cur.ub = l.frame_ups(l.cur) }
+    for i in 0..l.frames.len() { if l.frames[i].is_lua() { l.frames[i].ub = l.frame_ups(l.frames[i]) } }
+    for i in 0..l.ups.len() {
+        if !l.ups[i].live { continue }
+        if m.ups[i] { used += 56 } else {
+            l.ups[i] = UpVal { at: CLOSED, live: false, v: .Nil }
+            l.free_ups.push(i.to_u32())
+        }
+    }
+    for i in 0..l.errs.len() {
+        if l.errs[i].live && !m.errs[i] {
+            l.errs[i] = ErrObj { kind: .Plain, message: "", inner: "", traces: [], live: false }
+            l.free_errs.push(i.to_u32())
+        }
+    }
+    for i in 0..l.protos.len() {
+        if l.protos[i].live && !m.protos[i] {
+            l.protos[i].live = false
+            l.dead_code += l.protos[i].n_code.to_u64()
+        }
+    }
+    if l.dead_code > 65536 && l.dead_code * 2 > l.code.len() && l.frames.len() == 0 { l.pack_code() }
+    for i in 0..l.ss.objs.len() {
+        let o = l.ss.objs[i]
+        if !o.live { continue }
+        if m.strs[i] { used += o.len.to_i64() + 41 } else {
+            l.ss.dead += o.len.to_u64()
+            l.ss.objs[i].live = false
+            l.ss.objs[i].len = 0
+            l.ss.free.push(i.to_u32())
+            l.ss.count -= 1
+        }
+    }
+    l.ss.rehash(l.ss.tab.len())
+    if l.ss.dead > 65536 && l.ss.dead * 2 > l.ss.data.len() { l.ss.pack() }
+    l.ss.made = 0
+    l.used = used + l.code.len().to_i64() * 5 + l.consts.len().to_i64() * 16 + l.stack.len().to_i64() * 16
+}
+priv fn Lua.frame_ups(l: Lua, f: Frame) -> u32 { if l.stack[f.func] is .Fn(c) { l.fns[c].up } else { f.ub } }
+priv fn Strings.pack(mut ss: Strings) {
+    let data: Vec<u8> = Vec.with_capacity(ss.data.len() - ss.dead)
+    for i in 0..ss.objs.len() {
+        let o = ss.objs[i]
+        if o.live {
+            ss.objs[i].off = data.len()
+            data.push_bytes(ss.data.view_of()[o.off..o.off + o.len.to_u64()])
+        }
+    }
+    ss.data = move data
+    ss.dead = 0
+}
+/// Drops the code of functions no longer reachable.
+priv fn Lua.pack_code(mut l: Lua) {
+    let code: Vec<u32> = []
+    let lines: Vec<u32> = []
+    let consts: Vec<Value> = []
+    for i in 0..l.protos.len() {
+        if !l.protos[i].live {
+            l.protos[i].n_code = 0
+            l.protos[i].n_k = 0
+            l.protos[i].ups.clear()
+            l.protos[i].locals.clear()
+            l.protos[i].protos.clear()
+            continue
+        }
+        let c = l.protos[i].code
+        let k = l.protos[i].k
+        l.protos[i].code = code.len().to_u32()
+        l.protos[i].k = consts.len().to_u32()
+        l.protos[i].entry.code = l.protos[i].code
+        l.protos[i].entry.k = l.protos[i].k
+        for j in c..c + l.protos[i].n_code {
+            code.push(l.code[j])
+            lines.push(l.lines[j])
+        }
+        for j in k..k + l.protos[i].n_k { consts.push(l.consts[j]) }
+    }
+    l.code = move code
+    l.lines = move lines
+    l.consts = move consts
+    l.dead_code = 0
+}

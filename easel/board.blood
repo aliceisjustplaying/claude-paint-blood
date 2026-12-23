@@ -1,0 +1,245 @@
+/// The palette board: the heaps on it, the dirt brushes carry between them, and what is set out.
+namespace easel
+
+pub const BOARD_LIVE: u64 = 16
+const DIRT_CAP: f32 = 0.5
+const VISIT: f32 = 0.03
+const RESIDUE_FOLLOW: f32 = 0.12
+const SEEP: f32 = 0.08
+
+@derive(keep.Keep)
+pub struct Heap {
+    pub id: u64
+    pub name: Option<str>
+    pub parts: Vec<paint.Share>
+    pub given_sum: f32
+    pub medium: f32
+    pub solvent: f32
+    pub oil_rate: f32
+    pub thinner: f32
+    pub dirt: Vec<paint.Share>
+    pub changed: bool
+    pub added: bool
+    pub scraped: bool
+}
+
+/// Adds `v` to part `i`, at the end if it is new.
+pub fn add_part(mut dst: Vec<paint.Share>, i: u64, v: f32) {
+    for p in mut dst { if p.i == i { p.f += v; return } }
+    dst.push(paint.Share { i, f: v })
+}
+fn sum_parts(ps: [paint.Share]) -> f32 {
+    let s: f32 = 0.0
+    for p in ps { s += p.f }
+    s
+}
+fn part_in(ps: [paint.Share], i: u64) -> f32 {
+    for p in ps { if p.i == i { return p.f } }
+    0.0
+}
+
+pub fn Heap.volume(h: Heap) -> f32 { sum_parts(h.parts) }
+pub fn Heap.dirt_volume(h: Heap) -> f32 { sum_parts(h.dirt) }
+pub fn Heap.fractions(h: Heap) -> Vec<paint.Share> {
+    let all = h.parts.clone()
+    for d in h.dirt { add_part(mut all, d.i, d.f) }
+    let s = paint.fmax(sum_parts(all), 1e-9)
+    all.retain { p => p.f > 0.0 }
+    for p in mut all { p.f /= s }
+    all
+}
+pub fn Heap.dirt_share(h: Heap) -> f32 {
+    let d = h.dirt_volume()
+    d / paint.fmax(h.volume() + d, 1e-9)
+}
+pub fn Heap.label(h: Heap) -> str { if h.name is .Some(n) { n.clone() } else { "pile ${h.id}" } }
+
+@derive(keep.Keep)
+pub struct Board {
+    pub heaps: Vec<Heap> = []
+    pub next_id: u64 = 0
+    pub dirty: f32 = 0.0
+    pub set_out: Option<Vec<u64>> = .None
+    pub last: Option<(Vec<paint.Share>, f32)> = .None
+    pub residue: Vec<paint.Share> = []
+    pub residue_amount: f32 = 0.0
+    /// A full board takes no new heap. Older logs scrape the oldest off instead.
+    pub refuses_full: bool = true
+}
+/// The palette holds no more heaps.
+@derive(Copy)
+pub struct Full {}
+
+fn blend_parts(a: [paint.Share], b: [paint.Share], t: f32) -> Vec<paint.Share> {
+    let out: Vec<paint.Share> = []
+    for p in a { out.push(paint.Share { i: p.i, f: p.f * (1.0 - t) }) }
+    for p in b { add_part(mut out, p.i, p.f * t) }
+    out.retain { p => p.f > 1e-6 }
+    out
+}
+
+pub fn Board.live_count(b: Board) -> u64 {
+    let n: u64 = 0
+    for h in b.heaps { if !h.scraped { n += 1 } }
+    n
+}
+/// Where the heap is in `heaps`.
+pub fn Board.find(b: Board, id: u64) -> Option<u64> {
+    for i in 0..b.heaps.len() { if b.heaps[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn Board.knife(mut b: Board, move parts: Vec<paint.Share>, given_sum: f32, medium: f32, solvent: f32, oil_rate: f32, move name: Option<str>) -> u64 fails { Full } {
+    b.room()?
+    b.next_id += 1
+    let h = Heap { id: b.next_id, name, parts, given_sum, medium, solvent, oil_rate, thinner: 0.0, dirt: [], changed: false, added: false, scraped: false }
+    if b.dirty > 0.0 && b.residue_amount > 0.0 {
+        let v = SEEP * b.dirty * b.residue_amount
+        for p in b.residue { h.dirt.push(paint.Share { i: p.i, f: p.f * v }) }
+        h.changed = true
+    }
+    b.heaps.push(move h)
+    b.scrape_old()
+    b.next_id
+}
+fn Board.room(b: Board) fails { Full } { if b.refuses_full && b.live_count() >= BOARD_LIVE { fail Full {} } }
+fn Board.scrape_old(mut b: Board) {
+    let extra = b.live_count().saturating_sub(BOARD_LIVE)
+    for h in mut b.heaps {
+        if extra == 0 { break }
+        if !h.scraped { h.scraped = true; extra -= 1 }
+    }
+}
+/// Puts a scraped heap back on the board, clean.
+pub fn Board.reknife(mut b: Board, id: u64) fails { Full } {
+    let .Some(at) = b.find(id) else { return }
+    if !b.heaps[at].scraped { return }
+    b.room()?
+    let h = b.heaps[at].clone()
+    b.heaps.retain { q => q.id != id }
+    h.scraped = false
+    h.dirt.clear()
+    h.changed = h.added
+    b.heaps.push(move h)
+    b.scrape_old()
+}
+pub fn Board.scrape(mut b: Board, id: u64) { if b.find(id) is .Some(at) { b.heaps[at].scraped = true } }
+
+/// A brush carrying `parts` dips into the heap: some of what it carries stays there, and the board gets dirtier.
+pub fn Board.visit(mut b: Board, id: u64, carry: f32, parts: [paint.Share]) fails { Full } { b.visit_parts(id, carry, parts, sum_parts(parts))? }
+/// The same for logs from before brushes kept track of what they carry: the last heap visited stands for it.
+pub fn Board.visit_last(mut b: Board, id: u64, carry: f32) fails { Full } {
+    let parts: Vec<paint.Share> = if b.last is .Some(l) { l.0.clone() } else { [] }
+    b.visit_parts(id, carry, parts, 1.0)?
+}
+fn Board.visit_parts(mut b: Board, id: u64, carry: f32, parts: [paint.Share], conc: f32) fails { Full } {
+    b.reknife(id)?
+    if b.dirty <= 0.0 { return }
+    let .Some(at) = b.find(id) else { return }
+    if parts.len() > 0 && conc > 0.0 {
+        let own = b.heaps[at].fractions()
+        let differs: f32 = 0.0
+        for p in parts { differs += paint.fmax(p.f / conc - part_in(own, p.i), 0.0) }
+        if differs > 0.01 {
+            let vol = b.heaps[at].volume()
+            let room = paint.fmax(DIRT_CAP * vol - b.heaps[at].dirt_volume(), 0.0)
+            let v = paint.fmin(VISIT * b.dirty * paint.fclamp(carry, 0.0, 1.0) * vol, room / conc)
+            if v > 0.0 {
+                for p in parts { add_part(mut b.heaps[at].dirt, p.i, p.f * v) }
+                b.heaps[at].changed = true
+            }
+        }
+    }
+    let fr = b.heaps[at].fractions()
+    b.residue = if b.residue_amount <= 0.0 { fr.clone() } else { blend_parts(b.residue, fr, RESIDUE_FOLLOW) }
+    b.residue_amount = paint.fmin(b.residue_amount + RESIDUE_FOLLOW, 1.0)
+    b.last = .Some((move fr, b.heaps[at].medium))
+}
+
+fn dry_part(m: f32) -> f32 { paint.fmax(paint.fclamp(1.0 - m, 0.0, 1.5), 1e-3) }
+/// Works more paint into a heap. The error is for the painter.
+pub fn Board.add(mut b: Board, id: u64, add: [paint.Share], medium: f32, tubes: paint.Palette) fails { lua.LuaError } {
+    if b.find(id) is .None { fail bad("p:add: that pile is no longer on the palette") }
+    b.reknife(id) catch { Full {} => fail bad(b.full(tubes, "p:add: that pile was scraped off, and knifing it again needs room")) }
+    let .Some(at) = b.find(id) else { fail bad("p:add: that pile is no longer on the palette") }
+    let h = b.heaps[at].clone()
+    let before = h.volume()
+    let before_m = tubes.pile(h.fractions()).effective_medium(h.medium)
+    let more: f32 = 0.0
+    for p in add { more += p.f / h.given_sum }
+    if !(more.is_finite() && (before + more).is_finite()) { fail bad("p:add: more paint than the heap can count") }
+    let c = dry_part(before_m)
+    for p in mut h.parts { p.f *= c }
+    for p in mut h.dirt { p.f *= c }
+    let added: f32 = 0.0
+    for p in add {
+        let v = p.f / h.given_sum
+        added += v
+        add_part(mut h.parts, p.i, v * dry_part(medium))
+    }
+    let scale = (before + added) / h.volume()
+    for p in mut h.parts { p.f *= scale }
+    for p in mut h.dirt { p.f *= scale }
+    let total = paint.fmax(before + added, 1e-9)
+    let kept = before / total
+    h.medium = tubes.pile(h.fractions()).effective_medium((before_m * before + medium * added) / total)
+    h.solvent *= kept
+    h.thinner *= kept
+    h.oil_rate = h.oil_rate * kept + (1.0 - kept)
+    h.changed = true
+    h.added = true
+    h.scraped = false
+    b.heaps[at] = move h
+}
+pub fn Board.clean(mut b: Board) {
+    b.residue.clear()
+    b.residue_amount = 0.0
+    b.last = .None
+    for h in mut b.heaps {
+        if h.dirt.is_empty() { continue }
+        for p in mut h.dirt { p.f *= 0.3 }
+        h.changed = true
+    }
+}
+
+fn heap_recipe(h: Heap, tubes: paint.Palette) -> str {
+    let out: Vec<str> = []
+    for p in h.fractions() { if p.f >= 0.005 { out.push("${tubes.tubes[p.i].name} ${fixed(p.f.to_f64(), 2)}") } }
+    std.text.join(out, " + ")
+}
+pub fn Board.describe(b: Board, tubes: paint.Palette) -> str {
+    let set = ""
+    if b.set_out is .Some(v) {
+        let names: Vec<str> = []
+        for i in v { names.push(tubes.tubes[i].name.clone()) }
+        set = "; set out: ${std.text.join(names, ", ")}"
+    }
+    let s = "palette: ${b.live_count()} heap(s) (of $BOARD_LIVE); dirty ${rust_f32(b.dirty)}$set\n"
+    let n: u64 = 0
+    for h in b.heaps {
+        if h.scraped { continue }
+        n += 1
+        let med = if h.medium > 0.0 { " (medium ${fixed(h.medium.to_f64(), 2)})" } else if h.medium < 0.0 { " (blotted ${fixed(-h.medium.to_f64(), 2)})" } else { "" }
+        let dirt = if h.dirt_share() > 0.005 { "  [${fixed(100.0 * h.dirt_share().to_f64(), 0)}% dirt]" } else { "" }
+        s.push("  $n. ${h.label()}$med: ${heap_recipe(h, tubes)}$dirt\n")
+    }
+    s
+}
+/// The line a finished chunk ends with.
+pub fn Board.summary(b: Board) -> Option<str> {
+    let names: Vec<str> = []
+    for h in b.heaps { if !h.scraped { names.push(quoted(h.label())) } }
+    if names.is_empty() { return .None }
+    let full = if names.len() >= BOARD_LIVE { " (full)" } else { "" }
+    .Some("palette: ${names.len()}/$BOARD_LIVE$full (${std.text.join(names, ", ")})")
+}
+/// Why nothing more fits, and how to make room.
+pub fn Board.full(b: Board, tubes: paint.Palette, what: str) -> str {
+    let heaps: Vec<str> = []
+    let oldest = ""
+    for h in b.heaps {
+        if h.scraped { continue }
+        if heaps.is_empty() { oldest = quoted(h.label()) }
+        heaps.push("${quoted(h.label())} (${heap_recipe(h, tubes)})")
+    }
+    "$what: the palette is full. It holds $BOARD_LIVE piles and takes no more until one is scraped off. On it now, oldest first: ${std.text.join(heaps, "; ")}. palette{scrape={p1, $oldest}} scrapes off the pile p1 and the one listed as $oldest."
+}

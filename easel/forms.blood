@@ -1,0 +1,399 @@
+/// Solids (`body.*`, `terrain{}`) and lit forms (`form{}`) in Lua.
+namespace easel
+
+pub const FORM_NAMES: [Native; 6] = [
+    Native { name: "body.ellipsoid", id: FORMS + 0 }
+    Native { name: "body.block", id: FORMS + 1 }
+    Native { name: "body.half_space", id: FORMS + 2 }
+    Native { name: "terrain", id: FORMS + 3 }
+    Native { name: "form", id: FORMS + 4 }
+    Native { name: "aerial", id: FORMS + 5 }
+]
+pub const SOLID_METHODS: [Native; 7] = [
+    Native { name: "turn", id: FORMS + 20 }
+    Native { name: "cut", id: FORMS + 21 }
+    Native { name: "rough", id: FORMS + 22 }
+    Native { name: "facet", id: FORMS + 23 }
+    Native { name: "union", id: FORMS + 24 }
+    Native { name: "subtract", id: FORMS + 25 }
+    Native { name: "bounds", id: FORMS + 26 }
+]
+pub const FORM_METHODS: [Native; 17] = [
+    Native { name: "sample", id: FORMS + 40 }
+    Native { name: "shade", id: FORMS + 41 }
+    Native { name: "lit_at", id: FORMS + 42 }
+    Native { name: "value", id: FORMS + 43 }
+    Native { name: "fall", id: FORMS + 44 }
+    Native { name: "across", id: FORMS + 45 }
+    Native { name: "part", id: FORMS + 46 }
+    Native { name: "dist", id: FORMS + 47 }
+    Native { name: "bend", id: FORMS + 48 }
+    Native { name: "edge_angle", id: FORMS + 49 }
+    Native { name: "field", id: FORMS + 50 }
+    Native { name: "parts_mask", id: FORMS + 60 }
+    Native { name: "lit", id: FORMS + 61 }
+    Native { name: "shadow", id: FORMS + 62 }
+    Native { name: "silhouette", id: FORMS + 63 }
+    Native { name: "edges", id: FORMS + 64 }
+    Native { name: "mask", id: FORMS + 65 }
+]
+
+/// A form of its own, or the bodies a view shows, by the view's id.
+@derive(keep.Keep)
+pub enum FormBox { Own(paint.Form), OfView(u32) }
+/// The angles of the form with this id (`o:field("fall")`).
+@derive(keep.Keep, Copy)
+pub struct FieldBox { pub form: u32, pub way: paint.FormWay, pub span: f32 }
+
+pub fn Things.form(t: Things, id: u32) -> view paint.Form from { t } fails { lua.LuaError } {
+    match t.forms.at[t.forms.find(id)?].v {
+        .Own(f) => f
+        .OfView(v) => t.views.at[t.views.find(v)?].v.form
+    }
+}
+/// A part's depth as its solid was built.
+fn Things.built_z(t: Things, id: u32, part: u32, z: f32) -> f32 fails { lua.LuaError } {
+    if t.forms.at[t.forms.find(id)?].v is .OfView(v) { t.views.at[t.views.find(v)?].v.built_z(part, z) } else { z }
+}
+/// Adds to `ids` what the things in it, and those from `since` on, are made of.
+pub fn Things.reach(t: Things, mut ids: Set<u32>, since: u32) {
+    for q in t.fields.at { if q.id < since || ids.contains(q.id) { let _ = ids.insert(q.v.form) } }
+    for q in t.forms.at { if q.id < since || ids.contains(q.id) { if q.v is .OfView(v) { let _ = ids.insert(v) } } }
+}
+pub fn Things.show_solid(t: Things, id: u32) -> str fails { lua.LuaError } {
+    let i = t.solids.find(id)?
+    let b = t.solids.at[i].v.bounds()
+    "${if t.solids.at[i].v is .Body(_) { "body" } else { "terrain" }}(bounds ${fixed(b[0].to_f64(), 0)}, ${fixed(b[1].to_f64(), 0)}, ${fixed(b[2].to_f64(), 0)}, ${fixed(b[3].to_f64(), 0)})"
+}
+pub fn Things.show_field(t: Things, id: u32) -> str fails { lua.LuaError } {
+    let q = t.fields.at[t.fields.find(id)?].v
+    match q.way { .Fall => "field(fall)", .Across => "field(across)", .Edge => "field(edge, span ${rust_f32(q.span)})" }
+}
+
+// ---- arguments
+
+pub fn v3_of(l: lua.Lua, v: lua.Value, what: str) -> [f32; 3] fails { lua.LuaError } {
+    if !(v is .Table(_)) { fail bad("$what: want {x, y, z}") }
+    [item_f32(l, v, 1)?, item_f32(l, v, 2)?, opt_item_f32(l, v, 3)? ?? 0.0]
+}
+/// Where the solid a value holds is in `solids.at`.
+fn Things.solid_at(t: Things, v: lua.Value) -> u64 fails { lua.LuaError } {
+    let .User { kind, id } = v else { fail bad("want a solid (body.ellipsoid, body.block, terrain{}), got ${v.kind_name()}") }
+    if kind != SOLID { fail plain("userdata is not expected type") }
+    t.solids.find(id)?
+}
+/// A copy of the body at `i`; `msg` refuses terrain.
+fn Things.body_at(t: Things, i: u64, msg: str) -> paint.Sdf fails { lua.LuaError } { if t.solids.at[i].v is .Body(b) { b.clone() } else { fail bad(msg) } }
+/// The other body of a union or a cut.
+fn Things.other_body(t: Things, v: lua.Value) -> paint.Sdf fails { lua.LuaError } {
+    if !(v is .User { .. }) { fail bad("want a body, got ${v.kind_name()}") }
+    t.body_at(t.solid_at(v)?, "want a body (body.ellipsoid, body.block); terrain doesn't combine")?
+}
+const ONLY_BODIES: str = "only bodies turn, cut, weather and combine (not terrain)"
+/// A body for a world.
+pub fn Things.standing_body(t: Things, v: lua.Value) -> paint.Sdf fails { lua.LuaError } { t.body_at(t.solid_at(v)?, "only bodies (body.ellipsoid, body.block) stand in a world")? }
+fn softness(soft: Option<f32>, what: str) -> f32 fails { lua.LuaError } {
+    let s = soft ?? 0.12
+    if s.is_finite() && s >= 0.0 { s } else { fail bad("$what: soft must be a finite width of 0 or more, got ${rust_f32(s)}") }
+}
+/// The parts an option table names, or all of them.
+fn parts_in(l: lua.Lua, v: lua.Value, all: u32, wrong: str) -> Vec<u32> fails { lua.LuaError } {
+    match v {
+        .Nil => Vec.from_fn(all.to_u64()) { i => i.to_u32() + 1 }
+        .Int(p) => [p.to_u16().to_u32()]
+        .Table(_) => { let out: Vec<u32> = []; for p in wholes_of(l, v, "u16")? { out.push(p.to_u32()) }; out }
+        _ => fail bad("$wrong, got ${v.kind_name()}")
+    }
+}
+
+// ---- tables
+
+/// The field names of the tables that say what is at a place, made once for tables filled at every pixel.
+pub fn name_values(mut l: lua.Lua, names: [str]) -> Vec<lua.Value> {
+    let out: Vec<lua.Value> = Vec.with_capacity(names.len())
+    for n in names { out.push(l.str(n)) }
+    out
+}
+pub const SHADE_NAMES: [str; 6] = ["turn", "direct", "cast", "bounce", "sky", "value"]
+pub fn fill_shade(mut l: lua.Lua, t: lua.Value, names: [lua.Value], s: paint.Shade) fails { lua.LuaError } {
+    let v: [f32; 6] = [s.turn, s.direct, s.cast, s.bounce, s.sky, s.value]
+    for i in 0..6 { l.set(t, names[i], .Num(v[i].to_f64()))? }
+}
+pub fn shade_table(mut l: lua.Lua, s: paint.Shade) -> lua.Value fails { lua.LuaError } {
+    let names = name_values(mut l, SHADE_NAMES)
+    let t = l.table(0, 6)
+    fill_shade(mut l, t, names, s)?
+    t
+}
+pub fn fill_f32s(mut l: lua.Lua, t: lua.Value, v: [f32]) { for i in 0..v.len() { l.set_int(t, i.to_i64() + 1, .Num(v[i].to_f64())) } }
+pub fn f32s_table(mut l: lua.Lua, v: [f32]) -> lua.Value {
+    let t = l.table(v.len(), 0)
+    fill_f32s(mut l, t, v)
+    t
+}
+/// What `f:sample` and `f:mask` hand out: one table, with its own for the normal and the light.
+struct SampleTable { t: lua.Value, n: lua.Value, shade: lua.Value, names: Vec<lua.Value>, light: Vec<lua.Value> }
+fn SampleTable.new(mut l: lua.Lua) -> SampleTable {
+    let q = SampleTable { t: l.table(0, 9), n: l.table(3, 0), shade: l.table(0, 6), names: name_values(mut l, ["part", "facet", "z", "dist", "fall", "across", "lit"]), light: name_values(mut l, SHADE_NAMES) }
+    l.set_str(q.t, "n", q.n)
+    l.set_str(q.t, "shade", q.shade)
+    q
+}
+fn SampleTable.fill(q: SampleTable, mut l: lua.Lua, s: paint.Sample, z: f32) fails { lua.LuaError } {
+    l.set(q.t, q.names[0], .Int(s.part.to_i64()))?
+    l.set(q.t, q.names[1], .Int(s.facet.to_i64()))?
+    l.set(q.t, q.names[2], .Num(z.to_f64()))?
+    l.set(q.t, q.names[3], .Num(s.dist.to_f64()))?
+    l.set(q.t, q.names[4], .Num(s.fall().to_f64()))?
+    l.set(q.t, q.names[5], .Num(s.across().to_f64()))?
+    l.set(q.t, q.names[6], .Num(s.shade.lit(0.12).to_f64()))?
+    fill_f32s(mut l, q.n, s.n)
+    fill_shade(mut l, q.shade, q.light, s.shade)?
+}
+
+// ---- commands
+
+fn Studio.forms(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if n >= 60 {
+        let m = s.form_mask(mut l, n)?
+        let v = s.give_mask(mut l, move m)
+        l.ret(v)
+    } else if n >= 40 { s.form_reading(mut l, n)? }
+    else if n == 26 {
+        let b = s.held.solids.at[s.held.solids.find(self_id(l, SOLID)?)?].v.bounds()
+        ret_f32s(mut l, b)
+    } else if n == 5 {
+        let d = arg_f32(l, 0)?
+        ret_f32(mut l, paint.aerial(d, arg_f32(l, 1)?))
+    } else if n == 4 { s.form_command(mut l)? }
+    else {
+        let made: paint.Solid = if n == 3 { .Relief(s.terrain(mut l)?) } else if n >= 20 { .Body(s.changed_body(l, n)?) } else { .Body(new_body(l, n)?) }
+        let v = s.held.solids.give(mut l, SOLID, move made)
+        l.ret(v)
+    }
+}
+fn new_body(l: lua.Lua, n: u32) -> paint.Sdf fails { lua.LuaError } {
+    match n {
+        0 => paint.Sdf.ellipsoid(v3_of(l, l.arg(0), "center")?, v3_of(l, l.arg(1), "radii")?)
+        1 => {
+            let round = opt_f32(l, 2)? ?? 2.0
+            paint.Sdf.block(v3_of(l, l.arg(0), "center")?, v3_of(l, l.arg(1), "size")?, round)
+        }
+        2 => paint.Sdf.half_space(v3_of(l, l.arg(0), "at")?, v3_of(l, l.arg(1), "normal")?)
+        _ => fail bad("no such command")
+    }
+}
+fn Studio.changed_body(s: Studio, l: lua.Lua, n: u32) -> paint.Sdf fails { lua.LuaError } {
+    let i = s.held.solids.find(self_id(l, SOLID)?)?
+    match n {
+        20 => {
+            let yaw = arg_f32(l, 2)?
+            let pitch = opt_f32(l, 3)? ?? 0.0
+            let roll = opt_f32(l, 4)? ?? 0.0
+            let b = s.held.body_at(i, ONLY_BODIES)?
+            (move b).turn(v3_of(l, l.arg(1), "turn center")?, yaw, pitch, roll)
+        }
+        21 => {
+            let facet = opt_arg_whole(l, 3, "u16")? ?? 10
+            let round = opt_f32(l, 4)? ?? 2.0
+            let b = s.held.body_at(i, ONLY_BODIES)?
+            (move b).cut(v3_of(l, l.arg(1), "cut at")?, v3_of(l, l.arg(2), "cut normal")?, facet.to_u32(), round)
+        }
+        22 => {
+            let amp = arg_f32(l, 1)?
+            let period = arg_f32(l, 2)?
+            let seed = opt_arg_whole(l, 3, "u32")? ?? 1
+            (s.held.body_at(i, ONLY_BODIES)?).rough(amp, period, seed.to_u32(), arg_bool(l, 4))
+        }
+        23 => {
+            let id = arg_whole(l, 1, "u16")?
+            (s.held.body_at(i, ONLY_BODIES)?).facet(id.to_u32())
+        }
+        24 | 25 => {
+            let smooth = opt_f32(l, 2)? ?? 0.0
+            let b = s.held.body_at(i, ONLY_BODIES)?
+            let o = s.held.other_body(l.arg(1))?
+            if n == 24 { (move b).union(move o, smooth) } else { (move b).subtract(move o, smooth) }
+        }
+        _ => fail bad("no such command")
+    }
+}
+/// `body + body` and `body - body`.
+fn Studio.solid_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) fails { lua.LuaError } {
+    if !(op is .Add | .Sub) { l.decline(); return }
+    left_is(l, SOLID, if op is .Add { "__add" } else { "__sub" })?
+    let b = s.held.body_at(s.held.solid_at(l.arg(0))?, ONLY_BODIES)?
+    let o = s.held.other_body(l.arg(1))?
+    let v = s.held.solids.give(mut l, SOLID, .Body(if op is .Add { (move b).union(move o, 0.0) } else { (move b).subtract(move o, 0.0) }))
+    l.ret(v)
+}
+fn Studio.terrain(mut s: Studio, mut l: lua.Lua) -> paint.Relief needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let o = arg_table(l, 0)?
+    check_keys(l, o, ["area", "height", "step", "facet"], "terrain")?
+    let a = f32s_of(l, field(l, o, "area"))?
+    if a.len() != 4 { fail bad("terrain: area = {x0, y0, x1, y1}") }
+    let area: [f32; 4] = [paint.fmin(a[0], a[2]), paint.fmin(a[1], a[3]), paint.fmax(a[0], a[2]), paint.fmax(a[1], a[3])]
+    let h = field(l, o, "height")
+    if !is_fn(h) { fail unfit(l, h, "function") }
+    let step = paint.fmax(num(l, o, "step")? ?? 1.0, 0.25)
+    let known = step.is_finite()
+    for v in area { if !v.is_finite() { known = false } }
+    if !known || area[2] - area[0] < step || area[3] - area[1] < step { fail bad("terrain: area = {x0, y0, x1, y1} with x1 - x0 and y1 - y0 at least one step") }
+    let nx = ((area[2] - area[0]) / step).ceil().to_u64().saturating_add(1)
+    let ny = ((area[3] - area[1]) / step).ceil().to_u64().saturating_add(1)
+    if nx.saturating_mul(ny) > 4001 * 4001 { fail bad("terrain: at most 4001 x 4001 samples (a larger step or a smaller area)") }
+    let z: Vec<f32> = Vec.with_capacity(nx * ny)
+    for j in 0..ny {
+        for i in 0..nx {
+            let v = s.call(mut l, h, [.Num((area[0] + i.to_f32() * step).to_f64()), .Num((area[1] + j.to_f32() * step).to_f64())])?
+            z.push(if v is .Nil { std.f32.NAN } else { as_f32(l, v)? })
+        }
+    }
+    paint.Relief { area, step, nx: paint.umax(nx, 2), ny: paint.umax(ny, 2), z, facet: (opt_whole(l, o, "facet", "u16")? ?? 0).to_u32() }
+}
+fn Studio.form_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
+    let o = arg_table(l, 0)?
+    let f = s.frame()?
+    for k in l.keys(o) {
+        if k is .Int(_) { continue }
+        if !(k is .Str(_)) || l.text_of(k) != "light" { fail bad("form{}: a list of {solid, dist=} entries and light={...}") }
+    }
+    s.make_room(mut l, f.w * f.h * 28)
+    let form = paint.Form.new(f)
+    let i: i64 = 1
+    while !(l.get_int(o, i) is .Nil) {
+        let e = l.get_int(o, i)
+        i += 1
+        let solid = e
+        let dist: lua.Value = .Nil
+        if e is .Table(_) {
+            check_keys(l, e, ["dist"], "form entry")?
+            solid = item(l, e, 1)
+            dist = field(l, e, "dist")
+        } else if !(e is .User { .. }) { fail bad("form entry: want a solid or {solid, dist=}, got ${e.kind_name()}") }
+        let at = s.held.solid_at(solid)?
+        let (from, per_z) = match dist {
+            .Nil => (0.0f32, 0.0f32)
+            .Table(_) => (item_f32(l, dist, 1)?, opt_item_f32(l, dist, 2)? ?? 0.0)
+            _ => (only_f32(dist)?, 0.0f32)
+        }
+        let _ = form.add(s.held.solids.at[at].v, from, per_z)
+    }
+    if opt_part(l, o, "light")? is .Some(t) { form.light(light_in(l, t)?) }
+    let v = s.held.forms.give(mut l, FORM, .Own(move form))
+    l.ret(v)
+}
+/// A number that isn't text.
+pub fn only_f32(v: lua.Value) -> f32 fails { lua.LuaError } { match v { .Num(n) => n.to_f32(), .Int(n) => n.to_f32(), _ => fail bad("want a number, got ${v.kind_name()}") } }
+fn light_in(l: lua.Lua, t: lua.Value) -> paint.Light fails { lua.LuaError } {
+    check_keys(l, t, ["from", "front", "ambient", "bounce", "bounce_from", "penumbra", "reach", "thickness", "across_parts"], "light")?
+    let from = pair(l, t, "from")? ?? (-1.0, -0.7)
+    let q = paint.Light.new(from.0, from.1, num(l, t, "front")? ?? 0.5)
+    if num(l, t, "ambient")? is .Some(a) { q.ambient = a }
+    if num(l, t, "bounce")? is .Some(b) {
+        let v = field(l, t, "bounce_from")
+        q.set_bounce(b, if v is .Nil { q.bounce_dir } else { v3_of(l, v, "bounce_from")? })
+    }
+    if num(l, t, "penumbra")? is .Some(p) { q.penumbra = p }
+    if num(l, t, "reach")? is .Some(r) { q.reach = r }
+    if num(l, t, "thickness")? is .Some(h) { q.thickness = h }
+    if opt_flag(l, t, "across_parts") is .Some(a) { q.across_parts = a }
+    q
+}
+
+fn Studio.form_reading(mut s: Studio, mut l: lua.Lua, n: u32) fails { lua.LuaError } {
+    let id = self_id(l, FORM)?
+    if n == 50 {
+        let kind = text_arg(l, 1)?
+        let span = opt_f32(l, 2)? ?? 2.5
+        let way: paint.FormWay = if kind == "fall" { .Fall } else if kind == "across" { .Across } else if kind == "edge" { .Edge } else { fail bad("field ${quoted(kind)}: \"fall\", \"across\" or \"edge\"") }
+        let v = s.held.fields.give(mut l, FIELD, FieldBox { form: id, way, span })
+        l.ret(v)
+        return
+    }
+    let at = pt_args(l)?
+    match n {
+        40 => {
+            let .Some(q) = s.held.form(id)?.sample(at.x, at.y) else { l.ret(.Nil); return }
+            let t = SampleTable.new(mut l)
+            t.fill(mut l, q, s.held.built_z(id, q.part, q.z)?)?
+            l.ret(t.t)
+        }
+        41 => { let v = shade_table(mut l, s.held.form(id)?.shade(at.x, at.y))?; l.ret(v) }
+        42 => { let soft = opt_f32(l, 3)?; ret_f32(mut l, s.held.form(id)?.shade(at.x, at.y).lit(softness(soft, "lit_at")?)) }
+        43 => ret_f32(mut l, s.held.form(id)?.shade(at.x, at.y).value)
+        44 => ret_f32(mut l, s.held.form(id)?.fall(at.x, at.y))
+        45 => ret_f32(mut l, s.held.form(id)?.across(at.x, at.y))
+        46 => l.ret(.Int(s.held.form(id)?.part(at.x, at.y).to_i64()))
+        47 => { let far = opt_f32(l, 3)? ?? 1e9; ret_f32(mut l, s.held.form(id)?.dist(at.x, at.y, far)) }
+        48 => { let span = opt_f32(l, 3)? ?? 2.5; ret_f32(mut l, s.held.form(id)?.bend(at.x, at.y, span)) }
+        49 => { let span = opt_f32(l, 3)? ?? 2.5; ret_f32(mut l, s.held.form(id)?.edge_angle(at.x, at.y, span)) }
+        _ => fail bad("no such command")
+    }
+}
+/// A text argument.
+fn text_arg(l: lua.Lua, i: u64) -> str fails { lua.LuaError } { text_from(l, l.arg(i)) catch { lua.LuaError { message, .. } => fail plain("bad argument #${i + 1}: $message") } }
+
+fn Studio.form_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let id = self_id(l, FORM)?
+    if n == 65 {
+        let g = arg_fn(l, 1)?
+        s.forbid_in_callback("form:mask")?
+        let m = paint.Mask.empty(s.held.form(id)?.f)
+        s.in_callback += 1
+        let r: Result<(), lua.LuaError> = try s.fill_from_form(mut l, id, g, mut m)
+        s.in_callback -= 1
+        if move r is .Err(e) { fail e }
+        return m
+    }
+    if n == 60 {
+        s.forbid_in_callback("form:parts_mask")?
+        let fo = s.held.form(id)?
+        let ps = parts_in(l, l.arg(1), fo.parts, "parts_mask: want a part or a list")?
+        return fo.mask({ q => if ps.contains(q.part) { 1.0 } else { 0.0 } })
+    }
+    let given = opt_table(l, 1)?
+    let o: lua.Value = given ?? .Nil
+    let fo = s.held.form(id)?
+    match n {
+        61 | 62 => {
+            let name = if n == 62 { "shadow" } else { "lit" }
+            s.forbid_in_callback("form:$name")?
+            if given.is_some() { check_keys(l, o, ["parts", "soft"], name)? }
+            let ps = parts_in(l, field(l, o, "parts"), fo.parts, "parts: want a part number or a list")?
+            let soft = softness(num(l, o, "soft")?, name)?
+            fo.mask({ q => if !ps.contains(q.part) { 0.0 } else if n == 62 { 1.0 - q.shade.lit(soft) } else { q.shade.lit(soft) } })
+        }
+        63 => {
+            s.forbid_in_callback("form:silhouette")?
+            if given.is_some() { check_keys(l, o, ["parts", "soft", "haze"], "silhouette")? }
+            let ps = parts_in(l, field(l, o, "parts"), fo.parts, "parts: want a part number or a list")?
+            let soft = num(l, o, "soft")? ?? 0.4
+            let (k, vis) = pair(l, o, "haze")? ?? (0.0, 1.0)
+            fo.silhouette(ps, { q => soft + k * paint.sq(paint.aerial(q.dist, vis)) })
+        }
+        64 => {
+            s.forbid_in_callback("form:edges")?
+            if given.is_some() { check_keys(l, o, ["turn", "step", "span", "concave"], "edges")? }
+            let turn = num(l, o, "turn")? ?? 0.8
+            let step = num(l, o, "step")? ?? 3.0
+            let span = num(l, o, "span")? ?? 2.5
+            let e = fo.edges(turn, step, span)
+            if !(opt_flag(l, o, "concave") ?? false) { return e }
+            let hollow = paint.Mask.from_fn(e.f, { x, y => paint.smoothstep(0.3, 0.7, -fo.bend(x, y, span)) })
+            (move e).mul(hollow)
+        }
+        _ => fail bad("no such command")
+    }
+}
+fn Studio.fill_from_form(mut s: Studio, mut l: lua.Lua, id: u32, g: lua.Value, mut m: paint.Mask) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let t = SampleTable.new(mut l)
+    for i in 0..m.data.len() {
+        if i & 63 == 0 { s.check_deadline()? }
+        // Found anew each time: what the function makes can move the others about.
+        let .Some(q) = s.held.form(id)?.sample_i(i) else { continue }
+        t.fill(mut l, q, s.held.built_z(id, q.part, q.z)?)?
+        let v = s.call(mut l, g, [t.t])?
+        m.data[i] = paint.fclamp(as_f32(l, v)?, 0.0, 1.0)
+    }
+}

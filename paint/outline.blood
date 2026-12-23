@@ -1,0 +1,925 @@
+/// Drawn outlines: curves through points with a hand's wavering, the strokes that draw them, and the
+/// masks and offsets they make.
+namespace paint
+
+const FIRM_STROKES: (f32, f32) = (0.35, 0.8)
+const FIRM_RAMPS: (f32, f32) = (0.08, 0.2)
+
+/// How a hand draws a line. Lengths are shares of the drawing's scale.
+@derive(keep.Keep, Copy)
+pub struct Character {
+    pub wobble: f32 = 0.009
+    pub wobble_period: f32 = 0.3
+    /// Straight facets of a broken line, how far they stand out, and how often one is a notch.
+    pub facet: f32 = 0.0
+    pub facet_amp: f32 = 0.0
+    pub notch: f32 = 0.0
+    /// Rounded lobes, and their height to their length.
+    pub lobe: f32 = 0.0
+    pub lobe_height: f32 = 0.0
+    pub stroke_len: (f32, f32) = FIRM_STROKES
+    /// How often strokes leave a gap, and how wide.
+    pub gap: f32 = 0.15
+    pub gap_len: f32 = 0.012
+    /// How often strokes run past a corner, and how far.
+    pub overshoot: f32 = 0.45
+    pub overshoot_len: f32 = 0.02
+    /// How many times lines are drawn again, and how far off.
+    pub restate: f32 = 0.0
+    pub restate_off: f32 = 0.002
+    pub pressure: f32 = 0.75
+    pub pressure_var: f32 = 0.2
+    /// Added pressure on edges facing down.
+    pub underside: f32 = 0.15
+    pub ramps: (f32, f32) = FIRM_RAMPS
+    /// How soft the mask's edge is, and how much that varies.
+    pub edge: f32 = 0.0
+    pub edge_var: f32 = 0.0
+    /// Scales every irregularity.
+    pub irregularity: f32 = 1.0
+}
+pub fn Character.firm() -> Character { Character {} }
+pub fn Character.searching() -> Character {
+    Character { wobble: 0.01, wobble_period: 0.18, stroke_len: (0.1, 0.28), gap: 0.3, gap_len: 0.012, overshoot: 0.85, overshoot_len: 0.045, restate: 0.7, restate_off: 0.008, pressure: 0.55, pressure_var: 0.35, underside: 0.2, ramps: (0.15, 0.3), edge: 0.004, edge_var: 0.5 }
+}
+pub fn Character.broken() -> Character {
+    Character { wobble: 0.006, wobble_period: 0.25, facet: 0.045, facet_amp: 0.009, notch: 0.18, stroke_len: (0.06, 0.22), gap: 0.45, gap_len: 0.01, overshoot: 0.3, overshoot_len: 0.015, restate: 0.1, restate_off: 0.003, pressure: 0.7, pressure_var: 0.35, underside: 0.25, ramps: (0.05, 0.15) }
+}
+pub fn Character.soft() -> Character {
+    Character { wobble: 0.01, lobe: 0.06, lobe_height: 0.35, stroke_len: (0.04, 0.14), gap: 0.5, gap_len: 0.01, overshoot: 0.0, overshoot_len: 0.0, restate: 0.2, restate_off: 0.004, pressure: 0.45, pressure_var: 0.4, underside: 0.1, ramps: (0.2, 0.3), edge: 0.012, edge_var: 0.8 }
+}
+pub fn Character.named(name: str) -> Option<Character> {
+    if name == "firm" { return .Some(Character.firm()) }
+    if name == "searching" || name == "sketch" { return .Some(Character.searching()) }
+    if name == "broken" { return .Some(Character.broken()) }
+    if name == "soft" { return .Some(Character.soft()) }
+    .None
+}
+/// The same hand, `k` times as irregular.
+pub fn Character.amount(c: Character, k: f32) -> Character { Character { irregularity: c.irregularity * fmax(k, 0.0), ..c } }
+/// The same with its irregularity worked in.
+pub fn Character.applied(c: Character) -> Character {
+    let k = fmax(c.irregularity, 0.0)
+    Character { wobble: c.wobble * k, facet_amp: c.facet_amp * k, lobe_height: c.lobe_height * k, restate_off: c.restate_off * k, overshoot_len: c.overshoot_len * k, notch: fmin(c.notch * k, 1.0), irregularity: 1.0, ..c }
+}
+
+/// A drawn line, with the pressure at each point.
+@derive(keep.Keep)
+pub struct Line { pub pts: Vec<Pt>, pub pressure: Vec<f32>, pub closed: bool, pub corners: Vec<u64> }
+/// One stroke of the hand along part of a line.
+@derive(keep.Keep)
+pub struct Stroke { pub pts: Vec<Pt>, pub pressure: Vec<f32> }
+/// A limb: a curve and its widths. The last width serves the points left over.
+pub struct Bone { pub pts: Vec<Pt>, pub widths: Vec<f32> }
+@derive(keep.Keep)
+pub struct Outline { pub lines: Vec<Line>, pub strokes: Vec<Stroke>, pub ch: Character, pub scale: f32, pub seed: u64 }
+
+/// The scale a hand's irregularities take on a drawing `size` units across.
+pub fn hand_scale(size: f32) -> f32 {
+    let base: f32 = 100.0
+    fmax(size, 1.0).pow(0.7) * base.pow(0.3)
+}
+
+const LINE_BOX: Crop = Crop { x0: std.f32.MAX, y0: std.f32.MAX, x1: std.f32.MIN, y1: std.f32.MIN, margin: 0.0 }
+priv fn line_box(mut b: Crop, pts: [Pt]) { for p in pts { b = Crop { x0: fmin(b.x0, p.x), y0: fmin(b.y0, p.y), x1: fmax(b.x1, p.x), y1: fmax(b.y1, p.y), margin: 0.0 } } }
+priv fn box_scale(b: Crop) -> f32 { hand_scale((sq(b.x1 - b.x0) + sq(b.y1 - b.y0)).sqrt()) }
+/// Twice the area a loop encloses, by the way it turns.
+priv fn area2(p: [Pt]) -> f32 {
+    let s: f32 = 0.0
+    for i in 0..p.len() {
+        let q = p[(i + 1) % p.len()]
+        s += p[i].x * q.y - q.x * p[i].y
+    }
+    s
+}
+/// How far along a segment `p` is nearest, that point, and its squared distance.
+@inline
+priv fn line_proj(p: Pt, a: Pt, b: Pt) -> (f32, Pt, f32) {
+    let bx = b.x - a.x
+    let by = b.y - a.y
+    let px = p.x - a.x
+    let py = p.y - a.y
+    let h = fclamp((px * bx + py * by) / fmax(bx * bx + by * by, 1e-12), 0.0, 1.0)
+    let dx = px - bx * h
+    let dy = py - by * h
+    (h, pt(a.x + bx * h, a.y + by * h), dx * dx + dy * dy)
+}
+
+/// Point `i`, round again when the line is periodic and carried on straight past its ends when not.
+/// `i` is one more than the index.
+priv fn line_pt(q: [Pt], periodic: bool, i: u64) -> Pt {
+    let n = q.len()
+    if periodic { return q[(i + n - 1) % n] }
+    if i == 0 { return pt(2.0 * q[0].x - q[1].x, 2.0 * q[0].y - q[1].y) }
+    if i > n { return pt(2.0 * q[n - 1].x - q[n - 2].x, 2.0 * q[n - 1].y - q[n - 2].y) }
+    q[i - 1]
+}
+@inline
+priv fn cr_mix(a: Pt, b: Pt, ta: f32, tb: f32, t: f32) -> Pt {
+    let wa = (tb - t) / (tb - ta)
+    let wb = (t - ta) / (tb - ta)
+    pt(a.x * wa + b.x * wb, a.y * wa + b.y * wb)
+}
+/// A centripetal Catmull-Rom curve from `p1` to `p2`.
+priv fn line_cr(p0: Pt, p1: Pt, p2: Pt, p3: Pt, u: f32) -> Pt {
+    let t1 = fmax(dist(p0, p1).sqrt(), 1e-4)
+    let t2 = t1 + fmax(dist(p1, p2).sqrt(), 1e-4)
+    let t3 = t2 + fmax(dist(p2, p3).sqrt(), 1e-4)
+    let t = t1 + u * (t2 - t1)
+    let a = cr_mix(p0, p1, 0.0, t1, t)
+    let b = cr_mix(p1, p2, t1, t2, t)
+    let c = cr_mix(p2, p3, t2, t3, t)
+    cr_mix(cr_mix(a, b, 0.0, t2, t), cr_mix(b, c, t1, t3, t), t1, t2, t)
+}
+priv fn line_spline(q: Vec<Pt>, periodic: bool, step: f32) -> Vec<Pt> {
+    let n = q.len()
+    if n < 2 { return q.clone() }
+    let out: Vec<Pt> = []
+    for i in 0..if periodic { n } else { n - 1 } {
+        let p1 = q[i]
+        let p2 = line_pt(q, periodic, i + 2)
+        let p0 = line_pt(q, periodic, i)
+        let p3 = line_pt(q, periodic, i + 3)
+        let m = uclamp((dist(p1, p2) / (step * 0.5)).ceil().to_u64(), 1, 4000)
+        for j in 0..m { out.push(line_cr(p0, p1, p2, p3, j.to_f32() / m.to_f32())) }
+    }
+    if !periodic { out.push(q[n - 1]) }
+    out
+}
+/// Points `step` apart along a line.
+priv fn line_resample(pts: Vec<Pt>, closed: bool, step: f32) -> Vec<Pt> {
+    let p = pts.clone()
+    if closed && p.len() > 1 { p.push(pts[0]) }
+    if p.len() < 2 { return pts.clone() }
+    let cum = arclen(p)
+    let total = cum[cum.len() - 1]
+    if total < 1e-6 { return [p[0]] }
+    let n = umax((total / step).round().to_u64(), if closed { 3 } else { 1 })
+    let out: Vec<Pt> = Vec.with_capacity(n + 1)
+    let k: u64 = 0
+    for i in 0..if closed { n } else { n + 1 } {
+        let s = total * i.to_f32() / n.to_f32()
+        while k + 2 < cum.len() && cum[k + 1] < s { k += 1 }
+        let t = fclamp((s - cum[k]) / fmax(cum[k + 1] - cum[k], 1e-9), 0.0, 1.0)
+        out.push(pt(p[k].x + (p[k + 1].x - p[k].x) * t, p[k].y + (p[k + 1].y - p[k].y) * t))
+    }
+    out
+}
+
+/// The points `k` back and on.
+@inline
+priv fn line_near(n: u64, closed: bool, i: u64, k: u64) -> (u64, u64) {
+    if closed { ((i + n - k % n) % n, (i + k) % n) } else { (i.saturating_sub(k), umin(i + k, n - 1)) }
+}
+/// How sharply the line turns at each point, in radians, measured `k` points each way.
+priv fn line_turning(p: Vec<Pt>, closed: bool, k: u64) -> Vec<f32> {
+    let n = p.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        if !closed && (i < k || i + k >= n) { continue }
+        let (ia, ib) = line_near(n, closed, i, k)
+        let lu = dist(p[i], p[ia])
+        let lv = dist(p[i], p[ib])
+        if lu < 1e-6 || lv < 1e-6 { continue }
+        let d = (p[i].x - p[ia].x) * (p[ib].x - p[i].x) + (p[i].y - p[ia].y) * (p[ib].y - p[i].y)
+        out[i] = fclamp(d / (lu * lv), -1.0, 1.0).acos()
+    }
+    out
+}
+/// Which points are corners: those turning by more than `degrees`, and a line's ends.
+pub fn auto_corners(pts: Vec<Pt>, closed: bool, degrees: f32) -> Vec<bool> {
+    let n = pts.len()
+    let t = line_turning(pts, closed, 1)
+    let th = to_radians(degrees)
+    Vec.from_fn(n) { i => (!closed && (i == 0 || i + 1 == n)) || t[i] > th }
+}
+pub fn to_radians(degrees: f32) -> f32 { degrees * (std.f32.PI / 180.0) }
+pub fn to_degrees(radians: f32) -> f32 { radians * 57.2957795130823208767981548141051703 }
+/// The sharpest points of a finely sampled line.
+priv fn dense_corners(pts: Vec<Pt>, closed: bool, k: u64, degrees: f32) -> Vec<u64> {
+    let n = pts.len()
+    let t = line_turning(pts, closed, k)
+    let th = to_radians(degrees)
+    let out: Vec<u64> = []
+    for i in 0..n {
+        if t[i] <= th { continue }
+        let top = true
+        for j in 1..=k {
+            let (a, b) = line_near(n, closed, i, j)
+            if !(t[i] >= t[a] && t[i] > t[b]) { top = false }
+        }
+        if top { out.push(i) }
+    }
+    out
+}
+
+/// Noise along a line, which meets itself when the line is closed.
+struct LineNoise { n: Fbm, total: f32, closed: bool }
+priv fn LineNoise.new(seed: u32, octaves: u64, period: f32, total: f32, closed: bool) -> LineNoise { LineNoise { n: Fbm.new(seed, octaves, fmax(period, 1e-3)), total, closed } }
+priv fn LineNoise.get(a: LineNoise, s: f32) -> f32 {
+    if !a.closed { return 1.4 * a.n.get(s, 11.7) }
+    let r = a.total / std.f32.TAU
+    let t = s / fmax(a.total, 1e-6) * std.f32.TAU
+    1.4 * a.n.get(r * exact_sin_cos(t).1 + 7.3, r * exact_sin(t) - 3.1)
+}
+
+const MAX_KNOTS: u64 = 100_000
+/// Places along a line about `mean` apart, unevenly.
+priv fn line_knots(mut rng: Rng, total: f32, mean0: f32, sigma: f32) -> Vec<f32> {
+    let mean = fmax(mean0, total / MAX_KNOTS.to_f32())
+    let s: Vec<f32> = [0.0]
+    let x: f32 = 0.0
+    loop {
+        let nx = x + mean * fclamp(exact_exp(sigma * rng.normal()), 0.3, 3.0)
+        if nx <= x || s.len() >= MAX_KNOTS { break }
+        x = nx
+        if x >= total - mean * 0.4 { break }
+        s.push(x)
+    }
+    s.push(total)
+    s
+}
+/// The knot after `s`, and how far `s` is towards it.
+priv fn knot_span(ks: Vec<f32>, s: f32) -> (u64, f32) {
+    let lo: u64 = 0
+    let hi = ks.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if ks[m] <= s { lo = m + 1 } else { hi = m }
+    }
+    let j = uclamp(lo, 1, ks.len() - 1)
+    (j, fclamp((s - ks[j - 1]) / fmax(ks[j] - ks[j - 1], 1e-6), 0.0, 1.0))
+}
+
+priv fn line_tangents(p: Vec<Pt>, closed: bool, k: u64) -> Vec<Pt> {
+    Vec.from_fn(p.len()) { i =>
+        let (ia, ib) = line_near(p.len(), closed, i, k)
+        let dx = p[ib].x - p[ia].x
+        let dy = p[ib].y - p[ia].y
+        let l = fmax((dx * dx + dy * dy).sqrt(), 1e-9)
+        pt(dx / l, dy / l)
+    }
+}
+@inline priv fn tangent_normal(t: Pt, closed: bool) -> Pt { if closed { pt(-t.y, t.x) } else { pt(t.y, -t.x) } }
+/// Outwards from a closed line; up from an open one drawn rightwards.
+priv fn line_normals(p: Vec<Pt>, closed: bool, k: u64) -> Vec<Pt> {
+    let t = line_tangents(p, closed, k)
+    for v in mut t { v = tangent_normal(v, closed) }
+    t
+}
+priv fn line_relax(mut p: Vec<Pt>, passes: u64) {
+    let n = p.len()
+    if n < 3 { return }
+    for _ in 0..passes {
+        let old = p.clone()
+        for i in 0..n {
+            let a = old[(i + n - 1) % n]
+            let b = old[(i + 1) % n]
+            p[i] = pt(0.25 * a.x + 0.5 * old[i].x + 0.25 * b.x, 0.25 * a.y + 0.5 * old[i].y + 0.25 * b.y)
+        }
+    }
+}
+
+/// A piece of a limb: a segment with a radius at each end.
+@derive(Copy)
+struct Cap { a: Pt, b: Pt, ra: f32, rb: f32 }
+/// How far a point is outside the piece, and the piece's radius there.
+@inline
+priv fn Cap.eval(c: Cap, x: f32, y: f32) -> (f32, f32) {
+    let (h, _, d2) = line_proj(pt(x, y), c.a, c.b)
+    let r = c.ra + (c.rb - c.ra) * h
+    (d2.sqrt() - r, r)
+}
+/// A line before the hand draws it. `room` is the limb's radius at each point, or empty.
+struct LinePlan { pts: Vec<Pt>, closed: bool, corners: Vec<u64>, room: Vec<f32> }
+
+priv fn outline_step(scale: f32) -> f32 { fclamp(scale / 400.0, 0.1, 1.0) }
+
+/// Draws a line through points. `corners` says which are sharp, or is left empty to find them.
+pub fn Outline.draw(pts: Vec<Pt>, corners: Vec<bool>, closed: bool, ch: Character, seed: u64, size: Option<f32>) -> Outline {
+    let q: Vec<Pt> = []
+    for p in pts { if q.len() == 0 || !(dist(p, q[q.len() - 1]) < 1e-4) { q.push(p) } }
+    let cor = if corners.len() == pts.len() && q.len() == pts.len() { corners.clone() } else { auto_corners(q, closed, 60.0) }
+    if closed && q.len() > 2 && area2(q) > 0.0 {
+        q.reverse()
+        cor.reverse()
+    }
+    let b = LINE_BOX
+    line_box(mut b, q)
+    let scale = size ?? box_scale(b)
+    let step = outline_step(scale)
+    let n = q.len()
+    if n < 2 { return Outline { lines: [], strokes: [], ch, scale, seed } }
+    let sharp = false
+    for c in cor { sharp = sharp || c }
+    if closed && n >= 3 && !sharp {
+        return outline_from([LinePlan { pts: line_resample(line_spline(q, true, step), true, step), closed: true, corners: [], room: [] }], ch, seed, scale, step)
+    }
+    // Spans between corners, each a curve of its own.
+    let idx: Vec<u64> = []
+    if closed && n < 3 { idx = [0, 1] } else {
+        for i in 0..n { if (!closed && (i == 0 || i == n - 1)) || cor[i] { idx.push(i) } }
+    }
+    let m = idx.len()
+    let brng = Rng.new(seed ^ 0xB0B0_5EED)
+    let bow = 0.025 * fmin(ch.applied().wobble / 0.01, 2.0)
+    let plan = LinePlan { pts: [], closed, corners: [], room: [] }
+    let last = q[0]
+    for s in 0..if closed { m } else { m - 1 } {
+        let end = idx[(s + 1) % m]
+        let i = idx[s]
+        let span: Vec<Pt> = [q[i]]
+        loop {
+            i = (i + 1) % n
+            span.push(q[i])
+            if i == end { break }
+        }
+        if span.len() == 2 {
+            // A straight side bows a little.
+            let a = span[0]
+            let c = span[1]
+            let k = brng.normal() * bow
+            span = [a, pt(0.5 * (a.x + c.x) - (c.y - a.y) * k, 0.5 * (a.y + c.y) + (c.x - a.x) * k), c]
+        }
+        last = span[span.len() - 1]
+        let d = line_resample(line_spline(span, false, step), false, step)
+        if closed || plan.pts.len() > 0 { plan.corners.push(plan.pts.len()) }
+        for k in 0..d.len() - 1 { plan.pts.push(d[k]) }
+    }
+    if !closed {
+        plan.pts.push(last)
+        plan.corners.retain({ c => c > 0 })
+    }
+    outline_from([move plan], ch, seed, scale, step)
+}
+
+priv fn Bone.width(b: Bone, i: u64) -> f32 { if b.widths.len() == 0 { 1.0 } else { b.widths[umin(i, b.widths.len() - 1)] } }
+
+/// The outline round limbs that run into each other, smoothly over `blend` of their radius. Each
+/// starts from the first, or with `nearest` from whichever is close.
+pub fn Outline.body(limbs0: Vec<Bone>, blend: f32, ch: Character, seed: u64, size: Option<f32>, nearest: bool) -> Outline needs { std.tasks.Tasks } {
+    let limbs: Vec<Bone> = []
+    for k in 0..limbs0.len() {
+        let l = limbs0[k].clone()
+        if k > 0 && l.pts.len() > 0 && limbs0[0].pts.len() > 0 {
+            let r = l.width(0) * 0.5
+            let s0 = l.pts[0]
+            let d = std.f32.MAX
+            let c = s0
+            let rs: f32 = 0.0
+            for j in 0..limbs0.len() {
+                if if nearest { j == k } else { j != 0 } { continue }
+                let spine = limbs0[j].pts.view_of()
+                for i in 0..spine.len() {
+                    let (h, at, d2) = line_proj(s0, spine[i], spine[umin(i + 1, spine.len() - 1)])
+                    if d2.sqrt() < d {
+                        d = d2.sqrt()
+                        c = at
+                        rs = 0.5 * lerp(limbs0[j].width(i), limbs0[j].width(i + 1), h)
+                    }
+                }
+            }
+            if d > rs - r * 0.5 && d > 1e-4 && (!nearest || d - rs <= 2.0 * r) {
+                // It starts inside the limb it grows from.
+                let reach = d - rs + r
+                let grown = Bone { pts: [pt(s0.x + (c.x - s0.x) / d * reach, s0.y + (c.y - s0.y) / d * reach)], widths: [l.width(0)] }
+                grown.pts.append_copy(l.pts)
+                grown.widths.append_copy(l.widths)
+                l = move grown
+            }
+        }
+        limbs.push(move l)
+    }
+    // Every limb's pieces, one limb after another, and where each limb's begin.
+    let caps: Vec<Cap> = []
+    let from: Vec<u64> = [0]
+    let min_r = std.f32.MAX
+    let b = LINE_BOX
+    for l in limbs {
+        let n = l.pts.len()
+        if n == 0 { continue }
+        let rad: Vec<f32> = Vec.from_fn(n) { i => fmax(l.width(i), 0.02) * 0.5 }
+        if n == 1 { caps.push(Cap { a: l.pts[0], b: l.pts[0], ra: rad[0], rb: rad[0] }) }
+        for i in 0..n - 1 {
+            let p1 = l.pts[i]
+            let p2 = l.pts[i + 1]
+            let k = uclamp((dist(p1, p2) / (fmin(rad[i], rad[i + 1]) * 0.5)).ceil().to_u64(), 2, 200)
+            let prev = p1
+            for j in 1..=k {
+                let u = j.to_f32() / k.to_f32()
+                let p = line_cr(line_pt(l.pts, false, i), p1, p2, line_pt(l.pts, false, i + 3), u)
+                caps.push(Cap { a: prev, b: p, ra: lerp(rad[i], rad[i + 1], (j - 1).to_f32() / k.to_f32()), rb: lerp(rad[i], rad[i + 1], u) })
+                prev = p
+            }
+        }
+        for i in from[from.len() - 1]..caps.len() {
+            let c = caps[i]
+            min_r = fmin(min_r, fmin(c.ra, c.rb))
+            line_box(mut b, [pt(c.a.x - c.ra, c.a.y - c.ra), pt(c.b.x - c.rb, c.b.y - c.rb), pt(c.a.x + c.ra, c.a.y + c.ra), pt(c.b.x + c.rb, c.b.y + c.rb)])
+        }
+        from.push(caps.len())
+    }
+    if caps.len() == 0 { return Outline { lines: [], strokes: [], ch, scale: 1.0, seed } }
+    let scale = size ?? box_scale(b)
+    let step = outline_step(scale)
+    let g = fmax(fmin(scale / 250.0, min_r * 0.6), 0.02)
+    let mean_r: Vec<f32> = []
+    let top: f32 = 0.0
+    for k in 0..from.len() - 1 {
+        let s: f32 = 0.0
+        for i in from[k]..from[k + 1] { s += caps[i].ra + caps[i].rb }
+        mean_r.push(s / (2.0 * (from[k + 1] - from[k]).to_f32()))
+        top = fmax(top, mean_r[k])
+    }
+    let pad = 3.0 * g + blend * top
+    let gr = OutlineGrid.new(b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad, g)
+    let steep: f32 = 1.0
+    for c in caps { if dist(c.a, c.b) > 0.0 { steep = fmax(steep, 1.0 + (c.rb - c.ra).abs() / dist(c.a, c.b)) } }
+    let v = gr.sample(OutlineField.Limbs { caps: caps.clone(), from: from.clone(), melt: Vec.from_fn(mean_r.len()) { k => blend * mean_r[k] } }, steep)
+    let plans = loops_to_plans(gr.loops(v), step, scale)
+    for p in mut plans {
+        let room: Vec<f32> = Vec.filled(p.pts.len(), 0.0)
+        let pts = p.pts.view_of()
+        std.tasks.par_for_chunks_mut(mut room, 64) { c, part =>
+            for i in 0..part.len() {
+                let at = pts[c * 64 + i]
+                let best = std.f32.MAX
+                for q in caps {
+                    let (e, r) = q.eval(at.x, at.y)
+                    if e.abs() < best {
+                        best = e.abs()
+                        part[i] = r
+                    }
+                }
+            }
+        }
+        p.room = move room
+    }
+    outline_from(move plans, ch, seed, scale, step)
+}
+
+/// The outline moved out by `d` units (in when negative), drawn again `amount` as irregularly.
+@overflow(wrap)
+pub fn Outline.offset(o: Outline, d: f32, amount: f32) -> Outline needs { std.tasks.Tasks } {
+    outline_offset(o, d, o.ch.amount(amount), o.seed * 0x9E37_79B9_7F4A_7C15 + (d * 1000.0).to_i64().to_u64())
+}
+priv fn outline_offset(o: Outline, d: f32, ch: Character, seed: u64) -> Outline needs { std.tasks.Tasks } {
+    let step = outline_step(o.scale)
+    let plans: Vec<LinePlan> = []
+    let segs: Vec<(Pt, Pt)> = []
+    let b = LINE_BOX
+    for l in o.lines {
+        if !l.closed { continue }
+        for i in 0..l.pts.len() { segs.push((l.pts[i], l.pts[(i + 1) % l.pts.len()])) }
+        line_box(mut b, l.pts)
+    }
+    if segs.len() > 0 {
+        let g = fmin(fclamp(o.scale / 300.0, 0.03, 1.0), fmax(d.abs(), 0.1) * 0.5)
+        let pad = fmax(d, 0.0) + 3.0 * g
+        let gr = OutlineGrid.new(b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad, g)
+        let v = gr.sample(OutlineField.Loops { segs: segs.clone(), d }, 1.0)
+        plans = loops_to_plans(gr.loops(v), step, o.scale)
+    }
+    for l in o.lines {
+        if l.closed { continue }
+        let n = line_normals(l.pts, false, 2)
+        let moved: Vec<Pt> = Vec.from_fn(l.pts.len()) { i => pt(l.pts[i].x + n[i].x * d, l.pts[i].y + n[i].y * d) }
+        plans.push(LinePlan { pts: line_resample(moved, false, step), closed: false, corners: [], room: [] })
+    }
+    outline_from(move plans, ch, seed, o.scale, step)
+}
+/// How far inside the loops a point is.
+priv fn segs_distance(segs: Vec<(Pt, Pt)>, x: f32, y: f32) -> f32 {
+    let d2 = std.f32.MAX
+    let inside = false
+    for s in segs {
+        d2 = fmin(d2, line_proj(pt(x, y), s.0, s.1).2)
+        if (s.0.y > y) != (s.1.y > y) && x < s.0.x + (y - s.0.y) / (s.1.y - s.0.y) * (s.1.x - s.0.x) { inside = !inside }
+    }
+    if inside { d2.sqrt() } else { -d2.sqrt() }
+}
+
+@overflow(wrap)
+priv fn outline_seed(seed: u64, i: u64) -> u32 { seed.to_u32() + i.to_u32() * 7919 }
+priv fn outline_from(move plans: Vec<LinePlan>, ch: Character, seed: u64, scale: f32, step: f32) -> Outline {
+    let drawn = ch.applied()
+    let rng = Rng.new(seed ^ 0xD1B5_4A32_D192_ED03)
+    let lines: Vec<Line> = []
+    for i in 0..plans.len() {
+        if plans[i].pts.len() < 2 { continue }
+        lines.push(outline_line(std.mem.replace(mut plans[i], LinePlan { pts: [], closed: false, corners: [], room: [] }), drawn, outline_seed(seed, i), scale, step, mut rng))
+    }
+    let strokes: Vec<Stroke> = []
+    for l in lines { plan_strokes(l, drawn, scale, step, mut rng, mut strokes) }
+    Outline { lines, strokes, ch, scale, seed }
+}
+pub fn Outline.is_open(o: Outline) -> bool {
+    for l in o.lines { if l.closed { return false } }
+    o.lines.len() > 0
+}
+
+priv fn Outline.edge(o: Outline, move m: Mask) -> Mask needs { std.tasks.Tasks } {
+    let e = o.ch.edge * o.scale
+    if e <= 0.0 { return m }
+    let n = Fbm.new(o.seed.to_u32() ^ 0x5EED, 3, o.scale * 0.15)
+    let k = o.ch.edge_var
+    m.soften({ x, y => e * fmax(1.0 + k * 1.3 * n.get(x, y), 0.1) })
+}
+/// Inside the closed lines.
+pub fn Outline.mask(o: Outline, f: Frame) -> Mask needs { std.tasks.Tasks } {
+    let s = Shape.new()
+    for l in o.lines { if l.closed { s.poly(l.pts) } }
+    o.edge(Mask.from_shape(f, move s))
+}
+/// Inside the closed lines, and between the open ones and `bottom`.
+pub fn Outline.below(o: Outline, f: Frame, bottom: f32) -> Mask needs { std.tasks.Tasks } {
+    let s = Shape.new()
+    for l in o.lines { if l.closed { s.poly(l.pts) } else { s.below(l.pts, bottom) } }
+    o.edge(Mask.from_shape(f, move s))
+}
+pub fn Outline.above(o: Outline, f: Frame) -> Mask needs { std.tasks.Tasks } { o.below(f, -1.0) }
+/// The lines themselves, `width` wide and thinner by `taper` where the pressure is least.
+pub fn Outline.band(o: Outline, f: Frame, width: f32, taper: f32) -> Mask {
+    let s = Shape.new()
+    let space = fmax(width * 0.4, 0.2)
+    for l in o.lines {
+        let top: f32 = 1e-3
+        for p in l.pressure { top = fmax(top, p) }
+        let n = l.pts.len() + if l.closed { 1 } else { 0 }
+        let pts: Vec<Pt> = []
+        let widths: Vec<f32> = []
+        let run = std.f32.MAX
+        for i in 0..n {
+            let j = i % l.pts.len()
+            if i > 0 { run += dist(l.pts[i - 1], l.pts[j]) }
+            if run >= space || i + 1 == n {
+                pts.push(l.pts[j])
+                widths.push(width * (1.0 - taper + taper * l.pressure[j] / top))
+                run = 0.0
+            }
+        }
+        s.ribbon(pts, widths)
+    }
+    Mask.from_shape(f, move s)
+}
+
+pub fn Outline.length(o: Outline) -> f32 {
+    let s: f32 = 0.0
+    for l in o.lines { s += l.length() }
+    s
+}
+pub fn Line.length(l: Line) -> f32 { path_length(l.pts) + if l.closed && l.pts.len() > 1 { dist(l.pts[l.pts.len() - 1], l.pts[0]) } else { 0.0 } }
+/// The point `t` of the way along the first line, its direction there and its normal.
+pub fn Outline.at(o: Outline, t: f32) -> Option<(Pt, Pt, Pt)> {
+    if o.lines.len() == 0 { return .None }
+    let l = o.lines[0]
+    let n = l.pts.len()
+    if n < 2 { return .None }
+    let want = fclamp(t, 0.0, 1.0) * l.length()
+    let segs = if l.closed { n } else { n - 1 }
+    let tan = line_tangents(l.pts, l.closed, 2)
+    let run: f32 = 0.0
+    for i in 0..segs {
+        let a = l.pts[i]
+        let b = l.pts[(i + 1) % n]
+        let d = dist(a, b)
+        if run + d >= want || i + 1 == segs {
+            let u = fclamp((want - run) / fmax(d, 1e-9), 0.0, 1.0)
+            let tx = lerp(tan[i].x, tan[(i + 1) % n].x, u)
+            let ty = lerp(tan[i].y, tan[(i + 1) % n].y, u)
+            let tl = fmax((tx * tx + ty * ty).sqrt(), 1e-9)
+            let g = pt(tx / tl, ty / tl)
+            return .Some((pt(lerp(a.x, b.x, u), lerp(a.y, b.y, u)), g, tangent_normal(g, l.closed)))
+        }
+        run += d
+    }
+    .None
+}
+/// The strokes as a brush draws them.
+pub fn Outline.gestures(o: Outline, pressure: f32, shake: f32) -> Vec<Gesture> {
+    let out: Vec<Gesture> = []
+    for s in o.strokes {
+        let n = s.pressure.len()
+        if s.pts.len() < 2 { continue }
+        let sum: f32 = 0.0
+        for p in s.pressure { sum += p }
+        let mean = sum / n.to_f32()
+        let knots = umin(12, n)
+        let swell: Vec<f32> = Vec.from_fn(knots) { k => s.pressure[(k.to_f32() / umax(knots - 1, 1).to_f32() * (n - 1).to_f32()).round().to_u64()] / fmax(mean, 1e-3) }
+        let p = fclamp(mean * pressure, 0.0, 1.0)
+        out.push(Gesture { pts: s.pts.clone(), p0: p, p1: p, attack: o.ch.ramps.0, release: o.ch.ramps.1, shake, swell })
+    }
+    out
+}
+pub fn Outline.paint(o: Outline, mut c: Canvas, mut held: Held, pressure: f32, clip: Clip) needs { std.tasks.Tasks } fails { PaintError } {
+    for g in o.gestures(pressure, 0.3) { c.drag(mut held, g, clip)? }
+}
+
+/// The lesser of two distances, rounded where they are within `k`.
+priv fn line_smin(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 1e-6 { return fmin(a, b) }
+    let h = fmax(k - (a - b).abs(), 0.0) / k
+    fmin(a, b) - h * h * k * 0.25
+}
+
+/// A grid of samples over a box, about `g` apart.
+@derive(Copy)
+struct OutlineGrid { x0: f32, y0: f32, gx: f32, gy: f32, nx: u64, ny: u64 }
+priv fn OutlineGrid.new(x0: f32, y0: f32, x1: f32, y1: f32, g: f32) -> OutlineGrid {
+    let nx = uclamp(((x1 - x0) / g).ceil().to_u64() + 1, 2, 3000)
+    let ny = uclamp(((y1 - y0) / g).ceil().to_u64() + 1, 2, 3000)
+    OutlineGrid { x0, y0, gx: (x1 - x0) / (nx - 1).to_f32(), gy: (y1 - y0) / (ny - 1).to_f32(), nx, ny }
+}
+/// What an outline is drawn round: positive inside.
+enum OutlineField {
+    /// Closed loops moved out by `d`.
+    Loops { segs: Vec<(Pt, Pt)>, d: f32 }
+    /// Limbs, the pieces of limb `k` from `from[k]`, run into those before it over `melt[k]`.
+    Limbs { caps: Vec<Cap>, from: Vec<u64>, melt: Vec<f32> }
+}
+priv fn OutlineField.at(f: OutlineField, x: f32, y: f32) -> f32 {
+    match f {
+        .Loops { segs, d } => segs_distance(segs, x, y) + d
+        .Limbs { caps, from, melt } => {
+            let all = std.f32.MAX
+            for k in 0..melt.len() {
+                let near = std.f32.MAX
+                for c in caps.view_of()[from[k]..from[k + 1]] { near = fmin(near, c.eval(x, y).0) }
+                all = if k == 0 { near } else { line_smin(all, near, melt[k]) }
+            }
+            -all
+        }
+    }
+}
+/// The field at every point. It changes by at most `steep` a unit, so a block whose middle is
+/// far enough from 0 is all on one side, and takes the middle's value.
+priv fn OutlineGrid.sample(g: OutlineGrid, f: OutlineField, steep: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let side: u64 = 16
+    let v: Vec<f32> = Vec.filled(g.nx * g.ny, 0.0)
+    let reach = steep * 1.001 * (side.to_f32() * 0.5 + 1.0) * (g.gx + g.gy)
+    std.tasks.par_for_chunks_mut(mut v, g.nx * side) { c, part =>
+        let j0 = c * side
+        let rows = part.len() / g.nx
+        for b in 0..div_ceil(g.nx, side) {
+            let i0 = b * side
+            let i1 = umin(i0 + side, g.nx)
+            let mid = f.at(g.x0 + (i0.to_f32() + 8.0) * g.gx, g.y0 + (j0.to_f32() + 8.0) * g.gy)
+            let far = mid.abs() > reach
+            for j in 0..rows { for i in i0..i1 { part[j * g.nx + i] = if far { mid } else { f.at(g.x0 + i.to_f32() * g.gx, g.y0 + (j0 + j).to_f32() * g.gy) } } }
+        }
+    }
+    v
+}
+/// The loops where the samples cross 0, what is above it on the same side all the way round.
+priv fn OutlineGrid.loops(g: OutlineGrid, v: Vec<f32>) -> Vec<Vec<Pt>> {
+    let none = std.u32.MAX
+    let next: Vec<u32> = Vec.filled(2 * g.nx * g.ny, none)
+    for j in 0..g.ny - 1 {
+        for i in 0..g.nx - 1 {
+            let k = j * g.nx + i
+            let idx: [u64; 4] = [k, k + 1, k + g.nx + 1, k + g.nx]
+            let c: [bool; 4] = [v[idx[0]] > 0.0, v[idx[1]] > 0.0, v[idx[2]] > 0.0, v[idx[3]] > 0.0]
+            if c[0] == c[1] && c[1] == c[2] && c[2] == c[3] { continue }
+            let sides: [u64; 4] = [2 * idx[0], 2 * idx[1] + 1, 2 * idx[3], 2 * idx[0] + 1]
+            let cut: [(u64, bool); 4] = [(0, false); 4]
+            let m: u64 = 0
+            for s in 0..4 {
+                if c[s] != c[(s + 1) % 4] {
+                    cut[m] = (sides[s], c[(s + 1) % 4])
+                    m += 1
+                }
+            }
+            let mid = v[idx[0]] + v[idx[1]] + v[idx[2]] + v[idx[3]] > 0.0
+            for s in 0..m { if cut[s].1 { next[cut[s].0] = cut[if m == 4 && mid { (s + m - 1) % m } else { (s + 1) % m }].0.to_u32() } }
+        }
+    }
+    let out: Vec<Vec<Pt>> = []
+    for s in 0..next.len() {
+        if next[s] == none { continue }
+        let lp: Vec<Pt> = []
+        let e = s
+        while next[e] != none {
+            let n = next[e].to_u64()
+            next[e] = none
+            lp.push(g.cross(v, e))
+            e = n
+        }
+        if lp.len() >= 4 { out.push(move lp) }
+    }
+    out
+}
+priv fn OutlineGrid.cross(g: OutlineGrid, v: Vec<f32>, e: u64) -> Pt {
+    let k = e / 2
+    let i = (k % g.nx).to_f32()
+    let j = (k / g.nx).to_f32()
+    let a = v[k]
+    let b = v[if e % 2 == 0 { k + 1 } else { k + g.nx }]
+    let t = fclamp(a / (a - b), 0.0, 1.0)
+    if e % 2 == 0 { pt(g.x0 + (i + t) * g.gx, g.y0 + j * g.gy) } else { pt(g.x0 + i * g.gx, g.y0 + (j + t) * g.gy) }
+}
+/// Smooths the loops that are big enough to draw and finds their corners.
+priv fn loops_to_plans(loops: Vec<Vec<Pt>>, step: f32, scale: f32) -> Vec<LinePlan> {
+    let min_area = sq(scale * 0.01)
+    let min_hole = sq(scale * 0.08)
+    let out: Vec<LinePlan> = []
+    for l in loops {
+        let a = area2(l) * 0.5
+        if if a > 0.0 { a <= min_hole } else { !(-a > min_area) } { continue }
+        let pts = line_resample(l, true, step)
+        line_relax(mut pts, 3)
+        let corners = dense_corners(pts, true, umax((scale * 0.012 / step).round().to_u64(), 2), 55.0)
+        out.push(LinePlan { pts, closed: true, corners, room: [] })
+    }
+    out
+}
+
+/// Facets or lobes along a line: where each begins, and how far it stands out.
+struct LineBumps { ks: Vec<f32>, hs: Vec<f32>, troughs: Vec<f32> }
+
+/// Displaces a planned line as the hand would draw it.
+@overflow(wrap)
+priv fn outline_line(move plan: LinePlan, ch: Character, seed: u32, scale: f32, step: f32, mut rng: Rng) -> Line {
+    let n = plan.pts.len()
+    let closed = plan.closed
+    let cum = arclen(plan.pts)
+    let total = cum[n - 1] + if closed { dist(plan.pts[n - 1], plan.pts[0]) } else { 0.0 }
+    let nrm = line_normals(plan.pts, closed, uclamp((scale * 0.01 / step).round().to_u64(), 1, n / 4 + 1))
+    let wob = LineNoise.new(seed, 3, ch.wobble_period * scale, total, closed)
+    let press = LineNoise.new(seed + 101, 3, 0.2 * scale, total, closed)
+    let facets = LineBumps { ks: [], hs: [], troughs: [] }
+    let fold = LineNoise.new(seed + 505, 2, 0.3 * scale, total, closed)
+    if ch.facet > 0.0 {
+        facets.ks = line_knots(mut rng, total, ch.facet * scale, 0.5)
+        for _ in 0..facets.ks.len() { facets.hs.push(rng.normal() * ch.facet_amp * scale) }
+        for i in 0..facets.hs.len() { if rng.f() < ch.notch { facets.hs[i] -= ch.facet_amp * scale * rng.range(1.2, 2.6) } }
+        if closed { facets.hs[facets.hs.len() - 1] = facets.hs[0] }
+    }
+    let lobes: Vec<LineBumps> = []
+    if ch.lobe > 0.0 {
+        let group = LineNoise.new(seed + 303, 2, ch.lobe * scale * 4.0, total, closed)
+        for k in 0..2 {
+            let size: f32 = if k == 0 { 1.0 } else { 0.32 }
+            let height: f32 = if k == 0 { 1.0 } else { 0.8 }
+            let ks = line_knots(mut rng, total, ch.lobe * scale * size, 0.45)
+            let hs: Vec<f32> = []
+            for i in 1..ks.len() {
+                let g: f32 = if k == 0 { fmax(1.0 + 0.6 * group.get(0.5 * (ks[i - 1] + ks[i])), 0.2) } else { 1.0 }
+                hs.push((ks[i] - ks[i - 1]) * ch.lobe_height * height * exact_exp(0.35 * rng.normal()) * g)
+            }
+            let troughs = lobe_troughs(hs, closed)
+            lobes.push(LineBumps { ks, hs, troughs })
+        }
+    }
+    let out: Vec<Pt> = Vec.with_capacity(n)
+    let pressure: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = cum[i]
+        let d = ch.wobble * scale * wob.get(s)
+        if facets.ks.len() > 0 {
+            let (j, t) = knot_span(facets.ks, s)
+            d += lerp(facets.hs[j - 1], facets.hs[j], t) * fclamp(0.5 + 1.1 * fold.get(s), 0.08, 1.8) * line_fit(plan.room, i, ch.facet * scale)
+        }
+        for l in lobes {
+            if l.hs.len() == 0 { continue }
+            let (j, u) = knot_span(l.ks, s)
+            d += (lerp(l.troughs[j - 1], l.troughs[j], u) + l.hs[j - 1] * fmax(exact_sin(std.f32.PI * u), 0.0).pow(0.6)) * line_fit(plan.room, i, ch.lobe * scale)
+        }
+        out.push(pt(plan.pts[i].x + nrm[i].x * d, plan.pts[i].y + nrm[i].y * d))
+        pressure.push(fclamp(ch.pressure * (1.0 + ch.pressure_var * press.get(s)) + ch.underside * fmax(nrm[i].y, 0.0), 0.05, 1.0))
+    }
+    Line { pts: out, pressure, closed, corners: std.mem.take(mut plan.corners) }
+}
+/// Bumps shrink on a limb too thin for them.
+priv fn line_fit(room: Vec<f32>, i: u64, size: f32) -> f32 { if i < room.len() { fclamp(room[i] / fmax(size, 1e-6), 0.12, 1.0) } else { 1.0 } }
+/// How far in the line dips between lobes, so that they leave it where it was on average.
+priv fn lobe_troughs(hs: Vec<f32>, closed: bool) -> Vec<f32> {
+    let m = hs.len()
+    if m == 0 { return [0.0] }
+    let ends = if closed { 0.5 * (hs[0] + hs[m - 1]) } else { hs[0] }
+    let out: Vec<f32> = [-0.55 * ends]
+    for k in 1..m { out.push(-0.275 * (hs[k - 1] + hs[k])) }
+    out.push(-0.55 * if closed { ends } else { hs[m - 1] })
+    out
+}
+
+priv fn line_steps(len: f32, step: f32) -> i64 { std.num.max((len / step).round().to_i64(), 1) }
+/// The index `o` points from `start`, unless that is off an open line's end.
+priv fn line_index(n: u64, closed: bool, start: u64, o: i64) -> Option<u64> {
+    let m = n.to_i64()
+    if closed { return .Some((((start.to_i64() + o) % m + m) % m).to_u64()) }
+    if o >= 0 && o < m { .Some(o.to_u64()) } else { .None }
+}
+/// Splits a line into strokes: lifted at corners and every so often, some with gaps, some running
+/// past corners, some drawn again.
+priv fn plan_strokes(l: Line, ch: Character, scale: f32, step: f32, mut rng: Rng, mut out: Vec<Stroke>) {
+    let n = l.pts.len()
+    if n < 2 { return }
+    let start: u64 = 0
+    if l.closed { start = if l.corners.len() > 0 { l.corners[0] } else { (rng.f() * n.to_f32()).to_u64() % n } }
+    let span = if l.closed { n } else { n - 1 }
+    let corner: Vec<bool> = Vec.filled(n, false)
+    for c in l.corners { corner[c % n] = true }
+    let lifts: Vec<u64> = [0]
+    let next = line_steps(scale * rng.range(ch.stroke_len.0, ch.stroke_len.1), step).to_u64()
+    for o in 1..span {
+        if corner[(start + o) % n] || o >= next {
+            if span - o > 3 { lifts.push(o) }
+            next = o + line_steps(scale * rng.range(ch.stroke_len.0, ch.stroke_len.1), step).to_u64()
+        }
+    }
+    lifts.push(span)
+    let tan = line_tangents(l.pts, l.closed, 2)
+    let gap = line_steps(ch.gap_len * scale, step)
+    for w in 1..lifts.len() {
+        let a = lifts[w - 1].to_i64()
+        let b = lifts[w].to_i64()
+        let a2 = a
+        if a > 0 || l.closed {
+            a2 += if rng.f() < ch.gap { (gap.to_f32() * rng.range(0.4, 1.4)).to_i64() } else { -(gap.to_f32() * rng.range(0.0, 1.0)).to_i64() }
+        }
+        if b - a2 < 2 { continue }
+        let off0 = rng.normal() * ch.restate_off * scale
+        let off1 = rng.normal() * ch.restate_off * scale
+        let s = line_stroke(l, tan, start, a2, b, off0, off1, rng.range(0.85, 1.1))
+        if line_index(n, l.closed, start, a) is .Some(ia) {
+            if line_index(n, l.closed, start, b) is .Some(ib) {
+                if s.pts.len() >= 2 {
+                    if corner[ib] && (l.closed || b.to_u64() < n - 1) && rng.f() < ch.overshoot { s.overshoot(mut rng, ch, scale, step, tan[ib], 1.0) }
+                    if corner[ia] && (l.closed || a > 0) && rng.f() < ch.overshoot * 0.5 {
+                        s.pts.reverse()
+                        s.pressure.reverse()
+                        s.overshoot(mut rng, ch, scale, step, tan[ia], -1.0)
+                        s.pts.reverse()
+                        s.pressure.reverse()
+                    }
+                }
+            }
+        }
+        if s.pts.len() >= 2 { out.push(move s) }
+        let r = ch.restate
+        while r > 0.0 {
+            if rng.f() < fmin(r, 1.0) {
+                let len = (b - a).to_f32() * rng.range(0.4, 0.9)
+                let o0 = a + (fmax((b - a).to_f32() - len, 0.0) * rng.f()).to_i64()
+                let off = rng.normal() * ch.restate_off * scale * 1.5
+                let again = line_stroke(l, tan, start, o0, o0 + len.to_i64(), off, off, 0.7)
+                if again.pts.len() >= 3 { out.push(move again) }
+            }
+            r -= 1.0
+        }
+    }
+}
+/// The line from `lo` to `hi`, moved off it by `off0` to `off1`.
+priv fn line_stroke(l: Line, tan: Vec<Pt>, start: u64, lo: i64, hi: i64, off0: f32, off1: f32, press: f32) -> Stroke {
+    let m = std.num.max(hi - lo, 1).to_f32()
+    let s = Stroke { pts: [], pressure: [] }
+    let o = lo
+    while o <= hi {
+        if line_index(l.pts.len(), l.closed, start, o) is .Some(i) {
+            let off = lerp(off0, off1, (o - lo).to_f32() / m)
+            let nrm = tangent_normal(tan[i], l.closed)
+            s.pts.push(pt(l.pts[i].x + nrm.x * off, l.pts[i].y + nrm.y * off))
+            s.pressure.push(fmin(l.pressure[i] * press, 1.0))
+        }
+        o += 1
+    }
+    s
+}
+/// Runs a stroke on past its end, along `t` or against it, bending and lifting.
+priv fn Stroke.overshoot(mut s: Stroke, mut rng: Rng, ch: Character, scale: f32, step: f32, t: Pt, dir: f32) {
+    let len = ch.overshoot_len * scale * rng.range(0.5, 1.4)
+    let bend = rng.normal() * 0.25
+    let p0 = s.pts[s.pts.len() - 1]
+    let pr = s.pressure[s.pressure.len() - 1]
+    let k = std.num.max(line_steps(len, step), 2).to_u64()
+    for j in 1..=k {
+        let u = j.to_f32() / k.to_f32()
+        let (sa, ca) = exact_sin_cos(bend * u)
+        s.pts.push(pt(p0.x + dir * (t.x * ca - t.y * sa) * len * u, p0.y + dir * (t.x * sa + t.y * ca) * len * u))
+        s.pressure.push(pr * (1.0 - 0.6 * u))
+    }
+}
+
+test "a drawn square keeps its corners, closes, and can be painted along" {
+    let sq4: Vec<Pt> = [pt(200.0, 200.0), pt(600.0, 200.0), pt(600.0, 600.0), pt(200.0, 600.0)]
+    let o = Outline.draw(sq4, [], true, Character.firm(), 5, .None)
+    assert o.lines.len() == 1 && o.lines[0].closed && o.lines[0].corners.len() == 4 && !o.is_open()
+    assert (o.length() - 1600.0).abs() < 40.0
+    for g in o.gestures(1.0, 0.3) { assert g.pts.len() >= 2 && g.p0 > 0.0 }
+    provide { std.tasks.PoolTasks } {
+        let m = o.mask(Frame.new(200, 200, 0.2))
+        assert m.data[80 * 200 + 80] == 1.0 && m.data[20 * 200 + 80] == 0.0
+        let wide = o.offset(40.0, 0.0).mask(Frame.new(200, 200, 0.2))
+        assert wide.data[35 * 200 + 80] == 1.0 && wide.data[80 * 200 + 126] > 0.9 && wide.data[20 * 200 + 80] == 0.0
+    }
+}
+test "limbs join into one body" {
+    provide { std.tasks.PoolTasks } {
+        let trunk = Bone { pts: [pt(500.0, 800.0), pt(500.0, 200.0)], widths: [80.0, 40.0] }
+        let arm = Bone { pts: [pt(560.0, 500.0), pt(800.0, 350.0)], widths: [40.0, 10.0] }
+        let o = Outline.body([move trunk, move arm], 0.5, Character.soft(), 9, .None, false)
+        assert o.lines.len() == 1 && o.lines[0].closed
+        let m = o.mask(Frame.new(200, 200, 0.2))
+        assert m.sample(500.0, 500.0) > 0.9 && m.sample(680.0, 425.0) > 0.5 && m.sample(300.0, 500.0) == 0.0
+    }
+}

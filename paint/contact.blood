@@ -1,0 +1,195 @@
+/// The contact level: how high each pixel stands above its surroundings, as a hair feels it.
+///
+/// Kept in blocks, and only blocks near a change of height are rebuilt.
+namespace paint
+
+const CONTACT_BLOCK_MIN: u64 = 64
+
+pub struct ContactCache {
+    w: u64
+    h: u64
+    r: u64
+    gen: Option<u64>
+    block: u64
+    stale: Vec<bool>
+    seen: Vec<f32>
+    pub base: Vec<f32>
+    /// Whether `base` came from `refresh_whole`.
+    whole: bool
+}
+pub fn ContactCache.new() -> ContactCache { ContactCache { w: 0, h: 0, r: 0, gen: .None, block: CONTACT_BLOCK_MIN, stale: [], seen: [], base: [], whole: false } }
+
+@inline priv fn contact_rm(r: u64) -> u64 { umax(div_ceil(3 * r, 2), 1) }
+@inline priv fn contact_rb(r: u64) -> u64 { umax(r / 3, 1) }
+
+priv struct ContactPatch { r: Rect, level: Vec<f32> }
+
+/// Brings `base` up to date with the canvas's height field, whose edits count up in `gen`.
+pub fn ContactCache.refresh(mut c: ContactCache, height: [f32], gen: u64, w: u64, h: u64, px_mm: f32) needs { std.tasks.Tasks } {
+    let r = umax((1.5 / px_mm).round().to_u64(), 1)
+    let halo = contact_rm(r) + contact_rb(r)
+    if c.w != w || c.h != h || c.r != r || c.seen.len() != w * h {
+        c.w = w
+        c.h = h
+        c.r = r
+        c.block = umax(2 * halo, CONTACT_BLOCK_MIN)
+        c.stale = Vec.filled(div_ceil(w, c.block) * div_ceil(h, c.block), true)
+        c.seen = height.to_vec()
+        c.base = Vec.filled(w * h, 0.0)
+        c.whole = false
+    } else if c.gen is .Some(g) && g == gen {
+        return
+    } else {
+        contact_mark(mut c, height, halo)
+    }
+    c.gen = .Some(gen)
+    let bw = div_ceil(w, c.block)
+    let todo: Vec<Rect> = []
+    for k in 0..c.stale.len() {
+        if !c.stale[k] { continue }
+        c.stale[k] = false
+        let x0 = (k % bw) * c.block
+        let y0 = (k / bw) * c.block
+        todo.push(Rect.of(x0, y0, umin(x0 + c.block, w), umin(y0 + c.block, h)))
+    }
+    let patches = std.tasks.par_map_dynamic(todo, 1) { q => ContactPatch { r: q, level: contact_block(height, w, h, q, contact_rm(r), contact_rb(r)) } }
+    for p in patches {
+        let rw = p.r.w()
+        for y in p.r.y0..p.r.y1 {
+            let at = (y - p.r.y0) * rw
+            for x in 0..rw { c.base[y * w + p.r.x0 + x] = p.level[at + x] }
+        }
+    }
+}
+/// The same worked out over the whole canvas at once, as the reference's early brushes had it: its running
+/// sums start at the canvas's edge, not a block's, and round otherwise.
+pub fn ContactCache.refresh_whole(mut c: ContactCache, height: [f32], gen: u64, w: u64, h: u64, px_mm: f32) needs { std.tasks.Tasks } {
+    if c.whole && c.base.len() == w * h && c.gen is .Some(g) && g == gen { return }
+    let r = umax((1.5 / px_mm).round().to_u64(), 1)
+    let rm = contact_rm(r)
+    let rows = contact_lines(height, w, h, 1, w, rm)
+    let level = box_blur(contact_lines(rows, h, w, w, 1, rm), w, h, contact_rb(r))
+    c.base = Vec.filled(w * h, 0.0)
+    for i in 0..w * h { c.base[i] = fclamp(0.5 + (height[i] - level[i]) / (2.0 * TOOTH_UM), -0.2, 1.3) }
+    // A brush of today starts its blocks afresh.
+    c.w = 0
+    c.whole = true
+    c.gen = .Some(gen)
+}
+/// The running median along each of `lines` lines of `n` values, `step` apart, the lines `apart`.
+priv fn contact_lines(src: [f32], n: u64, lines: u64, step: u64, apart: u64, r: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ids: Vec<u64> = Vec.from_fn(lines) { i => i }
+    let done = std.tasks.par_map_dynamic(ids, 8) { i => {
+        let win: Vec<f32> = []
+        let out: Vec<f32> = []
+        contact_median(src, i * apart, step, n, r, mut win, mut out)
+        out
+    } }
+    let all: Vec<f32> = Vec.filled(n * lines, 0.0)
+    for i in 0..lines { for k in 0..n { all[i * apart + k * step] = done[i][k] } }
+    all
+}
+priv fn contact_mark(mut c: ContactCache, height: [f32], halo: u64) {
+    let w = c.w
+    let b = c.block
+    let bw = div_ceil(w, b)
+    let bh = div_ceil(c.h, b)
+    let found: Vec<Option<Rect>> = Vec.filled(bw * bh, .None)
+    for y in 0..c.h {
+        for x in 0..w {
+            let i = y * w + x
+            if c.seen[i].to_bits() != height[i].to_bits() {
+                c.seen[i] = height[i]
+                bounds_grow(mut found[(y / b) * bw + x / b], Rect.of(x, y, x + 1, y + 1))
+            }
+        }
+    }
+    for f in found {
+        let .Some(r) = f else { continue }
+        for by in r.y0.saturating_sub(halo) / b..umin(div_ceil(r.y1 + halo, b), bh) {
+            for bx in r.x0.saturating_sub(halo) / b..umin(div_ceil(r.x1 + halo, b), bw) { c.stale[by * bw + bx] = true }
+        }
+    }
+}
+
+/// The first index of `win` not below `v`.
+@inline
+priv fn contact_rank(win: [f32], v: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = win.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if win[m] < v { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+/// The median of the `2 r + 1` values about each of `n`, clamped at the ends. Reads `src` from
+/// `at` in steps of `step`, and writes there too.
+priv fn contact_median(src: [f32], at: u64, step: u64, n: u64, r: u64, mut win: Vec<f32>, mut out: Vec<f32>) {
+    win.clear()
+    out.clear()
+    for k in 0..2 * r + 1 { win.push(src[at + umin(k.saturating_sub(r), n - 1) * step]) }
+    win.sort_by { a, b => total_cmp(a, b) }
+    for i in 0..n {
+        out.push(win[r])
+        let gone = src[at + i.saturating_sub(r) * step]
+        let come = src[at + umin(i + r + 1, n - 1) * step]
+        if gone.to_bits() == come.to_bits() { continue }
+        let from = contact_rank(win, gone)
+        let to = contact_rank(win, come)
+        if to > from { to -= 1 }
+        let k = from
+        while k < to {
+            win[k] = win[k + 1]
+            k += 1
+        }
+        while k > to {
+            win[k] = win[k - 1]
+            k -= 1
+        }
+        win[to] = come
+    }
+}
+priv fn contact_block(height: [f32], w: u64, h: u64, r: Rect, rm: u64, rb: u64) -> Vec<f32> {
+    let hl = rm + rb
+    let x0 = r.x0.saturating_sub(hl)
+    let y0 = r.y0.saturating_sub(hl)
+    let ww = umin(r.x1 + hl, w) - x0
+    let wh = umin(r.y1 + hl, h) - y0
+    let win: Vec<f32> = []
+    let line: Vec<f32> = []
+    let med: Vec<f32> = Vec.filled(ww * wh, 0.0)
+    for y in 0..wh {
+        contact_median(height, (y0 + y) * w + x0, 1, ww, rm, mut win, mut line)
+        for x in 0..ww { med[y * ww + x] = line[x] }
+    }
+    for x in 0..ww {
+        contact_median(med, x, ww, wh, rm, mut win, mut line)
+        for y in 0..wh { med[y * ww + x] = line[y] }
+    }
+    let n = (2 * rb + 1).to_f32()
+    let tmp: Vec<f32> = Vec.filled(ww * wh, 0.0)
+    for y in 0..wh {
+        let row = y * ww
+        let acc: f32 = 0.0
+        for k in 0..2 * rb + 1 { acc += med[row + umin(k.saturating_sub(rb), ww - 1)] }
+        for x in 0..ww {
+            tmp[row + x] = acc / n
+            acc += med[row + umin(x + rb + 1, ww - 1)] - med[row + x.saturating_sub(rb)]
+        }
+    }
+    let rw = r.w()
+    let out: Vec<f32> = Vec.filled(rw * r.h(), 0.0)
+    for x in r.x0 - x0..r.x1 - x0 {
+        let acc: f32 = 0.0
+        for k in 0..2 * rb + 1 { acc += tmp[umin(k.saturating_sub(rb), wh - 1) * ww + x] }
+        for y in 0..wh {
+            let at = y + y0
+            if at >= r.y0 && at < r.y1 {
+                out[(at - r.y0) * rw + x + x0 - r.x0] = fclamp(0.5 + (height[at * w + x0 + x] - acc / n) / (2.0 * TOOTH_UM), -0.2, 1.3)
+            }
+            acc += tmp[umin(y + rb + 1, wh - 1) * ww + x] - tmp[y.saturating_sub(rb) * ww + x]
+        }
+    }
+    out
+}

@@ -1,0 +1,216 @@
+/// A way of painting: the support and its ground, the brushes, the palette, and how each is handled.
+namespace paint
+
+/// The film (coats) of brushed-ground paint that a full brush leaves, and how it grows with load.
+const BRUSHED_UM_AT_FULL: f32 = 364.0
+const BRUSHED_EXP: f32 = 1.24
+
+@derive(keep.Keep, Copy)
+pub enum Apply { Knife { texture: f32 }, Roller, Brush }
+
+/// One layer of the ground. `paint` is what it is mixed from; without it, `color` and `hiding`.
+@derive(keep.Keep)
+pub struct Ground { pub color: [f32; 3], pub hiding: f32, pub paint: Option<Paint> = .None, pub um: f32, pub stiff: f32, pub apply: Apply, pub absorbent: f32 = 0.0 }
+
+pub struct Style {
+    pub name: str
+    pub width_mm: f32
+    pub linen: Linen
+    pub raw: [f32; 3]
+    pub ground: Vec<Ground>
+    pub broad: Tool
+    pub body: Tool
+    pub detail: Tool
+    pub line: Tool
+    pub blender: Option<Tool>
+    pub blend_passes: u64
+    pub blend_pressure: f32
+    pub palette: Palette
+    pub body_medium: f32
+    pub thin_medium: f32
+    pub mix_jitter: f32
+    /// The strength and gloss of `Canvas.relief`.
+    pub relief: (f32, f32)
+}
+
+/// The most coats a glaze and a scumble lay.
+pub const Style.GLAZE_FILM: f32 = 0.3
+pub const Style.SCUMBLE_FILM: f32 = 0.2
+
+pub fn Style.oil() -> Style { Style.oil_with(Palette.cobalt_box()) }
+pub fn Style.oil_with(move palette: Palette) -> Style {
+    Style {
+        name: "oil", width_mm: 440.0, linen: Linen { warp_per_cm: 15.0, weft_per_cm: 13.0, ..Linen.fine(1) }, raw: hex_rgb(0xa8966f),
+        ground: [
+            Ground { color: hex_rgb(0x9a5a36), hiding: 0.8, um: 110.0, stiff: 0.25, apply: .Knife(0.35) },
+            Ground { color: hex_rgb(0xb08457), hiding: 0.8, um: 70.0, stiff: 0.3, apply: .Knife(0.3) },
+            Ground { color: hex_rgb(0xa9785a), hiding: 0.8, um: 60.0, stiff: 0.35, apply: .Brush },
+        ],
+        broad: Tool { lay: 0.55, push: 0.03, ragged: 0.4, ..Tool.filbert(22.0) }, body: Tool { lay: 0.7, push: 0.06, ..Tool.filbert(9.0) },
+        detail: Tool.round_sable(2.2), line: Tool.rigger(0.6), blender: .Some(Tool { pickup: 0.15, run: 45.0, ..Tool.badger(40.0) }),
+        blend_passes: 3, blend_pressure: 0.5, palette: move palette, body_medium: 0.2, thin_medium: 0.45, mix_jitter: 0.06, relief: (0.06, 0.006),
+    }
+}
+
+/// Everything a log can switch, off: how the reference lays every ground.
+const STYLE_GROUND_SWITCHES: Switches = Switches {
+    drain: false, knife_skim: false, glaze_film: false, blend_feather: false, brush_skim: false, rag_lift: false, liquid_film_levels: false,
+    sealed_drawing_guide: false, drawing_optics: false, material: 0, early_brush: true,
+}
+
+/// A primed linen canvas with the palette's switches, `drain` among them.
+pub fn Style.prepare(st: Style, width_px: u64, aspect: f32, seed: u64, crop: Option<Crop>) -> Canvas needs { std.tasks.Tasks } fails { PaintError } {
+    let c = Canvas.new(width_px, aspect, st.raw, crop, STYLE_GROUND_SWITCHES)
+    c.set_size_mm(st.width_mm)
+    c.set_linen(Linen { seed, ..st.linen })
+    st.ground_on(mut c, seed)?
+    c
+}
+/// A sheet of paper, primed if the style has a ground.
+pub fn Style.prepare_paper(st: Style, width_px: u64, aspect: f32, seed: u64, paper: Paper, crop: Option<Crop>) -> Canvas needs { std.tasks.Tasks } fails { PaintError } {
+    let c = Canvas.new(width_px, aspect, st.raw, crop, STYLE_GROUND_SWITCHES)
+    c.set_size_mm(st.width_mm)
+    c.set_paper(paper)
+    st.ground_on(mut c, seed)?
+    c
+}
+@overflow(wrap)
+priv fn Style.ground_on(st: Style, mut c: Canvas, seed: u64) needs { std.tasks.Tasks } fails { PaintError } {
+    for k in 0..st.ground.len() {
+        let g = st.ground[k]
+        if g.um <= 0.0 { continue }
+        let s = seed * 31 + k
+        match g.apply {
+            .Knife(texture) => ground_spread(mut c, g, texture, s)
+            .Roller => ground_spread(mut c, g, 0.8, s)
+            .Brush => ground_brush(mut c, g, s)?
+        }
+        c.ground_finish(g.absorbent)
+    }
+    c.on = st.palette.switches()
+}
+priv fn ground_spread(mut c: Canvas, g: Ground, texture: f32, seed: u64) needs { std.tasks.Tasks } {
+    if g.paint is .Some(p) {
+        if p.spectral_films {
+            c.prime_paint(p, g.um, texture, seed)
+            return
+        }
+    }
+    c.prime(g.color, g.hiding, g.um, g.stiff, texture, seed)
+}
+/// Brushes a layer on and lays it off.
+@overflow(wrap)
+priv fn ground_brush(mut c: Canvas, g: Ground, s: u64) needs { std.tasks.Tasks } fails { PaintError } {
+    let under: Vec<[f32; 3]> = c.px.clone()
+    let film0: Vec<f32> = c.film.clone()
+    // The brush leaves no oil in the layer below.
+    let drinks = c.absorb_any
+    c.absorb_any = false
+    let all = Mask.full(c.f.whole())
+    let hog = Tool { lay: 1.2, ragged: 0.2, ..Tool.hog_flat(40.0) }
+    let turn = FieldTurn { scale: 90.0, amount: 1.4, seed: s ^ 0x9e37 }
+    let spread = Handling {
+        color: .Const(g.color), hiding: g.hiding, stiff: g.stiff, angle: .Turn(turn), angle_jitter: 0.15, cross: 0.5, curve: 0.04, wave: 0.3, drift: [0.25, 300.0],
+        tail: 0.1, broken: 0.1, swell: 0.12, length: [100.0, 250.0], coverage: 3.5, fill: true, pressure: [0.8, 0.95], dip_every: 1,
+        load: fmin((g.um / BRUSHED_UM_AT_FULL).pow(1.0 / BRUSHED_EXP), 1.0), wipe: 0.3, jitter: [0.004, 0.002], shake: 0.15, tool: Tool { push: 0.15, ..hog },
+    }
+    c.work(all, spread, s)?
+    let lay_off = Handling {
+        blender: true, angle: .Turn(turn), angle_jitter: 0.12, cross: 0.15, curve: 0.06, wave: 0.4, drift: [0.3, 250.0], tail: 0.2, broken: 0.3, swell: 0.25,
+        length: [120.0, 380.0], coverage: 3.5, pressure: [0.35, 0.55], dip_every: 2, load: 0.0, wipe: 0.8, shake: 0.3, tool: Tool { push: 0.03, ..hog },
+    }
+    c.work(all, lay_off, s + 7)?
+    c.dry_ground()
+    c.absorb_any = drinks
+    if g.paint is .Some(p) {
+        if p.spectral_films {
+            let coats = c.film.clone()
+            for i in 0..coats.len() { coats[i] -= film0[i] }
+            c.px = canvas_painted(c.f, p, under, coats)
+        }
+    }
+    c.ground_um += g.um
+}
+/// `prepare`, keeping brushed grounds, which take a while, in `directory` for the next time.
+/// `build` names the program, since the file holds the canvas as this build writes it.
+pub fn Style.prepare_cached(st: Style, width_px: u64, aspect: f32, seed: u64, crop: Option<Crop>, directory: str, build: str) -> Canvas needs { std.tasks.Tasks, std.sys.Fs } fails { PaintError } {
+    let brushed = false
+    for g in st.ground { brushed = brushed || (g.um > 0.0 && g.apply is .Brush) }
+    if !brushed { return st.prepare(width_px, aspect, seed, crop)? }
+    let (f, inside) = canvas_layout(width_px, aspect, crop)
+    let key = std.bytes.Bytes.new()
+    key.push_str("prepared ground 1 $build ${st.palette.name}\n")
+    key.push_bytes(keep.bytes(f))
+    key.push_bytes(keep.bytes(inside))
+    key.push_bytes(keep.bytes(Linen { seed, ..st.linen }))
+    key.push_bytes(keep.bytes(st.ground))
+    key.push_u32_le(st.width_mm.to_bits())
+    for v in st.raw { key.push_u32_le(v.to_bits()) }
+    let dir = std.path.join(directory, build)
+    let path = std.path.join(dir, "${std.text.to_hex(std.slice.to_vec(std.crypto.sha256(key)))}.ground")
+    let c = ground_read(path) catch { GroundUnread { .. } => {
+        let fresh = st.prepare(width_px, aspect, seed, crop)?
+        // A ground that can't be kept is only slower next time.
+        ground_write(dir, path, fresh) catch { std.sys.IoError { .. } => {} }
+        return fresh
+    } }
+    c.on = st.palette.switches()
+    c
+}
+struct GroundUnread {}
+priv fn ground_read(path: str) -> Canvas needs { std.sys.Fs } fails { GroundUnread } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail GroundUnread {} }
+    if raw.len() < 32 { fail GroundUnread {} }
+    let sum = std.crypto.sha256(raw.view_of()[32..])
+    if !std.slice.eq(sum, raw.view_of()[..32]) { fail GroundUnread {} }
+    keep.from_bytes(std.slice.to_vec(raw.view_of()[32..])) catch { keep.Bad { .. } => fail GroundUnread {} }
+}
+priv fn ground_write(dir: str, path: str, c: Canvas) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = keep.bytes(c)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32)
+    out.push_bytes(std.crypto.sha256(body))
+    out.push_bytes(body)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+pub fn Style.broad(st: Style) -> Handling from {} {
+    Handling {
+        tool: st.broad, length: [80.0, 220.0], coverage: 2.5, mix_jitter: st.mix_jitter, pressure: [0.55, 0.8], dip_every: 2, load: 0.4, wipe: 0.5, angle_jitter: 0.06,
+        curve: 0.06, wave: 0.25, drift: [0.22, 350.0], tail: 0.15, broken: 0.08, swell: 0.18, ramps: [0.12, 0.4],
+    }
+}
+pub fn Style.body(st: Style) -> Handling from {} {
+    Handling {
+        tool: st.body, length: [20.0, 60.0], coverage: 2.5, mix_jitter: st.mix_jitter * 1.4, pressure: [0.6, 0.9], dip_every: 2, load: 0.56, wipe: 0.6, angle_jitter: 0.12,
+        curve: 0.08, wave: 0.3, drift: [0.3, 150.0], tail: 0.15, broken: 0.1, swell: 0.22,
+    }
+}
+pub fn Style.detail(st: Style) -> Handling from {} {
+    Handling {
+        tool: st.detail, length: [4.0, 14.0], coverage: 3.0, mix_jitter: st.mix_jitter, pressure: [0.7, 0.95], dip_every: 3, load: 0.9 * 0.8, wipe: 0.8, clip: true,
+        threshold: 0.1, curve: 0.04, wave: 0.2, drift: [0.1, 60.0], tail: 0.1, broken: 0.0, swell: 0.2,
+    }
+}
+pub fn Style.hatch(st: Style) -> Handling from {} {
+    Handling {
+        tool: Tool { width: st.detail.width * 1.2, ..st.detail }, length: [5.0, 12.0], coverage: 2.5, mix_jitter: st.mix_jitter, pressure: [0.6, 0.9], dip_every: 4,
+        load: 0.7, wipe: 0.7, angle_jitter: 0.1, curve: 0.03, wave: 0.1, drift: [0.15, 40.0], tail: 0.08, broken: 0.0, swell: 0.15, clump: 0.5, ramps: [0.05, 0.3],
+    }
+}
+pub fn Style.glaze(st: Style) -> Handling from {} {
+    Handling {
+        tool: Tool { stiffness: 0.3, lay: 0.8, pickup: 0.08, ragged: 0.2, ..Tool.filbert(st.broad.width * 1.2) }, mix_jitter: st.mix_jitter * 0.5, length: [120.0, 300.0],
+        coverage: 2.5, pressure: [0.5, 0.7], dip_every: 2, load: 0.35, wipe: 0.5, angle_jitter: 0.05, curve: 0.05, wave: 0.25, drift: [0.2, 350.0], tail: 0.12, broken: 0.06,
+        swell: 0.18, ramps: [0.2, 0.4],
+    }
+}
+/// Softens wet paint with a clean dry brush, if the style has one.
+pub fn Style.blend(st: Style) -> Option<Handling> from {} {
+    let .Some(tool) = st.blender else { return .None }
+    .Some(Handling {
+        tool, length: [120.0, 300.0], coverage: 3.0, pressure: [st.blend_pressure * 0.8, st.blend_pressure], dip_every: 3, load: 0.0, wipe: 0.9, blender: true,
+        angle_jitter: 0.05, cross: 0.2, curve: 0.06, wave: 0.3, drift: [0.2, 300.0], broken: 0.0, clip: true, order: .Some(.Sweep(1.570_796_4)),
+    })
+}
+pub fn Style.scumble(st: Style) -> Handling from {} { Handling { tool: st.body, scrub: 3, length: [10.0, 20.0], orient: .Across } }

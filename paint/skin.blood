@@ -1,0 +1,1349 @@
+/// Skins on drying films: oil cures from the top down, the skin swells, and over soft paint it
+/// wrinkles and folds.
+namespace paint
+
+/// The newest material revision. 0 is paint without skins.
+pub const MATERIAL: u32 = 1
+/// Skin thick enough to slow the oxygen going through it by half, in um.
+pub const OXYGEN_UM: f32 = 80.0
+/// The share of a coat that has cured when it is touch-dry.
+pub const THROUGH: f32 = 0.6
+pub const SKIN_PA: f32 = 5.0e6
+/// How much curing oil swells.
+pub const EXPAND: f32 = 0.025
+pub const MODULUS_PER_YIELD: f32 = 20.0
+/// Minutes between looks at the skins.
+pub const TICK_MIN: f64 = 360.0
+pub const OIL_SPREAD: f32 = 0.3
+pub const DRIER_SPREAD: f32 = 0.5
+
+const SKIN_NU: f32 = 0.4
+const SKIN_EXPAND_MIN: f32 = 2880.0
+const SKIN_FILM_MIN: f32 = 1440.0
+const SKIN_DRY_UM: f32 = 0.05
+const SKIN_DEEP: f32 = 1.817
+/// A band of blur radius `r` holds ripples of this many times `r` pixels.
+const BAND_LAMBDA: f32 = 5.3
+const BAND_MAX: u64 = 16
+const BANDS: [u64; 8] = [1, 2, 3, 4, 6, 8, 12, 16]
+const SKIN_GROW: f32 = 0.1
+const SKIN_SEED_UM: f32 = 1.0
+const DOMAIN_UM: f32 = 40.0
+const DOMAIN_MM: f32 = 12.0
+const WARP_MM: f32 = 1.2
+const WARP_SCALE_MM: f32 = 5.0
+const RIDGE_SPREAD: f32 = 0.5
+const SKIN_JITTER: f32 = 0.4
+const SKIN_JITTER_MM: [f32; 3] = [8.0, 4.0, 2.0]
+const SKIN_FINEST: f32 = 4.0
+const FOLD_SPREAD: f32 = 1.2
+const FOLD_LAMBDAS: f32 = 12.0
+const FOLD_REACH: f32 = 2.5
+const FOLD_RUN: f32 = 0.5
+const FOLD_STEER: f32 = 0.5
+const FOLD_UNLOAD: f32 = 0.25
+const FOLD_SETTLE: u64 = 8
+const FOLD_WIDTH: f32 = 0.6
+const SKIN_TALL: f32 = 3.5
+const SKIN_SETTLE: u64 = 24
+const SKIN_SETTLE_GAIN: f32 = 4.0
+const SKIN_FOLD: u64 = 4
+const SKIN_BEND: u64 = 3
+const SKIN_TILE: u64 = 32
+/// The slope of a packet that was looked at and found flat.
+const SKIN_FLAT: f32 = -1.0
+const SKIN_PATCH_MM: [f32; 6] = [16.0, 8.0, 4.0, 2.0, 1.0, 0.5]
+const SKIN_JITTER_SEED: u64 = 0x7a11_5eed
+const SKIN_FOLD_SEED: u64 = 0xf01d_5eed
+const SKIN_OIL_SEED: u64 = 0x0011_5eed
+const SKIN_DRIER_SEED: u64 = 0xd41e_5eed
+const SKIN_FILM_STEP: u64 = 0x9e37_79b9
+/// No packet.
+pub const SKIN_NONE: u32 = 0xffff_ffff
+
+/// One film in a pixel's column: `h` um thick as laid, `s` of it skin from the top, `w` um that
+/// wrinkling added; `x` is oil still swelling and `n` the push that built up (N/m); `below` is the
+/// film under it.
+@derive(Copy, Eq, keep.Keep)
+pub struct Packet {
+    pub h: f32
+    pub s: f32
+    pub x: f32
+    pub n: f32
+    pub w: f32
+    pub born: f32
+    pub v0: f32
+    pub stiff: f32
+    pub binder: f32
+    pub slope: f32
+    pub below: u32
+}
+/// The columns of films not yet dry through: `top` indexes `pool` for each pixel.
+@derive(keep.Keep)
+pub struct SkinFilm { pub top: Vec<u32>, pub pool: Vec<Packet>, pub free: Vec<u32>, pub live: u64, pub ticked: f64 }
+pub fn SkinFilm.new() -> SkinFilm { SkinFilm { top: [], pool: [], free: [], live: 0, ticked: 0.0 } }
+pub fn SkinFilm.push(mut f: SkinFilm, p: Packet) -> u32 {
+    f.live += 1
+    if f.free.try_pop() is .Some(i) {
+        f.pool[i.to_u64()] = p
+        return i
+    }
+    f.pool.push(p)
+    (f.pool.len() - 1).to_u32()
+}
+/// Pixel `i`'s films from the top down.
+pub fn SkinFilm.column(f: SkinFilm, i: u64) -> Vec<Packet> {
+    let out: Vec<Packet> = []
+    let at = if f.top.len() > 0 { f.top[i] } else { SKIN_NONE }
+    while at != SKIN_NONE {
+        let p = f.pool[at.to_u64()]
+        out.push(p)
+        at = p.below
+    }
+    out
+}
+
+/// A pixel whose skin lies on soft paint: which packet, the bands it wrinkles in, and what holds
+/// it flat.
+@derive(Copy)
+struct SkinSite {
+    at: u32 = 0xffff_ffff
+    delta: f32 = 0.0
+    band: u64 = 0
+    next: u64 = 0
+    mix: f32 = 0.0
+    lam: f32 = 0.0
+    plate: f32 = 0.0
+    floor: f32 = 0.0
+    measure: bool = false
+    runs: bool = false
+    nf: f32 = 0.0
+    bend: f32 = 0.0
+    hold: f32 = 0.0
+    c: f32 = 0.0
+    cap: f32 = 0.0
+    yielded: f32 = 0.0
+    gives: f32 = 0.0
+}
+@inline priv fn SkinSite.share(s: SkinSite, band: u64) -> f32 { if band == s.band { 1.0 - s.mix } else if band == s.next { s.mix } else { 0.0 } }
+/// How much squared slope the push asks for.
+@inline
+priv fn SkinSite.ask(s: SkinSite, slope: f32) -> f32 {
+    let hold = if slope > 0.0 { fmin(s.hold, s.yielded / slope) } else { s.hold }
+    fmin(2.0 * (s.nf - s.bend - hold) / s.c, s.cap)
+}
+
+struct SkinBlur { b: BlurScratch, tmp: Vec<f32> }
+@derive(Copy)
+struct SkinGrid { w: u64, h: u64 }
+
+priv fn skin_mul(mut d: [f32], a: [f32], b: [f32]) needs { std.tasks.Tasks } {
+    let step = par_step(d.len(), 4096)
+    std.tasks.par_for_chunks_mut(mut d, step) { q, part =>
+        let x = a[q * step..q * step + part.len()]
+        let y = b[q * step..q * step + part.len()]
+        for i in 0..part.len() { part[i] = x[i] * y[i] }
+    }
+}
+priv fn skin_mul3(mut d: [f32], a: [f32], b: [f32], c: [f32]) needs { std.tasks.Tasks } {
+    let step = par_step(d.len(), 4096)
+    std.tasks.par_for_chunks_mut(mut d, step) { q, part =>
+        let x = a[q * step..q * step + part.len()]
+        let y = b[q * step..q * step + part.len()]
+        let z = c[q * step..q * step + part.len()]
+        for i in 0..part.len() { part[i] = x[i] * y[i] * z[i] }
+    }
+}
+/// `d = m (x^2 + y^2)`.
+priv fn skin_norm2(mut d: [f32], a: [f32], b: [f32], c: [f32]) needs { std.tasks.Tasks } {
+    let step = par_step(d.len(), 4096)
+    std.tasks.par_for_chunks_mut(mut d, step) { q, part =>
+        let x = a[q * step..q * step + part.len()]
+        let y = b[q * step..q * step + part.len()]
+        let m = c[q * step..q * step + part.len()]
+        for i in 0..part.len() { part[i] = m[i] * (x[i] * x[i] + y[i] * y[i]) }
+    }
+}
+@inline priv fn skin_diff_norm(a: f32, da: f32, b: f32, db: f32) -> f32 { if da > 1e-6 && db > 1e-6 { a / da - b / db } else { 0.0 } }
+
+@inline
+priv fn SkinGrid.bilinear(g: SkinGrid, v: [f32], fx0: f32, fy0: f32) -> f32 {
+    let fx = fclamp(fx0, 0.0, (g.w - 1).to_f32())
+    let fy = fclamp(fy0, 0.0, (g.h - 1).to_f32())
+    let i = fx.to_u64()
+    let j = fy.to_u64()
+    let tx = fx - i.to_f32()
+    let ty = fy - j.to_f32()
+    let i1 = umin(i + 1, g.w - 1)
+    let j1 = umin(j + 1, g.h - 1)
+    lerp(lerp(v[j * g.w + i], v[j * g.w + i1], tx), lerp(v[j1 * g.w + i], v[j1 * g.w + i1], tx), ty)
+}
+priv fn SkinGrid.blur2(g: SkinGrid, mut t: SkinBlur, v: [f32], r: u64, mut out: Vec<f32>) needs { std.tasks.Tasks } { t.b.twice(v, g.w, g.h, r, mut t.tmp, mut out) }
+/// A blur that only weighs the pixels `den` was blurred from.
+priv fn SkinGrid.blur_norm(g: SkinGrid, mut t: SkinBlur, v: [f32], den: [f32], r: u64, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    g.blur2(mut t, v, r, mut out)
+    let step = par_step(out.len(), 4096)
+    std.tasks.par_for_chunks_mut(mut out, step) { q, part =>
+        let d = den[q * step..q * step + part.len()]
+        for i in 0..part.len() { part[i] = if d[i] > 1e-6 { part[i] / d[i] } else { 0.0 } }
+    }
+}
+/// What a blur of `r` keeps and one of `2r` loses, into `near`.
+priv fn SkinGrid.bandpass(g: SkinGrid, mut t: SkinBlur, v: [f32], mr: [f32], m2r: [f32], r: u64, mut near: Vec<f32>, mut far: Vec<f32>) needs { std.tasks.Tasks } {
+    g.blur_norm(mut t, v, mr, r, mut near)
+    g.blur_norm(mut t, v, m2r, 2 * r, mut far)
+    for i in 0..near.len() { near[i] -= far[i] }
+}
+priv fn SkinGrid.gradient(g: SkinGrid, v: [f32], inv: f32, mut gx: [f32], mut gy: [f32]) needs { std.tasks.Tasks } {
+    let w = g.w
+    let step = par_step(v.len(), w)
+    let rows = if step == w { 1 } else { g.h }
+    std.tasks.par_for_chunks_mut(mut gx, rows * w) { q, part =>
+        for j in 0..part.len() / w {
+            let row = (q * rows + j) * w
+            for x in 0..w { part[j * w + x] = (v[row + umin(x + 1, w - 1)] - v[row + x.saturating_sub(1)]) * inv }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut gy, rows * w) { q, part =>
+        for j in 0..part.len() / w {
+            let y = q * rows + j
+            let up = v[y.saturating_sub(1) * w..y.saturating_sub(1) * w + w]
+            let at = umin(y + 1, g.h - 1) * w
+            let down = v[at..at + w]
+            for x in 0..w { part[j * w + x] = (down[x] - up[x]) * inv }
+        }
+    }
+}
+/// The root mean square slope around each pixel, into `out`; `within` gets the weight.
+priv fn SkinGrid.rms_slope(g: SkinGrid, mut t: SkinBlur, v: [f32], inv: f32, inner: [f32], r: u64, mut px: [f32], mut py: [f32], mut dot: [f32], mut out: Vec<f32>, mut within: Vec<f32>) needs { std.tasks.Tasks } {
+    g.gradient(v, inv, mut px, mut py)
+    skin_norm2(mut dot, px, py, inner)
+    g.blur2(mut t, inner, r, mut within)
+    g.blur_norm(mut t, dot, within, r, mut out)
+    for i in 0..out.len() { out[i] = if out[i] > 1e-12 { out[i].sqrt() } else { 0.0 } }
+}
+
+/// How much of its own ripple a band passes.
+priv fn band_twice(w: u64, lambda: f32) -> f32 { sq(exact_sin(std.f32.PI * w.to_f32() / lambda) / (w.to_f32() * exact_sin(std.f32.PI / lambda))) }
+priv fn band_gain(r: u64) -> f32 {
+    let lambda = BAND_LAMBDA * r.to_f32()
+    fmax(band_twice(2 * r + 1, lambda) - band_twice(4 * r + 1, lambda), 0.05)
+}
+
+/// Boxes around the marked tiles, `m` tiles wider than each cluster, none overlapping.
+fn skin_patches(marks: [bool], tw: u64, th: u64, m: u64) -> Vec<Rect> {
+    let boxes: Vec<Rect> = []
+    let seen: Vec<bool> = Vec.filled(tw * th, false)
+    let todo: Vec<u64> = []
+    for i in 0..tw * th {
+        if !marks[i] || seen[i] { continue }
+        let b = Rect.of(tw, th, 0, 0)
+        todo.push(i)
+        seen[i] = true
+        while todo.try_pop() is .Some(j) {
+            let x = j % tw
+            let y = j / tw
+            b = b.union(Rect.of(x, y, x + 1, y + 1))
+            for v in y.saturating_sub(2 * m)..umin(y + 2 * m + 1, th) {
+                for u in x.saturating_sub(2 * m)..umin(x + 2 * m + 1, tw) {
+                    if marks[v * tw + u] && !seen[v * tw + u] {
+                        seen[v * tw + u] = true
+                        todo.push(v * tw + u)
+                    }
+                }
+            }
+        }
+        boxes.push(Rect.of(b.x0.saturating_sub(m), b.y0.saturating_sub(m), umin(b.x1 + m, tw), umin(b.y1 + m, th)))
+    }
+    while skin_overlap(boxes) is .Some(p) {
+        let q = boxes[p.1]
+        boxes[p.1] = boxes[boxes.len() - 1]
+        boxes.truncate(boxes.len() - 1)
+        boxes[p.0] = boxes[p.0].union(q)
+    }
+    boxes.sort_by { a, b => if a.y0 < b.y0 || (a.y0 == b.y0 && a.x0 < b.x0) { Ordering.Less } else if a == b { Ordering.Equal } else { Ordering.Greater } }
+    boxes
+}
+priv fn skin_overlap(boxes: [Rect]) -> Option<(u64, u64)> {
+    for a in 0..boxes.len() { for b in a + 1..boxes.len() { if boxes[a].overlaps(boxes[b]) { return .Some((a, b)) } } }
+    .None
+}
+
+/// A Gaussian blur whose width varies by pixel: each pixel's step ratios, worked out once.
+struct GaussPlan { k: u64, taps: u64, step: Vec<f32>, aa: Vec<f32> }
+fn GaussPlan.new(sigma: [f32], scale: f32) -> GaussPlan needs { std.tasks.Tasks } {
+    let least = std.f32.MAX
+    let most: f32 = 0.0
+    for s in sigma {
+        least = fmin(least, s)
+        most = fmax(most, s)
+    }
+    let k = umax((scale * least / 1.5).floor().to_u64(), 1)
+    let steps: Vec<f32> = Vec.filled(sigma.len(), 0.0)
+    let chunk = par_step(sigma.len(), 4096)
+    std.tasks.par_for_chunks_mut(mut steps, chunk) { q, part =>
+        for j in 0..part.len() {
+            let sig = scale * sigma[q * chunk + j] / k.to_f32()
+            part[j] = exact_exp(-0.5 / (sig * sig))
+        }
+    }
+    let aa: Vec<f32> = Vec.from_fn(steps.len()) { i => steps[i] * steps[i] }
+    GaussPlan { k, taps: (3.0 * scale * most / k.to_f32()).ceil().to_u64(), step: move steps, aa: move aa }
+}
+@inline(always)
+priv fn gauss_tap(mut o: [f32], mut norm: [f32], mut wt: [f32], mut st: [f32], aa: [f32], p: [f32], m: [f32]) {
+    for i in 0..o.len() {
+        wt[i] *= st[i]
+        st[i] *= aa[i]
+        o[i] += wt[i] * (p[i] + m[i])
+        norm[i] += 2.0 * wt[i]
+    }
+}
+/// Buffers for one row.
+struct GaussRow { held: Vec<f32>, norm: Vec<f32>, wt: Vec<f32>, st: Vec<f32> }
+priv fn GaussRow.new(nx: u64, reach: u64) -> GaussRow {
+    GaussRow { held: Vec.filled(nx + 2 * reach, 0.0), norm: Vec.filled(nx, 1.0), wt: Vec.filled(nx, 1.0), st: Vec.filled(nx, 0.0) }
+}
+priv fn GaussRow.start(mut b: GaussRow, steps: [f32]) {
+    std.slice.fill(mut b.norm, 1.0)
+    std.slice.fill(mut b.wt, 1.0)
+    let _ = std.slice.copy_from(mut b.st, steps)
+}
+/// Blurs the box `r` of `src` into `out`; outside it `out` keeps what it held.
+fn GaussPlan.apply(p: GaussPlan, src: [f32], g: SkinGrid, r: Rect, mut tmp: Vec<f32>, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let w = g.w
+    let nx = r.w()
+    let reach = p.taps * p.k
+    vec_fit(mut tmp, w * g.h)
+    vec_fit(mut out, w * g.h)
+    let t0 = r.y0.saturating_sub(reach)
+    let t1 = umin(r.y1 + reach, g.h)
+    let par = nx * r.h() >= FLOW_PAR_MIN
+    let rows: u64 = if par { 8 } else { umax(t1 - t0, 1) }
+    std.tasks.par_for_chunks_mut(mut tmp[t0 * w..t1 * w], rows * w) { q, part =>
+        let b = GaussRow.new(nx, reach)
+        for j in 0..part.len() / w {
+            let y = t0 + q * rows + j
+            for i in 0..b.held.len() { b.held[i] = src[y * w + umin((r.x0 + i).saturating_sub(reach), w - 1)] }
+            p.across(mut b, mut part[j * w + r.x0..j * w + r.x1], y * w + r.x0, reach)
+        }
+    }
+    let mid: [f32] = tmp
+    let down: u64 = if par { 8 } else { umax(r.h(), 1) }
+    std.tasks.par_for_chunks_mut(mut out[r.y0 * w..r.y1 * w], down * w) { q, part =>
+        let b = GaussRow.new(nx, 0)
+        for j in 0..part.len() / w { p.down(mut b, mid, mut part[j * w + r.x0..j * w + r.x1], r.x0, r.y0 + q * down + j, g) }
+    }
+}
+/// One row from the held one, whose pixel `reach` is the row's first.
+priv fn GaussPlan.across(p: GaussPlan, mut b: GaussRow, mut o: [f32], at: u64, reach: u64) {
+    let nx = o.len()
+    b.start(p.step.view_of()[at..at + nx])
+    let held: [f32] = b.held
+    let _ = std.slice.copy_from(mut o, held[reach..reach + nx])
+    for t in 1..p.taps + 1 {
+        let d = t * p.k
+        gauss_tap(mut o, mut b.norm, mut b.wt, mut b.st, p.aa.view_of()[at..at + nx], held[reach + d..reach + d + nx], held[reach - d..reach - d + nx])
+    }
+    for i in 0..nx { o[i] /= b.norm[i] }
+}
+/// One row, `y`, from the rows above and below it.
+priv fn GaussPlan.down(p: GaussPlan, mut b: GaussRow, mid: [f32], mut o: [f32], x0: u64, y: u64, g: SkinGrid) {
+    let nx = o.len()
+    let at = y * g.w + x0
+    b.start(p.step.view_of()[at..at + nx])
+    let _ = std.slice.copy_from(mut o, mid[at..at + nx])
+    for t in 1..p.taps + 1 {
+        let d = t * p.k
+        let lo = umin(y + d, g.h - 1) * g.w + x0
+        let hi = y.saturating_sub(d) * g.w + x0
+        gauss_tap(mut o, mut b.norm, mut b.wt, mut b.st, p.aa.view_of()[at..at + nx], mid[lo..lo + nx], mid[hi..hi + nx])
+    }
+    for i in 0..nx { o[i] /= b.norm[i] }
+}
+
+/// Which day's film paint born then belongs to.
+@inline priv fn skin_cell(born: f32) -> u64 { (born / SKIN_FILM_MIN).floor().to_i64().to_u64() }
+/// Unevenness of a film laid at `born`, of deviation about 1, at the scales `mm`.
+@overflow(wrap)
+priv fn skin_grain(xm: f32, ym: f32, born: f32, mm: [f32], seed: u64) -> f32 {
+    let cell = (born / SKIN_FILM_MIN).floor()
+    let f0 = born / SKIN_FILM_MIN - cell
+    let f = f0 * f0 * (3.0 - 2.0 * f0)
+    let at = seed + skin_cell(born) * SKIN_FILM_STEP
+    let sum: f32 = 0.0
+    for o in 0..mm.len() {
+        let s = at + o * 0x1_0000
+        sum += lerp(vnoise(xm / mm[o], ym / mm[o], s) - 0.5, vnoise(xm / mm[o], ym / mm[o], s + SKIN_FILM_STEP) - 0.5, f)
+    }
+    sum / (0.214 * (mm.len().to_f32() * ((1.0 - f) * (1.0 - f) + f * f)).sqrt())
+}
+@inline priv fn skin_ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+/// Ripples `lam` mm long in domains of their own direction.
+priv fn skin_domains(xm0: f32, ym0: f32, lam: f32, seed: u64) -> f32 {
+    let height = fmax(1.0 + RIDGE_SPREAD * skin_warp(xm0, ym0, seed ^ 0x4e1d), 0.0)
+    let xm = xm0 + WARP_MM * skin_warp(xm0, ym0, seed ^ 0x7a2b)
+    let ym = ym0 + WARP_MM * skin_warp(xm0, ym0, seed ^ 0x7a2c)
+    let fx = xm / DOMAIN_MM - 0.5
+    let fy = ym / DOMAIN_MM - 0.5
+    let i0 = fx.floor()
+    let j0 = fy.floor()
+    let tx = skin_ease(skin_ease(fx - i0))
+    let ty = skin_ease(skin_ease(fy - j0))
+    let wts: [f32; 4] = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty]
+    let sum: f32 = 0.0
+    for q in 0..4 {
+        let i = i0.to_i64() + (q & 1).to_i64()
+        let j = j0.to_i64() + (q >> 1).to_i64()
+        let (sh, ch) = exact_sin_cos(std.f32.PI * hash2(i, j, seed))
+        let phase = std.f32.TAU * hash2(i, j, seed ^ SKIN_FILM_STEP)
+        sum += wts[q] * exact_sin_cos(std.f32.TAU / lam * ((xm - (i.to_f32() + 0.5) * DOMAIN_MM) * ch + (ym - (j.to_f32() + 0.5) * DOMAIN_MM) * sh) + phase).1
+    }
+    sum * height
+}
+@inline priv fn skin_warp(xm: f32, ym: f32, seed: u64) -> f32 { (vnoise(xm / WARP_SCALE_MM, ym / WARP_SCALE_MM, seed) - 0.5) / 0.214 }
+
+/// Paint as it is at one spot: medium and drier are never mixed in quite evenly.
+priv fn skin_uneven(hd: [f32; 10], xm: f32, ym: f32, born: f32) -> [f32; 10] {
+    let p = hd
+    let medium = if hd[4] >= 1.0 { (hd[4] - 1.0) / 1.5 } else { hd[4] - 1.0 }
+    let here = medium + OIL_SPREAD * medium.abs() * skin_grain(xm, ym, born, SKIN_PATCH_MM, SKIN_OIL_SEED)
+    let k = 1.0 - medium
+    let kh = fmax(1.0 - here, 0.0)
+    if k > 0.0 { p[1] = fmin(hd[1] * (kh / k) * (kh / k), 1.0) }
+    p[4] = if here >= 0.0 { 1.0 + 1.5 * here } else { fmax(1.0 + here, 0.1) }
+    p[2] = hd[2] * exact_exp(DRIER_SPREAD * skin_grain(xm, ym, born, SKIN_PATCH_MM, SKIN_DRIER_SEED))
+    p
+}
+/// Oil's share of a film's volume.
+priv fn skin_binder_share(hd: [f32; 10]) -> f32 {
+    let ov = fclamp(hd[8], 0.05, 0.95)
+    let oil = fmax(hd[4], 0.0)
+    fclamp(ov * oil / (1.0 - ov + ov * oil), 0.0, 1.0)
+}
+
+/// Shifts the moved pixels' rises so they sum to nothing, none below its `least`.
+priv fn skin_conserve(mut dw: [f32], moved: [u64], least: [f32]) {
+    let sum: f64 = 0.0
+    for p in moved { sum += dw[p].to_f64() }
+    let share = (sum / moved.len().to_f64()).to_f32()
+    let first = true
+    loop {
+        let surplus: f64 = 0.0
+        let free: u64 = 0
+        for j in 0..moved.len() {
+            let p = moved[j]
+            if !first && dw[p] <= least[j] { continue }
+            let next = dw[p] - share
+            if next < least[j] {
+                surplus += (least[j] - next).to_f64()
+                dw[p] = least[j]
+            } else { dw[p] = next }
+            if dw[p] > least[j] { free += 1 }
+        }
+        if surplus <= 0.0 || free == 0 { break }
+        share = (surplus / free.to_f64()).to_f32()
+        first = false
+    }
+}
+
+/// The coarse grid folds are traced on, one cell to a band radius: where skin is, the ripple's
+/// shape, and the tensor of its slopes.
+struct FoldField { g: SkinGrid, cm: [f32], sh: [f32], txx: [f32], tyy: [f32], txy: [f32] }
+/// Along the ripple's crests at cell `i`.
+priv fn FoldField.tangent(f: FoldField, i: u64) -> Pt {
+    let (s, c) = exact_sin_cos(0.5 * (2.0 * f.txy[i]).atan2(f.txx[i] - f.tyy[i]))
+    pt(-s, c)
+}
+priv fn FoldField.cell(f: FoldField, p: Pt) -> Option<u64> {
+    if p.x >= 0.0 && p.y >= 0.0 && p.x.to_u64() < f.g.w && p.y.to_u64() < f.g.h { .Some(p.y.to_u64() * f.g.w + p.x.to_u64()) } else { .None }
+}
+/// `p` moved across `h` onto the nearest crest (or trough, for `up` -1).
+priv fn FoldField.crest(f: FoldField, p: Pt, h: Pt, up: f32) -> Pt {
+    let a = up * f.g.bilinear(f.sh, p.x + h.y - 0.5, p.y - h.x - 0.5)
+    let b = up * f.g.bilinear(f.sh, p.x - 0.5, p.y - 0.5)
+    let c = up * f.g.bilinear(f.sh, p.x - h.y - 0.5, p.y + h.x - 0.5)
+    let bow = a - 2.0 * b + c
+    let d: f32 = if bow < 0.0 { fclamp(0.5 * (a - c) / bow, -0.5, 0.5) } else { 0.0 }
+    pt(p.x - d * h.y, p.y + d * h.x)
+}
+/// What tracing leaves in each cell: the need left after folds took theirs, what folds put
+/// there, the distance to the nearest fold, and its sign.
+struct Folds { left: Vec<f32>, dep: Vec<f32>, near: Vec<f32>, way: Vec<f32> }
+/// The state a trace works on.
+struct FoldTrace { pressed: Vec<f32>, owner: Vec<u32>, near: Vec<f32>, seen: Vec<u32> }
+@inline
+priv fn FoldTrace.open(t: FoldTrace, f: FoldField, j: u64, thresh: f32) -> bool {
+    f.cm[j] != 0.0 && t.owner[j] == 0 && t.near[j] >= 0.5 * BAND_LAMBDA && t.pressed[j] >= thresh
+}
+/// Follows a crest both ways from `from` while the push there can hold a fold.
+priv fn FoldTrace.walk(mut t: FoldTrace, f: FoldField, id: u32, from: Pt, heading: Pt, up: f32) -> Vec<Pt> {
+    let ahead: Vec<Pt> = []
+    let behind: Vec<Pt> = []
+    if f.cell(from) is .Some(c) { t.seen[c] = id }
+    for side in 0..2 {
+        let p = from
+        let h = if side == 0 { heading } else { pt(-heading.x, -heading.y) }
+        let run: Vec<Pt> = []
+        loop {
+            let q = f.crest(pt(p.x + h.x, p.y + h.y), h, up)
+            let .Some(j) = f.cell(q) else { break }
+            let here = if f.cell(p) is .Some(c) { c == j } else { false }
+            if !t.open(f, j, FOLD_RUN) || (t.seen[j] == id && !here) || run.len() > f.g.w + f.g.h { break }
+            t.seen[j] = id
+            p = q
+            run.push(p)
+            let along = f.tangent(j)
+            if along.x * h.x + along.y * h.y < 0.0 { along = pt(-along.x, -along.y) }
+            let nx = lerp(h.x, along.x, FOLD_STEER)
+            let ny = lerp(h.y, along.y, FOLD_STEER)
+            let len = nx.hypot(ny)
+            if len < 1e-6 { break }
+            h = pt(nx / len, ny / len)
+        }
+        if side == 0 { ahead = move run } else { behind = move run }
+    }
+    behind.reverse()
+    behind.push(from)
+    behind.append_copy(ahead)
+    behind
+}
+/// Where a parallel fold a wavelength to one side would start, and its heading.
+priv fn FoldTrace.flank(t: FoldTrace, f: FoldField, path: [Pt], side: f32, up: f32) -> Option<(Pt, Pt)> {
+    let found: Option<(Pt, Pt)> = .None
+    let most: f32 = 0.0
+    let stride = umax((0.5 * BAND_LAMBDA).to_u64(), 1)
+    let i: u64 = 0
+    while i < path.len() {
+        let a = path[i.saturating_sub(1)]
+        let b = path[umin(i + 1, path.len() - 1)]
+        let at = path[i]
+        i += stride
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = dx.hypot(dy)
+        let h = pt(0.0, 0.0)
+        if len > 1e-6 { h = pt(dx / len, dy / len) } else {
+            let .Some(c) = f.cell(at) else { continue }
+            h = f.tangent(c)
+        }
+        let q = f.crest(pt(at.x - side * BAND_LAMBDA * h.y, at.y + side * BAND_LAMBDA * h.x), h, up)
+        if f.cell(q) is .Some(j) {
+            if t.open(f, j, 1.0) && (found.is_none() || t.pressed[j] > most) {
+                found = .Some((q, h))
+                most = t.pressed[j]
+            }
+        }
+    }
+    found
+}
+/// Squared distances from cells to a path, for those within reach of it.
+struct FoldNear { mark: Vec<u32>, best: Vec<f32>, touched: Vec<u64> }
+priv fn FoldNear.path(mut n: FoldNear, g: SkinGrid, pts: [Pt], within: f32, id: u32) {
+    if pts.len() == 0 { return }
+    let w2 = within * within
+    for seg in 0..umax(pts.len() - 1, 1) {
+        let a = pts[seg]
+        let b = pts[umin(seg + 1, pts.len() - 1)]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l2 = dx * dx + dy * dy
+        for yy in fmax(fmin(a.y, b.y) - within, 0.0).to_u64()..umin((fmax(a.y, b.y) + within).to_u64(), g.h - 1) + 1 {
+            for xx in fmax(fmin(a.x, b.x) - within, 0.0).to_u64()..umin((fmax(a.x, b.x) + within).to_u64(), g.w - 1) + 1 {
+                let cx = xx.to_f32() + 0.5
+                let cy = yy.to_f32() + 0.5
+                let t: f32 = if l2 > 0.0 { fclamp(((cx - a.x) * dx + (cy - a.y) * dy) / l2, 0.0, 1.0) } else { 0.0 }
+                let d2 = sq(cx - a.x - t * dx) + sq(cy - a.y - t * dy)
+                if d2 >= w2 { continue }
+                let i = yy * g.w + xx
+                if n.mark[i] != id {
+                    n.mark[i] = id
+                    n.best[i] = d2
+                    n.touched.push(i)
+                } else if d2 < n.best[i] { n.best[i] = d2 }
+            }
+        }
+    }
+}
+priv fn FoldNear.new(n: u64) -> FoldNear { FoldNear { mark: Vec.filled(n, 0), best: Vec.filled(n, 0.0), touched: [] } }
+
+/// Traces trains of folds, the most pressed cell first. A fold takes in skin from around it, which
+/// lets the cells near it lie flatter.
+priv fn skin_trace_folds(g: SkinGrid, cv: [f32], cm: [f32], n0: [f32], ig: [f32], sh: [f32], press: [f32], move slack: Vec<f32>) -> Folds needs { std.tasks.Tasks } {
+    let n = g.w * g.h
+    let blur = SkinBlur { b: BlurScratch.new(), tmp: [] }
+    let t = FoldTrace { pressed: [], owner: Vec.filled(n, 0), near: Vec.filled(n, std.f32.INFINITY), seen: Vec.filled(n, 0) }
+    g.blur2(mut blur, press, 2, mut t.pressed)
+    let gx: Vec<f32> = Vec.filled(n, 0.0)
+    let gy: Vec<f32> = Vec.filled(n, 0.0)
+    g.gradient(cv, 0.5, mut gx, mut gy)
+    let txx = skin_smooth(mut blur, g, Vec.from_fn(n) { c => gx[c] * gx[c] })
+    let tyy = skin_smooth(mut blur, g, Vec.from_fn(n) { c => gy[c] * gy[c] })
+    let txy = skin_smooth(mut blur, g, Vec.from_fn(n) { c => gx[c] * gy[c] })
+    let f = FoldField { g, cm, sh, txx, tyy, txy }
+    let left = std.slice.to_vec(n0)
+    let dep: Vec<f32> = Vec.filled(n, 0.0)
+    let way: Vec<f32> = Vec.filled(n, 0.0)
+    let l = FOLD_REACH * BAND_LAMBDA
+    let half = 0.5 * FOLD_WIDTH * BAND_LAMBDA
+    let reach = 3.0 * FOLD_REACH * BAND_LAMBDA
+    // The key orders by push, and equal pushes by the lower cell.
+    let keys: Vec<u64> = []
+    for c in 0..n { if cm[c] > 0.0 && t.pressed[c] >= 1.0 { keys.push(skin_rank(t.pressed[c] * ig[c], c)) } }
+    let heap = std.BinaryHeap.from_vec(move keys)
+    let wide = FoldNear.new(n)
+    let close = FoldNear.new(n)
+    let foot: Vec<u64> = []
+    let knots: Vec<Pt> = []
+    let fold: u32 = 0
+    while heap.pop() is .Some(key) {
+        let c = 0xffff_ffff - (key & 0xffff_ffff)
+        if t.owner[c] != 0 || t.pressed[c] < 1.0 { continue }
+        let now = skin_rank(t.pressed[c] * ig[c], c)
+        if now >> 32 < key >> 32 {
+            heap.push(now)
+            continue
+        }
+        let train = fold + 1
+        let up: f32 = if sh[c] >= 0.0 { 1.0 } else { -1.0 }
+        let along = f.tangent(c)
+        let members: Vec<Vec<Pt>> = []
+        foot.clear()
+        for s in 0..2 {
+            let side: f32 = if s == 0 { 1.0 } else { -1.0 }
+            let next: Option<(Pt, Pt)> = .None
+            if s == 0 { next = .Some((f.crest(pt((c % g.w).to_f32() + 0.5, (c / g.w).to_f32() + 0.5), along, up), along)) } else { next = t.flank(f, members[0], side, up) }
+            while next is .Some(go) {
+                fold += 1
+                let path = t.walk(f, fold, go.0, go.1, up)
+                if members.len() > 0 && path.len().to_f32() < BAND_LAMBDA { break }
+                close.touched.clear()
+                close.path(g, path, BAND_LAMBDA, fold)
+                for i in close.touched {
+                    let d = close.best[i].sqrt()
+                    if d < t.near[i] {
+                        t.near[i] = d
+                        way[i] = up
+                    }
+                    if d <= half && t.owner[i] == 0 && cm[i] > 0.0 {
+                        t.owner[i] = fold
+                        foot.push(i)
+                    }
+                }
+                next = t.flank(f, path, side, up)
+                members.push(move path)
+            }
+        }
+        let stride = umax((0.5 * reach).to_u64(), 1)
+        wide.touched.clear()
+        for path in members {
+            knots.clear()
+            for i in 0..path.len() { if i % stride == 0 || i + 1 == path.len() { knots.push(path[i]) } }
+            wide.path(g, knots, reach, train)
+        }
+        let released: f32 = 0.0
+        for i in wide.touched {
+            let x = wide.best[i].sqrt() / l
+            let off = fmax((1.0 / (1.0 + x * x) - 0.1) / 0.9, 0.0)
+            let take = left[i] * off
+            let give = slack[i] * off * FOLD_UNLOAD
+            left[i] -= take
+            slack[i] -= give
+            released += take + give
+            t.pressed[i] *= 1.0 - off
+        }
+        if foot.len() > 0 {
+            let each = released / foot.len().to_f32()
+            for i in foot { dep[i] += each }
+        }
+    }
+    let FoldTrace { near, .. } = move t
+    Folds { left: move left, dep: move dep, near: move near, way: move way }
+}
+@inline priv fn skin_rank(push: f32, c: u64) -> u64 { (push.to_bits().to_u64() << 32) | (0xffff_ffff - c) }
+priv fn skin_smooth(mut t: SkinBlur, g: SkinGrid, move v: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = []
+    g.blur2(mut t, v, 2, mut out)
+    g.blur2(mut t, out, 2, mut v)
+    v
+}
+
+/// Settling a coarse ripple towards even height: the plans, and the weights of the skin under them.
+struct SkinRelax { g: SkinGrid, p1: GaussPlan, p2: GaussPlan, cm: Vec<f32>, c1: Vec<f32>, c2: Vec<f32>, cmr: Vec<f32>, t: SkinBlur, near: Vec<f32>, far: Vec<f32>, mean: Vec<f32> }
+priv fn SkinRelax.settle(mut s: SkinRelax, mut cv: Vec<f32>) needs { std.tasks.Tasks } {
+    let g = s.g
+    let whole = Rect.of(0, 0, g.w, g.h)
+    s.p1.apply(cv, g, whole, mut s.t.tmp, mut s.near)
+    s.p2.apply(cv, g, whole, mut s.t.tmp, mut s.far)
+    for i in 0..cv.len() {
+        s.near[i] = skin_diff_norm(s.near[i], s.c1[i], s.far[i], s.c2[i])
+        s.far[i] = s.cm[i] * s.near[i] * s.near[i]
+    }
+    g.blur2(mut s.t, s.far, 2, mut s.mean)
+    for i in 0..cv.len() {
+        let f: f32 = if s.cmr[i] > 1e-6 { s.mean[i] / s.cmr[i] } else { 0.0 }
+        cv[i] = if f > 1e-12 { s.cm[i] * (SKIN_SETTLE_GAIN * s.near[i] / f.sqrt()).tanh() } else { 0.0 }
+    }
+}
+/// Holds the ripple to the folds traced through it.
+priv fn skin_pin(mut cv: [f32], f: Folds, cm: [f32]) {
+    let h = 0.5 * BAND_LAMBDA
+    for i in 0..cv.len() {
+        let d = f.near[i]
+        if d >= BAND_LAMBDA { continue }
+        let w: f32 = if d <= h { 1.0 } else { 0.5 * (1.0 + exact_sin_cos(std.f32.PI * (d - h) / h).1) }
+        let c = exact_sin_cos(std.f32.TAU * d / BAND_LAMBDA).1
+        let root = c.abs().sqrt()
+        cv[i] += w * (cm[i] * f.way[i] * (if c < 0.0 { -root } else { root }) - cv[i])
+    }
+}
+/// Means over the cells of the coarse grid that covers `sb`.
+priv fn skin_down(v: [f32], pw: u64, sb: Rect, r: u64, cg: SkinGrid) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(cg.w * cg.h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, if sb.w() * sb.h() >= SURFACE_PAR_MIN { cg.w } else { cg.w * cg.h }) { q, part =>
+        for j in 0..part.len() {
+            let y0 = sb.y0 + (q + j / cg.w) * r
+            let x0 = sb.x0 + j % cg.w * r
+            let x1 = umin(x0 + r, sb.x1)
+            let y1 = umin(y0 + r, sb.y1)
+            let sum: f32 = 0.0
+            for y in y0..y1 {
+                let row: f32 = 0.0
+                for x in x0..x1 { row += v[y * pw + x] }
+                sum += row
+            }
+            part[j] = sum / ((x1 - x0) * (y1 - y0)).to_f32()
+        }
+    }
+    out
+}
+
+pub fn Canvas.skins(c: Canvas) -> bool { c.on.material >= 1 }
+pub fn Canvas.set_material(mut c: Canvas, rev: u32) { c.on.material = if rev < MATERIAL { rev } else { MATERIAL } }
+
+/// Starts the skin of a film of `add_um` just set down at pixel `i`.
+pub fn Canvas.skin_bake(mut c: Canvas, i: u64, add_um: f32, cure: f32, end: f64) {
+    if !c.skins() || add_um <= 0.0 { return }
+    let n = c.f.w * c.f.h
+    if c.skin.top.len() != n {
+        c.skin.top = Vec.filled(n, SKIN_NONE)
+        c.skin.ticked = (end / TICK_MIN).floor() * TICK_MIN - TICK_MIN
+    }
+    let hd = c.wet.hide[i]
+    let drain = c.on.drain
+    let mm = c.px_mm()
+    let r = drying_rate(if c.wet.dry.len() > 0 { c.wet.dry[i].th } else { 0.0 }, drying_lean_of(drain, hd), hd[2])
+    let born = if cure >= GEL { end - ((cure - GEL) / (r * pace_set())).to_f64() } else { end + ((GEL - cure) / (r * pace_open())).to_f64() }
+    let here = skin_uneven(hd, (i % c.f.w + c.f.x0).to_f32() * mm, (i / c.f.w + c.f.y0).to_f32() * mm, born.to_f32())
+    let one_coat = fmax(pace_to_dry(0.0, drying_rate(1.0, drying_lean_of(drain, here), here[2])), 1.0)
+    let below = c.skin.top[i]
+    c.skin.top[i] = c.skin.push(Packet {
+        h: add_um, s: 0.0, x: 0.0, n: 0.0, w: 0.0, born: born.to_f32(), v0: THROUGH * COAT_UM / one_coat, stiff: here[1],
+        binder: skin_binder_share(here), slope: 0.0, below,
+    })
+}
+/// Grows the skins from `start` to `end`, looking at every sixth hour of the clock.
+pub fn Canvas.skin_advance(mut c: Canvas, start: f64, end: f64) needs { std.tasks.Tasks } {
+    if !c.skins() || end <= start { return }
+    if c.skin.live == 0 {
+        c.skin.ticked = (end / TICK_MIN).floor() * TICK_MIN
+        return
+    }
+    c.skin.ticked = (start / TICK_MIN).floor() * TICK_MIN
+    let k = (start / TICK_MIN).floor() + 1.0
+    let last = (end / TICK_MIN).floor()
+    while k <= last {
+        c.skin_tick(k * TICK_MIN)
+        k += 1.0
+    }
+}
+priv fn Canvas.skin_box(c: Canvas) -> Option<Rect> {
+    let b: Option<Rect> = .None
+    let w = c.f.w
+    for y in 0..c.skin.top.len() / w {
+        let row = c.skin.top.view_of()[y * w..(y + 1) * w]
+        let x0: u64 = 0
+        while x0 < w && row[x0] == SKIN_NONE { x0 += 1 }
+        if x0 == w { continue }
+        let x1 = w
+        while row[x1 - 1] == SKIN_NONE { x1 -= 1 }
+        bounds_grow(mut b, Rect.of(x0, y, x1, y + 1))
+    }
+    b
+}
+
+/// Oxygen goes in, skins thicken and swell: one tick of every packet.
+priv fn Canvas.skin_cure(mut c: Canvas, bx: Rect, since: f64, now: f64) needs { std.tasks.Tasks } {
+    let above: Vec<f32> = Vec.filled(c.skin.pool.len(), 0.0)
+    for y in bx.y0..bx.y1 {
+        for x in bx.x0..bx.x1 {
+            let at = c.skin.top[y * c.f.w + x]
+            let over: f32 = 0.0
+            while at != SKIN_NONE {
+                let p = c.skin.pool[at.to_u64()]
+                above[at.to_u64()] = over
+                over += p.h + p.w
+                at = p.below
+            }
+        }
+    }
+    let dtm = dmax(now - since, 0.0).to_f32()
+    if dtm <= 0.0 { return }
+    let e = exact_exp(-dtm / SKIN_EXPAND_MIN)
+    let step = par_step(above.len(), 4096)
+    std.tasks.par_for_chunks_mut(mut c.skin.pool, step) { q, part =>
+        for j in 0..part.len() {
+            let p = part[j]
+            if p.h <= 0.0 { continue }
+            let over = above[q * step + j]
+            let thick = p.h + p.w
+            let dt = fmax(now.to_f32() - fmax(since.to_f32(), p.born), 0.0)
+            let u0 = over + p.s
+            let u1 = -OXYGEN_UM + (OXYGEN_UM * OXYGEN_UM + 2.0 * OXYGEN_UM * (u0 + u0 * u0 / (2.0 * OXYGEN_UM) + p.v0 * dt)).sqrt()
+            let s1 = if p.s < thick { fclamp(u1 - over, p.s, thick) } else { p.s }
+            let rate = (s1 - p.s) / dtm
+            p.s = s1
+            let x_int = p.x * SKIN_EXPAND_MIN * (1.0 - e) + rate * SKIN_EXPAND_MIN * (dtm - SKIN_EXPAND_MIN * (1.0 - e))
+            p.x = p.x * e + rate * SKIN_EXPAND_MIN * (1.0 - e)
+            p.n += SKIN_PA / (1.0 - SKIN_NU * SKIN_NU) * EXPAND * p.binder * (x_int * 1e-6 / SKIN_EXPAND_MIN)
+            part[j] = p
+        }
+    }
+}
+/// The soft bed's elastic resistance to a ripple of wavenumber `q`, and the least it can hold once
+/// it yields.
+@inline priv fn skin_elastic(g: f32, hb: f32, q: f32) -> f32 { if q * hb >= SKIN_DEEP { 2.0 * g / q } else { 12.0 * g / (hb * hb * hb * q * q * q * q) } }
+@inline priv fn skin_yielded(y: f32, hb: f32, q: f32) -> f32 { 1.570_796_4 * 1.414_213_5 * y / (q * fmin(q * hb, 1.0)) }
+@inline
+priv fn skin_need(b: f32, g: f32, y: f32, hb: f32, slope: f32, q: f32) -> f32 {
+    let el = skin_elastic(g, hb, q)
+    b * q * q + (if slope > 0.0 { fmin(el, skin_yielded(y, hb, q) / slope) } else { el })
+}
+/// What the column at pixel `x`, `y` wants to do.
+priv fn Canvas.skin_site(c: Canvas, x: u64, y: u64) -> SkinSite {
+    let none = SkinSite {}
+    let at = c.skin.top[y * c.f.w + x]
+    let plate: f32 = 0.0
+    let force: f32 = 0.0
+    let over: f32 = 0.0
+    let soft = SKIN_NONE
+    while at != SKIN_NONE {
+        let p = c.skin.pool[at.to_u64()]
+        force += p.n
+        if p.s >= p.h + p.w - SKIN_DRY_UM {
+            plate += p.h + p.w
+            over = p.slope
+            at = p.below
+            continue
+        }
+        plate += p.s
+        soft = at
+        break
+    }
+    if soft == SKIN_NONE || plate <= 0.0 { return none }
+    let p = c.skin.pool[soft.to_u64()]
+    let slope = if p.slope != 0.0 { p.slope } else { over }
+    let t = plate * 1e-6
+    let yield_pa = rheology_at(p.stiff, false).1
+    let b = SKIN_PA * t * t * t / (12.0 * (1.0 - SKIN_NU * SKIN_NU))
+    let k = SKIN_PA * t / (1.0 - SKIN_NU * SKIN_NU)
+    let g = MODULUS_PER_YIELD * yield_pa
+    let hb = (p.h - p.s) * 1e-6
+    let nf = force - SIGMA
+    if nf <= 0.0 || hb <= SKIN_DRY_UM * 1e-6 || p.h + p.w - p.s <= SKIN_DRY_UM { return none }
+    let qh = (g / b).cbrt()
+    let qc = if qh * hb >= SKIN_DEEP { qh } else { fmin((24.0 * g / (b * hb * hb * hb)).pow(1.0 / 6.0), SKIN_DEEP / hb) }
+    if slope > 0.0 {
+        let tries: [f32; 2] = [(0.785_398_2 * 0.707_106_77 * yield_pa / (b * slope)).cbrt(), (1.570_796_4 * 1.414_213_5 * yield_pa / (b * hb * slope)).pow(0.25)]
+        for q in tries { if q > 0.0 && q.is_finite() && skin_need(b, g, yield_pa, hb, slope, q) < skin_need(b, g, yield_pa, hb, slope, qc) { qc = q } }
+    }
+    let mm = c.px_mm()
+    let dx = mm * 1e-3
+    let nyq = std.f32.PI / dx
+    let stray = exact_exp(SKIN_JITTER * skin_grain((x + c.f.x0).to_f32() * mm, (y + c.f.y0).to_f32() * mm, p.born, SKIN_JITTER_MM, SKIN_JITTER_SEED))
+    let lam = fclamp(std.f32.TAU / (fmin(qc, nyq) * dx) / BAND_LAMBDA * stray, SKIN_FINEST / BAND_LAMBDA, BAND_MAX.to_f32())
+    let i: u64 = 0
+    for j in 0..8 { if BANDS[j].to_f32() <= lam { i = j } }
+    let band = BANDS[i]
+    let next = BANDS[umin(i + 1, 7)]
+    let mix: f32 = if next > band && lam > band.to_f32() { (lam / band.to_f32()).ln() / (next.to_f32() / band.to_f32()).ln() } else { 0.0 }
+    let q = std.f32.TAU / (lam * BAND_LAMBDA * dx)
+    let room = (p.h + p.w - p.s) * 1e-6
+    let s = SkinSite {
+        at: soft, band, next, mix, lam, plate, floor: p.s - p.h + SKIN_DRY_UM, nf, bend: b * q * q, hold: skin_elastic(g, hb, q), c: k,
+        cap: 0.5 * (q * room) * (q * room), yielded: skin_yielded(yield_pa, hb, q),
+    }
+    if slope > 0.0 {
+        s.delta = s.ask(slope)
+        let plateau = s.yielded / slope
+        s.runs = s.delta > 0.0 && plateau < s.hold && 2.0 * plateau * (1.0 - slope / (slope * slope + s.delta).sqrt()) / k >= SKIN_GROW * SKIN_GROW
+        if plateau < s.hold && nf > s.bend { s.gives = fmin(plateau / (nf - s.bend), 1.0) * fmin(q * hb, 1.0) / fmin(q * room, 1.0) }
+    } else if slope == 0.0 { s.measure = fmin(2.0 * (nf - s.bend) / k, s.cap) >= SKIN_GROW * SKIN_GROW }
+    s
+}
+
+pub fn Canvas.skin_tick(mut c: Canvas, now: f64) needs { std.tasks.Tasks } {
+    let w = c.f.w
+    let since = c.skin.ticked
+    c.skin.ticked = now
+    let .Some(bx) = c.skin_box() else { return }
+    c.skin_cure(bx, since, now)
+    let bw = bx.w()
+    let bh = bx.h()
+    let site: Vec<SkinSite> = Vec.filled(bw * bh, SkinSite {})
+    let step = if bw * bh >= FLOW_PAR_MIN { bw } else { bw * bh }
+    std.tasks.par_for_chunks_mut(mut site, step) { q, part => for j in 0..part.len() { part[j] = c.skin_site(bx.x0 + j % bw, bx.y0 + (q * step + j) / bw) } }
+    // Sites at an edge hold their neighbours but don't rise.
+    let lone: Vec<u64> = []
+    for k in 0..bw * bh {
+        if site[k].at == SKIN_NONE { continue }
+        let x = k % bw
+        let y = k / bw
+        if x == 0 || x + 1 == bw || y == 0 || y + 1 == bh || site[k - 1].at == SKIN_NONE || site[k + 1].at == SKIN_NONE || site[k - bw].at == SKIN_NONE || site[k + bw].at == SKIN_NONE { lone.push(k) }
+    }
+    for k in lone {
+        site[k].delta = 0.0
+        site[k].measure = false
+        site[k].runs = false
+        site[k].cap = 0.0
+    }
+    let least = if (now / TICK_MIN).round().to_u64() % 2 == 0 { std.f32.MIN_POSITIVE } else { SKIN_GROW * SKIN_GROW }
+    let any = false
+    for s in site { any = any || (s.at != SKIN_NONE && (s.delta >= least || s.measure || s.runs)) }
+    if any { c.skin_wrinkle_patches(site, bx, least) }
+
+    // Films dry through leave from the bottom.
+    let chain: Vec<u32> = []
+    for y in bx.y0..bx.y1 {
+        for i in y * w + bx.x0..y * w + bx.x1 {
+            chain.clear()
+            let at = c.skin.top[i]
+            while at != SKIN_NONE {
+                chain.push(at)
+                at = c.skin.pool[at.to_u64()].below
+            }
+            while chain.len() > 0 {
+                let bottom = chain[chain.len() - 1]
+                let p = c.skin.pool[bottom.to_u64()]
+                if p.s < p.h + p.w - SKIN_DRY_UM { break }
+                chain.truncate(chain.len() - 1)
+                c.skin.pool[bottom.to_u64()].h = 0.0
+                c.skin.free.push(bottom)
+                c.skin.live -= 1
+                if chain.len() > 0 { c.skin.pool[chain[chain.len() - 1].to_u64()].below = SKIN_NONE } else { c.skin.top[i] = SKIN_NONE }
+            }
+        }
+    }
+}
+/// Finds the tiles where skins move or should be measured, and wrinkles each cluster of them.
+priv fn Canvas.skin_wrinkle_patches(mut c: Canvas, site: [SkinSite], bx: Rect, least: f32) needs { std.tasks.Tasks } {
+    let w = c.f.w
+    let h = c.f.h
+    let bw = bx.w()
+    let bh = bx.h()
+    let tw = div_ceil(bw, SKIN_TILE)
+    let th = div_ceil(bh, SKIN_TILE)
+    let bands: Vec<u64> = []
+    let used: [bool; 17] = [false; 17]
+    // 1: measure the tile, 2: draw in it.
+    let asks: Vec<u8> = Vec.filled(tw * th, 0)
+    let hot: Vec<bool> = Vec.filled(tw * th, false)
+    for k in 0..site.len() {
+        let s = site[k]
+        if s.at == SKIN_NONE { continue }
+        used[s.band] = true
+        if s.mix > 0.0 { used[s.next] = true }
+        let t = k / bw / SKIN_TILE * tw + k % bw / SKIN_TILE
+        if s.measure { asks[t] = 1 }
+        if s.delta >= least || s.runs { hot[t] = true }
+    }
+    for b in 0..17 { if used[b] { bands.push(b) } }
+    let blur = SkinBlur { b: BlurScratch.new(), tmp: [] }
+    let near: Vec<f32> = []
+    for t in skin_patches(hot, tw, th, div_ceil(8 * BAND_MAX, SKIN_TILE)) {
+        let sub = skin_tiles(t, bw, bh)
+        let sw = sub.w()
+        let part: Vec<f32> = Vec.from_fn(sw * sub.h()) { j =>
+            let s = site[(sub.y0 + j / sw) * bw + sub.x0 + j % sw]
+            if s.at == SKIN_NONE { 0.0 } else { s.delta }
+        }
+        for band in bands {
+            SkinGrid { w: sw, h: sub.h() }.blur2(mut blur, part, 2 * band, mut near)
+            for j in 0..near.len() {
+                let x = sub.x0 + j % sw
+                let y = sub.y0 + j / sw
+                let s = site[y * bw + x]
+                if s.at != SKIN_NONE && s.share(band) > 0.0 && (near[j] >= least || (s.runs && near[j] > 0.0)) { asks[y / SKIN_TILE * tw + x / SKIN_TILE] = 2 }
+            }
+        }
+    }
+    let marks: Vec<bool> = Vec.from_fn(asks.len()) { i => asks[i] > 0 }
+    for t in skin_patches(marks, tw, th, div_ceil(4 * BAND_MAX, SKIN_TILE)) {
+        let draw = false
+        for ty in t.y0..t.y1 { for tx in t.x0..t.x1 { draw = draw || asks[ty * tw + tx] == 2 } }
+        let sub = skin_tiles(t, bw, bh)
+        let sw = sub.w()
+        let part: Vec<SkinSite> = Vec.from_fn(sw * sub.h()) { j => site[(sub.y0 + j / sw) * bw + sub.x0 + j % sw] }
+        let own: Vec<u64> = []
+        for band in bands {
+            let some = false
+            for s in part {
+                if s.at != SKIN_NONE && s.share(band) > 0.0 {
+                    some = true
+                    break
+                }
+            }
+            if some { own.push(band) }
+        }
+        let b = Rect.of(bx.x0 + sub.x0, bx.y0 + sub.y0, bx.x0 + sub.x1, bx.y0 + sub.y1)
+        let pad = 2 * BAND_MAX
+        c.skin_wrinkle(part, b, Rect.of(b.x0.saturating_sub(pad), b.y0.saturating_sub(pad), umin(b.x1 + pad, w), umin(b.y1 + pad, h)), own, draw)
+    }
+}
+priv fn skin_tiles(t: Rect, bw: u64, bh: u64) -> Rect { Rect.of(t.x0 * SKIN_TILE, t.y0 * SKIN_TILE, umin(t.x1 * SKIN_TILE, bw), umin(t.y1 * SKIN_TILE, bh)) }
+
+/// Where a padded box's pixels lie, in mm.
+@derive(Copy)
+struct SkinPlace { x0: u64, y0: u64, pw: u64, mm: f32 }
+@inline priv fn SkinPlace.x(p: SkinPlace, k: u64) -> f32 { (p.x0 + k % p.pw).to_f32() * p.mm }
+@inline priv fn SkinPlace.y(p: SkinPlace, k: u64) -> f32 { (p.y0 + k / p.pw).to_f32() * p.mm }
+
+/// A pixel's rise in a band and what it did to the push.
+@derive(Copy)
+struct SkinTook { j: u64, relieved: bool, asked: f32 }
+
+/// Measures the slope of the skins in box `bx`, and with `draw` lets the ones pushed hard enough
+/// ripple and fold. `pb` is the box with a margin; `site` covers `bx`.
+@overflow(wrap)
+priv fn Canvas.skin_wrinkle(mut c: Canvas, site: [SkinSite], bx: Rect, pb: Rect, bands: [u64], draw: bool) needs { std.tasks.Tasks } {
+    let w = c.f.w
+    let g = SkinGrid { w: pb.w(), h: pb.h() }
+    let pw = g.w
+    let ph = g.h
+    let pn = pw * ph
+    let bw = bx.w()
+    let mm = c.px_mm()
+    let dx_um = mm * 1e3
+    let inv = 1.0 / (2.0 * dx_um)
+    let seed: u64 = 0x5a1d_c0de ^ c.f.full_w
+    let place = SkinPlace { x0: pb.x0 + c.f.x0, y0: pb.y0 + c.f.y0, pw, mm }
+    // The soft sites, their places in the padded box, and all that is known of each.
+    let soft: Vec<SkinSite> = []
+    let at: Vec<u64> = []
+    let whole: Vec<u64> = []
+    for k in 0..site.len() {
+        if site[k].at == SKIN_NONE { continue }
+        soft.push(site[k])
+        at.push((bx.y0 + k / bw - pb.y0) * pw + bx.x0 + k % bw - pb.x0)
+        whole.push((bx.y0 + k / bw) * w + bx.x0 + k % bw)
+    }
+    let z: Vec<f32> = Vec.filled(pn, 0.0)
+    let wf: Vec<f32> = Vec.filled(pn, 0.0)
+    let skin: Vec<f32> = Vec.filled(pn, 0.0)
+    let born: Vec<f32> = Vec.filled(pn, 0.0)
+    let inner: Vec<f32> = Vec.filled(pn, 0.0)
+    let need: Vec<f32> = Vec.filled(pn, 0.0)
+    let press: Vec<f32> = Vec.filled(pn, 0.0)
+    let held: Vec<f32> = Vec.filled(pn, 0.0)
+    let msq: Vec<f32> = Vec.filled(pn, 0.0)
+    let dw: Vec<f32> = Vec.filled(pn, 0.0)
+    let wx: Vec<f32> = Vec.filled(pn, 0.0)
+    let wy: Vec<f32> = Vec.filled(pn, 0.0)
+    let zr: Vec<f32> = Vec.filled(pn, 0.0)
+    let px: Vec<f32> = Vec.filled(pn, 0.0)
+    let py: Vec<f32> = Vec.filled(pn, 0.0)
+    let dot: Vec<f32> = Vec.filled(pn, 0.0)
+    let mr: Vec<f32> = []
+    let m2r: Vec<f32> = []
+    let mi: Vec<f32> = []
+    let near: Vec<f32> = []
+    let far: Vec<f32> = []
+    let rho: Vec<f32> = []
+    let wrinkled: Vec<f32> = []
+    let shape: Vec<f32> = []
+    let rms: Vec<f32> = []
+    let t = SkinBlur { b: BlurScratch.new(), tmp: [] }
+    let step = par_step(pn, 4096)
+    let rows = if step == 4096 { pw } else { pn }
+    for y in 0..ph { let _ = std.slice.copy_from(mut z[y * pw..(y + 1) * pw], c.height.view_of()[(pb.y0 + y) * w + pb.x0..(pb.y0 + y) * w + pb.x1]) }
+    for j in 0..soft.len() {
+        let p = c.skin.pool[soft[j].at.to_u64()]
+        born[at[j]] = p.born
+        wf[at[j]] = p.w
+        skin[at[j]] = 1.0
+        z[at[j]] -= p.w + 0.5 * soft[j].plate
+    }
+    for p in at {
+        let x = p % pw
+        let y = p / pw
+        if x > 0 && x + 1 < pw && y > 0 && y + 1 < ph && skin[p - 1] > 0.0 && skin[p + 1] > 0.0 && skin[p - pw] > 0.0 && skin[p + pw] > 0.0 { inner[p] = 1.0 }
+    }
+    g.gradient(wf, inv, mut wx, mut wy)
+    let took: Vec<SkinTook> = []
+    for r in bands {
+        let gain = band_gain(r)
+        g.blur2(mut t, skin, r, mut mr)
+        g.blur2(mut t, skin, 2 * r, mut m2r)
+        g.blur2(mut t, inner, 2 * r, mut mi)
+        skin_mul(mut zr, skin, z)
+        g.bandpass(mut t, zr, mr, m2r, r, mut near, mut far)
+        g.rms_slope(mut t, near, inv, inner, 2 * r, mut px, mut py, mut dot, mut far, mut rms)
+        skin_norm2(mut dot, wx, wy, inner)
+        g.blur_norm(mut t, dot, mi, 2 * r, mut wrinkled)
+        for j in 0..soft.len() {
+            let s = soft[j]
+            let p = at[j]
+            let share = s.share(r)
+            press[p] = 0.0
+            held[p] = 0.0
+            let ask = s.delta
+            if share > 0.0 {
+                let slope = sq(far[p] / gain) + fmax(wrinkled[p], 0.0)
+                msq[p] += share * slope
+                ask = 0.0
+                if s.cap > 0.0 {
+                    let hold = if slope > 0.0 { fmin(s.hold, s.yielded / slope.sqrt()) } else { s.hold }
+                    if s.bend + hold > 0.0 { press[p] = s.nf / (s.bend + hold) }
+                    held[p] = share * 2.0 * fmax(fmin(s.nf, s.bend + hold), 0.0) / s.c
+                    ask = s.ask(slope.sqrt())
+                }
+            }
+            need[p] = if ask > 0.0 { share * ask } else { ask }
+        }
+        if !draw { continue }
+
+        // What the band would ripple into: the relief there is, grain, and domains of ripples.
+        let rf = r.to_f32()
+        let lam_mm = BAND_LAMBDA * rf * mm
+        std.tasks.par_for_chunks_mut(mut zr, step) { q, part =>
+            for j in 0..part.len() {
+                let k = q * step + j
+                if skin[k] == 0.0 {
+                    part[j] = 0.0
+                    continue
+                }
+                let xm = place.x(k)
+                let ym = place.y(k)
+                let film = seed ^ skin_film_seed(born[k])
+                part[j] = z[k] + SKIN_SEED_UM * skin_grain(xm, ym, born[k], [0.5 * lam_mm, lam_mm, 2.0 * lam_mm], seed) + DOMAIN_UM * skin_domains(xm, ym, lam_mm, film)
+            }
+        }
+        g.bandpass(mut t, zr, mr, m2r, r, mut near, mut far)
+        skin_mul(mut zr, inner, wf)
+        g.blur2(mut t, inner, r, mut rms)
+        g.blur_norm(mut t, zr, rms, r, mut shape)
+        g.blur_norm(mut t, zr, mi, 2 * r, mut rms)
+        for k in 0..pn { shape[k] = skin[k] * (shape[k] + near[k] - rms[k]) }
+
+        let reach = 4 * r + 2 + (6.0 * (BAND_LAMBDA * rf * 0.961 / std.f32.TAU) * (1.0 + 1.0 / rf)).ceil().to_u64()
+        let sb = Rect.of(pw, ph, 0, 0)
+        let lam: Vec<f32> = Vec.filled(pn, 0.0)
+        let has: Vec<f32> = Vec.filled(pn, 0.0)
+        for j in 0..soft.len() {
+            if soft[j].share(r) <= 0.0 { continue }
+            let x = at[j] % pw
+            let y = at[j] / pw
+            sb = sb.union(Rect.of(x.saturating_sub(reach), y.saturating_sub(reach), umin(x + reach + 1, pw), umin(y + reach + 1, ph)))
+            lam[at[j]] = soft[j].lam
+            has[at[j]] = 1.0
+        }
+        let sig: Vec<f32> = []
+        let weight: Vec<f32> = []
+        g.blur2(mut t, lam, 2 * r, mut sig)
+        g.blur2(mut t, has, 2 * r, mut weight)
+        for k in 0..pn { sig[k] = BAND_LAMBDA * 0.961 / std.f32.TAU * (if weight[k] > 1e-6 { sig[k] / weight[k] } else { rf }) }
+        let gp1 = GaussPlan.new(sig, 1.0)
+        let gp2 = GaussPlan.new(sig, 2.0)
+        gp1.apply(skin, g, sb, mut px, mut zr)
+        gp2.apply(skin, g, sb, mut px, mut wrinkled)
+        let cg = SkinGrid { w: div_ceil(sb.w(), r), h: div_ceil(sb.h(), r) }
+        let fold = 2 * r * SKIN_FOLD
+
+        // Where the ripple is already tall it grows faster, and unevenly along its length.
+        skin_mul3(mut dot, inner, shape, shape)
+        g.blur2(mut t, inner, r, mut far)
+        g.blur_norm(mut t, dot, far, r, mut near)
+        g.blur2(mut t, inner, fold, mut far)
+        g.blur_norm(mut t, dot, far, fold, mut rho)
+        let grows: Vec<f32> = Vec.filled(pn, 0.0)
+        std.tasks.par_for_chunks_mut(mut grows, step) { q, part =>
+            for j in 0..part.len() {
+                let k = q * step + j
+                part[j] = if rho[k] > 1e-12 { near[k] / rho[k] } else { 1.0 }
+                if skin[k] != 0.0 { part[j] *= exact_exp(FOLD_SPREAD * skin_grain(place.x(k), place.y(k), born[k], [1.5 * FOLD_LAMBDAS * lam_mm, 0.75 * FOLD_LAMBDAS * lam_mm], SKIN_FOLD_SEED)) }
+            }
+        }
+
+        // The ripple settles to even height on a coarse grid, then folds are traced through it.
+        let cm = skin_down(skin, pw, sb, r, cg)
+        let cv = skin_down(shape, pw, sb, r, cg)
+        let cs = skin_down(sig, pw, sb, r, cg)
+        for i in 0..cs.len() { cs[i] /= rf }
+        let relax = SkinRelax {
+            g: cg, p1: GaussPlan.new(cs, 1.0), p2: GaussPlan.new(cs, 2.0), cm: cm.clone(), c1: [], c2: [], cmr: [], t: SkinBlur { b: BlurScratch.new(), tmp: [] }, near: [], far: [], mean: [],
+        }
+        let cb = Rect.of(0, 0, cg.w, cg.h)
+        relax.p1.apply(cm, cg, cb, mut relax.t.tmp, mut relax.c1)
+        relax.p2.apply(cm, cg, cb, mut relax.t.tmp, mut relax.c2)
+        cg.blur2(mut relax.t, cm, 2, mut relax.cmr)
+        for _ in 0..SKIN_SETTLE - FOLD_SETTLE { relax.settle(mut cv) }
+        let fold_need = need.clone()
+        for k in 0..pn { fold_need[k] = fmax(fold_need[k], 0.0) }
+        let n0 = skin_down(fold_need, pw, sb, r, cg)
+        let folds = skin_trace_folds(cg, cv, cm, n0, skin_down(grows, pw, sb, r, cg), skin_down(shape, pw, sb, r, cg), skin_down(press, pw, sb, r, cg), skin_down(held, pw, sb, r, cg))
+        skin_pin(mut cv, folds, cm)
+        for _ in 0..FOLD_SETTLE {
+            relax.settle(mut cv)
+            skin_pin(mut cv, folds, cm)
+        }
+        for y in 0..ph {
+            for x in 0..pw {
+                let k = y * pw + x
+                fold_need[k] = need[k]
+                if skin[k] == 0.0 || y < sb.y0 || y >= sb.y1 || x < sb.x0 || x >= sb.x1 { continue }
+                let i = (y - sb.y0) / r * cg.w + (x - sb.x0) / r
+                let keep: f32 = if n0[i] > 0.0 { folds.left[i] / n0[i] } else { 1.0 }
+                let v0 = if folds.near[i] < BAND_LAMBDA { fmax(need[k], 0.0) } else { need[k] }
+                fold_need[k] = (if v0 > 0.0 { v0 * keep } else { v0 }) + folds.dep[i]
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut shape, rows) { q, part =>
+            for j in 0..part.len() {
+                let x = j % pw
+                let y = q * rows / pw + j / pw
+                if y < sb.y0 || y >= sb.y1 || x < sb.x0 || x >= sb.x1 { continue }
+                part[j] = skin[y * pw + x] * cg.bilinear(cv, fmax(((x - sb.x0).to_f32() + 0.5) / rf - 0.5, 0.0), fmax(((y - sb.y0).to_f32() + 0.5) / rf - 0.5, 0.0))
+            }
+        }
+
+        // Ripples lean across the lie of the surface below them.
+        g.gradient(shape, inv, mut px, mut py)
+        skin_mul3(mut dot, inner, px, px)
+        g.blur2(mut t, dot, 4 * r, mut near)
+        skin_mul3(mut dot, inner, py, py)
+        g.blur2(mut t, dot, 4 * r, mut far)
+        skin_mul3(mut dot, inner, px, py)
+        g.blur2(mut t, dot, 4 * r, mut rho)
+        let rb = SKIN_BEND * r
+        let a1: Vec<f32> = []
+        let a2: Vec<f32> = []
+        let s1: Vec<f32> = []
+        let s2: Vec<f32> = []
+        skin_mul(mut dot, skin, z)
+        g.blur2(mut t, dot, rb, mut a1)
+        g.blur2(mut t, dot, 2 * rb, mut a2)
+        g.blur2(mut t, skin, rb, mut s1)
+        g.blur2(mut t, skin, 2 * rb, mut s2)
+        for k in 0..pn { a1[k] = skin_diff_norm(a1[k], s1[k], a2[k], s2[k]) }
+        let lift: [f32] = a1
+        let sum: f64 = 0.0
+        let count: u64 = 0
+        let wa: f64 = 0.0
+        let wb: f64 = 0.0
+        let wc: f64 = 0.0
+        for y in sb.y0..sb.y1 {
+            for k in y * pw + sb.x0..y * pw + sb.x1 {
+                if skin[k] <= 0.0 { continue }
+                sum += lift[k].to_f64() * lift[k].to_f64()
+                count += 1
+                wa += near[k].to_f64()
+                wb += far[k].to_f64()
+                wc += rho[k].to_f64()
+            }
+        }
+        let spread: f32 = if count > 0 { (sum / count.to_f64()).sqrt().to_f32() } else { 0.0 }
+        let th0 = (0.5 * (2.0 * wc).atan2(wa - wb)).to_f32()
+        let settled = shape.clone()
+        std.tasks.par_for_chunks_mut(mut shape, rows) { q, part =>
+            for j in 0..part.len() {
+                let x = j % pw
+                let y = q * rows / pw + j / pw
+                if y < sb.y0 || y >= sb.y1 || x < sb.x0 || x >= sb.x1 { continue }
+                let k = y * pw + x
+                let a = near[k]
+                let b = far[k]
+                let half = (0.25 * (a - b) * (a - b) + rho[k] * rho[k]).sqrt()
+                let big = 0.5 * (a + b) + half
+                let small = 0.5 * (a + b) - half
+                if skin[k] == 0.0 || big <= 0.0 || spread <= 0.0 { continue }
+                let sin2 = fclamp((big - fmax(small, 0.0)) / (2.0 * big), 0.0, 0.49)
+                let th = 0.5 * (2.0 * rho[k]).atan2(a - b)
+                if exact_sin_cos(th - th0).1 < 0.0 { th += std.f32.PI }
+                let u = (sin2 / (1.0 - sin2)).sqrt() * rb.to_f32() * BAND_LAMBDA / std.f32.TAU * lift[k] / spread
+                let (st, ct) = exact_sin_cos(th)
+                part[j] = skin[k] * g.bilinear(settled, x.to_f32() + u * ct, y.to_f32() + u * st)
+            }
+        }
+        gp1.apply(shape, g, sb, mut px, mut near)
+        gp2.apply(shape, g, sb, mut px, mut far)
+        for y in sb.y0..sb.y1 { for k in y * pw + sb.x0..y * pw + sb.x1 { shape[k] = skin[k] * skin_diff_norm(near[k], zr[k], far[k], wrinkled[k]) } }
+        g.rms_slope(mut t, shape, inv, inner, fold, mut px, mut py, mut dot, mut far, mut wrinkled)
+        for k in 0..pn { dot[k] = if far[k] > 0.0 { inner[k] * (px[k] * wx[k] + py[k] * wy[k]) / far[k] } else { 0.0 } }
+        g.blur_norm(mut t, dot, mi, 2 * r, mut rho)
+
+        // Where the bed has yielded the skin slides back flat between crests.
+        skin_mul3(mut dot, inner, shape, shape)
+        g.blur_norm(mut t, dot, mi, 2 * r, mut rms)
+        for j in 0..soft.len() {
+            let p = at[j]
+            let v = fmax(shape[p].abs() - soft[j].gives * fmax(rms[p], 0.0).sqrt(), 0.0)
+            shape[p] = if shape[p] < 0.0 { -v } else { v }
+        }
+        g.rms_slope(mut t, shape, inv, inner, fold, mut px, mut py, mut dot, mut rms, mut wrinkled)
+        g.blur2(mut t, need, 2 * r, mut dot)
+        for k in 0..pn { m2r[k] = if dot[k] > 0.0 && skin[k] > 0.0 { 1.0 } else { 0.0 } }
+        g.blur2(mut t, m2r, 2 * r, mut mr)
+        g.blur2(mut t, fold_need, 2 * r, mut dot)
+        let cap = SKIN_TALL * BAND_LAMBDA * rf * dx_um * 0.707_106_77 / std.f32.PI
+        for j in 0..soft.len() {
+            let p = at[j]
+            if soft[j].share(r) == 0.0 { continue }
+            let delta = dot[p]
+            let relieved = need[p] > 0.0 && mr[p] > 0.0
+            if delta <= 0.0 && !relieved { continue }
+            let along = fmax(rho[p], 0.0)
+            let a: f32 = if delta > 0.0 && far[p] > 0.0 { (along * along + delta).sqrt() - along } else { 0.0 }
+            let gave: f32 = if far[p] > 0.0 { sq(fmin(rms[p] / far[p], 1.0)) } else { 0.0 }
+            if a != 0.0 {
+                dw[p] += a * fclamp(shape[p] / far[p], -cap, cap)
+                msq[p] += gave * delta
+            }
+            took.push(SkinTook { j, relieved, asked: gave * need[p] })
+        }
+    }
+    for j in 0..soft.len() {
+        let m = msq[at[j]].sqrt()
+        c.skin.pool[soft[j].at.to_u64()].slope = if m > 0.0 { m } else { SKIN_FLAT }
+    }
+    if took.len() > 0 { c.skin_rise(soft, at, whole, wf, took, mut dw) }
+}
+@inline @overflow(wrap) priv fn skin_film_seed(born: f32) -> u64 { skin_cell(born) * SKIN_FILM_STEP }
+
+/// Raises and lowers the skin by `dw`, moving no volume, and takes the relief off the push.
+priv fn Canvas.skin_rise(mut c: Canvas, soft: [SkinSite], at: [u64], whole: [u64], wf: [f32], took: [SkinTook], mut dw: [f32]) {
+    let js: Vec<u64> = Vec.from_fn(took.len()) { i => took[i].j }
+    js.sort_u64()
+    js.dedup()
+    let moved: Vec<u64> = Vec.from_fn(js.len()) { i => at[js[i]] }
+    let least: Vec<f32> = Vec.from_fn(js.len()) { i => soft[js[i]].floor - wf[at[js[i]]] }
+    skin_conserve(mut dw, moved, least)
+    for q in took {
+        let own = soft[q.j].at
+        let relief: f32 = if q.relieved { 0.5 * SKIN_PA / (1.0 - SKIN_NU * SKIN_NU) * q.asked * 1e-6 } else { 0.0 }
+        let k = c.skin.top[whole[q.j]]
+        while k != SKIN_NONE {
+            let p = c.skin.pool[k.to_u64()]
+            c.skin.pool[k.to_u64()].n = fmax(p.n - relief * (if k == own { p.s } else { p.h + p.w }), 0.0)
+            if k == own { break }
+            k = p.below
+        }
+    }
+    for j in js {
+        let d = dw[at[j]]
+        if d != 0.0 {
+            c.skin.pool[soft[j].at.to_u64()].w += d
+            c.height[whole[j]] += d
+        }
+    }
+    c.surf_gen += 1
+}

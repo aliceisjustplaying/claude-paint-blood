@@ -1,0 +1,334 @@
+/// Writes any state to bytes and reads it back.
+///
+/// `@derive(keep.Keep)` on a struct or enum covers every field it has or will get; a field whose type
+/// can't be kept is refused when the package is checked. The format has no names and no versions: whoever
+/// stores the bytes puts the program's own hash beside them (see easel's saves).
+///
+/// Big states are written by several tasks at once. Each task walks the whole value and writes its own
+/// share of every long list, so the derived code stays plain: `save` is told by `Out` what to skip.
+namespace keep
+
+@derive(Copy)
+pub struct Bad { pub at: u64 }
+
+/// Raw bytes in one compressed frame.
+const FRAME: u64 = 2097152
+/// A list this large in memory is shared out between the tasks.
+const SHARED: u64 = 4096
+
+@deriver(keep.derive_keep, uses: [keep.Bad, keep.no_twin, keep.In, keep.Out, keep.Out.tag, keep.In.tag])
+pub trait Keep {
+    fn save(x: Self, mut out: Out)
+    fn load(mut r: In) -> Self fails { Bad }
+    /// Whether two are known to be the same to the bit: a run of the same value in a long list is written once, and
+    /// read back as twins of the first. A derived type never knows.
+    fn same(a: Self, b: Self) -> bool
+    fn twin(x: Self) -> Self fails { Bad }
+}
+
+pub fn no_twin<T>(x: T) -> T fails { Bad } { fail Bad { at: 0 } }
+
+/// Where one task writes. `share` of `shares`; `depth` is above 0 inside an element it owns. `raw` is a frame being
+/// filled, `at` bytes so far, with room past its end for any one value.
+pub struct Out { share: u64, shares: u64, depth: u64, plain: bool, raw: Vec<u8>, at: u64, done: std.bytes.Bytes }
+pub fn Out.new(share: u64, shares: u64) -> Out { Out { share, shares, depth: 0, plain: false, raw: Vec.filled(4096, 0), at: 0, done: std.bytes.Bytes.new() } }
+@inline fn Out.on(o: Out) -> bool { o.depth > 0 || o.share == 0 }
+/// Makes sure 8 bytes more fit.
+@inline fn Out.room(mut o: Out) { if o.at + 8 > o.raw.len() { o.more() } }
+@cold fn Out.more(mut o: Out) {
+    if o.raw.len() >= FRAME { o.frame(); return }
+    let wider: Vec<u8> = Vec.filled(o.raw.len() * 8, 0)
+    for i in 0..o.at { wider[i] = o.raw[i] }
+    o.raw = move wider
+}
+@cold fn Out.frame(mut o: Out) {
+    if o.at == 0 { return }
+    let raw = o.raw.view_of()[0..o.at]
+    o.done.push_u32_le(o.at.to_u32())
+    if o.plain {
+        o.done.push_u32_le(0)
+        o.done.push_bytes(raw)
+    } else {
+        let packed = std.compress.zstd.compress(raw)
+        o.done.push_u32_le(packed.len().to_u32())
+        o.done.push_bytes(packed)
+    }
+    o.at = 0
+}
+@inline pub fn Out.b1(mut o: Out, v: u8) { if o.on() { o.room(); o.raw[o.at] = v; o.at += 1 } }
+@inline pub fn Out.b4(mut o: Out, v: u32) { if o.on() { o.room(); std.bytes.store_u32_le_slice(mut o.raw, o.at, v); o.at += 4 } }
+@inline pub fn Out.b8(mut o: Out, v: u64) { if o.on() { o.room(); std.bytes.store_u64_le_slice(mut o.raw, o.at, v); o.at += 8 } }
+pub fn Out.tag(mut o: Out, v: u64) { o.b1(v.to_u8()) }
+/// The bytes one task wrote.
+pub fn Out.finish(move o: Out) -> Vec<u8> {
+    o.frame()
+    std.bytes.Bytes.into_vec(move o.done)
+}
+
+struct Stream { data: Vec<u8>, at: u64, raw: Vec<u8>, pos: u64 }
+fn Stream.refill(mut s: Stream) fails { Bad } {
+    if s.at + 8 > s.data.len() { fail Bad { at: s.at } }
+    let n = le32(s.data, s.at)
+    let packed = le32(s.data, s.at + 4)
+    let from = s.at + 8
+    if n > FRAME + 64 || packed > s.data.len() - from { fail Bad { at: s.at } }
+    s.raw.clear()
+    if packed == 0 {
+        if n == 0 || n > s.data.len() - from { fail Bad { at: from } }
+        s.raw.push_bytes(s.data.view_of()[from..from + n])
+        s.at = from + n
+        s.pos = 0
+        return
+    }
+    let got = std.compress.zstd.decompress_into(s.data.view_of()[from..from + packed], n, mut s.raw) catch { _ => fail Bad { at: from } }
+    if got != n || n == 0 { fail Bad { at: from } }
+    s.at = from + packed
+    s.pos = 0
+}
+@inline fn le32(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24) }
+
+/// What the tasks wrote, read back in order.
+pub struct In { streams: Vec<Stream>, cur: u64, depth: u64 }
+pub fn In.new(move shares: Vec<Vec<u8>>) -> In {
+    let streams: Vec<Stream> = []
+    for data in move shares { streams.push(Stream { data, at: 0, raw: [], pos: 0 }) }
+    In { streams, cur: 0, depth: 0 }
+}
+/// Makes sure the next `n` bytes are there. A value never straddles two frames.
+@inline fn Stream.need(mut s: Stream, n: u64) fails { Bad } {
+    if s.pos + n > s.raw.len() { s.next_frame()? }
+}
+@cold fn Stream.next_frame(mut s: Stream) fails { Bad } {
+    if s.pos != s.raw.len() { fail Bad { at: s.at } }
+    s.refill()?
+}
+@inline fn Stream.take1(mut s: Stream) -> u8 fails { Bad } { s.need(1)?; let v = s.raw[s.pos]; s.pos += 1; v }
+@inline fn Stream.take4(mut s: Stream) -> u32 fails { Bad } {
+    s.need(4)?
+    if s.raw.len() < s.pos + 4 { fail Bad { at: s.at } }
+    let v = std.bytes.load_u32_le(s.raw, s.pos)
+    s.pos += 4
+    v
+}
+@inline fn Stream.take8(mut s: Stream) -> u64 fails { Bad } {
+    s.need(8)?
+    if s.raw.len() < s.pos + 8 { fail Bad { at: s.at } }
+    let v = std.bytes.load_u64_le(s.raw, s.pos)
+    s.pos += 8
+    v
+}
+@inline pub fn In.b1(mut r: In) -> u8 fails { Bad } { r.streams[r.cur].take1()? }
+@inline pub fn In.b4(mut r: In) -> u32 fails { Bad } { r.streams[r.cur].take4()? }
+@inline pub fn In.b8(mut r: In) -> u64 fails { Bad } { r.streams[r.cur].take8()? }
+pub fn In.tag(mut r: In) -> u64 fails { Bad } { r.b1()?.to_u64() }
+/// Fails unless every byte was read.
+pub fn In.finish(move r: In) fails { Bad } {
+    for s in r.streams { if s.at != s.data.len() || s.pos != s.raw.len() { fail Bad { at: s.at } } }
+}
+
+/// The shares of a value, one a task.
+pub fn shares<T: Keep>(x: T, n: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } { shares_as(x, 0, n, n, false) }
+/// Shares `from..to` of `n`, not compressed: quicker, for what is soon read back or thrown away.
+pub fn plain_shares<T: Keep>(x: T, from: u64, to: u64, n: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } { shares_as(x, from, to, n, true) }
+fn shares_as<T: Keep>(x: T, from: u64, to: u64, n: u64, plain: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let each: Vec<u64> = Vec.from_fn(to - from) { i => from + i }
+    std.tasks.par_map_dynamic(each, 1) { i => {
+        let o = Out.new(i, n)
+        o.plain = plain
+        x.save(mut o)
+        Out.finish(move o)
+    } }
+}
+pub fn from_shares<T: Keep>(move shares: Vec<Vec<u8>>) -> T fails { Bad } {
+    if shares.is_empty() { fail Bad { at: 0 } }
+    let r = In.new(move shares)
+    let x: T = Keep.load(mut r)?
+    In.finish(move r)?
+    x
+}
+/// Small states in one piece.
+pub fn bytes<T: Keep>(x: T) -> Vec<u8> {
+    let o = Out.new(0, 1)
+    x.save(mut o)
+    Out.finish(move o)
+}
+pub fn from_bytes<T: Keep>(move b: Vec<u8>) -> T fails { Bad } { from_shares([move b])? }
+
+impl Keep for u8 { fn save(x: u8, mut out: Out) { out.b1(x) } fn load(mut r: In) -> u8 fails { Bad } { r.b1()? } fn same(a: u8, b: u8) -> bool { a == b } fn twin(x: u8) -> u8 fails { Bad } { x } }
+impl Keep for bool { fn save(x: bool, mut out: Out) { out.b1(if x { 1 } else { 0 }) } fn load(mut r: In) -> bool fails { Bad } { r.b1()? != 0 } fn same(a: bool, b: bool) -> bool { a == b } fn twin(x: bool) -> bool fails { Bad } { x } }
+impl Keep for u16 { fn save(x: u16, mut out: Out) { out.b4(x.to_u32()) } fn load(mut r: In) -> u16 fails { Bad } { r.b4()?.to_u16() } fn same(a: u16, b: u16) -> bool { a == b } fn twin(x: u16) -> u16 fails { Bad } { x } }
+impl Keep for u32 { fn save(x: u32, mut out: Out) { out.b4(x) } fn load(mut r: In) -> u32 fails { Bad } { r.b4()? } fn same(a: u32, b: u32) -> bool { a == b } fn twin(x: u32) -> u32 fails { Bad } { x } }
+impl Keep for i32 { fn save(x: i32, mut out: Out) { out.b4(x.to_u32()) } fn load(mut r: In) -> i32 fails { Bad } { r.b4()?.to_i32() } fn same(a: i32, b: i32) -> bool { a == b } fn twin(x: i32) -> i32 fails { Bad } { x } }
+impl Keep for u64 { fn save(x: u64, mut out: Out) { out.b8(x) } fn load(mut r: In) -> u64 fails { Bad } { r.b8()? } fn same(a: u64, b: u64) -> bool { a == b } fn twin(x: u64) -> u64 fails { Bad } { x } }
+impl Keep for i64 { fn save(x: i64, mut out: Out) { out.b8(x.to_u64()) } fn load(mut r: In) -> i64 fails { Bad } { r.b8()?.to_i64() } fn same(a: i64, b: i64) -> bool { a == b } fn twin(x: i64) -> i64 fails { Bad } { x } }
+impl Keep for f32 { fn save(x: f32, mut out: Out) { out.b4(x.to_bits()) } fn load(mut r: In) -> f32 fails { Bad } { f32.from_bits(r.b4()?) } fn same(a: f32, b: f32) -> bool { a.to_bits() == b.to_bits() } fn twin(x: f32) -> f32 fails { Bad } { x } }
+impl Keep for f64 { fn save(x: f64, mut out: Out) { out.b8(x.to_bits()) } fn load(mut r: In) -> f64 fails { Bad } { f64.from_bits(r.b8()?) } fn same(a: f64, b: f64) -> bool { a.to_bits() == b.to_bits() } fn twin(x: f64) -> f64 fails { Bad } { x } }
+impl Keep for str {
+    fn same(a: str, b: str) -> bool { false }
+    fn twin(x: str) -> str fails { Bad } { no_twin(x)? }
+    fn save(x: str, mut out: Out) { std.bytes.of_str(x).save(mut out) }
+    fn load(mut r: In) -> str fails { Bad } {
+        let b: Vec<u8> = Keep.load(mut r)?
+        std.text.from_utf8(b) catch { _ => fail Bad { at: 0 } }
+    }
+}
+impl<T: Keep> Keep for Option<T> {
+    fn same(a: Option<T>, b: Option<T>) -> bool { false }
+    fn twin(x: Option<T>) -> Option<T> fails { Bad } { no_twin(x)? }
+    fn save(x: Option<T>, mut out: Out) { match x { .None => out.b1(0), .Some(v) => { out.b1(1); v.save(mut out) } } }
+    fn load(mut r: In) -> Option<T> fails { Bad } { if r.b1()? == 0 { .None } else { .Some(Keep.load(mut r)?) } }
+}
+fn save_one<T: Keep>(v: T, mut out: Out) { v.save(mut out) }
+impl<T: Keep> Keep for Box<T> {
+    fn same(a: Box<T>, b: Box<T>) -> bool { false }
+    fn twin(x: Box<T>) -> Box<T> fails { Bad } { no_twin(x)? }
+    fn save(x: Box<T>, mut out: Out) { save_one<T>(x.view(), mut out) }
+    fn load(mut r: In) -> Box<T> fails { Bad } { Box.new(Keep.load(mut r)?) }
+}
+impl<A: Keep, B: Keep> Keep for (A, B) {
+    fn same(a: (A, B), b: (A, B)) -> bool { false }
+    fn twin(x: (A, B)) -> (A, B) fails { Bad } { no_twin(x)? }
+    fn save(x: (A, B), mut out: Out) { x.0.save(mut out); x.1.save(mut out) }
+    fn load(mut r: In) -> (A, B) fails { Bad } {
+        let a: A = Keep.load(mut r)?
+        let b: B = Keep.load(mut r)?
+        (a, b)
+    }
+}
+impl<A: Keep, B: Keep, C: Keep> Keep for (A, B, C) {
+    fn same(a: (A, B, C), b: (A, B, C)) -> bool { false }
+    fn twin(x: (A, B, C)) -> (A, B, C) fails { Bad } { no_twin(x)? }
+    fn save(x: (A, B, C), mut out: Out) { x.0.save(mut out); x.1.save(mut out); x.2.save(mut out) }
+    fn load(mut r: In) -> (A, B, C) fails { Bad } {
+        let a: A = Keep.load(mut r)?
+        let b: B = Keep.load(mut r)?
+        let c: C = Keep.load(mut r)?
+        (a, b, c)
+    }
+}
+/// Fewer repeats than this aren't worth a count.
+const RUN: u64 = 8
+/// Elements `lo..hi`: how many follow, how often the last of them comes again, and those that follow; and so on.
+fn save_runs<T: Keep>(x: [T], lo: u64, hi: u64, mut out: Out) {
+    let i = lo
+    while i < hi {
+        let from = i
+        let more: u64 = 0
+        i += 1
+        while i < hi {
+            if !x[i].same(x[i - 1]) { i += 1; continue }
+            let r: u64 = 1
+            while i + r < hi && x[i + r].same(x[i - 1]) { r += 1 }
+            if r >= RUN { more = r; break }
+            i += r
+        }
+        out.b8(i - from)
+        out.b8(more)
+        for k in from..i { x[k].save(mut out) }
+        i += more
+    }
+}
+fn load_runs<T: Keep>(mut x: Vec<T>, end: u64, mut r: In) fails { Bad } {
+    while x.len() < end {
+        let n = r.b8()?
+        let more = r.b8()?
+        if n == 0 || n > end - x.len() || more > end - x.len() - n { fail Bad { at: 0 } }
+        for _i in 0..n { x.push(Keep.load(mut r)?) }
+        for _i in 0..more {
+            let t = x[x.len() - 1].twin()?
+            x.push(move t)
+        }
+    }
+}
+/// A long list is shared out; a short one is walked by every task, for the long lists inside it.
+impl<T: Keep> Keep for Vec<T> {
+    fn same(a: Vec<T>, b: Vec<T>) -> bool { false }
+    fn twin(x: Vec<T>) -> Vec<T> fails { Bad } { no_twin(x)? }
+    fn save(x: Vec<T>, mut out: Out) {
+        let n = x.len()
+        out.b8(n)
+        if out.depth == 0 && n * std.mem.size_of<T>() >= SHARED {
+            out.depth = 1
+            save_runs(x, n * out.share / out.shares, n * (out.share + 1) / out.shares, mut out)
+            out.depth = 0
+        } else {
+            for v in x { v.save(mut out) }
+        }
+    }
+    fn load(mut r: In) -> Vec<T> fails { Bad } {
+        let n = r.b8()?
+        let size = std.mem.size_of<T>()
+        if n > 1 << 33 { fail Bad { at: 0 } }
+        let x: Vec<T> = Vec.with_capacity(if n * size < 1 << 30 { n } else { 0 })
+        if r.depth == 0 && n * size >= SHARED {
+            r.depth = 1
+            let shares = r.streams.len()
+            for s in 0..shares {
+                r.cur = s
+                load_runs(mut x, n * (s + 1) / shares, mut r)?
+            }
+            r.cur = 0
+            r.depth = 0
+        } else {
+            for _i in 0..n { x.push(Keep.load(mut r)?) }
+        }
+        x
+    }
+}
+impl Keep for [f32; 2] { fn save(x: [f32; 2], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 2] fails { Bad } { let x: [f32; 2] = [0.0; 2]; for i in 0..2 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 2], b: [f32; 2]) -> bool { let d: u32 = 0; for i in 0..2 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 2]) -> [f32; 2] fails { Bad } { x } }
+impl Keep for [f32; 3] { fn save(x: [f32; 3], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 3] fails { Bad } { let x: [f32; 3] = [0.0; 3]; for i in 0..3 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 3], b: [f32; 3]) -> bool { let d: u32 = 0; for i in 0..3 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 3]) -> [f32; 3] fails { Bad } { x } }
+impl Keep for [f32; 4] { fn save(x: [f32; 4], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 4] fails { Bad } { let x: [f32; 4] = [0.0; 4]; for i in 0..4 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 4], b: [f32; 4]) -> bool { let d: u32 = 0; for i in 0..4 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 4]) -> [f32; 4] fails { Bad } { x } }
+impl Keep for [f32; 5] { fn save(x: [f32; 5], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 5] fails { Bad } { let x: [f32; 5] = [0.0; 5]; for i in 0..5 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 5], b: [f32; 5]) -> bool { let d: u32 = 0; for i in 0..5 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 5]) -> [f32; 5] fails { Bad } { x } }
+impl Keep for [f32; 6] { fn save(x: [f32; 6], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 6] fails { Bad } { let x: [f32; 6] = [0.0; 6]; for i in 0..6 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 6], b: [f32; 6]) -> bool { let d: u32 = 0; for i in 0..6 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 6]) -> [f32; 6] fails { Bad } { x } }
+impl Keep for [f32; 8] { fn save(x: [f32; 8], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 8] fails { Bad } { let x: [f32; 8] = [0.0; 8]; for i in 0..8 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 8], b: [f32; 8]) -> bool { let d: u32 = 0; for i in 0..8 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 8]) -> [f32; 8] fails { Bad } { x } }
+impl Keep for [f32; 10] { fn save(x: [f32; 10], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 10] fails { Bad } { let x: [f32; 10] = [0.0; 10]; for i in 0..10 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 10], b: [f32; 10]) -> bool { let d: u32 = 0; for i in 0..10 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 10]) -> [f32; 10] fails { Bad } { x } }
+impl Keep for [f32; 12] { fn save(x: [f32; 12], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 12] fails { Bad } { let x: [f32; 12] = [0.0; 12]; for i in 0..12 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 12], b: [f32; 12]) -> bool { let d: u32 = 0; for i in 0..12 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 12]) -> [f32; 12] fails { Bad } { x } }
+impl Keep for [f32; 16] { fn save(x: [f32; 16], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 16] fails { Bad } { let x: [f32; 16] = [0.0; 16]; for i in 0..16 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 16], b: [f32; 16]) -> bool { let d: u32 = 0; for i in 0..16 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 16]) -> [f32; 16] fails { Bad } { x } }
+impl Keep for [f32; 31] { fn save(x: [f32; 31], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 31] fails { Bad } { let x: [f32; 31] = [0.0; 31]; for i in 0..31 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 31], b: [f32; 31]) -> bool { let d: u32 = 0; for i in 0..31 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 31]) -> [f32; 31] fails { Bad } { x } }
+impl Keep for [f32; 34] { fn save(x: [f32; 34], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 34] fails { Bad } { let x: [f32; 34] = [0.0; 34]; for i in 0..34 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 34], b: [f32; 34]) -> bool { let d: u32 = 0; for i in 0..34 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 34]) -> [f32; 34] fails { Bad } { x } }
+impl Keep for [f32; 36] { fn save(x: [f32; 36], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 36] fails { Bad } { let x: [f32; 36] = [0.0; 36]; for i in 0..36 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 36], b: [f32; 36]) -> bool { let d: u32 = 0; for i in 0..36 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 36]) -> [f32; 36] fails { Bad } { x } }
+impl Keep for [u32; 2] { fn save(x: [u32; 2], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [u32; 2] fails { Bad } { let x: [u32; 2] = [0; 2]; for i in 0..2 { x[i] = Keep.load(mut r)? }; x } fn same(a: [u32; 2], b: [u32; 2]) -> bool { let d: u32 = 0; for i in 0..2 { d |= a[i] ^ b[i] }; d == 0 } fn twin(x: [u32; 2]) -> [u32; 2] fails { Bad } { x } }
+impl Keep for [u32; 3] { fn save(x: [u32; 3], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [u32; 3] fails { Bad } { let x: [u32; 3] = [0; 3]; for i in 0..3 { x[i] = Keep.load(mut r)? }; x } fn same(a: [u32; 3], b: [u32; 3]) -> bool { let d: u32 = 0; for i in 0..3 { d |= a[i] ^ b[i] }; d == 0 } fn twin(x: [u32; 3]) -> [u32; 3] fails { Bad } { x } }
+impl Keep for [u32; 4] { fn save(x: [u32; 4], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [u32; 4] fails { Bad } { let x: [u32; 4] = [0; 4]; for i in 0..4 { x[i] = Keep.load(mut r)? }; x } fn same(a: [u32; 4], b: [u32; 4]) -> bool { let d: u32 = 0; for i in 0..4 { d |= a[i] ^ b[i] }; d == 0 } fn twin(x: [u32; 4]) -> [u32; 4] fails { Bad } { x } }
+impl Keep for [u64; 2] { fn save(x: [u64; 2], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [u64; 2] fails { Bad } { let x: [u64; 2] = [0; 2]; for i in 0..2 { x[i] = Keep.load(mut r)? }; x } fn same(a: [u64; 2], b: [u64; 2]) -> bool { let d: u64 = 0; for i in 0..2 { d |= a[i] ^ b[i] }; d == 0 } fn twin(x: [u64; 2]) -> [u64; 2] fails { Bad } { x } }
+impl Keep for [u64; 3] { fn save(x: [u64; 3], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [u64; 3] fails { Bad } { let x: [u64; 3] = [0; 3]; for i in 0..3 { x[i] = Keep.load(mut r)? }; x } fn same(a: [u64; 3], b: [u64; 3]) -> bool { let d: u64 = 0; for i in 0..3 { d |= a[i] ^ b[i] }; d == 0 } fn twin(x: [u64; 3]) -> [u64; 3] fails { Bad } { x } }
+impl Keep for [u64; 4] { fn save(x: [u64; 4], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [u64; 4] fails { Bad } { let x: [u64; 4] = [0; 4]; for i in 0..4 { x[i] = Keep.load(mut r)? }; x } fn same(a: [u64; 4], b: [u64; 4]) -> bool { let d: u64 = 0; for i in 0..4 { d |= a[i] ^ b[i] }; d == 0 } fn twin(x: [u64; 4]) -> [u64; 4] fails { Bad } { x } }
+impl Keep for [f64; 2] { fn save(x: [f64; 2], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f64; 2] fails { Bad } { let x: [f64; 2] = [0.0; 2]; for i in 0..2 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f64; 2], b: [f64; 2]) -> bool { let d: u64 = 0; for i in 0..2 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f64; 2]) -> [f64; 2] fails { Bad } { x } }
+impl Keep for [f64; 3] { fn save(x: [f64; 3], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f64; 3] fails { Bad } { let x: [f64; 3] = [0.0; 3]; for i in 0..3 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f64; 3], b: [f64; 3]) -> bool { let d: u64 = 0; for i in 0..3 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f64; 3]) -> [f64; 3] fails { Bad } { x } }
+impl Keep for [f64; 4] { fn save(x: [f64; 4], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f64; 4] fails { Bad } { let x: [f64; 4] = [0.0; 4]; for i in 0..4 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f64; 4], b: [f64; 4]) -> bool { let d: u64 = 0; for i in 0..4 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f64; 4]) -> [f64; 4] fails { Bad } { x } }
+impl Keep for [f32; 38] { fn save(x: [f32; 38], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 38] fails { Bad } { let x: [f32; 38] = [0.0; 38]; for i in 0..38 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 38], b: [f32; 38]) -> bool { let d: u32 = 0; for i in 0..38 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 38]) -> [f32; 38] fails { Bad } { x } }
+impl Keep for [f32; 41] { fn save(x: [f32; 41], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 41] fails { Bad } { let x: [f32; 41] = [0.0; 41]; for i in 0..41 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 41], b: [f32; 41]) -> bool { let d: u32 = 0; for i in 0..41 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 41]) -> [f32; 41] fails { Bad } { x } }
+impl Keep for [f32; 44] { fn save(x: [f32; 44], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 44] fails { Bad } { let x: [f32; 44] = [0.0; 44]; for i in 0..44 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 44], b: [f32; 44]) -> bool { let d: u32 = 0; for i in 0..44 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 44]) -> [f32; 44] fails { Bad } { x } }
+impl Keep for [f32; 48] { fn save(x: [f32; 48], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 48] fails { Bad } { let x: [f32; 48] = [0.0; 48]; for i in 0..48 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 48], b: [f32; 48]) -> bool { let d: u32 = 0; for i in 0..48 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 48]) -> [f32; 48] fails { Bad } { x } }
+impl Keep for [f32; 54] { fn save(x: [f32; 54], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [f32; 54] fails { Bad } { let x: [f32; 54] = [0.0; 54]; for i in 0..54 { x[i] = Keep.load(mut r)? }; x } fn same(a: [f32; 54], b: [f32; 54]) -> bool { let d: u32 = 0; for i in 0..54 { d |= a[i].to_bits() ^ b[i].to_bits() }; d == 0 } fn twin(x: [f32; 54]) -> [f32; 54] fails { Bad } { x } }
+impl Keep for [u8; 256] { fn save(x: [u8; 256], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [u8; 256] fails { Bad } { let x: [u8; 256] = [0; 256]; for i in 0..256 { x[i] = Keep.load(mut r)? }; x } fn same(a: [u8; 256], b: [u8; 256]) -> bool { let d: u8 = 0; for i in 0..256 { d |= a[i] ^ b[i] }; d == 0 } fn twin(x: [u8; 256]) -> [u8; 256] fails { Bad } { x } }
+impl Keep for [[f32; 3]; 3] { fn same(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> bool { false } fn twin(x: [[f32; 3]; 3]) -> [[f32; 3]; 3] fails { Bad } { x } fn save(x: [[f32; 3]; 3], mut out: Out) { for v in x { v.save(mut out) } } fn load(mut r: In) -> [[f32; 3]; 3] fails { Bad } { let x: [[f32; 3]; 3] = [[0.0; 3]; 3]; for i in 0..3 { x[i] = Keep.load(mut r)? }; x } }
+
+@derive(Keep, Eq) struct Inner { a: f32, n: Vec<u32>, tag: Option<str> }
+@derive(Keep, Eq) enum Pick { None, One(u64), Two { x: f64, y: [f32; 3] } }
+@derive(Keep, Eq) struct Outer { boxed: Box<Inner>, big: Vec<f32>, rows: Vec<Inner>, few: Vec<Vec<f32>>, picks: Vec<Pick>, pair: (u32, bool), last: str }
+test "a value comes back the same from one task and from many" {
+    provide { std.tasks.PoolTasks } {
+        let o = Outer {
+            boxed: Box.new(Inner { a: 4.0, n: [9], tag: .None })
+            big: Vec.from_fn(100000) { i => i.to_f32() * 0.25 }
+            rows: Vec.from_fn(9000) { i => Inner { a: i.to_f32(), n: Vec.from_fn(i % 4) { k => k.to_u32() }, tag: if i % 3 == 0 { Option.None } else { Option.Some("t$i") } } }
+            few: Vec.from_fn(5) { i => Vec.from_fn(20000 * i) { k => k.to_f32() } }
+            picks: [Pick.None, Pick.One(7), Pick.Two { x: -0.5, y: [1.0, 2.0, 3.0] }]
+            pair: (3, true), last: "end é",
+        }
+        for i in 300..90000 { o.big[i] = if i % 20000 < 9 { -0.0 } else { 2.5 } }
+        for n in [1u64, 2, 7, 16] {
+            let back: Outer = from_shares(shares(o, n))?
+            assert back == o
+            let plain: Outer = from_shares(plain_shares(o, 0, n, n))?
+            assert plain == o && plain.big[20003].to_bits() == o.big[20003].to_bits()
+        }
+        let b: Outer = from_bytes(bytes(o))?
+        assert b == o
+        let cut = bytes(o)
+        cut.truncate(cut.len() - 3)
+        let r: Result<Outer, Bad> = try from_bytes(move cut)
+        assert r.is_err()
+    }
+}

@@ -1,0 +1,68 @@
+/// `lose(region, {pile=, ...})`: lightly loaded strokes dragged across a region's edge, so that it is lost in places.
+namespace easel
+
+/// One stroke across an edge: where it starts, bends and ends.
+fn lose_stroke(p: paint.EdgePt, q: f32, reach: (f32, f32), w: f32, angle: Option<f32>, mut rng: paint.Rng) -> Vec<paint.Pt> {
+    let side: f32 = if rng.f() < 0.5 { 1.0 } else { -1.0 }
+    let d = p.n
+    if angle is .Some(a) {
+        let (sn, c) = paint.exact_sin_cos(a)
+        d = if c * p.n.x + sn * p.n.y >= 0.0 { paint.pt(c, sn) } else { paint.pt(-c, -sn) }
+    } else {
+        let (sn, c) = paint.exact_sin_cos(paint.fclamp(0.45 + 0.15 * rng.normal(), 0.2, 0.8))
+        d = paint.pt(-p.n.y * side * c + p.n.x * sn, p.n.x * side * c + p.n.y * sn)
+    }
+    let across = paint.fmax(d.x * p.n.x + d.y * p.n.y, 0.15)
+    let a = paint.fmin(reach.0 * rng.range(0.5, 1.2) / across, 6.0 * w)
+    let b = paint.fmin(reach.1 * rng.range(0.4, 1.1) * (0.5 + 0.5 * q) / across, 8.0 * w)
+    let from = paint.pt(p.at.x - d.x * a, p.at.y - d.y * a)
+    let to = paint.pt(p.at.x + d.x * b, p.at.y + d.y * b)
+    let bow = rng.normal() * 0.06 * (a + b)
+    [from, paint.pt(0.5 * (from.x + to.x) - d.y * bow, 0.5 * (from.y + to.y) + d.x * bow), to]
+}
+@overflow(wrap)
+fn Studio.lose(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let o = opt_table(l, 1)? ?? .Nil
+    let area = s.paint_mask_of(l.arg(0))?
+    if !(o is .Nil) { check_keys(l, o, ["pile", "where", "tool", "reach", "load", "pressure", "angle", "every", "seed"], "lose")? }
+    s.need_canvas()?
+    let tv = field(l, o, "tool")
+    let tool = if tv is .Nil { paint.Tool.filbert(4.0) } else { s.tool_of(l, tv)? }
+    tool.validate()?
+    let w = tool.width
+    let seed = s.seed_of(l, o)?
+    let (b, _) = support(area, 4.0 * w + 20.0)
+    let where = field(l, o, "where")
+    let q = if where is .Nil { paint.Mask.full(area.f) } else { s.edge_quality(mut l, where, area, b, seed ^ 0x105E)? }
+    let reach = pair(l, o, "reach")? ?? (0.8 * w, 1.2 * w)
+    if !(reach.0 >= 0.0 && reach.1 > 0.0) { fail bad("lose: reach={out, in} in units, out ≥ 0, in > 0") }
+    let load = paint.fclamp(num(l, o, "load")? ?? 0.2, 0.01, 1.0)
+    let pressure = pair(l, o, "pressure")? ?? (0.35, 0.02)
+    let every = paint.fmax(num(l, o, "every")? ?? 1.2, 0.2)
+    let angle = num(l, o, "angle")?
+    let pile = s.visit_pile(field(l, o, "pile"), "lose", 0.5, [])?
+    let jitter = s.style.mix_jitter
+
+    let rng = paint.Rng.new(seed ^ 0x105E_ED6E)
+    let plans: Vec<Vec<paint.Pt>> = []
+    for line in paint.contours(area, paint.fmax(every * w, 0.5)) {
+        for p in line {
+            let k = paint.fclamp(q.sample(p.at.x, p.at.y), 0.0, 1.0)
+            if rng.f() >= k { continue }
+            plans.push(lose_stroke(p, k, reach, w, angle, mut rng))
+        }
+    }
+    let held = paint.Held.new(tool, seed ^ 0x5EED)
+    let n = plans.len()
+    for pts in move plans {
+        let own = paint.Rng.new(rng.next_u64())
+        held.wipe(0.9)
+        held.load(thinned(s.tubes.remix(pile.mix, jitter, mut own).laid(pile.medium), pile.thinner ?? 0.0), load)
+        s.trip(pile.mix.color)?
+        s.verb_begin(.Marks)?
+        s.edit()?
+        s.canvas.drag(mut held, paint.Gesture { pts, p0: pressure.0, p1: pressure.1, attack: 0.25, release: 0.6, swell: [] }, .Open)?
+        s.verb_end(.Marks)?
+    }
+    l.ret(.Int(n.to_i64()))
+}

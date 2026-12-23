@@ -1,0 +1,419 @@
+/// Tables laid out exactly as Lua 5.5 lays them out (ltable.c): what `#t` answers for a table with
+/// holes depends on the sizes of its parts, and those on where its keys hash.
+namespace lua
+
+@derive(Copy, bind.Pack)
+pub struct Node { pub key: Value, pub val: Value, pub next: i32 }
+
+@derive(bind.Pack)
+pub struct Table {
+    /// Keys 1 to `arr.len()`; `Nil` is empty.
+    pub arr: Vec<Value>
+    /// The hash part: a power of two, or nothing.
+    pub nodes: Vec<Node>
+    pub meta: u32
+    /// Where `#t` was last found.
+    pub hint: u32
+    /// Nodes from here up are taken.
+    pub last_free: u32
+    /// Bit i: this table as a metatable has no metamethod i (`TM_INDEX` to `TM_EQ`).
+    pub absent: u32
+    /// 0 for a freed table.
+    pub serial: u64
+}
+
+pub fn Table.new(serial: u64) -> Table { Table { arr: [], nodes: [], meta: NONE, hint: 0, last_free: 0, absent: 63, serial } }
+
+/// Bytes as Lua counts them.
+pub fn Table.bytes(t: Table) -> i64 { 72 + table_part_bytes(t.arr.len(), t.nodes.len()) }
+priv fn table_part_bytes(a: u64, n: u64) -> i64 {
+    let x: u64 = if a > 0 { a * 9 + 20 } else { 0 }
+    let y: u64 = if n > 0 { n * 24 + if n >= 8 { 24 } else { 16 } } else { 0 }
+    (x + y).to_i64()
+}
+
+/// The integer a float key stands for, if it is one.
+@inline
+pub fn exact_int(x: f64) -> Option<i64> {
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
+        let i = x.to_i64()
+        if i.to_f64() == x { return .Some(i) }
+    }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn table_hash_int(i: i64, size: u64) -> u64 {
+    let u = i.to_u64()
+    let m = (size - 1) | 1
+    if u <= 0x7fffffff { (u.to_u32() % m.to_u32()).to_u64() } else { u % m }
+}
+@overflow(wrap)
+priv fn table_hash_float(x: f64) -> u32 {
+    let (m, e) = frexp(x)
+    let n = m * 2147483648.0
+    if !(n >= -9223372036854775808.0 && n < 9223372036854775808.0) { return 0 }
+    let u = e.to_u32() + n.floor().to_i64().to_u32()
+    if u <= 0x7fffffff { u } else { ~u }
+}
+/// `x` as a fraction in [0.5, 1) and a power of two.
+pub fn frexp(x: f64) -> (f64, i32) {
+    if x == 0.0 || !x.is_finite() { return (x, 0) }
+    let b = x.to_bits()
+    let e = ((b >> 52) & 2047).to_i32()
+    if e == 0 {
+        let (m, e2) = frexp(x * 18014398509481984.0)
+        return (m, e2 - 54)
+    }
+    (std.f64.from_bits((b & 0x800fffffffffffff) | 0x3fe0000000000000), e - 1022)
+}
+
+/// Where a key would like to be.
+@overflow(wrap)
+priv fn Table.main_pos(t: Table, ss: Strings, k: Value) -> u64 {
+    let size = t.nodes.len()
+    match k {
+        .Str(s) => (ss.key_hash(s) & (size.to_u32() - 1)).to_u64()
+        .Int(i) => table_hash_int(i, size)
+        .Num(x) => table_hash_float(x).to_u64() % ((size - 1) | 1)
+        .Bool(b) => if b { 1 & (size - 1) } else { 0 }
+        .Table(i) => (i.to_u64() * 3 + 1) % ((size - 1) | 1)
+        .Fn(i) => (i.to_u64() * 3 + 2) % ((size - 1) | 1)
+        .Native(i) => (i.to_u64() * 5 + 3) % ((size - 1) | 1)
+        .User { kind, id } => (id.to_u64() * 7 + kind.to_u64()) % ((size - 1) | 1)
+        .Nil => 0
+    }
+}
+/// The node holding a key that is not an integer or an integral float; `nodes.len()` if none.
+@overflow(wrap)
+priv fn Table.find(t: Table, ss: Strings, k: Value) -> u64 {
+    let none = t.nodes.len()
+    if none == 0 { return 0 }
+    let n = t.main_pos(ss, k)
+    while true {
+        let nd = t.nodes[n]
+        if value_same(nd.key, k) { return n }
+        if nd.next == 0 { return none }
+        n += nd.next.to_i64().to_u64()
+    }
+    none
+}
+/// Raw equality of two values of the same kind (an integer is no float here).
+@inline(always)
+pub fn value_same(a: Value, b: Value) -> bool {
+    match a {
+        .Nil => b is .Nil
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Int(x) => if b is .Int(y) { x == y } else { false }
+        .Num(x) => if b is .Num(y) { x == y } else { false }
+        .Str(x) => if b is .Str(y) { x == y } else { false }
+        .Table(x) => if b is .Table(y) { x == y } else { false }
+        .Fn(x) => if b is .Fn(y) { x == y } else { false }
+        .Native(x) => if b is .Native(y) { x == y } else { false }
+        .User { kind, id } => if b is .User { kind: k2, id: i2 } { kind == k2 && id == i2 } else { false }
+    }
+}
+@overflow(wrap)
+priv fn Table.find_int(t: Table, i: i64) -> u64 {
+    let none = t.nodes.len()
+    if none == 0 { return 0 }
+    let n = table_hash_int(i, none)
+    while true {
+        if t.nodes[n].key is .Int(j) && j == i { return n }
+        let next = t.nodes[n].next
+        if next == 0 { return none }
+        n += next.to_i64().to_u64()
+    }
+    none
+}
+/// `hash` is the string's `key_hash`.
+@inline(always) @overflow(wrap)
+pub fn Table.find_str(t: Table, s: u32, hash: u32) -> u64 {
+    let none = t.nodes.len()
+    if none == 0 { return 0 }
+    let n = (hash & (none.to_u32() - 1)).to_u64()
+    while true {
+        if t.nodes[n].key is .Str(q) && q == s { return n }
+        let next = t.nodes[n].next
+        if next == 0 { return none }
+        n += next.to_i64().to_u64()
+    }
+    none
+}
+
+@inline @overflow(wrap)
+pub fn Table.get_int(t: Table, i: i64) -> Value {
+    let u = i.to_u64() - 1
+    if u < t.arr.len() { return t.arr[u] }
+    let n = t.find_int(i)
+    if n < t.nodes.len() { t.nodes[n].val } else { .Nil }
+}
+@inline
+pub fn Table.get_str(t: Table, ss: Strings, s: u32) -> Value {
+    if t.nodes.len() == 0 { return .Nil }
+    let n = t.find_str(s, ss.key_hash(s))
+    if n < t.nodes.len() { t.nodes[n].val } else { .Nil }
+}
+pub fn Table.get(t: Table, ss: Strings, k: Value) -> Value {
+    match k {
+        .Str(s) => t.get_str(ss, s)
+        .Int(i) => t.get_int(i)
+        .Nil => .Nil
+        .Num(x) => if exact_int(x) is .Some(i) { t.get_int(i) } else {
+            let n = t.find(ss, k)
+            if n < t.nodes.len() { t.nodes[n].val } else { .Nil }
+        }
+        _ => {
+            let n = t.find(ss, k)
+            if n < t.nodes.len() { t.nodes[n].val } else { .Nil }
+        }
+    }
+}
+
+/// Raw `t[k] = v`; `k` is not nil or NaN. Gives the change in the table's bytes.
+pub fn Table.set(mut t: Table, mut ss: Strings, k: Value, v: Value) -> i64 {
+    match k {
+        .Int(i) => t.set_int(ss, i, v)
+        .Num(x) => if exact_int(x) is .Some(i) { t.set_int(ss, i, v) } else { t.set_node(ss, t.find(ss, k), k, v) }
+        .Str(s) => {
+            ss.keep_hash(s)
+            t.absent = 0
+            t.set_node(ss, t.find_str(s, ss.objs[s].key), k, v)
+        }
+        _ => t.set_node(ss, t.find(ss, k), k, v)
+    }
+}
+@inline @overflow(wrap)
+pub fn Table.set_int(mut t: Table, ss: Strings, i: i64, v: Value) -> i64 {
+    let u = i.to_u64() - 1
+    if u < t.arr.len() {
+        t.arr[u] = v
+        return 0
+    }
+    t.set_node(ss, t.find_int(i), .Int(i), v)
+}
+@inline
+priv fn Table.set_node(mut t: Table, ss: Strings, n: u64, k: Value, v: Value) -> i64 {
+    if n < t.nodes.len() {
+        t.nodes[n].val = v
+        return 0
+    }
+    if v is .Nil { return 0 }
+    if t.insert(ss, k, v) { return 0 }
+    let before = table_part_bytes(t.arr.len(), t.nodes.len())
+    t.grow_for(ss, k)
+    t.put_fresh(ss, k, v)
+    table_part_bytes(t.arr.len(), t.nodes.len()) - before
+}
+
+priv fn Table.free_pos(mut t: Table) -> u64 {
+    let size = t.nodes.len()
+    if size >= 8 {
+        while t.last_free > 0 {
+            t.last_free -= 1
+            if t.nodes[t.last_free].key is .Nil { return t.last_free.to_u64() }
+        }
+    } else {
+        let i = size
+        while i > 0 {
+            i -= 1
+            if t.nodes[i].key is .Nil { return i }
+        }
+    }
+    size
+}
+/// Puts a new key in the hash part, if there is room.
+@overflow(wrap)
+priv fn Table.insert(mut t: Table, ss: Strings, k: Value, v: Value) -> bool {
+    if t.nodes.len() == 0 { return false }
+    let mp = t.main_pos(ss, k)
+    if !(t.nodes[mp].val is .Nil) {
+        let f = t.free_pos()
+        if f == t.nodes.len() { return false }
+        let other = t.main_pos(ss, t.nodes[mp].key)
+        if other != mp {
+            // the colliding node is out of its main position: move it to the free place
+            while other + t.nodes[other].next.to_i64().to_u64() != mp { other += t.nodes[other].next.to_i64().to_u64() }
+            t.nodes[other].next = (f - other).to_i32()
+            t.nodes[f] = t.nodes[mp]
+            if t.nodes[mp].next != 0 {
+                t.nodes[f].next += (mp - f).to_i32()
+                t.nodes[mp].next = 0
+            }
+            t.nodes[mp].val = .Nil
+        } else {
+            if t.nodes[mp].next != 0 { t.nodes[f].next = (mp + t.nodes[mp].next.to_i64().to_u64() - f).to_i32() }
+            t.nodes[mp].next = (f - mp).to_i32()
+            mp = f
+        }
+    }
+    t.nodes[mp].key = k
+    t.nodes[mp].val = v
+    true
+}
+priv fn Table.put_fresh(mut t: Table, ss: Strings, k: Value, v: Value) {
+    if k is .Int(i) && i >= 1 && i.to_u64() <= t.arr.len() { t.arr[(i - 1).to_u64()] = v } else { let _ = t.insert(ss, k, v) }
+}
+
+pub fn ceil_log2(x: u32) -> u32 { if x <= 1 { 0 } else { 32 - (x - 1).leading_zeros() } }
+
+priv fn table_count_int(k: Value, mut nums: [u32; 32], mut na: u32) {
+    if k is .Int(i) && i >= 1 && i <= 2147483648 {
+        nums[ceil_log2(i.to_u32())] += 1
+        na += 1
+    }
+}
+/// New sizes for both parts, with room for one more key.
+priv fn Table.grow_for(mut t: Table, ss: Strings, extra: Value) {
+    let nums: [u32; 32] = [0; 32]
+    let na: u32 = 0
+    let total: u32 = 1
+    let deleted = false
+    table_count_int(extra, mut nums, mut na)
+    for nd in t.nodes {
+        if nd.val is .Nil { deleted = true } else {
+            total += 1
+            table_count_int(nd.key, mut nums, mut na)
+        }
+    }
+    let asize = t.arr.len().to_u32()
+    if na > 0 {
+        for i in 0..t.arr.len() {
+            if !(t.arr[i] is .Nil) {
+                nums[ceil_log2(i.to_u32() + 1)] += 1
+                na += 1
+                total += 1
+            }
+        }
+        // the largest n (a power of 2) with more than a third of its slots in use
+        let best: u32 = 0
+        let in_best: u32 = 0
+        let a: u32 = 0
+        let two: u64 = 1
+        let i: u64 = 0
+        while i < 32 && two <= na.to_u64() * 3 {
+            a += nums[i]
+            if nums[i] > 0 && two <= a.to_u64() * 3 {
+                best = two.to_u32()
+                in_best = a
+            }
+            i += 1
+            two *= 2
+        }
+        asize = best
+        na = in_best
+    }
+    let n = total - na
+    if deleted { n += n >> 2 }
+    t.resize(ss, asize, n)
+}
+/// Gives the array part `asize` places and the hash part at least `hsize`.
+pub fn Table.resize(mut t: Table, ss: Strings, asize: u32, hsize: u32) {
+    let nodes: Vec<Node> = []
+    if hsize > 0 { nodes = Vec.filled(1u64 << ceil_log2(hsize), Node { key: .Nil, val: .Nil, next: 0 }) }
+    t.last_free = nodes.len().to_u32()
+    let old = std.mem.replace(mut t.nodes, move nodes)
+    let had = t.arr.len()
+    let want = asize.to_u64()
+    if want < had {
+        for i in want..had { if !(t.arr[i] is .Nil) { let _ = t.insert(ss, .Int((i + 1).to_i64()), t.arr[i]) } }
+        let arr = Vec.with_capacity(want)
+        for i in 0..want { arr.push(t.arr[i]) }
+        t.arr = move arr
+    } else if want > had {
+        let arr = Vec.with_capacity(want)
+        arr.append_copy(t.arr)
+        for i in had..want { arr.push(.Nil) }
+        t.arr = move arr
+    }
+    if want > 0 { t.hint = asize / 2 }
+    for nd in old { if !(nd.val is .Nil) { t.put_fresh(ss, nd.key, nd.val) } }
+}
+/// `resize` for the array part alone; gives the change in bytes.
+pub fn Table.resize_array(mut t: Table, ss: Strings, asize: u32) -> i64 {
+    let before = table_part_bytes(t.arr.len(), t.nodes.len())
+    t.resize(ss, asize, t.nodes.len().to_u32())
+    table_part_bytes(t.arr.len(), t.nodes.len()) - before
+}
+
+@inline(always)
+priv fn Table.empty_at(t: Table, i: u64) -> bool { t.arr[i - 1] is .Nil }
+priv fn Table.search(mut t: Table, i: u64, j: u64) -> u64 {
+    let lo = i
+    let hi = j
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if t.empty_at(m) { hi = m } else { lo = m }
+    }
+    t.hint = lo.to_u32()
+    lo
+}
+/// `#t`: a border, the same one Lua finds.
+pub fn Table.length(mut t: Table) -> u64 {
+    let asize = t.arr.len()
+    if asize > 0 {
+        let limit = t.hint.to_u64()
+        if limit == 0 { limit = 1 }
+        if t.empty_at(limit) {
+            for i in 0..4 {
+                if limit <= 1 { break }
+                limit -= 1
+                if !t.empty_at(limit) {
+                    t.hint = limit.to_u32()
+                    return limit
+                }
+            }
+            return t.search(0, limit)
+        }
+        for i in 0..4 {
+            if limit >= asize { break }
+            limit += 1
+            if t.empty_at(limit) {
+                t.hint = (limit - 1).to_u32()
+                return limit - 1
+            }
+        }
+        if t.empty_at(asize) { return t.search(limit, asize) }
+        t.hint = asize.to_u32()
+    }
+    if t.nodes.len() == 0 || t.hash_empty(asize + 1) { return asize }
+    t.length_in_hash(asize)
+}
+priv fn Table.hash_empty(t: Table, i: u64) -> bool {
+    let n = t.find_int(i.to_i64())
+    n == t.nodes.len() || t.nodes[n].val is .Nil
+}
+@overflow(wrap)
+priv fn Table.length_in_hash(t: Table, asize: u64) -> u64 {
+    let i = asize + 1
+    let rnd = SEED
+    let n: u32 = if asize > 0 { ceil_log2(asize.to_u32()) } else { 0 }
+    let incr = ((rnd & ((1u32 << n) - 1)) + 1).to_u64()
+    let max: u64 = 9223372036854775807
+    let j = if incr <= max - i { i + incr } else { i + 1 }
+    rnd = rnd >> n
+    while !t.hash_empty(j) {
+        i = j
+        if j <= max / 2 - 1 {
+            j = j * 2 + (rnd & 1).to_u64()
+            rnd = rnd >> 1
+        } else {
+            j = max
+            if t.hash_empty(j) { break }
+            return j
+        }
+    }
+    while j - i > 1 {
+        let m = (i + j) / 2
+        if t.hash_empty(m) { j = m } else { i = m }
+    }
+    i
+}
+
+/// Every entry, in the order Lua's own `next` walks them.
+pub fn Table.raw_pairs(t: Table) -> Vec<(Value, Value)> {
+    let v: Vec<(Value, Value)> = []
+    for i in 0..t.arr.len() { if !(t.arr[i] is .Nil) { v.push((.Int(i.to_i64() + 1), t.arr[i])) } }
+    for n in t.nodes { if !(n.val is .Nil) { v.push((n.key, n.val)) } }
+    v
+}

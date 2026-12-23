@@ -1,0 +1,67 @@
+/// The painting knife in Lua: `knife{}`, and laying and scraping with it.
+namespace easel
+
+pub const KNIFE_METHODS: [Native; 5] = [
+    Native { name: "load", id: TOOLS + 40 }
+    Native { name: "wipe", id: TOOLS + 41 }
+    Native { name: "fullness", id: TOOLS + 42 }
+    Native { name: "lay", id: TOOLS + 43 }
+    Native { name: "scrape", id: TOOLS + 44 }
+]
+
+fn Studio.knives(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    if n == 1 {
+        let width: f32 = 20.0
+        if opt_table(l, 0)? is .Some(o) {
+            check_keys(l, o, ["width"], "knife")?
+            width = num_in(l, o, "width", 20.0, 2.0, 200.0, "knife{width=}: the blade's length in units, 2 to 200")?
+        }
+        let v = s.p.tools.knives.give(mut l, KNIFE, paint.Knife.new(width))
+        l.ret(v)
+        return
+    }
+    let i = s.p.tools.knives.find(self_id(l, KNIFE)?)?
+    match n {
+        40 => {
+            let amount = check_load(opt_f32(l, 2)?, 0.6, true, true, "k:load")?
+            let carry = 0.5 * paint.fmin(s.p.tools.knives.at[i].v.fullness(), 1.0)
+            let carried = s.p.tools.knives.at[i].v.carried_parts()
+            // The reference calls every tool b here.
+            let (load, color) = s.take_paint(l.arg(1), "b:load", carry, carried)?
+            s.p.tools.knives.at[i].v.load(load, amount)
+            s.trip(color)?
+        }
+        41 => { s.p.tools.knives.at[i].v.wipe(); s.count_wipe()? }
+        42 => { let v = s.p.tools.knives.at[i].v.fullness(); ret_f32(mut l, v) }
+        43 => s.knife_pull(l, i, true)?
+        44 => s.knife_pull(l, i, false)?
+        _ => fail bad("no such command")
+    }
+}
+fn Studio.knife_pull(mut s: Studio, l: lua.Lua, i: u64, lay: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let what: str = if lay { "k:lay" } else { "k:scrape" }
+    let o = opt_table(l, 2)?
+    let pts = points(l, l.arg(1))?
+    if pts.is_empty() { fail bad("$what: needs points") }
+    let pull = if lay { paint.KnifePull { p0: 0.5, p1: 0.5, lay, lift: 0.1 } } else { paint.KnifePull { p0: 1.0, p1: 1.0, lay } }
+    // The blade's edge matters only to pastel.
+    let on_paper = !lay && s.paper
+    let edge: f32 = 100.0
+    if o is .Some(t) {
+        if on_paper { check_keys(l, t, ["pressure", "angle", "lift", "edge"], what)? } else { check_keys(l, t, ["pressure", "angle", "lift"], what)? }
+        if on_paper { if num(l, t, "edge")? is .Some(e) { edge = check_range(e, 1.0, 1000.0, "k:scrape: edge is the blade's edge radius, µm (a painting knife's 20–500; a scalpel's about 1)")? } }
+        if pair(l, t, "pressure")? is .Some(p) { pull.p0 = p.0; pull.p1 = p.1 }
+        pull.angle = num(l, t, "angle")?
+        if num(l, t, "lift")? is .Some(v) {
+            if !v.is_finite() { fail bad("$what: lift must be finite") }
+            pull.lift = paint.fclamp(v, 0.0, 1.0)
+        }
+    }
+    if !pull.p0.is_finite() || !pull.p1.is_finite() || !(pull.angle ?? 0.0).is_finite() { fail bad("$what: pressure and angle must be finite") }
+    paint.knife_check_path(pts, s.width.to_f32() / 1000.0) catch { paint.PaintError { msg } => fail bad("$what: $msg") }
+    s.verb_begin(.Marks)?
+    s.edit()?
+    s.canvas.knife(mut s.p.tools.knives.at[i].v, pts, pull)
+    if on_paper { let _ = s.canvas.scrape_pastel(s.p.tools.knives.at[i].v.width, edge, pts, pull.p0, pull.p1, pull.angle) }
+    s.verb_end(.Marks)?
+}

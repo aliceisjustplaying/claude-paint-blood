@@ -1,0 +1,894 @@
+/// Pastel sticks, their crumbs, fixative, and rubbing with a finger or stump.
+namespace paint
+
+@derive(Copy)
+pub enum Section {
+    Round { d_mm: f32 }
+    Square { side_mm: f32 }
+}
+
+/// A stick of pastel: a shaft worn to flat facets `n . p <= d`, in its own frame.
+pub struct Stick {
+    pub section: Section
+    pub length_mm: f32
+    pub facets: Vec<[f32; 4]>
+    pub hardness: f32
+    pub wear: f32
+    pub color: [f32; 3]
+}
+
+pub const PARTICLE_UM: f32 = 6.0
+pub const LAND_S: f32 = 0.05
+pub const LIFT_S: f32 = 0.04
+/// The share of what wears off that comes away as crumbs.
+pub const SHED: f32 = 1.0 - 1.0 / 6.6
+pub const CRUMB_UM: f32 = 150.0
+pub const CRUMB_MIN_UM: f32 = 5.0
+const CRUST_UM: f32 = 3.0
+const CRUST_WEAR: f32 = 0.5
+const FACE_MM: f32 = 0.02
+const MAX_FACETS: u64 = 48
+const SETTLE_MM: f32 = 3.0
+const FRAC_1_SQRT_2: f32 = 0.70710678118654752
+/// Radians in a degree.
+pub const PER_DEG: f32 = 0.017453292519943295
+const FRAC_PI_6: f32 = 0.52359877559829887
+
+/// The share of a pixel that `v` um of loose particles hide.
+@inline pub fn particle_cover(v: f32) -> f32 { 1.0 - exact_exp(-v / PARTICLE_UM) }
+@inline pub fn seed_xy(x: f32, y: f32, salt: u64) -> Rng { Rng.new((x.to_bits().to_u64() << 32) ^ y.to_bits().to_u64() ^ salt) }
+
+priv fn stick_new(section: Section, length_mm: f32, move facets: Vec<[f32; 4]>, color: [f32; 3], soft: f32) -> Stick {
+    let s = fclamp(soft, 0.0, 1.0)
+    let ten: f32 = 10.0
+    let hard: f32 = 30.0
+    let easy: f32 = 2.0
+    Stick { section, length_mm, facets: move facets, hardness: ten.pow(lerp(hard.log10(), easy.log10(), s)), wear: lerp(0.01, 0.06, s), color }
+}
+pub fn Stick.round(color: [f32; 3], soft: f32, d_mm: f32) -> Stick {
+    let facets: Vec<[f32; 4]> = [[0.0, 0.0, -1.0, 0.0]]
+    for k in 0..12 {
+        let (sa, ca) = exact_sin_cos(k.to_f32() * std.f32.TAU / 12.0)
+        facets.push([FRAC_1_SQRT_2 * ca, FRAC_1_SQRT_2 * sa, -FRAC_1_SQRT_2, FRAC_1_SQRT_2 * (0.5 * d_mm - 0.4)])
+    }
+    stick_new(.Round(d_mm), 65.0, move facets, color, soft)
+}
+pub fn Stick.square(color: [f32; 3], soft: f32, side_mm: f32) -> Stick { stick_new(.Square(side_mm), 75.0, [[0.0, 0.0, -1.0, 0.0]], color, soft) }
+pub fn Stick.pencil(color: [f32; 3], soft: f32, d_mm: f32) -> Stick {
+    let lean: f32 = 0.22
+    let (c, s) = exact_sin_cos(lean)
+    let facets: Vec<[f32; 4]> = [[0.0, 0.0, -1.0, -0.15]]
+    for k in 0..8 {
+        let (sa, ca) = exact_sin_cos(k.to_f32() * std.f32.TAU / 8.0 + 0.2)
+        facets.push([s * ca, s * sa, -c, 0.0])
+    }
+    stick_new(.Round(d_mm), 120.0, move facets, color, soft)
+}
+priv fn stick_radius(s: Stick) -> f32 {
+    match s.section {
+        .Round(d) => 0.5 * d
+        .Square(side) => FRAC_1_SQRT_2 * side
+    }
+}
+
+@inline(always)
+priv fn stick_half(mut lo: simd<f32, 4>, mut hi: simd<f32, 4>, a: f32, b: simd<f32, 4>) {
+    if a.abs() < 1e-9 {
+        lo = std.simd.f32x4.select(b < std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(std.f32.INFINITY), lo)
+    } else if a > 0.0 { hi = std.simd.f32x4.min(hi, b / std.simd.f32x4.splat(a)) } else { lo = std.simd.f32x4.max(lo, b / std.simd.f32x4.splat(a)) }
+}
+/// Where four lines along `e` from `x`, `y`, `z` enter the stick, or infinity. `ne` holds each facet's normal
+/// dotted with `e`.
+@inline
+priv fn stick_rays(st: Stick, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, e: [f32; 3], ne: [f32]) -> simd<f32, 4> {
+    let miss = std.simd.f32x4.splat(std.f32.INFINITY)
+    let zero = std.simd.f32x4.splat(0.0)
+    let lo = std.simd.f32x4.splat(std.f32.NEG_INFINITY)
+    let hi = miss
+    match st.section {
+        .Square(side) => {
+            let s = std.simd.f32x4.splat(0.5 * side)
+            stick_half(mut lo, mut hi, e[0], s - x)
+            stick_half(mut lo, mut hi, -e[0], s + x)
+            stick_half(mut lo, mut hi, e[1], s - y)
+            stick_half(mut lo, mut hi, -e[1], s + y)
+        }
+        .Round(d_mm) => {
+            let r = 0.5 * d_mm
+            let a = e[0] * e[0] + e[1] * e[1]
+            let b = std.simd.f32x4.splat(2.0) * (x * std.simd.f32x4.splat(e[0]) + y * std.simd.f32x4.splat(e[1]))
+            let c = x * x + y * y - std.simd.f32x4.splat(r * r)
+            if a < 1e-9 { lo = std.simd.f32x4.select(c > zero, miss, lo) } else {
+                let disc = b * b - std.simd.f32x4.splat(4.0 * a) * c
+                let out = disc < zero
+                let root = std.simd.f32x4.sqrt(std.simd.f32x4.max(disc, zero))
+                let a2 = std.simd.f32x4.splat(2.0 * a)
+                lo = std.simd.f32x4.select(out, miss, std.simd.f32x4.max(lo, (-b - root) / a2))
+                hi = std.simd.f32x4.min(hi, (root - b) / a2)
+            }
+        }
+    }
+    if !(lo <= hi).any() { return miss }
+    stick_half(mut lo, mut hi, e[2], std.simd.f32x4.splat(st.length_mm) - z)
+    for i in 0..ne.len() {
+        let f = st.facets[i]
+        stick_half(mut lo, mut hi, ne[i], std.simd.f32x4.splat(f[3]) - (std.simd.f32x4.splat(f[0]) * x + std.simd.f32x4.splat(f[1]) * y + std.simd.f32x4.splat(f[2]) * z))
+        if !(lo <= hi).any() { return miss }
+    }
+    std.simd.f32x4.select(lo <= hi, std.simd.f32x4.select(lo > std.simd.f32x4.splat(std.f32.NEG_INFINITY), lo, miss), miss)
+}
+priv fn stick_wear_face(mut st: Stick, n: [f32; 3], d: f32, depth: f32) {
+    let nd = d - depth
+    for i in 0..st.facets.len() {
+        let f = st.facets[i]
+        if f[0] * n[0] + f[1] * n[1] + f[2] * n[2] > 0.9976 {
+            st.facets[i][3] = fmin(f[3], nd)
+            return
+        }
+    }
+    st.facets.push([n[0], n[1], n[2], nd])
+    if st.facets.len() > MAX_FACETS {
+        for i in 1..st.facets.len() - 1 { st.facets[i] = st.facets[i + 1] }
+        st.facets.truncate(st.facets.len() - 1)
+    }
+}
+
+/// How a stick is held: newtons, altitude, azimuth and roll in radians.
+@derive(Copy)
+pub struct Pose { pub force: f32, pub alt: f32, pub az: f32, pub roll: f32 }
+@derive(Copy)
+pub struct StrokePoint { pub x: f32, pub y: f32, pub pose: Pose, pub speed: f32 }
+/// What the support is under a pixel: height, roughness, and how hard it is to press in.
+@derive(Copy)
+pub struct SurfacePoint { pub h: f32, pub mu: f32, pub k: f32 }
+/// A stick pressed on: the pixels under it with its height there, their surface, and how far it sank.
+pub struct Seated { pub under: Vec<Share>, pub surf: Vec<SurfacePoint>, pub delta: f32, pub nb: [f32; 3] }
+pub fn Seated.new() -> Seated { Seated { under: [], surf: [], delta: 0.0, nb: [0.0; 3] } }
+/// What a stroke left.
+@derive(Copy)
+pub struct PastelLaid { pub volume_mm3: f32, pub secs: f32, pub on_wet: f32 }
+
+/// A place crumbs can land, how likely, and whether wet paint swallows them.
+@derive(Copy)
+pub struct CrumbBed { pub i: u64, pub g: f32, pub wet: bool }
+
+@inline priv fn pastel_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn pose_frame(p: Pose) -> [[f32; 3]; 3] {
+    let (sa, ca) = exact_sin_cos(p.alt)
+    let (sz, cz) = exact_sin_cos(p.az)
+    let (sr, cr) = exact_sin_cos(p.roll)
+    let a: [f32; 3] = [ca * cz, ca * sz, sa]
+    let r0: [f32; 3] = [-sa * cz, -sa * sz, ca]
+    let r1 = pastel_cross(a, r0)
+    let bx: [f32; 3] = [cr * r0[0] + sr * r1[0], cr * r0[1] + sr * r1[1], cr * r0[2] + sr * r1[2]]
+    [bx, pastel_cross(a, bx), a]
+}
+
+/// Scatters `vol` um-pixels of crumbs over a bed. Returns what wet paint swallowed.
+pub fn lay_crumbs(mut cells: [DrawCell], film: [f32], mut pxs: [[f32; 3]], bed: [CrumbBed], vol: f32, color: [f32; 3], mut rng: Rng, dmax: f32, px_um2: f32) -> f32 {
+    if vol <= 0.0 { return 0.0 }
+    let total: f32 = 0.0
+    let cum: Vec<f32> = Vec.with_capacity(bed.len())
+    for b in bed {
+        total += b.g
+        cum.push(total)
+    }
+    if total <= 0.0 { return 0.0 }
+    let amin = CRUMB_MIN_UM * CRUMB_MIN_UM
+    let r = CRUMB_MIN_UM / dmax
+    let left = vol * px_um2
+    let lost: f32 = 0.0
+    while left > 0.0 {
+        let dia = (amin / sq(1.0 - rng.f() * (1.0 - r))).sqrt()
+        let v = fmin(FRAC_PI_6 * dia * dia * dia, left)
+        left -= v
+        let b = bed[umin(partition_below(cum, rng.f() * total), bed.len() - 1)]
+        let dv = v / px_um2
+        if b.wet {
+            lost += dv
+            continue
+        }
+        cells[b.i].deposit_pastel(mut pxs[b.i], film[b.i], dv, particle_cover(dv), color)
+    }
+    lost
+}
+
+@inline(always) priv fn stick_bearing(o: f32, mu: f32) -> f32 { if o <= 0.0 { 0.0 } else { 1.0 - exact_exp(-o / fmax(mu, 1e-3)) } }
+/// The pressure where a stick overlaps the surface by `o`, and how much of it the grain takes.
+///
+/// The surface gives by the `u` where `k u` is what the grain, sunk by the rest, bears: the reference halves the
+/// range 18 times to find it. Newton's steps from the far end fall straight to it, and then settle every halving
+/// but the few whose middle lies too near to tell, which are worked out as the reference does.
+@inline
+priv fn stick_seat(o: f32, mu: f32, k: f32, hard: f32) -> (f32, f32) {
+    if o <= 0.0 { return (0.0, 0.0) }
+    let hi = fmin(o, hard / k)
+    let m = fmax(mu, 1e-3)
+    let slope = hard / m
+    let near = hi * 2e-7
+    let u = hi
+    let give = k
+    for _ in 0..40 {
+        let e = exact_exp(-(o - u) / m)
+        give = k + slope * e
+        let step = (k * u - hard * (1.0 - e)) / give
+        u -= step
+        if step <= near { break }
+    }
+    // What rounding can move the crossing by.
+    let blur = 1e-6 * (hi + o + hard / give)
+    let lo: f32 = 0.0
+    for _ in 0..18 {
+        let mid = 0.5 * (lo + hi)
+        if mid == lo || mid == hi { break }
+        let below = if mid < u - blur { true } else if mid > u + blur { false } else { k * mid < hard * stick_bearing(o - mid, mu) }
+        if below { lo = mid } else { hi = mid }
+    }
+    u = 0.5 * (lo + hi)
+    (k * u, o - u)
+}
+pub fn seat_overlap(o: f32, mu: f32, k: f32, hard: f32) -> f32 { stick_seat(o, mu, k, hard).1 }
+
+/// An angle a share `u` of the way round the short way.
+priv fn pastel_turn(p: f32, q: f32, u: f32) -> f32 {
+    let d = (q % std.f32.TAU - p % std.f32.TAU) % std.f32.TAU
+    if d > std.f32.PI { d -= std.f32.TAU } else if d < -std.f32.PI { d += std.f32.TAU }
+    p + d * u
+}
+priv fn pastel_stroke_at(pts: [StrokePoint], s: [f32], t: f32) -> StrokePoint {
+    let k = uclamp(partition_below(s, t), 1, s.len() - 1)
+    let a = pts[k - 1]
+    let b = pts[k]
+    let u = fclamp((t - s[k - 1]) / fmax(s[k] - s[k - 1], 1e-9), 0.0, 1.0)
+    StrokePoint {
+        x: lerp(a.x, b.x, u), y: lerp(a.y, b.y, u), speed: fmax(lerp(a.speed, b.speed, u), 1.0),
+        pose: Pose {
+            force: lerp(a.pose.force, b.pose.force, u), alt: lerp(a.pose.alt, b.pose.alt, u),
+            az: pastel_turn(a.pose.az, b.pose.az, u), roll: pastel_turn(a.pose.roll, b.pose.roll, u),
+        },
+    }
+}
+priv fn pastel_share_sum(v: [Share]) -> f32 {
+    let s: f32 = 0.0
+    for q in v { s += q.f }
+    s
+}
+
+/// Draws a stick over the surface, wearing it.
+pub fn Canvas.stick_stroke(mut c: Canvas, mut stick: Stick, pts: [StrokePoint]) -> PastelLaid {
+    let out = PastelLaid { volume_mm3: 0.0, secs: 0.0, on_wet: 0.0 }
+    if pts.len() < 2 { return out }
+    let mmu = c.mm_per_unit
+    let px = c.px_mm()
+    let a_px_mm2 = px * px
+    let px_um2 = sq(px * 1000.0)
+    let px_mm3 = px * px * 1e-3
+    let s: Vec<f32> = [0.0]
+    let total: f32 = 0.0
+    for k in 1..pts.len() {
+        total += dist(pt(pts[k - 1].x, pts[k - 1].y), pt(pts[k].x, pts[k].y)) * mmu
+        s.push(total)
+    }
+    if total <= 0.0 { return out }
+    let steps = umax((total / px).ceil().to_u64(), 1)
+    let ds = total / steps.to_f32()
+    let ds_um = total / steps.to_f32() * 1000.0
+    let carried: f32 = 0.0
+    let bed: Vec<CrumbBed> = []
+    let sheet_bed: Vec<Share> = []
+    let caught: Vec<Share> = []
+    let seated = Seated.new()
+    let settle = 1.0 - exact_exp(-ds / SETTLE_MM)
+    let span: f32 = 15.0
+    let soft = fclamp((30.0 / stick.hardness).ln() / span.ln(), 0.0, 1.0)
+    let force: f32 = 0.0
+    for p in pts { force += p.pose.force }
+    let crumb_max = (80.0 + 220.0 * soft) * fclamp(force / pts.len().to_f32() / 2.0, 0.25, 2.0).pow(0.25)
+    let rng = seed_xy(pts[0].x, pts[0].y, pastel_steps_salt(steps))
+    let had = c.has_drawing()
+    let used = false
+    let d = c.take_drawing()
+    let hard = stick.hardness
+    for k in 0..=steps {
+        let t = k.to_f32() * ds
+        let sp = pastel_stroke_at(pts, s, t)
+        if k > 0 { out.secs += ds / sp.speed }
+        sp.pose.force *= smoothstep(0.0, fmax(LAND_S * sp.speed, 1e-3), t) * smoothstep(0.0, fmax(LIFT_S * sp.speed, 1e-3), total - t)
+        if sp.pose.force <= 1e-4 || !c.seat_stick_into(stick, sp, mut seated) { continue }
+        used = true
+        caught.clear()
+        let worn_um3: f32 = 0.0
+        let wet_um3: f32 = 0.0
+        let laid = false
+        for j in 0..seated.under.len() {
+            let i = seated.under[j].i
+            let q = seated.surf[j]
+            let o = stick_seat(q.h - seated.under[j].f * 1000.0 + seated.delta, q.mu, q.k, hard).1
+            if o <= 0.0 { continue }
+            if c.sheet_over(i) {
+                let dv = ds_um * stick.wear * stick_bearing(o, q.mu)
+                if dv > 0.0 {
+                    worn_um3 += dv
+                    carried += dv * SHED
+                    caught.push(Share { i, f: dv * (1.0 - SHED) })
+                }
+                continue
+            }
+            d.cells[i].ensure_open(c.film[i], c.px[i])
+            let v = d.cells[i].loose + d.cells[i].bound
+            let fill_at: f32 = if v <= 0.0 { std.f32.INFINITY } else { q.mu * fmax(q.mu / v, 1.0).ln() }
+            let a_fill: f32 = if o > fill_at { exact_exp(-fill_at / q.mu) * stick_bearing(o - fill_at, CRUST_UM) } else { 0.0 }
+            let dv = ds_um * stick.wear * (stick_bearing(fmin(o, fill_at), q.mu) + CRUST_WEAR * (if v > 0.0 { d.cells[i].bound / v } else { 0.0 }) * a_fill)
+            if dv <= 0.0 { continue }
+            worn_um3 += dv
+            carried += dv * SHED
+            let keep = dv * (1.0 - SHED)
+            if c.wet.vol[i] > 1e-5 {
+                wet_um3 += keep
+                continue
+            }
+            d.cells[i].deposit_pastel(mut c.px[i], c.film[i], keep, particle_cover(keep), stick.color)
+            laid = true
+        }
+        bed.clear()
+        sheet_bed.clear()
+        let gp: f32 = 0.0
+        let gs: f32 = 0.0
+        let dry_bed = false
+        for j in 0..seated.under.len() {
+            let i = seated.under[j].i
+            let gap = seated.under[j].f * 1000.0 - seated.delta - seated.surf[j].h
+            if !(gap > 0.0 && gap < CRUMB_UM) { continue }
+            if c.sheet_over(i) {
+                sheet_bed.push(Share { i, f: gap })
+                gs += gap
+            } else {
+                let wet = c.wet.vol[i] > 1e-5
+                dry_bed = dry_bed || !wet
+                bed.push(CrumbBed { i, g: gap, wet })
+                gp += gap
+            }
+        }
+        let give: f32 = if gp + gs > 0.0 { carried * settle } else { 0.0 }
+        let to_sheet: f32 = if gp + gs > 0.0 { carried * settle * gs / (gp + gs) } else { 0.0 }
+        laid = laid || (give - to_sheet > 0.0 && dry_bed)
+        wet_um3 += lay_crumbs(mut d.cells, c.film, mut c.px, bed, give - to_sheet, stick.color, mut rng, crumb_max, px_um2)
+        for g in sheet_bed { caught.push(Share { i: g.i, f: to_sheet * g.f / gs }) }
+        carried -= give
+        d.sticks = d.sticks || laid
+        if caught.len() > 0 { c.sheet_catch(caught, stick.color) }
+        let worn_mm3 = worn_um3 * px_mm3
+        out.volume_mm3 += worn_mm3 - wet_um3 * px_mm3
+        out.on_wet += wet_um3 * px_mm3
+        let bmin = std.f32.MAX
+        for u in seated.under { bmin = fmin(bmin, u.f) }
+        let face: u64 = 0
+        for u in seated.under { if u.f - bmin < FACE_MM { face += 1 } }
+        stick_wear_face(mut stick, seated.nb, -bmin, worn_mm3 / (umax(face, 1).to_f32() * a_px_mm2))
+    }
+    if carried > 0.0 && sheet_bed.len() > 0 {
+        let gp: f32 = 0.0
+        for b in bed { gp += b.g }
+        let gs = pastel_share_sum(sheet_bed)
+        let to_sheet = carried * gs / fmax(gp + gs, 1e-9)
+        for q in mut sheet_bed { q.f = to_sheet * q.f / fmax(gs, 1e-9) }
+        c.sheet_catch(sheet_bed, stick.color)
+        carried -= to_sheet
+    }
+    if carried > 0.0 && bed.len() > 0 {
+        let lost = lay_crumbs(mut d.cells, c.film, mut c.px, bed, carried, stick.color, mut rng, crumb_max, px_um2)
+        out.volume_mm3 -= lost * px_mm3
+        out.on_wet += lost * px_mm3
+        carried = 0.0
+    }
+    if had || used { c.drawing = .Some(move d) }
+    if carried > 0.0 { out.volume_mm3 -= carried * px_mm3 }
+    if out.volume_mm3 + out.on_wet > 0.0 { out.on_wet /= out.volume_mm3 + out.on_wet }
+    out
+}
+@overflow(wrap) priv fn pastel_steps_salt(steps: u64) -> u64 { steps * 0x9e37_79b9_7f4a_7c15 }
+
+@inline priv fn pastel_px(v: f32, px: f32, o: u64, n: u64) -> u64 { umin((v / px).floor().to_u64().saturating_sub(o), n) }
+
+/// Presses a stick on until the surface bears its force. False when it misses the canvas.
+pub fn Canvas.seat_stick_into(c: Canvas, stick: Stick, sp: StrokePoint, mut out: Seated) -> bool {
+    let f = c.f
+    let mmu = c.mm_per_unit
+    let px = c.px_mm()
+    let rmax = stick_radius(stick)
+    let fr = pose_frame(sp.pose)
+    let ox = sp.x * mmu
+    let oy = sp.y * mmu
+    let sin_alt = exact_sin_cos(sp.pose.alt).0
+    let reach_up = if sin_alt < 1e-3 { stick.length_mm } else { fmin(3.0 / sin_alt, stick.length_mm) }
+    let bb = SPAN4_NONE
+    for k in 0..8 {
+        let zb: f32 = if k < 4 { 0.0 } else { reach_up }
+        let xb = if k % 2 == 0 { -rmax } else { rmax }
+        let yb = if k % 4 < 2 { -rmax } else { rmax }
+        let wx = ox + xb * fr[0][0] + yb * fr[1][0] + zb * fr[2][0]
+        let wy = oy + xb * fr[0][1] + yb * fr[1][1] + zb * fr[2][1]
+        bb = Span4 { x0: fmin(bb.x0, wx), y0: fmin(bb.y0, wy), x1: fmax(bb.x1, wx), y1: fmax(bb.y1, wy) }
+    }
+    let px0 = pastel_px(bb.x0, px, f.x0, f.w)
+    let px1 = umin(pastel_px(bb.x1, px, f.x0, f.w) + 1, f.w)
+    let py0 = pastel_px(bb.y0, px, f.y0, f.h)
+    let py1 = umin(pastel_px(bb.y1, px, f.y0, f.h) + 1, f.h)
+    if px0 >= px1 || py0 >= py1 { return false }
+    let e: [f32; 3] = [fr[0][2], fr[1][2], fr[2][2]]
+    let ne: Vec<f32> = Vec.with_capacity(stick.facets.len())
+    for q in stick.facets { ne.push(q[0] * e[0] + q[1] * e[1] + q[2] * e[2]) }
+    out.under.clear()
+    out.surf.clear()
+    for y in py0..py1 {
+        let wy = (y + f.y0).to_f32() * px + 0.5 * px - oy
+        let x = px0
+        while x < px1 {
+            let wxs: [f32; 4] = [0.0; 4]
+            for j in 0..4 { wxs[j] = (x + j + f.x0).to_f32() * px + 0.5 * px - ox }
+            let wx = std.simd.f32x4.from_array(wxs)
+            let q0 = wx * std.simd.f32x4.splat(fr[0][0]) + std.simd.f32x4.splat(wy * fr[0][1])
+            let q1 = wx * std.simd.f32x4.splat(fr[1][0]) + std.simd.f32x4.splat(wy * fr[1][1])
+            let q2 = wx * std.simd.f32x4.splat(fr[2][0]) + std.simd.f32x4.splat(wy * fr[2][1])
+            let b = std.simd.f32x4.to_array(stick_rays(stick, q0, q1, q2, e, ne))
+            for j in 0..umin(px1 - x, 4) {
+                if b[j] < std.f32.INFINITY {
+                    let i = y * f.w + x + j
+                    out.under.push(Share { i, f: b[j] })
+                    out.surf.push(c.surface_point(i))
+                }
+            }
+            x += 4
+        }
+    }
+    if out.under.len() == 0 { return false }
+    let first = std.f32.MAX
+    for j in 0..out.under.len() { first = fmin(first, out.under[j].f * 1000.0 - out.surf[j].h) }
+    let want = sp.pose.force
+    let a = px * px
+    let hi = first + 50.0
+    let lo = first
+    let over = seated_load(out, hi, stick.hardness) * a - want
+    let under = -want
+    while over < 0.0 && hi - first < 5000.0 {
+        hi = first + 2.0 * (hi - first)
+        over = seated_load(out, hi, stick.hardness) * a - want
+    }
+    if over >= 0.0 { seated_close(out, mut lo, mut hi, under, over, stick.hardness, a, want) } else { lo = hi }
+    out.delta = 0.5 * (lo + hi)
+    out.nb = [-e[0], -e[1], -e[2]]
+    true
+}
+/// Closes the bracket about the depth that bears `want` down to neighbouring numbers. `f0` and `f1` are how far the
+/// load at its ends is short and over.
+priv fn seated_close(s: Seated, mut lo: f32, mut hi: f32, f0: f32, f1: f32, hard: f32, a: f32, want: f32) {
+    let under = f0
+    let over = f1
+    let last: i32 = 0
+    for turn in 0..60 {
+        let mid = 0.5 * (lo + hi)
+        if mid == lo || mid == hi { return }
+        // Every third try halves the bracket; near the end one step inside the last guess brings the other side in.
+        let x = if turn % 3 == 2 { mid } else { lo + (hi - lo) * (-under / (over - under)) }
+        let ulp = fmax(x.abs(), 1e-3) * 1.2e-7
+        x = fclamp(if last < 0 { x + ulp } else { x - ulp }, lo + ulp, hi - ulp)
+        if !(x > lo && x < hi) { x = mid }
+        let f = seated_load(s, x, hard) * a - want
+        if f < 0.0 {
+            lo = x
+            under = f
+            if last < 0 { over *= 0.5 }
+            last = -1
+        } else {
+            hi = x
+            over = f
+            if last > 0 { under *= 0.5 }
+            last = 1
+        }
+    }
+}
+priv fn seated_load(s: Seated, delta: f32, hard: f32) -> f32 {
+    let sum: f32 = 0.0
+    for j in 0..s.under.len() {
+        let q = s.surf[j]
+        let o = q.h - s.under[j].f * 1000.0 + delta
+        if o > 0.0 { sum += stick_seat(o, q.mu, q.k, hard).0 }
+    }
+    sum
+}
+
+/// Fixes pastel in a resin that darkens it by `wet`.
+pub fn Canvas.fix_pastel(mut c: Canvas, m: Option<view Mask>, wet: f32) {
+    if !c.has_drawing() { return }
+    let f = c.f
+    let w = fclamp(wet, 0.0, 1.0)
+    let d = c.take_drawing()
+    for i in 0..d.cells.len() {
+        if m is .Some(k) { if k.data[f.whole_index(i)] <= 0.5 { continue } }
+        let q = d.cells[i]
+        if c.film[i] > q.film + 1e-4 || c.sheet_over(i) { continue }
+        if q.optics is .Some(_) {
+            let a0 = q.a
+            let r0 = q.reflectance()
+            q.bind(w)
+            c.px[i] = q.repaint(c.px[i], a0, r0)
+        } else {
+            q.floor = q.a
+            q.non_pastel_floor = q.non_pastel
+            if q.loose > 0.0 {
+                q.bound += q.loose
+                q.loose = 0.0
+                let under = uncover(c.px[i], q.a, q.r)
+                q.r = resin_darken(q.r, w)
+                c.px[i] = cover_over(under, q.a, q.r)
+            }
+        }
+        d.cells[i] = q
+    }
+    c.drawing = .Some(move d)
+}
+
+pub const FINGER_MM2: f32 = 135.0
+pub const FINGER_EXP: f32 = 0.4
+pub const FINGER_KNEE_N: f32 = 2.0
+pub const FINGER_EXP_HIGH: f32 = 0.14
+pub const SMUDGE_MIN_FORCE: f32 = 0.05
+pub const SMUDGE_PATH_FORCE: f32 = 1.0
+pub const SMUDGE_PATH_SPEED: f32 = 40.0
+pub const STUMP_MAX_MM2: f32 = 60.0
+pub const FINGER_FORCE: f32 = 0.6
+pub const STUMP_FORCE: f32 = 1.0
+pub const FINGER_SPEED: f32 = 80.0
+pub const STUMP_SPEED: f32 = 40.0
+pub const FINGER_CIRCLE_MM: f32 = 15.0
+pub const STUMP_CIRCLE_MM: f32 = 5.0
+pub const SMUDGE_CIRCLE_HZ: f32 = 2.0
+pub const SMUDGE_DRIFT: f32 = 10.0
+pub const SMUDGE_LANE: f32 = 0.5
+pub const SMUDGE_PASSES: u32 = 2
+pub const SMUDGE_CROSS_DEG: f32 = 90.0
+pub const SMUDGE_ANGLE_DEG: f32 = 30.0
+pub const SMUDGE_TRACE: f32 = 0.04
+pub const SMUDGE_MAX_PASSES: u32 = 8
+pub const SMUDGE_MAX_STROKES: u64 = 20_000
+pub const SMUDGE_MAX_VISITS: f32 = 1.0e9
+pub const SMUDGE_MAX_SAMPLES: f64 = 5.0e7
+const PICK: f32 = 0.22
+const PICK_LOADED: f32 = 0.33333333333333333
+const SKIN_HOLDS_UM: f32 = 0.45e-2 / 1.25 * 1e3
+const PASTEL_LAY: f32 = 0.4
+
+@derive(Copy, Eq)
+pub enum Pattern { Circles, Strokes }
+@derive(Copy)
+pub struct AreaRub {
+    pub force: Option<f32> = .None
+    pub pad_mm2: Option<f32> = .None
+    pub speed: Option<f32> = .None
+    pub angle_deg: Option<f32> = .None
+    pub passes: Option<u32> = .None
+    pub pattern: Option<Pattern> = .None
+}
+@derive(Copy)
+pub struct Rubbed { pub secs: f32, pub strokes: u64, pub carried_mm3: f32, pub pattern: Pattern }
+
+/// How much of a finger touches at `force`, or the pad given.
+pub fn pad_area(force: f32, pad: Option<f32>) -> f32 {
+    if pad is .Some(p) { return p }
+    if force <= FINGER_KNEE_N { FINGER_MM2 * fmax(force, SMUDGE_MIN_FORCE).pow(FINGER_EXP) } else { FINGER_MM2 * FINGER_KNEE_N.pow(FINGER_EXP) * (force / FINGER_KNEE_N).pow(FINGER_EXP_HIGH) }
+}
+
+@derive(Copy)
+priv struct RubPad { load: f32, col: [f32; 3], holds: f32 }
+priv fn rub_pad(area: f32, skin: bool) -> RubPad { RubPad { load: 0.0, col: [0.0; 3], holds: if skin { SKIN_HOLDS_UM * area } else { 0.0 } } }
+
+/// The drawing and pixels out of the canvas while something rubs them. Without a drawing it only keeps time.
+priv struct Rubbing { d: Option<Drawing>, moved: bool, under: Vec<u64> }
+priv fn rub_open(mut c: Canvas) -> Rubbing { Rubbing { d: std.mem.replace(mut c.drawing, .None), moved: false, under: [] } }
+priv fn rub_close(mut c: Canvas, move r: Rubbing) {
+    let Rubbing { d, .. } = move r
+    c.drawing = move d
+}
+priv fn rub_press(mut c: Canvas, mut r: Rubbing, mut pad: RubPad, at: Pt, r_mm: f32) {
+    let Option.Some(d) = std.mem.replace(mut r.d, .None) else { return }
+    rub_press_on(mut c, mut d, mut r.moved, mut r.under, mut pad, at, r_mm)
+    d.sticks = d.sticks || r.moved
+    r.d = .Some(move d)
+}
+priv fn rub_press_on(mut c: Canvas, mut d: Drawing, mut moved: bool, mut under: Vec<u64>, mut pad: RubPad, at: Pt, r_mm: f32) {
+    let f = c.f
+    let px = c.px_mm()
+    let r2 = r_mm * r_mm
+    let x0 = fmax(((at.x - r_mm) / px).floor(), f.x0.to_f32()).to_u64()
+    let x1 = umin(((at.x + r_mm) / px).ceil().to_u64(), f.x0 + f.w)
+    let y0 = fmax(((at.y - r_mm) / px).floor(), f.y0.to_f32()).to_u64()
+    let y1 = umin(((at.y + r_mm) / px).ceil().to_u64(), f.y0 + f.h)
+    under.clear()
+    for y in y0..y1 {
+        let dy2 = sq((y.to_f32() + 0.5) * px - at.y)
+        for x in x0..x1 {
+            if sq((x.to_f32() + 0.5) * px - at.x) + dy2 <= r2 {
+                let i = (y - f.y0) * f.w + (x - f.x0)
+                if !c.sheet_over(i) { under.push(i) }
+            }
+        }
+    }
+    if under.len() == 0 { return }
+    let a_px = px * px
+    let share: f32 = 0.25
+    let pick: f32 = if pad.holds > 0.0 { PICK * (1.0 - (1.0 - PICK_LOADED) * fmin(pad.load / pad.holds, 1.0)) } else { PICK }
+    for i in under {
+        let q = d.cells[i]
+        if q.loose <= 0.0 || c.wet.vol[i] > 1e-5 || c.film[i] > q.film + 1e-4 { continue }
+        let take = q.loose * pick * share
+        blend_into(mut pad.load, mut pad.col, take * a_px, q.r)
+        let a0 = q.a
+        let r0 = q.reflectance()
+        let base = if q.optics is .Some(_) { q.floor + q.non_pastel - q.non_pastel_floor } else { q.floor }
+        q.a = fmax(base + fmax(q.a - base, 0.0) * (1.0 - take / q.loose), q.non_pastel)
+        q.loose -= take
+        c.px[i] = q.repaint(c.px[i], a0, r0)
+        d.cells[i] = q
+        moved = moved || take > 0.0
+    }
+    let give = pad.load * PASTEL_LAY * share
+    if give <= 0.0 { return }
+    let per = give / (under.len().to_f32() * a_px)
+    let q = 1.0 - exact_exp(-per / (PARTICLE_UM / 3.0))
+    for i in under { if c.wet.vol[i] <= 1e-5 { d.cells[i].deposit_pastel(mut c.px[i], c.film[i], per, q, pad.col) } }
+    pad.load -= give
+}
+
+/// Rubs along a path. Returns the seconds it took.
+pub fn Canvas.rub(mut c: Canvas, path: [Pt], force: f32, pad_mm2: Option<f32>, speed: f32) -> f32 {
+    if path.len() < 2 { return 0.0 }
+    let mmu = c.mm_per_unit
+    let area = pad_area(force, pad_mm2)
+    let r_mm = (area / std.f32.PI).sqrt()
+    let sp = fmax(speed, 1.0)
+    let secs: f32 = 0.0
+    if !c.has_drawing() {
+        for i in 1..path.len() { secs += dist(path[i - 1], path[i]) * mmu }
+        return secs / sp
+    }
+    let last = pt(path[0].x * mmu, path[0].y * mmu)
+    let pad = rub_pad(area, pad_mm2 is .None)
+    let r = rub_open(mut c)
+    for i in 1..path.len() {
+        let a = pt(path[i - 1].x * mmu, path[i - 1].y * mmu)
+        let b = pt(path[i].x * mmu, path[i].y * mmu)
+        let n = umax((dist(a, b) / (r_mm * 0.5)).ceil().to_u64(), 1)
+        for k in 1..=n {
+            let t = k.to_f32() / n.to_f32()
+            let at = pt(lerp(a.x, b.x, t), lerp(a.y, b.y, t))
+            secs += dist(last, at) / sp
+            last = at
+            rub_press(mut c, mut r, mut pad, at, r_mm)
+        }
+    }
+    rub_close(mut c, move r)
+    secs
+}
+
+@derive(Copy)
+priv struct RubPlan { spacing: f32, angle_deg: f32, passes: u32, radius: f32, turns: f32 }
+@derive(Copy)
+priv struct RubLane { o: Pt, dir: Pt, nrm: Pt, radius: f32, turns: f32 }
+@derive(Copy)
+priv struct RubPiece { lane: u64, s0: f32, s1: f32 }
+priv struct RubLanes { lanes: Vec<RubLane>, pieces: Vec<RubPiece> }
+
+priv fn RubLane.at(l: RubLane, s: f32) -> Pt {
+    let c = s
+    let n: f32 = 0.0
+    if l.radius > 0.0 {
+        let (sa, ca) = exact_sin_cos(l.turns * s)
+        c = s + l.radius * ca
+        n = l.radius * sa
+    }
+    pt(l.o.x + l.dir.x * c + l.nrm.x * n, l.o.y + l.dir.y * c + l.nrm.y * n)
+}
+priv fn RubLane.rate(l: RubLane, s: f32) -> f32 {
+    if l.radius <= 0.0 { return 1.0 }
+    let rk = l.radius * l.turns
+    let (sa, ca) = exact_sin_cos(l.turns * s)
+    fmax((sq(1.0 - rk * sa) + sq(rk * ca)).sqrt(), 1e-3)
+}
+priv fn RubLane.max_rate(l: RubLane) -> f32 { 1.0 + l.radius * l.turns }
+
+/// Lanes over a mask and the pieces of each to rub, where `force` times the mask is enough to feel.
+priv fn rub_lanes(m: Mask, p: RubPlan, force: f32) -> RubLanes fails { PaintError } {
+    let f = m.f
+    let half = 0.5 / f.scale
+    let out = RubLanes { lanes: [], pieces: [] }
+    let .Some(bb) = mask_bounds(m, SMUDGE_TRACE, half) else { return out }
+    let w = f.width()
+    let h = f.height()
+    let work: f64 = 0.0
+    let back = p.radius <= 0.0
+    for k in 0..p.passes {
+        let (sa, ca) = exact_sin_cos((p.angle_deg + SMUDGE_CROSS_DEG * k.to_f32()) * PER_DEG)
+        let e = project_rect(bb, ca, sa)
+        let u0 = e.x0 - p.radius
+        let u1 = e.x1 + p.radius
+        let v0 = e.y0
+        let v1 = e.y1
+        let n = fmax(((v1 - v0) / fmax(p.spacing, 1e-3)).ceil(), 0.0).to_u64() + 1
+        let len = u1 - u0
+        let ds = half / (1.0 + p.radius * p.turns)
+        let samples = (len / ds).ceil().to_u64() + 1
+        work += n.to_f64() * samples.to_f64()
+        if work > SMUDGE_MAX_SAMPLES {
+            fail PaintError { msg: "smudge: too much to rub in one go (${n * (k.to_u64() + 1)} lanes across the mask); smudge a smaller mask, with fewer passes or a larger pad" }
+        }
+        let dv: f32 = if n > 1 { (v1 - v0) / (n - 1).to_f32() } else { 0.0 }
+        for li in 0..n {
+            let v = if n > 1 { v0 + dv * li.to_f32() } else { 0.5 * (v0 + v1) }
+            let lane = if back || li % 2 == 0 {
+                RubLane { o: pt(u0 * ca - v * sa, u0 * sa + v * ca), dir: pt(ca, sa), nrm: pt(-sa, ca), radius: p.radius, turns: p.turns }
+            } else {
+                RubLane { o: pt(u1 * ca - v * sa, u1 * sa + v * ca), dir: pt(-ca, -sa), nrm: pt(sa, -ca), radius: p.radius, turns: p.turns }
+            }
+            let at = out.lanes.len()
+            let first = out.pieces.len()
+            let run: Option<f32> = .None
+            for j in 0..=samples {
+                let s = fmin(ds * j.to_f32(), len)
+                let ins = false
+                if j < samples {
+                    let q = lane.at(s)
+                    if q.x >= 0.0 && q.y >= 0.0 && q.x < w && q.y < h {
+                        let g = m.sample(q.x, q.y)
+                        ins = g > SMUDGE_TRACE && force * g >= SMUDGE_MIN_FORCE
+                    }
+                }
+                if run is .Some(a) {
+                    if !ins {
+                        let b = fmax(s - ds, a)
+                        if b > a { out.pieces.push(RubPiece { lane: at, s0: a, s1: b }) }
+                        run = .None
+                    }
+                } else if ins { run = .Some(s) }
+            }
+            out.lanes.push(lane)
+            if back {
+                let last = out.pieces.len()
+                for j in first..last {
+                    let q = out.pieces[last - 1 - (j - first)]
+                    out.pieces.push(RubPiece { lane: at + 1, s0: len - q.s1, s1: len - q.s0 })
+                }
+                out.lanes.push(RubLane { o: lane.at(len), dir: pt(-lane.dir.x, -lane.dir.y), nrm: pt(-lane.nrm.x, -lane.nrm.y), radius: 0.0, turns: 0.0 })
+            }
+        }
+    }
+    out
+}
+
+/// Rubs an area back and forth or in small circles, harder where the mask is stronger.
+pub fn Canvas.rub_area(mut c: Canvas, m: Mask, o: AreaRub) -> Rubbed fails { PaintError } {
+    let whole = c.f.whole()
+    if m.f.w != whole.w || m.f.h != whole.h || m.data.len() != whole.w * whole.h { fail PaintError { msg: "smudge: the mask is not this canvas's" } }
+    let stump = false
+    if o.pad_mm2 is .Some(p) {
+        if !(p.is_finite() && p >= 0.5 && p <= 400.0) { fail PaintError { msg: "smudge: pad is the contact in mm² (0.5 to 400)" } }
+        stump = p <= STUMP_MAX_MM2
+    }
+    let force = o.force ?? (if stump { STUMP_FORCE } else { FINGER_FORCE })
+    if !(force.is_finite() && force >= SMUDGE_MIN_FORCE && force <= 10.0) { fail PaintError { msg: "smudge: force is newtons (0.05 to 10)" } }
+    let pattern = o.pattern ?? (if stump { Pattern.Strokes } else { Pattern.Circles })
+    let circle_mm = if stump { STUMP_CIRCLE_MM } else { FINGER_CIRCLE_MM }
+    let own_speed = if pattern == .Circles { std.f32.PI * circle_mm * SMUDGE_CIRCLE_HZ } else if stump { STUMP_SPEED } else { FINGER_SPEED }
+    let speed0 = o.speed ?? own_speed
+    if !(speed0.is_finite() && speed0 > 0.0) { fail PaintError { msg: "smudge: speed is mm/s, a number above 0" } }
+    let angle_deg = o.angle_deg ?? SMUDGE_ANGLE_DEG
+    if !angle_deg.is_finite() || angle_deg.abs() > 360.0 { fail PaintError { msg: "smudge: angle is degrees (-360 to 360)" } }
+    let passes = o.passes ?? SMUDGE_PASSES
+    if passes < 1 || passes > SMUDGE_MAX_PASSES { fail PaintError { msg: "smudge: passes is a whole number, 1 to ${SMUDGE_MAX_PASSES}" } }
+    let mmu = c.mm_per_unit
+    let px = c.px_mm()
+    let speed = fmax(speed0, 1.0)
+    let full_area = pad_area(force, o.pad_mm2)
+    let r_full = (full_area / std.f32.PI).sqrt()
+    let radius: f32 = if pattern == .Strokes { 0.0 } else { 0.5 * circle_mm }
+    let drift = if pattern == .Strokes { speed } else { SMUDGE_DRIFT }
+    let plan = RubPlan { spacing: (2.0 * r_full + 2.0 * radius) * SMUDGE_LANE / mmu, angle_deg, passes, radius: radius / mmu, turns: if radius > 0.0 { speed / radius * mmu / drift } else { 0.0 } }
+    let RubLanes { lanes, pieces } = rub_lanes(m, plan, force)?
+    let r_lo = (pad_area(force * fmax(SMUDGE_TRACE, SMUDGE_MIN_FORCE / force), o.pad_mm2) / std.f32.PI).sqrt()
+    let len_mm: f32 = 0.0
+    for p in pieces { len_mm += (p.s1 - p.s0) * lanes[p.lane].max_rate() * mmu }
+    let visits = (len_mm / (0.5 * r_lo) + pieces.len().to_f32()) * fmax(std.f32.PI * r_full * r_full / (px * px), 1.0)
+    if pieces.len() > SMUDGE_MAX_STROKES || visits > SMUDGE_MAX_VISITS {
+        fail PaintError { msg: "smudge: too much to rub in one go (${pieces.len()} strokes over ${len_mm.round().to_u64()} mm); smudge a smaller mask, with fewer passes or a larger pad" }
+    }
+    let pad = rub_pad(full_area, o.pad_mm2 is .None)
+    let r = rub_open(mut c)
+    let secs: f32 = 0.0
+    for j in 0..pieces.len() {
+        let p = pieces[j]
+        let lane = lanes[p.lane]
+        if j > 0 {
+            let q = pieces[j - 1]
+            secs += if q.lane == p.lane { (p.s0 - q.s1).abs() * mmu / drift } else { dist(lanes[q.lane].at(q.s1), lane.at(p.s0)) * mmu / speed }
+        }
+        secs += LAND_S + LIFT_S
+        let s = p.s0
+        while s < p.s1 {
+            let here = lane.at(s)
+            let step = fmin(0.5 * (pad_area(force * m.sample(here.x, here.y), o.pad_mm2) / std.f32.PI).sqrt() / mmu / lane.rate(s), p.s1 - s)
+            s = if step >= p.s1 - s { p.s1 } else { s + step }
+            secs += step * mmu / drift
+            let at = lane.at(s)
+            rub_press(mut c, mut r, mut pad, pt(at.x * mmu, at.y * mmu), (pad_area(force * m.sample(at.x, at.y), o.pad_mm2) / std.f32.PI).sqrt())
+        }
+    }
+    rub_close(mut c, move r)
+    Rubbed { secs, strokes: pieces.len(), carried_mm3: pad.load * 1e-3, pattern }
+}
+
+/// What a finger feels at a point, in words.
+pub fn Canvas.feel(c: Canvas, x: f32, y: f32) -> str {
+    let .Some(i) = c.win_px(x * c.f.scale, y * c.f.scale) else { return "off the canvas" }
+    let out = if c.wet.vol[i] > 1e-5 {
+        match c.drying_at(x, y) {
+            .Open => "wet paint, open"
+            .Setting => "wet paint, setting"
+            .Tacky => "wet paint, tacky"
+            .Dry => "wet paint, dry"
+        }
+    } else if c.film[i] > 1e-3 { if c.gloss[i] > 0.5 { "dry paint, smooth" } else { "dry paint, lean and matte" } } else if c.paper.is_some() { "paper" } else { "the ground" }
+    if c.drawing is .Some(d) {
+        let q = d.cells[i]
+        if q.loose + q.bound > 0.0 && c.film[i] <= q.film + 1e-4 {
+            let full = (q.loose + q.bound) / fmax(c.micro_um(i), 1e-3)
+            let tooth = if full >= 0.95 { "the tooth full" } else if full > 0.5 { "the tooth half full and more" } else if full > 0.2 { "the tooth taking it" } else { "a little in the tooth" }
+            let fixed = if q.loose <= 0.0 { "fixed" } else if q.bound > 0.0 { "loose over fixed" } else { "loose" }
+            return "$out: pastel, $fixed, $tooth"
+        }
+    }
+    "$out: the tooth open"
+}
+
+priv fn pastel_loose(c: Canvas) -> f64 {
+    let s: f64 = 0.0
+    if c.drawing is .Some(d) { for q in d.cells { s += q.loose.to_f64() } }
+    s * (c.px_mm() * c.px_mm()).to_f64()
+}
+test "a filled tooth takes less pastel, and rubbing keeps it all" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(160, 1.0, [0.55; 3], .None, Switches {})
+        c.set_size_mm(150.0)
+        c.set_paper(Paper.drawing(4))
+        let st = Stick.round([0.1, 0.1, 0.5], 0.8, 12.0)
+        let pose = Pose { force: 3.0, alt: 55.0 * PER_DEG, az: 45.0 * PER_DEG, roll: 0.0 }
+        let line: [StrokePoint; 2] = [StrokePoint { x: 100.0, y: 500.0, pose, speed: 50.0 }, StrokePoint { x: 900.0, y: 500.0, pose, speed: 50.0 }]
+        let v: Vec<f32> = []
+        for _ in 0..8 { v.push(c.stick_stroke(mut st, line).volume_mm3) }
+        assert v[7] < 0.6 * v[1]
+        let before = pastel_loose(c)
+        let m = Mask.from_fn(c.f) { x, y => if x >= 200.0 && x < 800.0 && y >= 400.0 && y < 600.0 { 1.0 } else { 0.0 } }
+        let out = c.rub_area(m, AreaRub { force: .Some(2.0) })?
+        assert (pastel_loose(c) + out.carried_mm3.to_f64() * 1e3 - before).abs() < 1e-3 * before
+        assert c.feel(500.0, 500.0).starts_with("paper: pastel, loose")
+        assert (try c.rub_area(m, AreaRub { force: .Some(20.0) })).is_err()
+    }
+}
+test "a stick seats where 18 halvings put it" {
+    let rng = Rng.new(5)
+    let wrong: u64 = 0
+    for _ in 0..200000 {
+        let o = 60.0 * rng.f() * rng.f() * rng.f()
+        let mu = 0.5 + 25.0 * rng.f()
+        let k = 0.02 + 2.0 * rng.f() * rng.f()
+        let hard = 1.5 + 30.0 * rng.f()
+        let lo: f32 = 0.0
+        let hi = fmin(o, hard / k)
+        for _ in 0..18 {
+            let mid = 0.5 * (lo + hi)
+            if mid == lo || mid == hi { break }
+            if k * mid < hard * stick_bearing(o - mid, mu) { lo = mid } else { hi = mid }
+        }
+        let u = 0.5 * (lo + hi)
+        if o > 0.0 && stick_seat(o, mu, k, hard) != (k * u, o - u) { wrong += 1 }
+    }
+    assert wrong == 0
+}

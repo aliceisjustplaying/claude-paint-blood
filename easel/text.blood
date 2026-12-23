@@ -1,0 +1,189 @@
+/// Text the way the reference writes it: Rust's number and string formats, which painters and scripts read.
+namespace easel
+
+/// A number in full, without an exponent, in the fewest digits that read back the same (Rust's `{}`).
+pub fn rust_f64(v: f64) -> str { plain_number("$v", v.is_nan()) }
+pub fn rust_f32(v: f32) -> str { plain_number("$v", v.is_nan()) }
+/// Rust's `{:?}`: like `{}`, but a whole number keeps ".0".
+pub fn debug_f64(v: f64) -> str {
+    let s = rust_f64(v)
+    if s.contains(".") || !v.is_finite() { s } else { "$s.0" }
+}
+pub fn debug_f32(v: f32) -> str {
+    let s = rust_f32(v)
+    if !v.is_finite() { return s }
+    let a = v.abs()
+    if a != 0.0 && (a < 1e-4 || a >= 1e16) { return exponent_form(s) }
+    if s.contains(".") { s } else { "$s.0" }
+}
+/// "0.00012" as "1.2e-4".
+fn exponent_form(s0: str) -> str {
+    let sign = if s0.starts_with("-") { "-" } else { "" }
+    let s = s0[sign.len()..].clone()
+    let dot = s.find(".") ?? s.len()
+    let digits = "${s[..dot]}${if dot < s.len() { s[dot + 1..] } else { "" }}"
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1 }
+    let to = digits.len()
+    while to > from + 1 && digits.byte(to - 1) == '0' { to -= 1 }
+    "$sign${digits[from..from + 1]}${if to > from + 1 { ".${digits[from + 1..to]}" } else { "" }}e${dot.to_i64() - from.to_i64() - 1}"
+}
+test "small and large numbers as Rust debugs them" {
+    assert debug_f32(0.00005) == "5e-5" && debug_f32(-1.25e20) == "-1.25e20" && debug_f32(5.0) == "5.0" && debug_f32(0.25) == "0.25"
+}
+fn plain_number(shown: str, nan: bool) -> str {
+    if nan { return "NaN" }
+    let neg = shown.starts_with("-")
+    let s = if neg { shown[1..].clone() } else { shown.clone() }
+    if s.starts_with("i") || s.starts_with("I") { return if neg { "-inf" } else { "inf" } }
+    let e = s.find("e") ?? (s.find("E") ?? s.len())
+    let exp: i64 = if e < s.len() { std.num.parse_i64(s[e + 1..]) ?? 0 } else { 0 }
+    let mant = s[..e]
+    let dot = mant.find(".") ?? mant.len()
+    let digits = "${mant[..dot]}${if dot < mant.len() { mant[dot + 1..] } else { "" }}"
+    let point = dot.to_i64() + exp
+    let whole = ""
+    let part = ""
+    for i in 0..digits.len() { if i.to_i64() < point { whole.push(digits[i..i + 1]) } else { part.push(digits[i..i + 1]) } }
+    for _i in digits.len().to_i64()..point { whole.push("0") }
+    if point < 0 { for _i in point..0 { part = "0$part" } }
+    let from: u64 = 0
+    while from + 1 < whole.len() && whole.byte(from) == '0' { from += 1 }
+    whole = if whole.is_empty() { "0" } else { whole[from..].clone() }
+    let to = part.len()
+    while to > 0 && part.byte(to - 1) == '0' { to -= 1 }
+    let sign = if neg { "-" } else { "" }
+    if to == 0 { "$sign$whole" } else { "$sign$whole.${part[..to]}" }
+}
+/// `n` decimals, halves to even on the exact value (Rust's `{:.n}`).
+pub fn fixed(v: f64, n: u64) -> str {
+    if !v.is_finite() { return rust_f64(v) }
+    let neg = v.to_bits() >> 63 == 1
+    let a = v.abs()
+    // The value is m * 2^e exactly; long division by hand keeps every digit.
+    let bits = a.to_bits()
+    let biased = (bits >> 52).to_i64()
+    let m = if biased == 0 { bits } else { (bits & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000 }
+    let e = if biased == 0 { -1074i64 } else { biased - 1075 }
+    // Big decimal digits, base 1e9, little end first.
+    let big: Vec<u64> = [m % 1_000_000_000, m / 1_000_000_000]
+    if e > 0 { for _i in 0..e { big_mul(mut big, 2) } }
+    for _i in 0..n { big_mul(mut big, 10) }
+    let q = move big
+    if e < 0 {
+        // Divide by 2^-e, keeping what falls off to round.
+        let half = false
+        let rest = false
+        for _i in e..0 {
+            if half { rest = true }
+            half = big_halve(mut q)
+        }
+        if half && (rest || q[0] % 2 == 1) { big_add1(mut q) }
+    }
+    let digits = big_text(q)
+    while digits.len() <= n { digits = "0$digits" }
+    let cut = digits.len() - n
+    let sign = if neg { "-" } else { "" }
+    if n == 0 { "$sign$digits" } else { "$sign${digits[..cut]}.${digits[cut..]}" }
+}
+fn big_mul(mut b: Vec<u64>, by: u64) {
+    let carry: u64 = 0
+    for d in mut b { let v = d * by + carry; d = v % 1_000_000_000; carry = v / 1_000_000_000 }
+    if carry > 0 { b.push(carry) }
+}
+fn big_halve(mut b: Vec<u64>) -> bool {
+    let carry: u64 = 0
+    for k in 0..b.len() {
+        let i = b.len() - 1 - k
+        let v = b[i] + carry * 1_000_000_000
+        b[i] = v / 2
+        carry = v % 2
+    }
+    carry == 1
+}
+fn big_add1(mut b: Vec<u64>) {
+    for d in mut b { if d < 999_999_999 { d += 1; return }; d = 0 }
+    b.push(1)
+}
+fn big_text(b: [u64]) -> str {
+    let top = b.len()
+    while top > 1 && b[top - 1] == 0 { top -= 1 }
+    let s = "${b[top - 1]}"
+    for k in 1..top {
+        let d = "${b[top - 1 - k]}"
+        for _i in d.len()..9 { s.push("0") }
+        s.push(d)
+    }
+    s
+}
+/// Quoted as Rust's `{:?}` quotes text.
+pub fn quoted(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if c < 32 || c == 127 { out.push("\\u{${hex_of(c.to_u64())}}") }
+        else { push_char(mut out, c) }
+    }
+    out.push("\"")
+    out
+}
+pub fn push_char(mut s: str, c: u32) {
+    let b: Vec<u8> = []
+    if c < 0x80 { b.push(c.to_u8()) }
+    else if c < 0x800 { b.push((0xC0 | (c >> 6)).to_u8()); b.push((0x80 | (c & 63)).to_u8()) }
+    else if c < 0x10000 { b.push((0xE0 | (c >> 12)).to_u8()); b.push((0x80 | ((c >> 6) & 63)).to_u8()); b.push((0x80 | (c & 63)).to_u8()) }
+    else { b.push((0xF0 | (c >> 18)).to_u8()); b.push((0x80 | ((c >> 12) & 63)).to_u8()); b.push((0x80 | ((c >> 6) & 63)).to_u8()); b.push((0x80 | (c & 63)).to_u8()) }
+    s.push(std.text.from_utf8(b) ?? "?")
+}
+const HEX: str = "0123456789abcdef"
+pub fn hex_of(v: u64) -> str {
+    let s = ""
+    let n = v
+    loop {
+        let d = n & 15
+        s = "${HEX[d..d + 1]}$s"
+        n >>= 4
+        if n == 0 { break s }
+    }
+}
+/// At least `n` digits.
+pub fn hex_pad(v: u64, n: u64) -> str {
+    let s = hex_of(v)
+    while s.len() < n { s = "0$s" }
+    s
+}
+pub fn hex_bytes(b: [u8]) -> str {
+    let s = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for x in b { s.push_str(hex_pad(x.to_u64(), 2)) }
+    s.to_str() ?? ""
+}
+pub fn pad0(v: u64, n: u64) -> str {
+    let s = "$v"
+    while s.len() < n { s = "0$s" }
+    s
+}
+
+@overflow(wrap)
+pub fn fnv1a_from(h0: u64, b: [u8]) -> u64 {
+    let h = h0
+    for x in b { h = (h ^ x.to_u64()) * 0x100000001b3 }
+    h
+}
+pub const FNV: u64 = 0xcbf29ce484222325
+pub fn fnv1a(b: [u8]) -> u64 { fnv1a_from(FNV, b) }
+
+test "numbers read as Rust writes them" {
+    assert rust_f64(1.0) == "1" && rust_f64(0.1) == "0.1" && rust_f64(-2.5) == "-2.5" && rust_f64(0.0) == "0"
+    assert rust_f64(1e21) == "1000000000000000000000" && rust_f64(1.5e-7) == "0.00000015" && rust_f64(799.9999389648438) == "799.9999389648438"
+    assert rust_f32(0.1) == "0.1" && rust_f32(1e-7) == "0.0000001" && rust_f32(16777216.0) == "16777216"
+    assert debug_f64(3.0) == "3.0" && rust_f64(std.f64.INFINITY) == "inf"
+    assert fixed(2.5, 0) == "2" && fixed(3.5, 0) == "4" && fixed(0.125, 2) == "0.12" && fixed(0.375, 2) == "0.38" && fixed(1.005, 2) == "1.00"
+    assert fixed(-0.04, 1) == "-0.0" && fixed(1234567.891, 3) == "1234567.891" && fixed(0.0, 2) == "0.00" && fixed(1e20, 1) == "100000000000000000000.0"
+    assert quoted("a\"b\\\n\u{1}é") == "\"a\\\"b\\\\\\n\\u{1}é\""
+    assert fnv1a(b"hello") == 0xa430d84680aabd0b && hex_pad(255, 4) == "00ff"
+}

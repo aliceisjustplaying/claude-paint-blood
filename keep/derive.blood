@@ -1,0 +1,69 @@
+/// What `@derive(keep.Keep)` writes: every field in order, a variant's number first.
+namespace keep
+
+fn derive_read(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, variant: Option<str>) -> std.meta.Expr {
+    let codec = s.trait_def
+    let r = std.meta.param(mut b, 0)
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let name = std.meta.numbered("value_", i)
+        steps.push(std.meta.Step.Let { name: name.clone(), ty: fields[i].ty, value: quote { $codec.load(mut $r)? } })
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: std.meta.local(mut b, name) })
+    }
+    let target = s.target
+    let built = match variant {
+        .None => quote { $target { ..$inits } }
+        .Some(v) => if std.meta.is_positional(fields.view_of()) { std.meta.positional_variant(mut b, target, v, inits) } else { quote { $target.$v { ..$inits } } }
+    }
+    std.meta.seq(mut b, steps, built)
+}
+fn derive_write(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.Operand>) -> std.meta.Expr {
+    let codec = s.trait_def
+    let out = std.meta.param(mut b, 1)
+    let stmts: Vec<std.meta.Expr> = []
+    for op in ops {
+        let v = std.meta.read_op(mut b, op)
+        stmts.push(quote { $codec.save($v, mut $out) })
+    }
+    quote { ..$stmts; }
+}
+fn derive_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    let bad = std.meta.declared_use(s, "keep.Bad")?
+    let put = std.meta.declared_use(s, "keep.Out.tag")?
+    let get = std.meta.declared_use(s, "keep.In.tag")?
+    let no = std.meta.declared_use(s, "keep.no_twin")?
+    let b = std.meta.builder(s)
+    let (save, load) = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { fields, .. } => (derive_write(mut b, s, std.meta.struct_ops(0, fields)), derive_read(mut b, s, fields, .None))
+        std.meta.DefShape.Enum { variants, .. } => {
+            let out = std.meta.param(mut b, 1)
+            let r = std.meta.param(mut b, 0)
+            let arms: Vec<std.meta.MatchArm> = []
+            let read = quote { fail $bad { at: 0u64 } }
+            for j in 0..variants.len() {
+                let i = variants.len() - 1 - j
+                let v = variants[i]
+                let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "f_", v.fields)
+                let rest = derive_write(mut b, s, std.meta.local_ops("f_", v.fields))
+                arms.push(std.meta.arm(mut b, pat, quote { $(put)(mut $out, $i); $rest }))
+                let tag = std.meta.local(mut b, "tag")
+                let record = derive_read(mut b, s, v.fields, .Some(v.name.clone()))
+                read = quote { if $tag == $i { $record } else { $read } }
+            }
+            let x = std.meta.param(mut b, 0)
+            let u = std.meta.u64_ty(mut b)
+            (quote { match $x { ..$arms } }, std.meta.let_expr(mut b, "tag", u, quote { $(get)(mut $r)? }, read))
+        }
+        _ => fail std.meta.Refused { field: "", reason: "Keep is for structs and enums" }
+    }
+    let mode = std.meta.OverflowMode.Default
+    let x = std.meta.param(mut b, 0)
+    let twin = quote { $(no)($x)? }
+    std.meta.emit(b, [std.meta.ImplFn { name: "same", overflow: mode, body: quote { false } }, std.meta.ImplFn { name: "twin", overflow: mode, body: twin }, std.meta.ImplFn { name: "save", overflow: mode, body: save }, std.meta.ImplFn { name: "load", overflow: mode, body: load }])
+}
+@budget(max_steps: 2000000)
+pub fn derive_keep(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { derive_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}

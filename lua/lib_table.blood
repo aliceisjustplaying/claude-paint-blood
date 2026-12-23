@@ -1,0 +1,262 @@
+/// The table library (ltablib.c).
+namespace lua
+
+/// Checks that argument `i` is a table or behaves like one. `what`: 1 read, 2 write, 4 length.
+priv fn Lua.check_tab(mut l: Lua, i: u64, what: u32, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    let v = l.a(i)
+    if v is .Table(_) { return }
+    let m = l.meta_of(v)
+    if m != NONE {
+        let ok = (what & 1 == 0 || !(l.tabs[m].get_str(l.ss, l.tm[TM_INDEX]) is .Nil)) && (what & 2 == 0 || !(l.tabs[m].get_str(l.ss, l.tm[TM_NEWINDEX]) is .Nil))
+            && (what & 4 == 0 || v is .Str(_) || !(l.tabs[m].get_str(l.ss, l.tm[TM_LEN]) is .Nil))
+        if ok { return }
+    }
+    fail l.arg_type_error(i, "table", host)
+}
+priv fn Lua.checked_len(mut l: Lua, i: u64, what: u32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> i64 fails { LuaError } {
+    l.check_tab(i, what | 4, host)?
+    let v = l.length_of(l.a(i), LOC_NONE, host)?
+    let .Some(n) = l.to_int(v) else { fail l.lib_error("object length is not an integer") }
+    n
+}
+/// A table without a metatable in argument `i`: its entries can be read and written directly.
+@inline
+priv fn Lua.plain_tab(l: Lua, i: u64) -> u32 { if l.a(i) is .Table(t) && l.tabs[t].meta == NONE { t } else { NONE } }
+@inline
+priv fn Lua.geti(mut l: Lua, i: u64, k: i64, host: (mut Lua, Ask) -> Result<(), LuaError>) -> Value fails { LuaError } {
+    let v = l.a(i)
+    if v is .Table(t) {
+        let x = l.tabs[t].get_int(k)
+        if !(x is .Nil) || l.tabs[t].meta == NONE { return x }
+    }
+    l.index(v, .Int(k), LOC_NONE, host)?
+}
+@inline
+priv fn Lua.seti(mut l: Lua, i: u64, k: i64, x: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    let t = l.plain_tab(i)
+    if t != NONE && k >= 1 && k.to_u64() <= l.tabs[t].arr.len() {
+        l.tabs[t].arr[(k - 1).to_u64()] = x
+        return
+    }
+    l.set_index(l.a(i), .Int(k), x, LOC_NONE, host)?
+}
+pub fn Lua.tab_create(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let n = l.arg_int(1, host)?
+    let h = l.arg_int_or(2, 0, host)?
+    if n < 0 || n > 2147483647 { fail l.arg_error(1, "out of range") }
+    if h < 0 || h > 2147483647 { fail l.arg_error(2, "out of range") }
+    l.can_use(n.to_u64() * 9 + h.to_u64() * 24)?
+    let t = l.sized_table(n.to_u32(), h.to_u32())
+    l.give(.Table(t))
+}
+@overflow(wrap)
+pub fn Lua.tab_insert(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let e = l.checked_len(1, 3, host)? + 1
+    let n = l.argc()
+    if n == 2 {
+        l.seti(1, e, l.a(2), host)?
+        return 0
+    }
+    if n != 3 { fail l.lib_error("wrong number of arguments to 'insert'") }
+    let pos = l.arg_int(2, host)?
+    if (pos - 1).to_u64() >= e.to_u64() { fail l.arg_error(2, "position out of bounds") }
+    let i = e
+    while i > pos {
+        let v = l.geti(1, i - 1, host)?
+        l.seti(1, i, v, host)?
+        i -= 1
+    }
+    l.seti(1, pos, l.a(3), host)?
+    0
+}
+@overflow(wrap)
+pub fn Lua.tab_remove(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let size = l.checked_len(1, 3, host)?
+    let pos = l.arg_int_or(2, size, host)?
+    if pos != size && (pos - 1).to_u64() > size.to_u64() { fail l.arg_error(2, "position out of bounds") }
+    let r = l.geti(1, pos, host)?
+    l.push(r)
+    while pos < size {
+        let v = l.geti(1, pos + 1, host)?
+        l.seti(1, pos, v, host)?
+        pos += 1
+    }
+    l.seti(1, pos, .Nil, host)?
+    1
+}
+@overflow(wrap)
+pub fn Lua.tab_move(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let f = l.arg_int(2, host)?
+    let e = l.arg_int(3, host)?
+    let t = l.arg_int(4, host)?
+    let tt: u64 = if l.a(5) is .Nil { 1 } else { 5 }
+    l.check_tab(1, 1, host)?
+    l.check_tab(tt, 2, host)?
+    if e >= f {
+        if !(f > 0 || e < std.i64.MAX + f) { fail l.arg_error(3, "too many elements to move") }
+        let n = e - f + 1
+        if t > std.i64.MAX - n + 1 { fail l.arg_error(4, "destination wrap around") }
+        let up = t > e || t <= f
+        if !up && tt != 1 { up = !l.equal(l.a(1), l.a(5), host)? }
+        let i: i64 = if up { 0 } else { n - 1 }
+        while i >= 0 && i < n {
+            let v = l.geti(1, f + i, host)?
+            l.seti(tt, t + i, v, host)?
+            i += if up { 1 } else { -1 }
+        }
+    }
+    l.give(l.a(tt))
+}
+pub fn Lua.tab_concat(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let last = l.checked_len(1, 1, host)?
+    let sep = if l.a(2) is .Nil { l.names.empty } else { l.arg_str(2, host)? }
+    let i = l.arg_int_or(3, 1, host)?
+    last = l.arg_int_or(4, last, host)?
+    let out: Vec<u8> = []
+    while i <= last {
+        let v = l.geti(1, i, host)?
+        if !l.append_text(mut out, v) {
+            let t = if is_host(v) { "userdata" } else { v.type_name() }
+            fail l.lib_error("invalid value ($t) at index $i in table for 'concat'")
+        }
+        if i == last { break }
+        out.push_bytes(l.ss.get(sep))
+        i += 1
+    }
+    l.can_use(out.len())?
+    let s = l.ss.intern(out)
+    l.give(.Str(s))
+}
+pub fn Lua.tab_pack(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let n = l.argc()
+    let t = l.sized_table(n.to_u32(), 1)
+    for i in 0..n { l.tabs[t].arr[i] = l.a(i + 1) }
+    l.used += l.tabs[t].set(mut l.ss, .Str(l.names.n), .Int(n.to_i64()))
+    l.give(.Table(t))
+}
+@overflow(wrap)
+pub fn Lua.tab_unpack(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let len = l.checked_len(1, 1, host)?
+    let i = l.arg_int_or(2, 1, host)?
+    let e = l.arg_int_or(3, len, host)?
+    if i > e { return 0 }
+    let n = e.to_u64() - i.to_u64()
+    if n >= 2147483647 || l.top + n + 1 >= MAX_STACK { fail l.lib_error("too many results to unpack") }
+    l.need(n + 1)?
+    for j in 0..n + 1 {
+        let v = l.geti(1, i + j.to_i64(), host)?
+        l.push(v)
+    }
+    n + 1
+}
+
+// ---------------------------------------------------------------- sort
+
+@inline
+priv fn Lua.sort_less(mut l: Lua, a: Value, b: Value, f: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) -> bool fails { LuaError } {
+    if f is .Nil { return l.less(a, b, false, host)? }
+    let at = l.top
+    l.push(f)
+    l.push(a)
+    l.push(b)
+    l.call_at(at, 1, host)?
+    l.top = at
+    l.stack[at].truthy()
+}
+priv fn Lua.set_two(mut l: Lua, i: i64, x: Value, j: i64, y: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    l.seti(1, i, x, host)?
+    l.seti(1, j, y, host)?
+}
+/// Lua's quicksort, step for step: which elements are compared, and so what an inconsistent
+/// order gives, is the same.
+priv fn Lua.sort_part(mut l: Lua, lo0: i64, up0: i64, rnd0: u32, f: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    let lo = lo0
+    let up = up0
+    let rnd = rnd0
+    while lo < up {
+        let a = l.geti(1, lo, host)?
+        let b = l.geti(1, up, host)?
+        l.push(a)
+        l.push(b)
+        if l.sort_less(b, a, f, host)? { l.set_two(lo, b, up, a, host)? }
+        l.top -= 2
+        if up - lo == 1 { return }
+        let p = (lo + up) / 2
+        if up - lo >= 100 && rnd != 0 {
+            let r4 = (up - lo) / 4
+            p = ((rnd ^ lo.to_u32() ^ up.to_u32()).to_i64()) % (r4 * 2) + (lo + r4)
+        }
+        a = l.geti(1, p, host)?
+        b = l.geti(1, lo, host)?
+        l.push(a)
+        l.push(b)
+        if l.sort_less(a, b, f, host)? {
+            l.set_two(p, b, lo, a, host)?
+            l.top -= 2
+        } else {
+            l.top -= 1
+            b = l.geti(1, up, host)?
+            l.push(b)
+            if l.sort_less(b, a, f, host)? { l.set_two(p, b, up, a, host)? }
+            l.top -= 2
+        }
+        if up - lo == 2 { return }
+        let pivot = l.geti(1, p, host)?
+        l.push(pivot)
+        b = l.geti(1, up - 1, host)?
+        l.set_two(p, b, up - 1, pivot, host)?
+        let i = lo
+        let j = up - 1
+        while true {
+            i += 1
+            a = l.geti(1, i, host)?
+            l.push(a)
+            while l.sort_less(a, pivot, f, host)? {
+                if i == up - 1 { fail l.lib_error("invalid order function for sorting") }
+                l.top -= 1
+                i += 1
+                a = l.geti(1, i, host)?
+                l.push(a)
+            }
+            j -= 1
+            b = l.geti(1, j, host)?
+            l.push(b)
+            while l.sort_less(pivot, b, f, host)? {
+                if j < i { fail l.lib_error("invalid order function for sorting") }
+                l.top -= 1
+                j -= 1
+                b = l.geti(1, j, host)?
+                l.push(b)
+            }
+            l.top -= 2
+            if j < i {
+                l.set_two(up - 1, a, i, pivot, host)?
+                break
+            }
+            l.set_two(i, b, j, a, host)?
+        }
+        l.top -= 1
+        let n: i64 = 0
+        if i - lo < up - i {
+            l.sort_part(lo, i - 1, rnd, f, host)?
+            n = i - lo
+            lo = i + 1
+        } else {
+            l.sort_part(i + 1, up, rnd, f, host)?
+            n = up - i
+            up = i - 1
+        }
+        // unsigned in Lua: an empty rest counts as imbalanced
+        if (up - lo).to_u32() / 128 > n.to_u32() { rnd = SEED }
+    }
+}
+pub fn Lua.tab_sort(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let n = l.checked_len(1, 3, host)?
+    if n > 1 {
+        if n >= 2147483647 { fail l.arg_error(1, "array too big") }
+        let f = l.a(2)
+        if !(f is .Nil | .Fn(_) | .Native(_)) { fail l.arg_type_error(2, "function", host) }
+        l.sort_part(1, n, 0, f, host)?
+    }
+    0
+}

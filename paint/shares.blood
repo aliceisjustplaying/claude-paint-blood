@@ -1,0 +1,246 @@
+/// The tubes a paint came from, kept inside it: up to sixteen without any memory of their own, so that
+/// paint can be copied from pixel to pixel as plain numbers. Also paint's ten properties as vectors.
+namespace paint
+
+/// How much of each tube. `has` has a bit for each tube there is, and `f` their amounts from the lowest tube up, so two
+/// paints of the same tubes line up; lanes past the end are 0. `order` holds the tubes' numbers plus one, a byte each,
+/// in the order they came. When there are more than sixteen tubes they are all in `more`.
+pub struct Shares { f: [f32; 16], has: u64, order: [u64; 2], more: Vec<Share> }
+
+@inline(always) pub fn Shares.empty() -> Shares { Shares { f: [0.0; 16], has: 0, order: [0, 0], more: [] } }
+@inline(always) pub fn Shares.is_empty(s: Shares) -> bool { s.has == 0 && s.more.len() == 0 }
+@inline
+pub fn Shares.clear(mut s: Shares) {
+    s.f = [0.0; 16]
+    s.has = 0
+    s.order = [0, 0]
+    if s.more.len() > 0 { s.more.clear() }
+}
+/// The lane of the tube whose bit is `bit`.
+@inline(always) @overflow(wrap) priv fn shares_lane(has: u64, bit: u64) -> u64 { (has & (bit - 1)).popcount() & 15 }
+/// The tube that came `k`th.
+@inline(always) @overflow(wrap) priv fn Shares.nth(s: Shares, k: u64) -> u64 { ((s.order[(k >> 3) & 1] >> (8 * (k & 7))) & 255) - 1 }
+@inline(always) @overflow(wrap) priv fn Shares.set_nth(mut s: Shares, k: u64, tube: u64) { s.order[(k >> 3) & 1] |= (tube + 1) << (8 * (k & 7)) }
+pub fn Shares.to_vec(s: Shares) -> Vec<Share> {
+    if s.more.len() > 0 { return s.more.clone() }
+    Vec.from_fn(s.has.popcount()) { k => Share { i: s.nth(k), f: s.f[shares_lane(s.has, 1 << s.nth(k))] } }
+}
+pub fn Shares.from_vec(move v: Vec<Share>) -> Shares {
+    let s = Shares.empty()
+    s.fill(move v)
+    s
+}
+priv fn Shares.fill(mut s: Shares, move v: Vec<Share>) {
+    s.clear()
+    let fits = v.len() <= 16
+    for p in v { fits = fits && p.i < 64 }
+    if !fits {
+        s.more = move v
+        return
+    }
+    for p in v { s.has |= 1 << p.i }
+    for k in 0..v.len() {
+        s.f[shares_lane(s.has, 1 << v[k].i)] = v[k].f
+        s.set_nth(k, v[k].i)
+    }
+}
+@inline
+pub fn Shares.copy_from(mut s: Shares, o: Shares) {
+    s.f = o.f
+    s.has = o.has
+    s.order = o.order
+    if s.more.len() + o.more.len() > 0 { shares_copy_more(mut s, o) }
+}
+@cold
+priv fn shares_copy_more(mut s: Shares, o: Shares) {
+    s.more.clear()
+    for p in o.more { s.more.push(p) }
+}
+@inline
+pub fn Shares.scale(mut s: Shares, w: f32) {
+    if s.is_empty() { return }
+    for k in 0..16 { s.f[k] *= w }
+    for i in 0..s.more.len() { s.more[i].f *= w }
+}
+pub fn Shares.divide(mut s: Shares, w: f32) {
+    if s.is_empty() { return }
+    for k in 0..16 { s.f[k] /= w }
+    for i in 0..s.more.len() { s.more[i].f /= w }
+}
+/// Adds `w` times `o`.
+@inline(always)
+pub fn Shares.add(mut s: Shares, o: Shares, w: f32) {
+    if o.is_empty() { return }
+    if s.has == o.has && s.more.len() + o.more.len() == 0 { shares_add_same(mut s.f, o.f, w) } else { shares_merge(mut s, o, w) }
+}
+@inline
+priv fn shares_add_same(mut f: [f32; 16], o: [f32; 16], w: f32) { for k in 0..16 { f[k] += o[k] * w } }
+/// Moves a share `w` of the way to `o`, and forgets tubes that are no longer there.
+@inline(always)
+pub fn Shares.blend(mut s: Shares, o: Shares, w: f32) {
+    if s.is_empty() && o.is_empty() { return }
+    if s.has == o.has && s.more.len() + o.more.len() == 0 { shares_blend_same(mut s, o, w) } else { shares_blend_apart(mut s, o, w) }
+}
+@inline
+@overflow(wrap)
+priv fn shares_blend_same(mut s: Shares, o: Shares, w: f32) {
+    let n = s.has.popcount()
+    let k = std.simd.f32x4.splat(w)
+    let left = std.simd.f32x4.splat(1.0 - w)
+    let zero = std.simd.f32x4.splat(0.0)
+    let live: u32 = 0
+    for q in 0..4 {
+        if 4 * q >= n { break }
+        let v = std.simd.f32x4.load_slice(s.f, 4 * q) * left + std.simd.f32x4.load_slice(o.f, 4 * q) * k
+        std.simd.f32x4.store_slice(v, mut s.f, 4 * q)
+        live |= (v > zero).bitmask() << (4 * q).to_u32()
+    }
+    if live.to_u64() != (1 << n) - 1 { shares_drop_spent(mut s) }
+}
+@inline(never)
+priv fn shares_blend_apart(mut s: Shares, o: Shares, w: f32) {
+    s.scale(1.0 - w)
+    shares_merge(mut s, o, w)
+    s.drop_spent()
+}
+@inline(never)
+@overflow(wrap)
+priv fn shares_merge(mut s: Shares, o: Shares, w: f32) {
+    let fresh = o.has & ~s.has
+    let n = s.has.popcount()
+    if s.more.len() + o.more.len() > 0 || n + fresh.popcount() > 16 {
+        shares_merge_many(mut s, o, w)
+        return
+    }
+    if fresh != 0 {
+        // Room for the new ones among the old.
+        let was = s.f
+        let old = s.has
+        s.has |= fresh
+        s.f = [0.0; 16]
+        let m = old
+        let k: u64 = 0
+        while m != 0 {
+            s.f[shares_lane(s.has, m & (~m + 1))] = was[k & 15]
+            m &= m - 1
+            k += 1
+        }
+        for q in 0..o.has.popcount() {
+            let tube = o.nth(q)
+            if fresh >> tube & 1 == 0 { continue }
+            s.set_nth(n, tube)
+            n += 1
+        }
+    }
+    let m = o.has
+    let k: u64 = 0
+    while m != 0 {
+        let at = shares_lane(s.has, m & (~m + 1))
+        s.f[at] += o.f[k & 15] * w
+        m &= m - 1
+        k += 1
+    }
+}
+@cold
+priv fn shares_merge_many(mut s: Shares, o: Shares, w: f32) {
+    let all = s.to_vec()
+    for p in o.to_vec() { shares_put(mut all, Share { i: p.i, f: p.f * w }) }
+    s.fill(move all)
+}
+priv fn shares_put(mut all: Vec<Share>, p: Share) {
+    for q in mut all {
+        if q.i == p.i {
+            q.f += p.f
+            return
+        }
+    }
+    all.push(p)
+}
+/// Forgets tubes that are no longer there.
+@inline
+pub fn Shares.drop_spent(mut s: Shares) {
+    let live: u64 = 0
+    for k in 0..16 { if s.f[k] > 0.0 { live += 1 } }
+    if s.more.len() > 0 || live != s.has.popcount() { shares_drop_spent(mut s) }
+}
+@inline(never)
+priv fn shares_drop_spent(mut s: Shares) {
+    let all = s.to_vec()
+    all.retain { p => p.f > 0.0 }
+    s.fill(move all)
+}
+
+/// Paint's properties, ready to calculate with: `a` is the first four, `b` the next four, `c` the ninth. The tenth is
+/// spare and always 0.
+@derive(Copy)
+pub struct Props { pub a: simd<f32, 4>, pub b: simd<f32, 4>, pub c: f32 }
+
+@inline(always) pub fn props_of(h: [f32; 10]) -> Props { Props { a: std.simd.f32x4.load_slice(h, 0), b: std.simd.f32x4.load_slice(h, 4), c: h[8] } }
+@inline(always)
+pub fn Props.put(p: Props, mut h: [f32; 10]) {
+    std.simd.f32x4.store_slice(p.a, mut h, 0)
+    std.simd.f32x4.store_slice(p.b, mut h, 4)
+    h[8] = p.c
+}
+@inline(always)
+pub fn Props.list(p: Props) -> [f32; 10] {
+    let h: [f32; 10] = [0.0; 10]
+    p.put(mut h)
+    h
+}
+@inline(always) pub fn Props.solvent(p: Props) -> f32 { std.simd.f32x4.lane(p.a, 3) }
+/// Without its solvent.
+@inline(always)
+pub fn Props.dried(p: Props) -> Props {
+    Props { a: std.simd.f32x4.select(std.simd.boolx4.from_array([true, true, true, false]), p.a, std.simd.f32x4.splat(0.0)), b: p.b, c: p.c }
+}
+/// With no part of it packed.
+@inline(always)
+pub fn Props.fluid(p: Props) -> Props {
+    Props { a: p.a, b: std.simd.f32x4.select(std.simd.boolx4.from_array([true, true, true, false]), p.b, std.simd.f32x4.splat(0.0)), c: p.c }
+}
+/// With this much oil.
+@inline(always)
+pub fn Props.oiled(p: Props, oil: f32) -> Props {
+    Props { a: p.a, b: std.simd.f32x4.select(std.simd.boolx4.from_array([false, true, true, true]), p.b, std.simd.f32x4.splat(oil)), c: p.c }
+}
+/// Moves `h` a share `w` of the way to `p`.
+@inline(always)
+pub fn props_blend(mut h: [f32; 10], p: Props, w: f32) {
+    let k = std.simd.f32x4.splat(w)
+    let a = std.simd.f32x4.load_slice(h, 0)
+    let b = std.simd.f32x4.load_slice(h, 4)
+    std.simd.f32x4.store_slice(a + (p.a - a) * k, mut h, 0)
+    std.simd.f32x4.store_slice(b + (p.b - b) * k, mut h, 4)
+    h[8] += (p.c - h[8]) * w
+}
+/// Adds `w` times `p`.
+@inline(always)
+pub fn Props.gather(mut s: Props, p: Props, w: f32) {
+    let k = std.simd.f32x4.splat(w)
+    s.a = s.a + p.a * k
+    s.b = s.b + p.b * k
+    s.c += p.c * w
+}
+
+test "shares mix as a list of them does, past eight tubes too" {
+    let rng = Rng.new(5)
+    for _ in 0..400 {
+        let lists: [Vec<Share>; 2] = [[], []]
+        for q in 0..2 { for _ in 0..rng.next_u64() % 20 { shares_put(mut lists[q], Share { i: rng.next_u64() % 24, f: rng.f() }) } }
+        let w: f32 = if rng.chance(0.1) { 1.0 } else { rng.f() }
+        let want = lists[0].clone()
+        for p in mut want { p.f *= 1.0 - w }
+        for p in lists[1] { shares_put(mut want, Share { i: p.i, f: p.f * w }) }
+        let sum = lists[0].clone()
+        for p in lists[1] { shares_put(mut sum, Share { i: p.i, f: p.f * w }) }
+        want.retain { p => p.f > 0.0 }
+        let a = Shares.from_vec(lists[0].clone())
+        let b = Shares.from_vec(lists[1].clone())
+        let s = a.clone()
+        a.blend(b, w)
+        s.add(b, w)
+        assert a.to_vec() == want
+        assert s.to_vec() == sum
+    }
+}

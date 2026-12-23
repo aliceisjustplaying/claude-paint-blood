@@ -1,0 +1,290 @@
+/// Paper: a procedural fibre network, felt grain and pore depth.
+namespace paint
+
+/// The felt's imprint.
+@derive(keep.Keep, Copy, Eq)
+pub struct Felt { pub cell_mm: f32, pub depth_um: f32 }
+/// Laid and chain lines, thinner in fibre by `deficit`.
+@derive(keep.Keep, Copy, Eq)
+pub struct PaperLaid { pub per_cm: f32, pub chain_mm: f32, pub deficit: f32 }
+
+@derive(keep.Keep, Copy, Eq)
+pub struct Paper {
+    pub grammage: f32
+    pub fiber_mm: f32
+    pub fiber_um: f32
+    pub thick_um: f32
+    pub coarseness: f32
+    pub porosity: f32
+    pub floc: f32
+    pub floc_mm: f32
+    pub press: f32
+    pub calender: f32
+    pub felt: Option<Felt>
+    pub laid: Option<PaperLaid>
+    pub absorbent: f32
+    pub z_mpa: f32
+    pub seed: u64
+}
+pub fn Paper.drawing(seed: u64) -> Paper {
+    Paper {
+        grammage: 160.0, fiber_mm: 2.0, fiber_um: 25.0, thick_um: 6.0, coarseness: 0.16, porosity: 0.5, floc: 0.5, floc_mm: 1.5,
+        press: 0.65, calender: 0.2, felt: .Some(Felt { cell_mm: 0.8, depth_um: 20.0 }), laid: .None, absorbent: 0.8, z_mpa: 39.0, seed,
+    }
+}
+/// How many fibres lie over a point.
+pub fn Paper.coverage(p: Paper) -> f32 { (p.grammage * 1e-3) * (p.fiber_um * 1e-3) / (p.coarseness * 1e-3) }
+pub fn Paper.caliper_um(p: Paper) -> f32 { p.coverage() * p.thick_um / fmax(1.0 - p.porosity, 0.05) }
+priv fn Paper.fibers_per_mm2(p: Paper) -> f32 { (p.grammage * 1e-3) / (p.coarseness * 1e-3 * p.fiber_mm) }
+/// How much of a wire of the mould lies under a point, in mm.
+priv fn Paper.wire(p: Paper, xm: f32, ym: f32) -> f32 {
+    let .Some(l) = p.laid else { return 0.0 }
+    let pitch = 10.0 / fmax(l.per_cm, 1.0)
+    let fy = (ym / pitch).rem_euclid(1.0)
+    let laid = fmax(1.0 - fmin(fy, 1.0 - fy) * pitch / 0.2, 0.0)
+    let k = (xm / l.chain_mm).floor()
+    let xc = (k + 0.5) * l.chain_mm + 0.12 * l.chain_mm * (hash2(k.to_i64(), 7, p.seed ^ 0xC4A1) - 0.5)
+    fmax(laid, fmax(1.0 - (xm - xc).abs() / 0.25, 0.0))
+}
+
+
+const PAPER_CELL_MM: f32 = 4.0
+const PAPER_BAND: u64 = 48
+
+pub struct PaperSheet { pub height: Vec<f32>, pub micro: Vec<f32>, pub grammage: Vec<f32> }
+
+priv fn paper_poisson(mut rng: Rng, m: f32) -> u32 {
+    if m <= 0.0 { return 0 }
+    if m > 40.0 { return fmax((m + m.sqrt() * rng.normal()).round(), 0.0).to_u32() }
+    let l = exact_exp(-m)
+    let k: u32 = 0
+    let p: f32 = 1.0
+    loop {
+        p *= rng.f()
+        if p <= l { return k }
+        k += 1
+    }
+}
+
+/// A band of rows of the fibre mass being laid.
+@derive(Copy)
+priv struct PaperBand { x0: u64, y0: u64, w: u64, h: u64, px_mm: f32, mass_per_mm: f32, px_area: f32 }
+
+@inline
+priv fn paper_misses(b: PaperBand, cx: f32, cy: f32, len: f32) -> bool {
+    if !b.px_mm.is_finite() || b.px_mm <= 0.0 { return false }
+    let r = 0.5 * len.abs()
+    let fy0 = (cy - r) / b.px_mm - 0.5 - b.y0.to_f32()
+    let fy1 = (cy + r) / b.px_mm - 0.5 - b.y0.to_f32()
+    if fy1 < -1.0 || fy0 >= b.h.to_f32() { return true }
+    let fx0 = (cx - r) / b.px_mm - 0.5 - b.x0.to_f32()
+    let fx1 = (cx + r) / b.px_mm - 0.5 - b.x0.to_f32()
+    fx1 < -1.0 || fx0.floor().to_i64() >= b.w.to_i64()
+}
+/// The steps of a fibre from which places `at` + `run` t, t from -1/2 to 1/2, lie between -1 and `n`, or a few more.
+@inline
+priv fn paper_steps(at: f32, run: f32, n: u64, steps: u64, mut lo: u64, mut hi: u64) {
+    if run.abs() < 1e-3 { return }
+    let a = ((-1.0 - at) / run + 0.5) * steps.to_f32()
+    let b = ((n.to_f32() - at) / run + 0.5) * steps.to_f32()
+    lo = umax(lo, fmin(a, b).to_u64().saturating_sub(2))
+    hi = umin(hi, fmax(a, b).to_u64() + 3)
+}
+@overflow(wrap)
+priv fn paper_fiber(b: PaperBand, mut g: [f32], cx: f32, cy: f32, ang: f32, len: f32) {
+    if paper_misses(b, cx, cy, len) { return }
+    let steps = umax((len / (0.5 * b.px_mm)).ceil().to_u64(), 1)
+    let (sa, ca) = exact_sin_cos(ang)
+    let dx = ca * len
+    let dy = sa * len
+    let m = b.mass_per_mm * len / steps.to_f32() / b.px_area
+    let w = b.w.to_i64()
+    let h = b.h.to_i64()
+    let first: u64 = 0
+    let end = steps
+    paper_steps((cx / b.px_mm) - 0.5 - b.x0.to_f32(), dx / b.px_mm, b.w, steps, mut first, mut end)
+    paper_steps((cy / b.px_mm) - 0.5 - b.y0.to_f32(), dy / b.px_mm, b.h, steps, mut first, mut end)
+    for s in first..end {
+        let t = (s.to_f32() + 0.5) / steps.to_f32() - 0.5
+        let fx = (cx + dx * t) / b.px_mm - 0.5 - b.x0.to_f32()
+        let fy = (cy + dy * t) / b.px_mm - 0.5 - b.y0.to_f32()
+        let ix = fx.floor()
+        let iy = fy.floor()
+        let ax = fx - ix
+        let ay = fy - iy
+        if ix >= 0.0 && iy >= 0.0 {
+            let xi = ix.to_u64()
+            let yi = iy.to_u64()
+            if xi + 1 < b.w && yi + 1 < b.h {
+                let at = yi * b.w + xi
+                g[at] += m * (1.0 - ax) * (1.0 - ay)
+                g[at + 1] += m * ax * (1.0 - ay)
+                g[at + b.w] += m * (1.0 - ax) * ay
+                g[at + b.w + 1] += m * ax * ay
+                continue
+            }
+        }
+        for oy in 0..2 {
+            let yy = iy.to_i64() + oy.to_i64()
+            if yy < 0 || yy >= h { continue }
+            let wy = if oy == 0 { 1.0 - ay } else { ay }
+            for ox in 0..2 {
+                let xx = ix.to_i64() + ox.to_i64()
+                if xx < 0 || xx >= w { continue }
+                g[(yy * w + xx).to_u64()] += m * (if ox == 0 { 1.0 - ax } else { ax }) * wy
+            }
+        }
+    }
+}
+priv fn paper_len(p: Paper, mut rng: Rng) -> f32 { fclamp(p.fiber_mm * exact_exp(0.4 * rng.normal() - 0.08), 0.1 * p.fiber_mm, 4.0 * p.fiber_mm) }
+priv fn paper_keeps(p: Paper, mut rng: Rng, x: f32, y: f32) -> bool { if p.laid is .Some(l) { rng.f() >= l.deficit * p.wire(x, y) } else { true } }
+
+@overflow(wrap)
+priv fn paper_cell_seed(seed: u64, cx: i64, cy: i64) -> u64 { seed ^ (cx.to_u64() * 0x9E37_79B9_7F4A_7C15) ^ (cy.to_u64() * 0xC2B2_AE3D_27D4_EB4F) }
+
+priv fn paper_cell(p: Paper, b: PaperBand, mut g: [f32], cx: i64, cy: i64) {
+    let rng = Rng.new(paper_cell_seed(p.seed, cx, cy))
+    let ox = cx.to_f32() * PAPER_CELL_MM
+    let oy = cy.to_f32() * PAPER_CELL_MM
+    let want = p.fibers_per_mm2() * (PAPER_CELL_MM * PAPER_CELL_MM)
+    for _ in 0..paper_poisson(mut rng, want * (1.0 - p.floc)) {
+        let x = ox + rng.f() * PAPER_CELL_MM
+        let y = oy + rng.f() * PAPER_CELL_MM
+        let a = rng.f() * std.f32.PI
+        let l = paper_len(p, mut rng)
+        if paper_keeps(p, mut rng, x, y) { paper_fiber(b, mut g, x, y, a, l) }
+    }
+    if p.floc <= 0.0 { return }
+    for _ in 0..paper_poisson(mut rng, want * p.floc / 200.0) {
+        let fx = ox + rng.f() * PAPER_CELL_MM
+        let fy = oy + rng.f() * PAPER_CELL_MM
+        for _ in 0..paper_poisson(mut rng, 200.0) {
+            let x = fx + p.floc_mm * rng.normal()
+            let y = fy + p.floc_mm * rng.normal()
+            let a = rng.f() * std.f32.PI
+            let l = paper_len(p, mut rng)
+            if paper_keeps(p, mut rng, x, y) { paper_fiber(b, mut g, x, y, a, l) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn paper_px_seed(seed: u64, x: u64, y: u64) -> u64 { seed ^ 0x5EED_9031 ^ (x * 0x9E37_79B9_7F4A_7C15) ^ (y * 0xC2B2_AE3D_27D4_EB4F) }
+
+/// The sheet's relief, pore depth and fibre mass in a window of the canvas.
+pub fn paper_lay(p: Paper, x0: u64, y0: u64, w: u64, h: u64, px_mm: f32) -> PaperSheet needs { std.tasks.Tasks } {
+    let n = w * h
+    let gram: Vec<f32> = Vec.filled(n, 0.0)
+    let reach = 2.0 * p.fiber_mm + 3.5 * p.floc_mm
+    let cx0 = ((x0.to_f32() * px_mm - reach) / PAPER_CELL_MM).floor().to_i64()
+    let cx1 = (((x0 + w).to_f32() * px_mm + reach) / PAPER_CELL_MM).floor().to_i64()
+    std.tasks.par_for_chunks_mut(mut gram, PAPER_BAND * w) { bi, g =>
+        let b0 = y0 + bi * PAPER_BAND
+        let b = PaperBand { x0, y0: b0, w, h: g.len() / w, px_mm, mass_per_mm: p.coarseness * 1e-3, px_area: px_mm * px_mm }
+        let cy0 = ((b0.to_f32() * px_mm - reach) / PAPER_CELL_MM).floor().to_i64()
+        let cy1 = (((b0 + b.h).to_f32() * px_mm + reach) / PAPER_CELL_MM).floor().to_i64()
+        for cy in cy0..=cy1 { for cx in cx0..=cx1 { paper_cell(p, b, mut g, cx, cy) } }
+        for v in mut g { v *= 1000.0 }
+    }
+    let beta = p.grammage
+    let cal = p.caliper_um()
+    let height: Vec<f32> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut height, w) { y, row =>
+        let ym = (y0 + y).to_f32() * px_mm + 0.5 * px_mm
+        for x in 0..row.len() {
+            let hv = cal * (exact_pow(fmax(gram[y * w + x] / beta, 0.0), p.press) - 1.0)
+            if p.felt is .Some(f) { hv += paper_felt_um((x0 + x).to_f32() * px_mm + 0.5 * px_mm, ym, f, p.seed) }
+            if p.calender > 0.0 && hv > 0.0 { hv -= p.calender * hv }
+            row[x] = hv
+        }
+    }
+    let micro: Vec<f32> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut micro, w) { y, row =>
+        for x in 0..row.len() {
+            let solid = fclamp((1.0 - p.porosity) * exact_pow(fmax(gram[y * w + x] / beta, 0.05), 1.0 - p.press), 0.05, 0.95)
+            let mean = p.thick_um * (1.0 - solid) / solid
+            let r = Rng.new(paper_px_seed(p.seed, x0 + x, y0 + y))
+            let tau = (1.0 / (1.0 - solid)).ln() / (p.fiber_um * 1e-3)
+            let k = fmax(px_mm * px_mm * tau * tau / std.f32.PI / 4.93, 1.0)
+            row[x] = mean * (paper_gamma(mut r, k) / k)
+        }
+    }
+    PaperSheet { height: move height, micro: move micro, grammage: move gram }
+}
+
+priv fn paper_gamma(mut r: Rng, k: f32) -> f32 {
+    let d = k - 1.0 / 3.0
+    let c = 1.0 / (9.0 * d).sqrt()
+    loop {
+        let u1 = fmax(r.f(), 1e-7)
+        let u2 = r.f()
+        let x = (-2.0 * u1.ln()).sqrt() * exact_sin_cos(std.f32.TAU * u2).1
+        let v1 = 1.0 + c * x
+        if v1 <= 0.0 { continue }
+        let v = v1 * v1 * v1
+        let u = fmax(r.f(), 1e-7)
+        if u < 1.0 - 0.0331 * x * x * x * x || u.ln() < 0.5 * x * x + d * (1.0 - v + v.ln()) { return d * v }
+    }
+}
+
+/// The felt's grain: the rims of a Worley pattern stand up.
+priv fn paper_felt_um(xm: f32, ym: f32, f: Felt, seed: u64) -> f32 {
+    let u = xm / f.cell_mm
+    let v = ym / f.cell_mm
+    let iu = u.floor().to_i64()
+    let iv = v.floor().to_i64()
+    let d1 = std.f32.MAX
+    let d2 = std.f32.MAX
+    for cv in iv - 2..=iv + 2 {
+        for cu in iu - 2..=iu + 2 {
+            let dx = u - (cu.to_f32() + hash2(cu, cv, seed ^ 0xFE17))
+            let dy = v - (cv.to_f32() + hash2(cu, cv, seed ^ 0x0F31))
+            let d = dx * dx + dy * dy
+            if d < d1 {
+                d2 = d1
+                d1 = d
+            } else if d < d2 { d2 = d }
+        }
+    }
+    let rim = fmax(1.0 - 0.5 * (d2.sqrt() - d1.sqrt()) / 0.2, 0.0)
+    f.depth_um * (rim * rim - 0.5)
+}
+
+/// Makes the support a sheet of paper.
+pub fn Canvas.set_paper(mut c: Canvas, p: Paper) needs { std.tasks.Tasks } {
+    c.linen = .None
+    c.paper = .Some(p)
+    c.build_support()
+    let cap = fclamp(p.absorbent, 0.0, 1.0) * p.porosity * p.caliper_um() / COAT_UM
+    std.slice.fill(mut c.absorb, cap)
+    c.absorb_any = cap > 0.0
+    std.slice.fill(mut c.gloss, 0.05)
+}
+/// How rough pixel `i` is to a stick, in um: the paper's pores, filled by any paint.
+@inline
+pub fn Canvas.micro_um(c: Canvas, i: u64) -> f32 {
+    let paint = lerp(2.0, 0.1, fclamp(c.gloss[i], 0.0, 1.0))
+    if i >= c.micro.len() { return paint }
+    let m = c.micro[i]
+    lerp(m, paint, fmin(c.film[i] * COAT_UM / fmax(m, 1e-3), 1.0))
+}
+/// How hard the support is to press in.
+pub fn Canvas.give_mpa_per_um(c: Canvas) -> f32 { if c.paper is .Some(p) { p.z_mpa / fmax(p.caliper_um(), 10.0) } else { 10.0 } }
+
+test "a window of paper is the same paper" {
+    provide { std.tasks.PoolTasks } {
+        let p = Paper.drawing(5)
+        let whole = paper_lay(p, 0, 0, 60, 60, 0.25)
+        let part = paper_lay(p, 20, 10, 20, 30, 0.25)
+        let dh: f32 = 0.0
+        let dm: f32 = 0.0
+        for y in 0..30 {
+            for x in 0..20 {
+                dh = fmax(dh, (whole.height[(y + 10) * 60 + x + 20] - part.height[y * 20 + x]).abs())
+                dm = fmax(dm, (whole.micro[(y + 10) * 60 + x + 20] - part.micro[y * 20 + x]).abs())
+            }
+        }
+        assert dh < 1e-3
+        assert dm < 1e-5
+    }
+}

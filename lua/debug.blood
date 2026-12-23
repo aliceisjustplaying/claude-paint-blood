@@ -1,0 +1,280 @@
+/// Names and places for error messages (ldebug.c): what a register holds is worked out from the
+/// code that filled it.
+namespace lua
+
+/// Where a value came from: a register from 0 up, `LOC_NONE`, or `LOC_UP - n` for upvalue n.
+pub const LOC_NONE: i32 = -1
+pub const LOC_UP: i32 = -2
+
+@inline(always)
+pub fn Frame.is_lua(f: Frame) -> bool { f.flags & (FR_NATIVE | FR_BASE) == 0 }
+/// The frame `level` calls up from the running one; `None` below the first.
+pub fn Lua.frame_at(l: Lua, level: u64) -> Option<Frame> {
+    if level == 0 { return if l.cur.flags & FR_BASE != 0 { .None } else { .Some(l.cur) } }
+    let n = l.frames.len()
+    if level > n { return .None }
+    let f = l.frames[n - level]
+    if f.flags & FR_BASE != 0 { .None } else { .Some(f) }
+}
+pub fn Lua.frame_line(l: Lua, f: Frame) -> u32 {
+    if !f.is_lua() { return 0 }
+    // a function just called has not run its first instruction yet
+    l.lines[if f.pc == l.protos[f.proto].code { f.pc } else { f.pc - 1 }]
+}
+/// The current instruction, counted from the function's first.
+priv fn Lua.frame_pc(l: Lua, f: Frame) -> u32 { f.pc - 1 - l.protos[f.proto].code }
+priv fn Lua.op_at(l: Lua, p: u32, pc: u32) -> u32 { l.code[l.protos[p].code + pc] }
+pub fn Lua.lossy(l: Lua, s: u32) -> str { std.text.from_utf8_lossy(l.ss.get(s)) }
+
+/// The name of the `n`th (from 1) local in scope at `pc`; "" if there is none.
+pub fn Lua.local_name(l: Lua, p: u32, n: u32, pc: u32) -> str {
+    let left = n
+    for v in l.protos[p].locals {
+        if v.start > pc { break }
+        if pc < v.end {
+            left -= 1
+            if left == 0 { return l.lossy(v.name) }
+        }
+    }
+    ""
+}
+/// The instruction before `last` that set register `reg`; `None` if a jump makes that unsure.
+priv fn Lua.find_set(l: Lua, p: u32, last: u32, reg: u32) -> Option<u32> {
+    let end = last
+    let op = i_op(l.op_at(p, last))
+    if op >= OP_MMBIN && op <= OP_MMBINK { end -= 1 }
+    let set: Option<u32> = .None
+    let target: u32 = 0
+    for pc in 0..end {
+        let i = l.op_at(p, pc)
+        let a = i_a(i)
+        let o = i_op(i)
+        let change = false
+        if o == OP_LOADNIL { change = a <= reg && reg <= a + i_b(i) }
+        else if o == OP_TFORCALL { change = reg >= a + 2 }
+        else if o == OP_CALL || o == OP_TAILCALL { change = reg >= a }
+        else if o == OP_JMP {
+            let dest = pc.to_i32() + 1 + i_sj(i)
+            if dest <= end.to_i32() && dest > target.to_i32() { target = dest.to_u32() }
+        } else { change = op_sets_a(o) && reg == a }
+        if change { set = if pc < target { .None } else { .Some(pc) } }
+    }
+    set
+}
+/// A kind such as "local" and a name; an empty kind if nothing is known.
+pub struct Named { pub kind: str, pub name: str }
+priv fn named(kind: str, move name: str) -> Named { Named { kind: kind.clone(), name: move name } }
+priv fn nameless() -> Named { Named { kind: "", name: "?" } }
+priv fn Lua.k_name(l: Lua, p: u32, k: u32) -> Named {
+    if l.consts[l.protos[p].k + k] is .Str(s) { named("constant", l.lossy(s)) } else { nameless() }
+}
+/// `at` leaves with the instruction found.
+priv fn Lua.basic_name(l: Lua, p: u32, mut at: Option<u32>, reg: u32) -> Named {
+    let .Some(pc) = at else { return nameless() }
+    let n = l.local_name(p, reg + 1, pc)
+    if n.len() > 0 { return named("local", move n) }
+    at = l.find_set(p, pc, reg)
+    let .Some(q) = at else { return nameless() }
+    let i = l.op_at(p, q)
+    let o = i_op(i)
+    if o == OP_MOVE { if i_b(i) < i_a(i) { return l.basic_name(p, mut at, i_b(i)) } }
+    else if o == OP_GETUPVAL { return named("upvalue", l.up_name(p, i_b(i))) }
+    else if o == OP_LOADK { return l.k_name(p, i_bx(i)) }
+    else if o == OP_LOADKX { return l.k_name(p, i_ax(l.op_at(p, q + 1))) }
+    nameless()
+}
+priv fn Lua.up_name(l: Lua, p: u32, n: u32) -> str {
+    let s = l.protos[p].ups[n].name
+    if s == NONE { "?" } else { l.lossy(s) }
+}
+priv fn Lua.table_kind(l: Lua, p: u32, pc: u32, t: u32, up: bool) -> str {
+    let env = if up { l.up_name(p, t) == "_ENV" } else {
+        let at: Option<u32> = .Some(pc)
+        let n = l.basic_name(p, mut at, t)
+        (n.kind == "local" || n.kind == "upvalue") && n.name == "_ENV"
+    }
+    if env { "global" } else { "field" }
+}
+priv fn Lua.reg_name(l: Lua, p: u32, pc: u32, reg: u32) -> Named {
+    let at: Option<u32> = .Some(pc)
+    let n = l.basic_name(p, mut at, reg)
+    if n.kind.len() > 0 { return move n }
+    let .Some(q) = at else { return nameless() }
+    let i = l.op_at(p, q)
+    let o = i_op(i)
+    if o == OP_GETTABUP || o == OP_GETFIELD {
+        let k = l.k_name(p, i_c(i))
+        return named(l.table_kind(p, q, i_b(i), o == OP_GETTABUP), move k.name)
+    }
+    if o == OP_GETTABLE || o == OP_GETVARG {
+        let a2: Option<u32> = .Some(q)
+        let k = l.basic_name(p, mut a2, i_c(i))
+        let kn = if k.kind == "constant" { k.name.clone() } else { "?" }
+        return named(l.table_kind(p, q, i_b(i), false), move kn)
+    }
+    if o == OP_GETI { return named("field", "integer index") }
+    if o == OP_SELF {
+        let k = l.k_name(p, i_c(i))
+        return named("method", move k.name)
+    }
+    nameless()
+}
+/// How the running instruction of `f` names what it calls.
+priv fn Lua.called_name(l: Lua, f: Frame) -> Named {
+    if !f.is_lua() { return nameless() }
+    let pc = l.frame_pc(f)
+    let i = l.op_at(f.proto, pc)
+    let o = i_op(i)
+    if o == OP_CALL || o == OP_TAILCALL { return l.reg_name(f.proto, pc, i_a(i)) }
+    if o == OP_TFORCALL { return named("for iterator", "for iterator") }
+    let tm: u32 = if o == OP_SELF || (o >= OP_GETTABUP && o <= OP_GETFIELD) { TM_INDEX }
+        else if o >= OP_SETTABUP && o <= OP_SETFIELD { TM_NEWINDEX }
+        else if o >= OP_MMBIN && o <= OP_MMBINK { i_c(i) }
+        else if o == OP_UNM { TM_UNM } else if o == OP_BNOT { TM_BNOT } else if o == OP_LEN { TM_LEN } else if o == OP_CONCAT { TM_CONCAT } else if o == OP_EQ { TM_EQ }
+        else if o == OP_LT || o == OP_LTI || o == OP_GTI { TM_LT } else if o == OP_LE || o == OP_LEI || o == OP_GEI { TM_LE }
+        else if o == OP_CLOSE || o == OP_RETURN { TM_CLOSE } else { NONE }
+    if tm == NONE { nameless() } else { named("metamethod", tm_event(tm)) }
+}
+pub fn Lua.called_by_cur(l: Lua) -> Named { l.called_name(l.cur) }
+/// How the function running at `level` was named by its caller.
+pub fn Lua.func_name(l: Lua, level: u64) -> Named {
+    let .Some(f) = l.frame_at(level) else { return nameless() }
+    if f.flags & FR_TAIL != 0 { return nameless() }
+    let .Some(up) = l.frame_at(level + 1) else { return nameless() }
+    l.called_name(up)
+}
+/// ` (local 'x')` and the like for a value from `loc`, or nothing.
+pub fn Lua.var_info(l: Lua, loc: i32) -> str {
+    if loc == LOC_NONE || !l.cur.is_lua() { return "" }
+    if loc <= LOC_UP { return " (upvalue '${l.up_name(l.cur.proto, (LOC_UP - loc).to_u32())}')" }
+    let n = l.reg_name(l.cur.proto, l.frame_pc(l.cur), loc.to_u32())
+    if n.kind.len() == 0 { "" } else { " (${n.kind} '${n.name}')" }
+}
+/// The name of a library function or a global one, such as `string.rep`; "" if it has none.
+pub fn Lua.global_name(l: Lua, f: Value) -> str {
+    for lib in l.tabs[l.loaded].raw_pairs() {
+        let .Str(ln) = lib.0 else { continue }
+        let .Table(t) = lib.1 else { continue }
+        for kv in l.tabs[t].raw_pairs() {
+            if kv.0 is .Str(k) && raw_equal(kv.1, f) {
+                let name = l.lossy(ln)
+                return if name == "_G" { l.lossy(k) } else { "$name.${l.lossy(k)}" }
+            }
+        }
+    }
+    ""
+}
+/// `chunk:line: ` of the function at `level`, or nothing if it is not written in Lua.
+pub fn Lua.where(l: Lua, level: u64) -> str {
+    let .Some(f) = l.frame_at(level) else { return "" }
+    if !f.is_lua() { return "" }
+    "${chunk_id(l.ss.get(l.protos[f.proto].source))}:${l.frame_line(f)}: "
+}
+
+/// The traceback from `level` on, with its heading. `handler`: as seen from a message handler,
+/// which is then the innermost function.
+pub fn Lua.trace(l: Lua, handler: bool) -> str {
+    let s = "stack traceback:"
+    let n: u64 = 0
+    while l.frame_at(n) is .Some(_) { n += 1 }
+    if handler {
+        let nm = l.called_name(l.cur)
+        s.push("\n\t[C]: in ")
+        if l.cur.is_lua() && nm.kind.len() > 0 { s.push("${nm.kind} '${nm.name}'") } else { s.push("?") }
+    }
+    let extra: u64 = if handler { 1 } else { 0 }
+    let below: u64 = if l.in_chunk { 2 } else { 0 }
+    let last = n + extra + below
+    // the first 10 levels and the last 11
+    let skip_from: u64 = if last > 1 && last - 1 > 21 { 10 } else { last }
+    let i: u64 = extra
+    while i < last {
+        if i == skip_from {
+            let gone = last - 1 - (i + 1) - 11 + 1
+            s.push("\n\t...\t(skipping $gone levels)")
+            i += gone + 1
+            continue
+        }
+        if i < n + extra { l.trace_line(mut s, i - extra) }
+        else if i == n + extra { s.push("\n\t[C]: in upvalue 'pcall'") }
+        else { s.push("\n\t[string \"prelude.lua\"]:374: in function <[string \"prelude.lua\"]:373>") }
+        i += 1
+    }
+    s
+}
+priv fn Lua.trace_line(l: Lua, mut s: str, level: u64) {
+    let .Some(f) = l.frame_at(level) else { return }
+    if f.is_lua() { s.push("\n\t${chunk_id(l.ss.get(l.protos[f.proto].source))}:${l.frame_line(f)}: in ") } else { s.push("\n\t[C]: in ") }
+    let nm = l.func_name(level)
+    let g = if nm.kind.len() > 0 { "" } else { l.global_name(l.stack[f.func]) }
+    if nm.kind.len() > 0 { s.push("${nm.kind} '${nm.name}'") }
+    else if f.is_lua() && l.protos[f.proto].line == 0 { s.push("main chunk") }
+    else if g.len() > 0 { s.push("function '$g'") }
+    else if f.is_lua() { s.push("function <${chunk_id(l.ss.get(l.protos[f.proto].source))}:${l.protos[f.proto].line}>") }
+    else { s.push("?") }
+    if f.flags & FR_TAIL != 0 { s.push("\n\t(...tail calls...)") }
+}
+
+// ---------------------------------------------------------------- raising
+
+pub fn Value.type_name(v: Value) -> str {
+    match v { .Nil => "nil", .Bool(_) => "boolean", .Int(_) | .Num(_) => "number", .Str(_) => "string", .Table(_) => "table", .Fn(_) | .Native(_) => "function", .User { .. } => "userdata" }
+}
+@cold
+pub fn thrown(v: Value) -> LuaError { LuaError { value: v, message: "", traceback: "", kind: .Runtime } }
+@cold
+pub fn Lua.throw_text(mut l: Lua, s: str) -> LuaError { thrown(.Str(l.ss.intern(s))) }
+/// An error raised by the running code itself: placed at the current line in Lua code.
+@cold
+pub fn Lua.rt(mut l: Lua, msg: str) -> LuaError {
+    let s = "${l.where(0)}$msg"
+    l.throw_text(s)
+}
+/// An error raised by a library function: placed at its caller's line.
+@cold
+pub fn Lua.lib_error(mut l: Lua, msg: str) -> LuaError {
+    let s = "${l.where(1)}$msg"
+    l.throw_text(s)
+}
+@cold
+pub fn Lua.bad_type(mut l: Lua, v: Value, op: str, loc: i32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
+    let info = l.var_info(loc)
+    l.bad_type_said(v, op, info, host)
+}
+@cold
+pub fn Lua.bad_type_said(mut l: Lua, v: Value, op: str, info: str, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
+    let t = l.shown_type(v, host)
+    l.rt("attempt to $op a $t value$info")
+}
+/// The type's name for messages: `__name` where there is one.
+pub fn Lua.shown_type(mut l: Lua, v: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) -> str {
+    match v {
+        .Table(t) => {
+            let m = l.tabs[t].meta
+            if m != NONE && l.tabs[m].get_str(l.ss, l.names.name) is .Str(s) { return l.lossy(s) }
+        }
+        .User { kind, .. } => if kind != ERROR_KIND {
+            let r = try l.ask_user(.Name, [v], host)
+            if r is .Ok(o) && o is .Some(n) && n is .Str(s) { return l.lossy(s) }
+        }
+        _ => {}
+    }
+    v.type_name()
+}
+@cold
+pub fn Lua.arg_error(mut l: Lua, n: u64, msg: str) -> LuaError {
+    let nm = l.func_name(0)
+    let calls = (l.cur.flags >> FR_CALLS_SHIFT).to_u64()
+    let word: str = "argument"
+    let k = n
+    if n <= calls { word = "extra argument" } else {
+        k -= calls
+        if nm.kind == "method" {
+            k -= 1
+            if k == 0 { return l.lib_error("calling '${nm.name}' on bad self ($msg)") }
+        }
+    }
+    let name = if nm.kind.len() > 0 { nm.name.clone() } else { l.global_name(l.stack[l.cur.func]) }
+    if name.len() == 0 { name = "?" }
+    l.lib_error("bad $word #$k to '$name' ($msg)")
+}

@@ -1,0 +1,142 @@
+/// Files: paths, exclusive and atomic writes, and errors worded as the operating system does.
+namespace easel
+
+/// "No such file or directory (os error 2)", as the reference shows it.
+pub fn os_text(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21, .Invalid => 22, .BrokenPipe => 32, .WouldBlock => 35
+        .NotEmpty => 66, .TimedOut => 60, .UnexpectedEof => 0, .Other { code } => code
+    }
+    if code == 0 { "failed to fill whole buffer" } else { "${e.kind.message()} (os error $code)" }
+}
+/// "PATH: why".
+pub fn path_trouble(path: str, e: std.sys.IoError) -> Trouble { trouble("$path: ${os_text(e)}") }
+
+/// The folder a path is in; "." for a bare name.
+pub fn folder_of(path: str) -> str {
+    let at = last_slash(path)
+    if at is .Some(0) { "/" } else if at is .Some(i) { path[..i].clone() } else { "." }
+}
+pub fn name_of(path: str) -> str { if last_slash(path) is .Some(i) { path[i + 1..].clone() } else { path.clone() } }
+fn last_slash(path: str) -> Option<u64> {
+    for k in 0..path.len() { let i = path.len() - 1 - k; if path.byte(i) == '/' { return .Some(i) } }
+    .None
+}
+/// The name without its last ".ext"; a leading dot is part of the name.
+pub fn stem_of(path: str) -> str {
+    let n = name_of(path)
+    for k in 0..n.len() { let i = n.len() - 1 - k; if i > 0 && n.byte(i) == '.' { return n[..i].clone() } }
+    n
+}
+pub fn ext_of(path: str) -> str {
+    let n = name_of(path)
+    let s = stem_of(path)
+    if s.len() < n.len() { n[s.len() + 1..].clone() } else { "" }
+}
+/// `path` with its extension replaced.
+pub fn with_ext(path: str, ext: str) -> str {
+    let dir = folder_of(path)
+    let name = "${stem_of(path)}.$ext"
+    if last_slash(path) is .None { name } else { join(dir, name) }
+}
+pub fn join(dir: str, name: str) -> str { if name.starts_with("/") { name.clone() } else if dir.ends_with("/") { "$dir$name" } else if dir.is_empty() { name.clone() } else { "$dir/$name" } }
+
+pub fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+/// Removes a file if it is there. Never a folder.
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _: Result<(), std.sys.IoError> = try { if !(std.sys.Fs.lstat(path)?.kind is .Dir) { std.sys.Fs.remove(path)? } }
+}
+pub fn make_dirs(dir: str) needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.make_dir_all(dir) catch { e => fail path_trouble(dir, e) } }
+pub fn ensure_parent(path: str) needs { std.sys.Fs } fails { Trouble } { make_dirs(folder_of(path))? }
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.read(path) catch { e => fail path_trouble(path, e) } }
+pub fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let b = read_file(path)?
+    std.text.from_utf8(b) catch { _ => fail trouble("$path: stream did not contain valid UTF-8") }
+}
+pub fn sync_folder(dir: str) needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail path_trouble(dir, e) } }
+
+/// Writes a file that wasn't there. False if it was.
+pub fn write_new(path: str, data: [u8]) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => { if e.kind is .Exists { return false }; fail path_trouble(path, e) } }
+    let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, data)?; std.sys.Fs.sync(fd, .Stable)? }
+    std.sys.Fs.close_quiet(move fd)
+    if r is .Err(e) { remove_quiet(path); fail path_trouble(path, e) }
+    true
+}
+/// Replaces `path` whole: a reader sees the old file or the new one, also after a crash.
+pub fn write_atomic(path: str, data: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    ensure_parent(path)?
+    std.sys.Fs.write_durable(path, data, .Stable) catch { e => fail path_trouble(path, e) }
+}
+
+/// The path with every link followed, whether or not the end of it exists.
+pub fn normalized(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let whole = if path.starts_with("/") { path.clone() } else { join(working_dir()?, path) }
+    let todo = whole.split("/")
+    todo.reverse()
+    let out: Vec<str> = []
+    let links: u64 = 0
+    while todo.try_pop() is .Some(part) {
+        if part == "" || part == "." { continue }
+        if part == ".." { let _ = out.try_pop(); continue }
+        out.push(part.clone())
+        let to: Result<str, std.sys.IoError> = try std.sys.Fs.read_link("/${std.text.join(out, "/")}")
+        if to is .Ok(target) {
+            links += 1
+            if links > 40 { fail trouble("$path: too many symbolic links in output path") }
+            if target.starts_with("/") { out.clear() } else { let _ = out.try_pop() }
+            let parts = target.split("/")
+            parts.reverse()
+            for p in parts { todo.push(p.clone()) }
+        }
+    }
+    "/${std.text.join(out, "/")}"
+}
+pub fn working_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Trouble } { std.sys.Fs.resolve(".") catch { e => fail path_trouble(".", e) } }
+/// Whether `path` is `dir` or inside it. Both normalized.
+pub fn is_within(path: str, dir: str) -> bool { path == dir || dir == "/" || (path.starts_with(dir) && path.byte(dir.len()) == '/') }
+/// Whether two paths lead to one file, or would.
+pub fn same_file(a: str, b: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    if normalized(a)? == normalized(b)? { return true }
+    file_id(a) is .Some(x) && file_id(b) == Option.Some(x)
+}
+pub fn file_id(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { .Some((st.dev, st.inode)) } else { .None }
+}
+/// "/a/b, /a" gives "b".
+pub fn below(path: str, dir: str) -> str { if is_within(path, dir) && path.len() > dir.len() { path[dir.len() + 1..].clone() } else { path.clone() } }
+
+test "paths" {
+    assert folder_of("/a/b.c") == "/a" && folder_of("/a") == "/" && folder_of("a") == "." && name_of("/a/b.c") == "b.c"
+    assert stem_of("/x/a.b.png") == "a.b" && ext_of("a.b.png") == "png" && stem_of(".box") == ".box" && ext_of("box") == ""
+    assert with_ext("/o/p.png", "look.png") == "/o/p.look.png" && with_ext("p", "x") == "p.x" && join("/a", "b") == "/a/b" && join("/a", "/b") == "/b"
+    assert is_within("/a/b", "/a") && !is_within("/ab", "/a") && below("/a/b/c", "/a") == "b/c"
+}
+test "normalized follows links and keeps what isn't there" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("easel-paths")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = normalized(t.path())?
+        make_dirs("$root/real")?
+        std.sys.Fs.symlink("real", "$root/link")?
+        assert normalized("$root/link/new/../x.png")? == "$root/real/x.png"
+        assert write_new("$root/real/x", b"1")? && !write_new("$root/link/x", b"2")? && same_file("$root/real/x", "$root/link/x")?
+        write_atomic("$root/deep/er/y", b"new")?
+        assert read_file_text("$root/deep/er/y")? == "new"
+    }
+}
+
+pub fn has(list: [str], s: str) -> bool { for x in list { if x == s { return true } }; false }
+/// How many names a file has.
+pub fn link_count(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlock)
+    match move r {
+        .Err(_) => 0
+        .Ok(fd) => {
+            let st: Result<std.sys.CStat, std.os.Errno> = try fd.fstat()
+            std.sys.Fs.close_quiet(move fd)
+            if st is .Ok(s) { (s.words[0].to_u64() >> 48) & 65535 } else { 0 }
+        }
+    }
+}

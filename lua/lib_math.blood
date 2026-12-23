@@ -1,0 +1,318 @@
+/// The math and utf8 libraries (lmathlib.c, lutf8lib.c).
+namespace lua
+
+@inline
+priv fn Lua.give_int_float(mut l: Lua, x: f64) -> u64 { l.give(if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { .Int(x.to_i64()) } else { .Num(x) }) }
+@overflow(wrap)
+pub fn Lua.math_abs(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    if l.a(1) is .Int(n) { return l.give(.Int(if n < 0 { 0 - n } else { n })) }
+    l.give(.Num(l.arg_num(1, host)?.abs()))
+}
+pub fn Lua.math_sin(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    l.give(.Num(p_sin(l.arg_num(1, host)?)))
+}
+pub fn Lua.math_cos(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    l.give(.Num(p_cos(l.arg_num(1, host)?)))
+}
+pub fn Lua.math_tan(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    l.give(.Num(p_tan(l.arg_num(1, host)?)))
+}
+pub fn Lua.math_asin(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    l.give(.Num(p_asin(l.arg_num(1, host)?)))
+}
+pub fn Lua.math_acos(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    l.give(.Num(p_acos(l.arg_num(1, host)?)))
+}
+pub fn Lua.math_sqrt(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    l.give(.Num(l.arg_num(1, host)?.sqrt()))
+}
+pub fn Lua.math_exp(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    l.give(.Num(p_exp(l.arg_num(1, host)?)))
+}
+pub fn Lua.math_deg(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    l.give(.Num(l.arg_num(1, host)? * (180.0 / 3.141592653589793)))
+}
+pub fn Lua.math_rad(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    l.give(.Num(l.arg_num(1, host)? * (3.141592653589793 / 180.0)))
+}
+pub fn Lua.math_atan(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let y = l.arg_num(1, host)?
+    let x = if l.a(2) is .Nil { 1.0 } else { l.arg_num(2, host)? }
+    l.give(.Num(p_atan2(y, x)))
+}
+pub fn Lua.math_tointeger(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    if l.to_int(l.a(1)) is .Some(n) { return l.give(.Int(n)) }
+    l.arg_any(1)?
+    l.give(.Nil)
+}
+pub fn Lua.math_floor(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let v = l.a(1)
+    if v is .Int(_) { return l.give(v) }
+    l.give_int_float(l.arg_num(1, host)?.floor())
+}
+pub fn Lua.math_ceil(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let v = l.a(1)
+    if v is .Int(_) { return l.give(v) }
+    l.give_int_float(l.arg_num(1, host)?.ceil())
+}
+pub fn Lua.math_fmod(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    if l.a(1) is .Int(a) && l.a(2) is .Int(b) {
+        if b == 0 { fail l.arg_error(2, "zero") }
+        return l.give(.Int(if b == -1 { 0 } else { a % b }))
+    }
+    let a = l.arg_num(1, host)?
+    l.give(.Num(a % l.arg_num(2, host)?))
+}
+pub fn Lua.math_modf(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let v = l.a(1)
+    if v is .Int(_) {
+        l.push(v)
+        l.push(.Num(0.0))
+        return 2
+    }
+    let x = l.arg_num(1, host)?
+    let whole = if x < 0.0 { x.ceil() } else { x.floor() }
+    let _ = l.give_int_float(whole)
+    l.push(.Num(if x == whole { 0.0 } else { x - whole }))
+    2
+}
+pub fn Lua.math_ult(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let a = l.arg_int(1, host)?
+    l.give(.Bool(a.to_u64() < l.arg_int(2, host)?.to_u64()))
+}
+pub fn Lua.math_log(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let x = l.arg_num(1, host)?
+    if l.a(2) is .Nil { return l.give(.Num(p_ln(x))) }
+    let b = l.arg_num(2, host)?
+    l.give(.Num(if b == 2.0 { p_log2(x) } else if b == 10.0 { p_log10(x) } else { p_ln(x) / p_ln(b) }))
+}
+pub fn Lua.math_frexp(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let (m, e) = frexp(l.arg_num(1, host)?)
+    l.push(.Num(m))
+    l.push(.Int(e.to_i64()))
+    2
+}
+pub fn Lua.math_ldexp(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let x = l.arg_num(1, host)?
+    l.give(.Num(ldexp(x, l.arg_int(2, host)?.to_i32().to_i64())))
+}
+pub fn Lua.math_min(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let n = l.argc()
+    if n < 1 { fail l.arg_error(1, "value expected") }
+    let best = l.a(1)
+    for i in 2..n + 1 {
+        let v = l.a(i)
+        if l.less(v, best, false, host)? { best = v }
+    }
+    l.give(best)
+}
+pub fn Lua.math_max(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let n = l.argc()
+    if n < 1 { fail l.arg_error(1, "value expected") }
+    let best = l.a(1)
+    for i in 2..n + 1 {
+        let v = l.a(i)
+        if l.less(best, v, false, host)? { best = v }
+    }
+    l.give(best)
+}
+pub fn Lua.math_type(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = match l.a(1) { .Int(_) => "integer", .Num(_) => "float", _ => "" }
+    if s.len() == 0 {
+        l.arg_any(1)?
+        return l.give(.Nil)
+    }
+    let v = l.str(s)
+    l.give(v)
+}
+@overflow(wrap)
+priv fn Lua.next_random(mut l: Lua) -> u64 {
+    let a = l.rng[0]
+    let b = l.rng[1]
+    let c = l.rng[2] ^ a
+    let d = l.rng[3] ^ b
+    let r = (b * 5).rotate_left(7) * 9
+    l.rng[0] = a ^ d
+    l.rng[1] = b ^ c
+    l.rng[2] = c ^ (b << 17)
+    l.rng[3] = d.rotate_left(45)
+    r
+}
+pub fn Lua.seed_random(mut l: Lua, a: u64, b: u64) -> u64 {
+    l.rng = [a, 0xff, b, 0]
+    for _ in 0..16 { let _ = l.next_random() }
+    l.push(.Int(a.to_i64()))
+    l.push(.Int(b.to_i64()))
+    2
+}
+@overflow(wrap)
+pub fn Lua.math_random(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let r = l.next_random()
+    let n = l.argc()
+    if n == 0 { return l.give(.Num((r >> 11).to_f64() * 1.1102230246251565e-16)) }
+    let low: i64 = 1
+    let up = l.arg_int(1, host)?
+    if n == 1 { if up == 0 { return l.give(.Int(r.to_i64())) } }
+    else if n == 2 {
+        low = up
+        up = l.arg_int(2, host)?
+    } else { fail l.lib_error("wrong number of arguments") }
+    if low > up { fail l.arg_error(1, "interval is empty") }
+    let most = up.to_u64() - low.to_u64()
+    let mask = most
+    let sh: u64 = 1
+    while mask & (mask + 1) != 0 {
+        mask |= mask >> sh
+        sh *= 2
+    }
+    r &= mask
+    while r > most { r = l.next_random() & mask }
+    l.give(.Int((r + low.to_u64()).to_i64()))
+}
+pub fn Lua.math_randomseed(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    if l.argc() == 0 {
+        let b = l.next_random()
+        return l.seed_random(SEED.to_u64(), b)
+    }
+    let a = l.arg_int(1, host)?
+    let b = l.arg_int_or(2, 0, host)?
+    l.seed_random(a.to_u64(), b.to_u64())
+}
+
+// ---------------------------------------------------------------- utf8
+
+@inline(always) priv fn u_cont(b: [u8], i: u64) -> bool { i < b.len() && b[i] & 0xc0 == 0x80 }
+@overflow(wrap)
+priv fn u_pos(pos: i64, len: u64) -> i64 { if pos >= 0 { pos } else if (0 - pos).to_u64() > len { 0 } else { len.to_i64() + pos + 1 } }
+/// Decodes the character at `i`: its code and where the next starts, or `None` if it is broken.
+@overflow(wrap)
+priv fn u_decode(b: [u8], i: u64, strict: bool) -> Option<(u32, u64)> {
+    let c: u32 = if i < b.len() { b[i].to_u32() } else { 0 }
+    if c < 0x80 { return .Some((c, i + 1)) }
+    if c >= 0xfe { return .None }
+    let limits: [u32; 6] = [0xffffffff, 0x80, 0x800, 0x10000, 0x200000, 0x4000000]
+    let r: u32 = 0
+    let n: u64 = 0
+    while c & 0x40 != 0 {
+        n += 1
+        if !u_cont(b, i + n) { return .None }
+        r = (r << 6) | (b[i + n] & 0x3f).to_u32()
+        c = c << 1
+    }
+    r |= (c & 0x7f) << (n.to_u32() * 5)
+    if r > 0x7fffffff || r < limits[n] { return .None }
+    if strict && (r > 0x10ffff || (r >= 0xd800 && r <= 0xdfff)) { return .None }
+    .Some((r, i + n + 1))
+}
+pub fn Lua.utf8_len(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let len = l.ss.len_of(s)
+    let i = u_pos(l.arg_int_or(2, 1, host)?, len)
+    let j = u_pos(l.arg_int_or(3, -1, host)?, len)
+    let lax = l.a(4).truthy()
+    if i < 1 || i - 1 > len.to_i64() { fail l.arg_error(2, "initial position out of bounds") }
+    if j - 1 >= len.to_i64() { fail l.arg_error(3, "final position out of bounds") }
+    i -= 1
+    j -= 1
+    let n: i64 = 0
+    while i <= j {
+        let .Some(d) = u_decode(l.ss.get(s), i.to_u64(), !lax) else {
+            l.push(.Nil)
+            l.push(.Int(i + 1))
+            return 2
+        }
+        i = d.1.to_i64()
+        n += 1
+    }
+    l.give(.Int(n))
+}
+pub fn Lua.utf8_codepoint(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let len = l.ss.len_of(s)
+    let i = u_pos(l.arg_int_or(2, 1, host)?, len)
+    let e = u_pos(l.arg_int_or(3, i, host)?, len)
+    let lax = l.a(4).truthy()
+    if i < 1 { fail l.arg_error(2, "out of bounds") }
+    if e > len.to_i64() { fail l.arg_error(3, "out of bounds") }
+    if i > e { return 0 }
+    if e - i >= 2147483647 { fail l.lib_error("string slice too long") }
+    l.need((e - i).to_u64() + 1)?
+    let at = (i - 1).to_u64()
+    let n: u64 = 0
+    while at < e.to_u64() {
+        let .Some(d) = u_decode(l.ss.get(s), at, !lax) else { fail l.lib_error("invalid UTF-8 code") }
+        l.push(.Int(d.0.to_i64()))
+        at = d.1
+        n += 1
+    }
+    n
+}
+pub fn Lua.utf8_char(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let out: Vec<u8> = []
+    for i in 1..l.argc() + 1 {
+        let c = l.arg_int(i, host)?
+        if c < 0 || c > 0x7fffffff { fail l.arg_error(i, "value out of range") }
+        push_utf8(mut out, c.to_u32())
+    }
+    let s = l.ss.intern(out)
+    l.give(.Str(s))
+}
+pub fn Lua.utf8_offset(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let len = l.ss.len_of(s).to_i64()
+    let n = l.arg_int(2, host)?
+    let i = u_pos(l.arg_int_or(3, if n >= 0 { 1 } else { len + 1 }, host)?, len.to_u64())
+    if i < 1 || i - 1 > len { fail l.arg_error(3, "position out of bounds") }
+    i -= 1
+    let bad = false
+    {
+        let b = l.ss.get(s)
+        if n == 0 { while i > 0 && u_cont(b, i.to_u64()) { i -= 1 } }
+        else if u_cont(b, i.to_u64()) { bad = true }
+        else if n < 0 {
+            while n < 0 && i > 0 {
+                i -= 1
+                while i > 0 && u_cont(b, i.to_u64()) { i -= 1 }
+                n += 1
+            }
+        } else {
+            n -= 1
+            while n > 0 && i < len {
+                i += 1
+                while u_cont(b, i.to_u64()) { i += 1 }
+                n -= 1
+            }
+        }
+    }
+    if bad { fail l.lib_error("initial position is a continuation byte") }
+    if n != 0 { return l.give(.Nil) }
+    l.push(.Int(i + 1))
+    if i < len && l.ss.get(s)[i.to_u64()] & 0x80 != 0 {
+        if u_cont(l.ss.get(s), i.to_u64()) { fail l.lib_error("initial position is a continuation byte") }
+        while u_cont(l.ss.get(s), i.to_u64() + 1) { i += 1 }
+    }
+    l.push(.Int(i + 1))
+    2
+}
+pub fn Lua.utf8_codes(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let lax = l.a(2).truthy()
+    let s = l.arg_str(1, host)?
+    if u_cont(l.ss.get(s), 0) { fail l.arg_error(1, "invalid UTF-8 code") }
+    l.push(.Native(if lax { N_CODES_LAX } else { N_CODES_STRICT }))
+    l.push(.Str(s))
+    l.push(.Int(0))
+    3
+}
+pub fn Lua.codes_next(mut l: Lua, strict: bool, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
+    let s = l.arg_str(1, host)?
+    let n = (l.to_int(l.a(2)) ?? 0).to_u64()
+    let len = l.ss.len_of(s)
+    if n < len { while u_cont(l.ss.get(s), n) { n += 1 } }
+    if n >= len { return 0 }
+    let d = u_decode(l.ss.get(s), n, strict)
+    let .Some(c) = d else { fail l.lib_error("invalid UTF-8 code") }
+    if u_cont(l.ss.get(s), c.1) { fail l.lib_error("invalid UTF-8 code") }
+    l.push(.Int(n.to_i64() + 1))
+    l.push(.Int(c.0.to_i64()))
+    2
+}

@@ -1,0 +1,49 @@
+/// The canvas put aside: written to a file nobody else can see, and read back. It isn't compressed: that takes longer
+/// than writing it.
+namespace easel
+
+/// Tasks that write a canvas at once.
+pub const SHARES: u64 = 16
+
+/// Parts of a canvas put aside, and how many of them are in memory at once: the canvas may be all there is room for.
+const ASIDE_SHARES: u64 = 32
+const ASIDE_AT_ONCE: u64 = 8
+
+/// A file in the session's folder, which nothing else reads. It is removed when it has served.
+pub struct CanvasSnapshot { path: str, sizes: Vec<u64> }
+
+pub fn CanvasSnapshot.take(c: paint.Canvas, path: str) -> CanvasSnapshot needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let from = std.perf.now_ns()
+    ensure_parent(path)?
+    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail path_trouble(path, e) }
+    let sizes: Vec<u64> = []
+    let total: u64 = 0
+    let r: Result<(), std.sys.IoError> = try {
+        for k in 0..ASIDE_SHARES / ASIDE_AT_ONCE {
+            for s in keep.plain_shares(c, k * ASIDE_AT_ONCE, (k + 1) * ASIDE_AT_ONCE, ASIDE_SHARES) { std.sys.Fs.write_all(fd, s)?; sizes.push(s.len()); total += s.len() }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if r is .Err(e) { remove_quiet(path); fail path_trouble(path, e) }
+    log_line("canvas put aside: $total bytes, ${secs_since(from)}s")
+    CanvasSnapshot { path: path.clone(), sizes }
+}
+/// Reads it and removes the file.
+pub fn CanvasSnapshot.put_back(move s: CanvasSnapshot) -> paint.Canvas needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let from = std.perf.now_ns()
+    let fd = std.sys.Fs.open(s.path, .Read) catch { e => fail path_trouble(s.path, e) }
+    let shares: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    let r: Result<(), std.sys.IoError> = try { for n in s.sizes { shares.push(std.sys.Fs.read_exact_at(fd, at, n)?); at += n } }
+    std.sys.Fs.close_quiet(move fd)
+    if r is .Err(e) { fail path_trouble(s.path, e) }
+    let c: paint.Canvas = keep.from_shares(move shares) catch { keep.Bad { .. } => fail trouble("${s.path} is damaged") }
+    remove_quiet(s.path)
+    log_line("canvas put back: ${secs_since(from)}s")
+    c
+}
+/// Seconds since a `now_ns`, two decimals.
+pub fn secs_since(from: u64) -> str { fixed(elapsed(from), 2) }
+pub fn elapsed(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1e9 }
+/// A line on stderr: a server's goes to its log.
+pub fn log_line(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }

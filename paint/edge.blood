@@ -1,0 +1,110 @@
+/// A mask's outline as lines, by marching squares.
+namespace paint
+
+/// A place on an outline and the unit normal into the mask there.
+@derive(Copy)
+pub struct EdgePt { pub at: Pt, pub n: Pt }
+
+/// The lines round `m` where it is 0.5, read on a grid of `step` units.
+pub fn contours(m: Mask, step: f32) -> Vec<Vec<EdgePt>> {
+    let f = m.f
+    let w = f.width()
+    let h = f.height()
+    let nx = (w / step).ceil().to_u64() + 1
+    let ny = (h / step).ceil().to_u64() + 1
+    let v: Vec<f32> = Vec.with_capacity(nx * ny)
+    for j in 0..ny {
+        let y = fmin(j.to_f32() * step, h - 1e-3)
+        for i in 0..nx { v.push(m.data[f.index(fmin(i.to_f32() * step, w - 1e-3), y)]) }
+    }
+    // An edge of the grid is numbered by the corner it runs right (0) or down (1) from. A line
+    // crosses at most two others from any one.
+    let near: Vec<[u32; 2]> = Vec.filled(nx * ny * 2, [EDGE_NONE; 2])
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let k = j * nx + i
+            let a = v[k] >= 0.5
+            let b = v[k + 1] >= 0.5
+            let c = v[k + nx + 1] >= 0.5
+            let d = v[k + nx] >= 0.5
+            let top = 2 * k
+            let right = 2 * (k + 1) + 1
+            let bottom = 2 * (k + nx)
+            let left = 2 * k + 1
+            if a == b && b == c && c == d { continue }
+            if a == c && b == d {
+                if a {
+                    edge_tie(mut near, left, top)
+                    edge_tie(mut near, right, bottom)
+                } else {
+                    edge_tie(mut near, top, right)
+                    edge_tie(mut near, left, bottom)
+                }
+                continue
+            }
+            // Of the four sides, the two between corners that differ.
+            let ends: [u64; 2] = [0; 2]
+            let n: u64 = 0
+            let cut: [(bool, u64); 4] = [(d != a, left), (a != b, top), (b != c, right), (c != d, bottom)]
+            for s in cut { if s.0 { ends[n] = s.1; n += 1 } }
+            edge_tie(mut near, ends[0], ends[1])
+        }
+    }
+    let used: Vec<bool> = Vec.filled(near.len(), false)
+    let out: Vec<Vec<EdgePt>> = []
+    // Lines with ends first, then the closed ones.
+    for pass in 0..2 {
+        for k in 0..near.len() {
+            if near[k][0] == EDGE_NONE || used[k] || (pass == 0 && near[k][1] != EDGE_NONE) { continue }
+            let line: Vec<EdgePt> = []
+            let at = k
+            let on = true
+            while on {
+                used[at] = true
+                line.push(edge_point(m, v, nx, step, at))
+                on = false
+                for e in near[at] {
+                    if !on && e != EDGE_NONE && !used[e.to_u64()] {
+                        at = e.to_u64()
+                        on = true
+                    }
+                }
+            }
+            if line.len() >= 2 { out.push(move line) }
+        }
+    }
+    out
+}
+const EDGE_NONE: u32 = std.u32.MAX
+priv fn edge_tie(mut near: Vec<[u32; 2]>, a: u64, b: u64) {
+    edge_tie_one(mut near[a], b.to_u32())
+    edge_tie_one(mut near[b], a.to_u32())
+}
+priv fn edge_tie_one(mut s: [u32; 2], to: u32) { if s[0] == EDGE_NONE { s[0] = to } else if s[1] == EDGE_NONE { s[1] = to } }
+/// Where the outline crosses grid edge `e`, and the mask's slope there.
+priv fn edge_point(m: Mask, v: Vec<f32>, nx: u64, step: f32, e: u64) -> EdgePt {
+    let k = e / 2
+    let i = (k % nx).to_f32()
+    let j = (k / nx).to_f32()
+    let a = v[k]
+    let b = v[if e % 2 == 0 { k + 1 } else { k + nx }]
+    let t = fclamp((0.5 - a) / (b - a), 0.0, 1.0)
+    let at = if e % 2 == 0 { pt((i + t) * step, j * step) } else { pt(i * step, (j + t) * step) }
+    let gx = edge_read(m, at.x + step, at.y) - edge_read(m, at.x - step, at.y)
+    let gy = edge_read(m, at.x, at.y + step) - edge_read(m, at.x, at.y - step)
+    let n = fmax(gx.hypot(gy), 1e-6)
+    EdgePt { at, n: pt(gx / n, gy / n) }
+}
+priv fn edge_read(m: Mask, x: f32, y: f32) -> f32 { m.data[m.f.index(fclamp(x, 0.0, m.f.width() - 1e-3), fclamp(y, 0.0, m.f.height() - 1e-3))] }
+
+test "a disc's outline is one closed line facing inwards" {
+    provide { std.tasks.PoolTasks } {
+        let m = Mask.from_fn(Frame.new(200, 200, 0.2), { x, y => if sq(x - 500.0) + sq(y - 500.0) < 90000.0 { 1.0 } else { 0.0 } })
+        let lines = contours(m, 5.0)
+        assert lines.len() == 1 && lines[0].len() > 300
+        for p in lines[0] {
+            let r = dist(p.at, pt(500.0, 500.0))
+            assert (r - 300.0).abs() < 8.0 && (p.at.x - 500.0) * p.n.x + (p.at.y - 500.0) * p.n.y < 0.0
+        }
+    }
+}

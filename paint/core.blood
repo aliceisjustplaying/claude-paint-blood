@@ -1,0 +1,274 @@
+/// A small procedural painting engine (engine 9 of claude-paint).
+///
+/// Coordinates are in "units": the canvas is always 1000 units wide and `1000 / aspect` units
+/// tall, whatever its pixel resolution, so preview and full renders match. Colours are
+/// linear-light RGB reflectances in 0..1.
+///
+/// The whole package is one namespace. A module's private helpers carry its name as a prefix.
+namespace paint
+
+/// What a painting call refuses, in words for the painter.
+@derive(keep.Keep)
+pub struct PaintError { pub msg: str }
+
+/// A pixel rectangle `x0 <= x < x1`, `y0 <= y < y1`.
+@derive(keep.Keep, Copy, Eq)
+pub struct Rect { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64 }
+
+@inline pub fn Rect.of(x0: u64, y0: u64, x1: u64, y1: u64) -> Rect { Rect { x0, y0, x1, y1 } }
+@inline pub fn Rect.w(r: Rect) -> u64 { r.x1 - r.x0 }
+@inline pub fn Rect.h(r: Rect) -> u64 { r.y1 - r.y0 }
+@inline pub fn Rect.is_empty(r: Rect) -> bool { r.x1 <= r.x0 || r.y1 <= r.y0 }
+@inline pub fn Rect.overlaps(a: Rect, b: Rect) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+@inline pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    Rect { x0: umin(a.x0, b.x0), y0: umin(a.y0, b.y0), x1: umax(a.x1, b.x1), y1: umax(a.y1, b.y1) }
+}
+/// The part both hold, or none.
+pub fn Rect.meet(a: Rect, b: Rect) -> Option<Rect> {
+    let r = Rect { x0: umax(a.x0, b.x0), y0: umax(a.y0, b.y0), x1: umin(a.x1, b.x1), y1: umin(a.y1, b.y1) }
+    if r.is_empty() { .None } else { .Some(r) }
+}
+
+/// The union of two bounds, either of which may be empty.
+pub fn bounds_union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    if a is .Some(p) {
+        if b is .Some(q) { return .Some(p.union(q)) }
+        return .Some(p)
+    }
+    b
+}
+@inline pub fn bounds_grow(mut b: Option<Rect>, r: Rect) { b = if b is .Some(p) { Option.Some(p.union(r)) } else { Option.Some(r) } }
+
+/// A point in units or pixels.
+@derive(keep.Keep, Copy, Eq)
+pub struct Pt { pub x: f32, pub y: f32 }
+@inline pub fn pt(x: f32, y: f32) -> Pt { Pt { x, y } }
+
+/// How much of source `i` (a tube) some paint holds.
+@derive(keep.Keep, Copy, Eq)
+pub struct Share { pub i: u64, pub f: f32 }
+
+@inline(always) pub fn umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+@inline(always) pub fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+@inline(always) pub fn uclamp(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { lo } else if x > hi { hi } else { x } }
+@inline(always) pub fn div_ceil(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+/// One compare and select. A NaN `a` gives `b`, as Rust's `min`/`max` do; `b` must be a number.
+@inline(always) pub fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always) pub fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always) pub fn fclamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+@inline(always) pub fn dmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+@inline(always) pub fn dmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+@inline(always) pub fn dclamp(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else if x > hi { hi } else { x } }
+@inline(always) pub fn sq(x: f32) -> f32 { x * x }
+@inline(always) pub fn cube(x: f32) -> f32 { x * x * x }
+
+/// Sine and cosine rounded to the nearest number. The `f32` ones may be one off, which can put a fibre or a rubbing
+/// pad's edge on the other side of a pixel from the reference.
+@inline
+pub fn exact_sin_cos(x: f32) -> (f32, f32) {
+    let (s, c) = x.to_f64().sin_cos()
+    (s.to_f32(), c.to_f32())
+}
+@inline pub fn exact_sin(x: f32) -> f32 { x.to_f64().sin().to_f32() }
+@inline pub fn exact_exp(x: f32) -> f32 { x.to_f64().exp().to_f32() }
+
+const LN_2_HIGH: f64 = 0.693_147_180_369_123_8
+const LN_2_LOW: f64 = 1.908_214_929_270_587_7e-10
+/// `x.pow(y)` for `x` above 0, to the bit, in a third of the time: a power good to one part in 2^40 is only not
+/// good enough when it falls next to the middle between two numbers, and then the slow one decides.
+@overflow(wrap)
+pub fn exact_pow(x: f32, y: f32) -> f32 {
+    let bits = x.to_bits()
+    if bits - 0x0080_0000 >= 0x7f00_0000 { return x.pow(y) }
+    // x = m * 2^e, with m from 0.707 to 1.414.
+    let e = (bits - 0x3f35_04f3).to_i32() >> 23
+    let m = f32.from_bits(bits - (e.to_u32() << 23)).to_f64()
+    let s = (m - 1.0) / (m + 1.0)
+    let z = s * s
+    let z2 = z * z
+    let z4 = z2 * z2
+    let log = (1.0 + z * (1.0 / 3.0) + z2 * (0.2 + z * (1.0 / 7.0))) + z4 * ((1.0 / 9.0 + z * (1.0 / 11.0)) + z2 * (1.0 / 13.0 + z * (1.0 / 15.0)) + z4 * (1.0 / 17.0 + z * (1.0 / 19.0)))
+    let t = y.to_f64() * (e.to_f64() * LN_2_HIGH + (2.0 * s * log + e.to_f64() * LN_2_LOW))
+    if !(t.abs() < 80.0) { return x.pow(y) }
+    let n = (t * 1.442_695_040_888_963_4 + 0.5).floor()
+    let r = (t - n * LN_2_HIGH) - n * LN_2_LOW
+    let r2 = r * r
+    let r4 = r2 * r2
+    let low = 1.0 + r + r2 * (0.5 + r * (1.0 / 6.0)) + r4 * ((1.0 / 24.0 + r * (1.0 / 120.0)) + r2 * (1.0 / 720.0 + r * (1.0 / 5040.0)))
+    let v = low + r4 * r4 * ((1.0 / 40320.0 + r * (1.0 / 362880.0)) + r2 * (1.0 / 3628800.0 + r * (1.0 / 39916800.0)) + r4 * (1.0 / 479001600.0 + r * (1.0 / 6227020800.0)))
+    let p = v.to_bits() + (n.to_i64().to_u64() << 52)
+    let off = (p & 0x1fff_ffff) - 0x0fff_f000
+    if off <= 0x2000 { return x.pow(y) }
+    f64.from_bits(p).to_f32()
+}
+/// `exact_sin(x)` for `x` from 0 to half a turn, in the same way: as the cosine of the angle from a quarter turn.
+@overflow(wrap)
+pub fn exact_sin_half(x: f32) -> f32 {
+    let y = x.to_f64() - 1.570_796_326_794_896_6
+    let z = y * y
+    let z2 = z * z
+    let z4 = z2 * z2
+    let low = (1.0 + z * (-1.0 / 2.0)) + z2 * (1.0 / 24.0 + z * (-1.0 / 720.0)) + z4 * ((1.0 / 40320.0 + z * (-1.0 / 3628800.0)) + z2 * (1.0 / 479001600.0 + z * (-1.0 / 87178291200.0)))
+    let v = low + z4 * z4 * ((1.0 / 20922789888000.0 + z * (-1.0 / 6402373705728000.0)) + z2 * (1.0 / 2432902008176640000.0 + z * (-1.0 / 1124000727777607680000.0)))
+    let off = (v.to_bits() & 0x1fff_ffff) - 0x0fff_f000
+    if off <= 0x2000 || !(v > 0.01) || !(z < 2.5) { return exact_sin(x) }
+    v.to_f32()
+}
+test "a quick sine is the slow one to the bit" {
+    for k in 0..400000 {
+        let x = k.to_f32() * (std.f32.PI / 400000.0)
+        assert exact_sin_half(x).to_bits() == exact_sin(x).to_bits()
+    }
+    assert exact_sin_half(0.0) == 0.0 && exact_sin_half(-1.0) == exact_sin(-1.0) && exact_sin_half(9.0) == exact_sin(9.0)
+}
+test "a quick power is the slow one to the bit" {
+    let rng = Rng.new(3)
+    for k in 0..200000 {
+        let x = if k % 4 == 0 { rng.f() * 1000.0 } else { rng.f() }
+        let y: f32 = if k % 3 == 0 { 0.7 } else if k % 3 == 1 { 1.5 } else { rng.range(-3.0, 3.0) }
+        assert exact_pow(x, y).to_bits() == x.pow(y).to_bits()
+    }
+    assert exact_pow(0.0, 0.7) == 0.0 && exact_pow(1.0, 0.7) == 1.0 && exact_pow(2.0, 0.5) == (2.0f32).sqrt()
+}
+
+/// Rust's `f32::total_cmp`.
+pub fn total_cmp(a: f32, b: f32) -> Ordering {
+    let x = a.to_bits().to_i32()
+    let y = b.to_bits().to_i32()
+    let p = x ^ ((x >> 31).to_u32() >> 1).to_i32()
+    let q = y ^ ((y >> 31).to_u32() >> 1).to_i32()
+    if p < q { .Less } else if p > q { .Greater } else { .Equal }
+}
+
+/// Hermite smoothstep.
+@inline
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = fclamp((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+@inline(always) pub fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// A small deterministic generator (splitmix64).
+@derive(Copy, Eq)
+pub struct Rng { pub state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed ^ 0x9E37_79B9_7F4A_7C15 } }
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+/// Uniform in [0, 1).
+pub fn Rng.f(mut r: Rng) -> f32 { (r.next_u64() >> 40).to_f32() / 16_777_216.0 }
+/// Uniform in [lo, hi).
+pub fn Rng.range(mut r: Rng, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * r.f() }
+/// Roughly normal, mean 0, deviation about 1.
+pub fn Rng.normal(mut r: Rng) -> f32 {
+    let a = r.f()
+    let b = r.f()
+    let c = r.f()
+    let d = r.f()
+    (a + b + c + d - 2.0) * 1.732
+}
+pub fn Rng.chance(mut r: Rng, p: f32) -> bool { r.f() < p }
+
+/// Hashes two integers and a seed to [0, 1).
+@inline
+@overflow(wrap)
+pub fn hash2(x: i64, y: i64, seed: u64) -> f32 {
+    let h = (x.to_u64() * 0x8DA6_B343) ^ (y.to_u64() * 0xD816_3841) ^ (seed * 0xCB1A_B31F)
+    h ^= h >> 33
+    h = h * 0xFF51_AFD7_ED55_8CCD
+    h ^= h >> 33
+    h = h * 0xC4CE_B9FE_1A85_EC53
+    h ^= h >> 33
+    (h >> 40).to_f32() / 16_777_216.0
+}
+
+/// Smooth value noise in [0, 1).
+@inline
+pub fn vnoise(x: f32, y: f32, seed: u64) -> f32 {
+    let ix = x.floor().to_i64()
+    let iy = y.floor().to_i64()
+    let fx = x - ix.to_f32()
+    let fy = y - iy.to_f32()
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let a = hash2(ix, iy, seed)
+    let b = hash2(ix + 1, iy, seed)
+    let c = hash2(ix, iy + 1, seed)
+    let d = hash2(ix + 1, iy + 1, seed)
+    let top = a + (b - a) * sx
+    let bot = c + (d - c) * sx
+    top + (bot - top) * sy
+}
+
+/// The square of the noise's grid last read, for reading many places near one another.
+@derive(Copy)
+pub struct NoiseCell { ix: i64, iy: i64, at: [f32; 4] }
+@inline(always) pub fn NoiseCell.new() -> NoiseCell { NoiseCell { ix: std.i64.MIN, iy: 0, at: [0.0; 4] } }
+/// `vnoise`, with one seed for each cell's life.
+@inline(always)
+pub fn NoiseCell.read(mut c: NoiseCell, x: f32, y: f32, seed: u64) -> f32 {
+    let ix = x.floor().to_i64()
+    let iy = y.floor().to_i64()
+    if ix == c.ix + 1 && iy == c.iy {
+        c = NoiseCell { ix, iy, at: [c.at[1], hash2(ix + 1, iy, seed), c.at[3], hash2(ix + 1, iy + 1, seed)] }
+    } else if ix != c.ix || iy != c.iy { c = NoiseCell { ix, iy, at: [hash2(ix, iy, seed), hash2(ix + 1, iy, seed), hash2(ix, iy + 1, seed), hash2(ix + 1, iy + 1, seed)] } }
+    let fx = x - ix.to_f32()
+    let fy = y - iy.to_f32()
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let top = c.at[0] + (c.at[1] - c.at[0]) * sx
+    let bot = c.at[2] + (c.at[3] - c.at[2]) * sx
+    top + (bot - top) * sy
+}
+
+/// Length of a segment.
+@inline pub fn dist(a: Pt, b: Pt) -> f32 { (sq(b.x - a.x) + sq(b.y - a.y)).sqrt() }
+
+/// Length of an open polyline.
+pub fn path_length(p: [Pt]) -> f32 {
+    let s: f32 = 0.0
+    for i in 1..p.len() { s += dist(p[i - 1], p[i]) }
+    s
+}
+/// Cumulative length at each point of an open polyline.
+pub fn arclen(p: [Pt]) -> Vec<f32> {
+    let s: Vec<f32> = Vec.with_capacity(p.len())
+    let acc: f32 = 0.0
+    for i in 0..p.len() {
+        if i > 0 { acc += dist(p[i - 1], p[i]) }
+        s.push(acc)
+    }
+    s
+}
+
+@inline
+priv fn path_cr(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t * t * t
+    0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (3.0 * b - a - 3.0 * c + d) * t3)
+}
+/// Catmull-Rom resampling to points about 2 px apart.
+pub fn densify(p: [Pt]) -> Vec<Pt> {
+    let n = p.len()
+    let out: Vec<Pt> = []
+    for i in 0..n - 1 {
+        let p0 = p[i.saturating_sub(1)]
+        let p1 = p[i]
+        let p2 = p[i + 1]
+        let p3 = p[umin(i + 2, n - 1)]
+        let k = umax((dist(p1, p2) / 2.0).ceil().to_u64(), 1)
+        for j in 0..k {
+            let t = j.to_f32() / k.to_f32()
+            out.push(pt(path_cr(p0.x, p1.x, p2.x, p3.x, t), path_cr(p0.y, p1.y, p2.y, p3.y, t)))
+        }
+    }
+    out.push(p[n - 1])
+    out
+}

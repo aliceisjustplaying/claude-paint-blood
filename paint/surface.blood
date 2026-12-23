@@ -1,0 +1,387 @@
+/// Physical surface height in um, woven linen, and wet-film levelling.
+namespace paint
+
+/// One coat of paint, in um.
+pub const COAT_UM: f32 = 25.0
+
+@derive(keep.Keep, Copy)
+pub struct Linen { pub warp_per_cm: f32, pub weft_per_cm: f32, pub crown_um: f32, pub slubs: f32, pub seed: u64 }
+pub fn Linen.fine(seed: u64) -> Linen { Linen { warp_per_cm: 14.0, weft_per_cm: 12.0, crown_um: 160.0, slubs: 0.7, seed } }
+
+/// The weave's height at a place. `n` remembers the noise read last, for the next place beside it.
+priv fn linen_um(xm: f32, ym: f32, l: Linen, mut n: [NoiseCell; 7]) -> f32 {
+    let seed = l.seed
+    let x0 = xm * l.warp_per_cm / 10.0
+    let y0 = ym * l.weft_per_cm / 10.0
+    let u = x0 + 0.25 * (n[0].read(x0 * 0.45, y0 * 0.06, seed) - 0.5)
+    let v = y0 + 0.5 * l.slubs * (n[1].read(x0 * 0.06, y0 * 0.45, seed + 3) - 0.5) + 0.25 * (n[2].read(x0 * 0.2, y0 * 0.9, seed + 9) - 0.5)
+    let iu = u.floor()
+    let iv = v.floor()
+    let tw = 0.85 + 0.3 * n[3].read(iu * 0.93, v * 0.3, seed + 11)
+    let slub = n[4].read(u * 0.25, iv * 0.93, seed + 13)
+    let th = 0.8 + 0.3 * n[5].read(u * 0.4, iv * 0.93, seed + 17) + l.slubs * 1.2 * fmax(slub - 0.6, 0.0)
+    let su = fmax(exact_sin_half(std.f32.PI * (u - iu)), 0.0)
+    let sv = fmax(exact_sin_half(std.f32.PI * (v - iv)), 0.0)
+    let over = ((iu.to_i64() + iv.to_i64()) & 1) == 0
+    let ru = su.sqrt()
+    let rv = sv.sqrt()
+    let warp_by: f32 = if over { rv } else { 0.55 }
+    let weft_by: f32 = if over { 0.55 } else { ru }
+    // The higher thread shows. Up to 1, x^0.7 lies between x^0.75 and x^0.625, which mostly tells which one that is.
+    let qu = ru.sqrt()
+    let qv = rv.sqrt()
+    let warp_low = ru * qu.sqrt() * tw * warp_by * 1.001 < rv * qv * th * weft_by
+    let weft_low = rv * qv.sqrt() * th * weft_by * 1.001 < ru * qu * tw * warp_by
+    let a: f32 = if warp_low { 0.0 } else { exact_pow(su, 0.7) * tw * warp_by }
+    let b: f32 = if weft_low { 0.0 } else { exact_pow(sv, 0.7) * th * weft_by }
+    l.crown_um * (fmax(a, b) + 0.06 * (n[6].read(x0 * 3.1, y0 * 3.1, seed + 19) - 0.5))
+}
+
+/// The weave's height at every pixel of a window of the canvas.
+pub fn linen_lay(l: Linen, f: Frame, px: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ss = uclamp((3.0 * px / fmin(10.0 / l.warp_per_cm, 10.0 / l.weft_per_cm)).ceil().to_u64(), 2, 6)
+    let out: Vec<f32> = Vec.filled(f.w * f.h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, f.w) { y, row =>
+        for j in 0..ss {
+            let ym = ((y + f.y0).to_f32() + (j.to_f32() + 0.5) / ss.to_f32()) * px
+            let n: [NoiseCell; 7] = [NoiseCell.new(); 7]
+            for x in 0..row.len() { for i in 0..ss { row[x] += linen_um(((x + f.x0).to_f32() + (i.to_f32() + 0.5) / ss.to_f32()) * px, ym, l, mut n) } }
+        }
+        for v in mut row { v /= (ss * ss).to_f32() }
+    }
+    out
+}
+
+/// Surface tension of oil paint, in N/m.
+pub const SIGMA: f32 = 0.035
+const SURFACE_ADD_EPS_UM: f32 = 1e-4
+/// The film a drained peak keeps, in um.
+pub const PEAK_FILM_UM: f32 = 1.0
+const SURFACE_POOL_MAX: f32 = 2.0
+/// Viscosity (Pa s) and yield stress (Pa) of paint this stiff. Stiff paint in a priming
+/// (`primed`) yields as in the reference's `settle`, sooner than a painting's does.
+pub fn rheology_at(stiff: f32, primed: bool) -> (f32, f32) {
+    let s = fclamp(stiff, 0.0, 1.0)
+    let base: f32 = if primed { 60.0 } else { 600.0 }
+    let ten: f32 = 10.0
+    (ten.pow(0.3 + 3.0 * s), 5.0 * base.pow(s))
+}
+/// How much of a ripple `lambda` wide is left after `set_time`, and the amplitude yield stress
+/// holds, in um.
+priv fn surface_level_band(lambda: f32, h: f32, eta: f32, tau_y: f32, set_time: f32) -> (f32, f32) {
+    if h < 5e-8 { return (1.0, std.f32.INFINITY) }
+    let pi = std.f32.PI
+    let tau: f32 = 0.0
+    let a_c: f32 = 0.0
+    if h < lambda / 6.0 {
+        tau = 3.0 * eta * sq(sq(lambda / (2.0 * pi))) / (SIGMA * h * h * h)
+        a_c = tau_y * cube(lambda) / (8.0 * cube(pi) * SIGMA * h)
+    } else {
+        tau = 2.0 * eta * lambda / (2.0 * pi * SIGMA)
+        a_c = tau_y * lambda * lambda / (4.0 * pi * pi * SIGMA)
+    }
+    (exact_exp(-set_time / tau), a_c * 1e6)
+}
+@inline
+priv fn surface_shrink(d: f32, decay: f32, a_c: f32) -> f32 {
+    let m = d.abs()
+    let v = fmax(m * decay, fmin(m, a_c))
+    if d < 0.0 { -v } else { v }
+}
+@derive(Copy)
+struct SurfaceBands { r1: u64, r2: u64, lam1: f32, lam2: f32 }
+priv fn surface_bands(px_mm: f32) -> SurfaceBands {
+    let r1 = umax((0.15 / px_mm).round().to_u64(), 1)
+    let r2 = umax((0.9 / px_mm).round().to_u64(), r1 + 1)
+    SurfaceBands {
+        r1, r2, lam1: fmax((2 * r1 + 1).to_f32() * px_mm * 1.5, 0.25) * 1e-3, lam2: fmax((2 * r2 + 1).to_f32() * px_mm * 1.5, 1.5) * 1e-3,
+    }
+}
+
+/// The least (scaling `down`) or most a pixel of a running film may be scaled to.
+@inline priv fn conserve_bound(a: f32, down: bool) -> f32 { if down { fmin(a, PEAK_FILM_UM) } else { SURFACE_POOL_MAX * a } }
+@inline priv fn conserve_stop(a: f32, v: f32, down: bool) -> f32 { if down { fmin(v, conserve_bound(a, down)) } else { fmax(v, conserve_bound(a, down)) } }
+/// Scales `out` to hold what `add` holds. In a running film (`film`) no peak drains below its last
+/// film and no pool more than doubles.
+priv fn conserve_total(add: [f32], mut out: [f32], film: bool) needs { std.tasks.Tasks } {
+    let sa: f64 = 0.0
+    let so: f64 = 0.0
+    for v in add { sa += v.to_f64() }
+    for v in out { so += v.to_f64() }
+    if !(so > 0.0 && so.is_finite()) { return }
+    let k = (sa / so).to_f32()
+    let pinned: Vec<bool> = Vec.filled(out.len(), false)
+    let down = k < 1.0
+    while film {
+        let more = false
+        for i in 0..out.len() {
+            if !pinned[i] && (if down { out[i] * k < conserve_bound(add[i], down) } else { out[i] * k > conserve_bound(add[i], down) }) {
+                pinned[i] = true
+                more = true
+            }
+        }
+        if !more { break }
+        let fixed: f64 = 0.0
+        let free: f64 = 0.0
+        for i in 0..out.len() {
+            if pinned[i] { fixed += conserve_stop(add[i], out[i], down).to_f64() } else { free += out[i].to_f64() }
+        }
+        if free <= 0.0 { break }
+        k = ((sa - fixed) / free).to_f32()
+    }
+    let step = par_step(out.len(), 4096)
+    std.tasks.par_for_chunks_mut(mut out, step) { c, part =>
+        for j in 0..part.len() {
+            let i = c * step + j
+            part[j] = if !pinned[i] { part[j] * k } else { conserve_stop(add[i], part[j], down) }
+        }
+    }
+}
+
+/// Paint levelling carried `um` of film from one pixel of a rectangle to another.
+@derive(Copy)
+pub struct Transfer { pub from: u64, pub to: u64, pub um: f32 }
+
+/// Buffers settling reuses.
+pub struct SettleScratch { pub blur: BlurScratch, old: Vec<f32>, s: Vec<f32>, mid: Vec<f32>, l1: Vec<f32>, l2: Vec<f32>, laid: Vec<f32>, kept: Vec<f32> }
+pub fn SettleScratch.new() -> SettleScratch { SettleScratch { blur: BlurScratch.new(), old: [], s: [], mid: [], l1: [], l2: [], laid: [], kept: [] } }
+
+/// What settling is given: per pixel of a rectangle, a film's um, its stiffness, how long it
+/// levels, and (for draining paint) its unpacked share.
+pub struct SettleFilm { pub add: [f32], pub stiff: [f32], pub sets: [f32], pub fluid: Option<[f32]> }
+
+/// Lays a priming over the rectangle and lets it level, raising the surface. Returns what each
+/// pixel got, in um.
+pub fn Canvas.settle(mut c: Canvas, rect: Rect, add0: [f32], stiff: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let add: Vec<f32> = Vec.from_fn(add0.len()) { i => if add0[i] < SURFACE_ADD_EPS_UM { 0.0 } else { add0[i] } }
+    let sets: Vec<f32> = Vec.filled(add.len(), SET_TIME)
+    let k = SettleScratch.new()
+    let film = SettleFilm { add, stiff, sets, fluid: .None }
+    let out = settle_film_levels(mut k, c.height, c.f.w, c.px_mm(), rect, film, true)
+    conserve_total(add, mut out, false)
+    c.settle_raise(rect, k.old, add, out)
+    out
+}
+/// Levels an open film without raising the surface: what each pixel ends with, and what flowed
+/// where to get there.
+pub fn Canvas.settle_with_transport(c: Canvas, mut k: SettleScratch, rect: Rect, film0: SettleFilm, mut transport: Vec<Transfer>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let rw = rect.w()
+    let rh = rect.h()
+    let n = rw * rh
+    let clean: Vec<f32> = []
+    let specks = false
+    for a in film0.add { if a > 0.0 && a < SURFACE_ADD_EPS_UM { specks = true } }
+    if specks { clean = Vec.from_fn(n) { i => if film0.add[i] < SURFACE_ADD_EPS_UM { 0.0 } else { film0.add[i] } } }
+    let add: [f32] = if specks { clean.view_of() } else { film0.add }
+    let film = SettleFilm { add, stiff: film0.stiff, sets: film0.sets, fluid: film0.fluid }
+    let step = par_step(n, 4096)
+    let liquid: Vec<f32> = []
+    if film.fluid is .Some(f) { liquid = Vec.from_fn(n) { i => if add[i] * f[i] < SURFACE_ADD_EPS_UM { 0.0 } else { add[i] * f[i] } } }
+    let split = film.fluid.is_some()
+    let liq: [f32] = if split { liquid.view_of() } else { add }
+    let target = settle_film_levels(mut k, c.height, c.f.w, c.px_mm(), rect, film, false)
+    let ceiling: f32 = -std.f32.INFINITY
+    for v in k.s { ceiling = fmax(ceiling, v) }
+    std.tasks.par_for_chunks_mut(mut target, step) { at, part =>
+        for j in 0..part.len() {
+            let i = at * step + j
+            let under: f32 = if split { add[i] - liq[i] } else { 0.0 }
+            part[j] = fclamp(part[j], 0.0, fmax(ceiling - (k.old[i] + under), 0.0))
+        }
+    }
+    let out = std.slice.to_vec(liq)
+    let reach = 2 * surface_bands(c.px_mm()).r2
+    let donors: Vec<u64> = []
+    let takers: Vec<u64> = []
+    let zeros: Vec<u32> = []
+    for vertical in 0..2 {
+        let lines = if vertical == 1 { rw } else { rh }
+        let len = if vertical == 1 { rh } else { rw }
+        let step: u64 = if vertical == 1 { rw } else { 1 }
+        zeros = Vec.filled(len + 1, 0)
+        for line in 0..lines {
+            let first = if vertical == 1 { line } else { line * rw }
+            donors.clear()
+            takers.clear()
+            for p in 0..len {
+                let i = first + p * step
+                zeros[p + 1] = zeros[p] + (if liq[i] <= 0.0 { 1u32 } else { 0u32 })
+                if out[i] > target[i] { donors.push(p) } else if out[i] < target[i] { takers.push(p) }
+            }
+            let d: u64 = 0
+            let r: u64 = 0
+            while d < donors.len() && r < takers.len() {
+                let from = donors[d]
+                let to = takers[r]
+                let lo = umin(from, to)
+                let hi = umax(from, to)
+                if hi - lo > reach || zeros[hi] > zeros[lo] {
+                    if from < to { d += 1 } else { r += 1 }
+                    continue
+                }
+                let i = first + from * step
+                let j = first + to * step
+                let give = out[i] - target[i]
+                let need = target[j] - out[j]
+                let moved = fmin(give, need)
+                if moved > 0.0 {
+                    out[i] -= moved
+                    out[j] += moved
+                    transport.push(Transfer { from: i, to: j, um: moved })
+                }
+                if give <= need { d += 1 }
+                if need <= give { r += 1 }
+            }
+        }
+    }
+    if split { for i in 0..n { if add[i] - liq[i] > 0.0 { out[i] += add[i] - liq[i] } } }
+    out
+}
+/// Where the liquid of a film would level to, rescaled to the local volume. Leaves the old surface
+/// in `k.old` and the surface with the film on in `k.s`.
+priv fn settle_film_levels(mut k: SettleScratch, height: [f32], w: u64, px_mm: f32, rect: Rect, film: SettleFilm, primed: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let rw = rect.w()
+    let rh = rect.h()
+    let n = rw * rh
+    let step = par_step(n, 4096)
+    let bands = surface_bands(px_mm)
+    vec_fit(mut k.old, n)
+    vec_fit(mut k.s, n)
+    for y in 0..rh {
+        let from = (rect.y0 + y) * w + rect.x0
+        let src = height[from..from + rw]
+        let old = k.old.slice_mut(y * rw, (y + 1) * rw)
+        let s = k.s.slice_mut(y * rw, (y + 1) * rw)
+        let add = film.add[y * rw..(y + 1) * rw]
+        for x in 0..rw {
+            old[x] = src[x]
+            s[x] = src[x] + add[x]
+        }
+    }
+    k.blur.twice(k.s, rw, rh, bands.r1, mut k.mid, mut k.l1)
+    k.blur.twice(k.l1, rw, rh, bands.r2, mut k.mid, mut k.l2)
+    let liquid: Vec<f32> = []
+    if film.fluid is .Some(f) { liquid = Vec.from_fn(n) { i => if film.add[i] * f[i] < SURFACE_ADD_EPS_UM { 0.0 } else { film.add[i] * f[i] } } }
+    let split = film.fluid.is_some()
+    let liq: [f32] = if split { liquid.view_of() } else { film.add }
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, step) { c, part =>
+        let last: f32 = film.stiff[c * step]
+        let (eta, ty) = rheology_at(last, primed)
+        for j in 0..part.len() {
+            let i = c * step + j
+            let a = liq[i]
+            if a <= 0.0 { continue }
+            if film.stiff[i] != last {
+                last = film.stiff[i]
+                let now = rheology_at(last, primed)
+                eta = now.0
+                ty = now.1
+            }
+            let (k1, c1) = surface_level_band(bands.lam1, a * 1e-6, eta, ty, film.sets[i])
+            let (k2, c2) = surface_level_band(bands.lam2, a * 1e-6, eta, ty, film.sets[i])
+            let lev = k.l2[i] + surface_shrink(k.s[i] - k.l1[i], k1, c1) + surface_shrink(k.l1[i] - k.l2[i], k2, c2)
+            let packed: f32 = if split { film.add[i] - a } else { 0.0 }
+            let base = if packed > 0.0 { k.old[i] + packed } else { k.old[i] }
+            part[j] = fmax(lev - base, 0.0)
+        }
+    }
+    k.blur.twice(liq, rw, rh, bands.r2, mut k.mid, mut k.laid)
+    k.blur.twice(out, rw, rh, bands.r2, mut k.mid, mut k.kept)
+    std.tasks.par_for_chunks_mut(mut out, step) { c, part =>
+        for j in 0..part.len() {
+            let i = c * step + j
+            let r = k.laid[i] / k.kept[i]
+            part[j] = if liq[i] <= 0.0 { 0.0 } else if k.kept[i] > k.laid[i] * 1e-3 && r.is_finite() && (part[j] * r).is_finite() { part[j] * r } else { liq[i] }
+        }
+    }
+    out
+}
+/// Raises the surface by `out` where `add` laid anything.
+priv fn Canvas.settle_raise(mut c: Canvas, rect: Rect, old: [f32], add: [f32], out: [f32]) {
+    let rw = rect.w()
+    for y in 0..rect.h() {
+        for x in 0..rw {
+            let i = y * rw + x
+            if add[i] > 0.0 { c.height[(rect.y0 + y) * c.f.w + rect.x0 + x] = old[i] + out[i] }
+        }
+    }
+    c.surf_gen += 1
+}
+/// The surface with its wet paint and solvent on, in um.
+pub fn Canvas.wet_surface(c: Canvas) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(c.height.len(), 0.0)
+    let step = par_step(out.len(), 4096)
+    std.tasks.par_for_chunks_mut(mut out, step) { k, part =>
+        for j in 0..part.len() {
+            let i = k * step + j
+            part[j] = c.height[i] + c.wet.vol[i] * COAT_UM + c.wet.solv[i]
+        }
+    }
+    out
+}
+
+/// Lays a thin liquid film (um per pixel) that runs off peaks into hollows, and raises the surface.
+/// Returns what each pixel got.
+pub fn Canvas.settle_film(mut c: Canvas, add0: [f32], stiff: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let w = c.f.w
+    let h = c.f.h
+    let n = w * h
+    let add: Vec<f32> = Vec.from_fn(n) { i => if add0[i].is_finite() && add0[i] >= SURFACE_ADD_EPS_UM { add0[i] } else { 0.0 } }
+    let bands = surface_bands(c.px_mm())
+    let b = BlurScratch.new()
+    let mid: Vec<f32> = []
+    let l1: Vec<f32> = []
+    let l2: Vec<f32> = []
+    let old = c.height.clone()
+    b.twice(old, w, h, bands.r1, mut mid, mut l1)
+    b.twice(l1, w, h, bands.r2, mut mid, mut l2)
+    let (eta, ty) = rheology_at(stiff, false)
+    // How far each pixel's film runs off, and how it gathers.
+    let flow: Vec<(f32, f32)> = Vec.filled(n, (0.0, 0.0))
+    std.tasks.par_for_chunks_mut(mut flow, w) { y, row =>
+        for x in 0..row.len() {
+            let i = y * w + x
+            let a = add[i]
+            if a <= 0.0 { continue }
+            let rate: f32 = 0.0
+            let gather: f32 = 0.0
+            let lams: [f32; 2] = [bands.lam1, bands.lam2]
+            let ds: [f32; 2] = [old[i] - l1[i], l1[i] - l2[i]]
+            for j in 0..2 {
+                let (decay, a_c) = surface_level_band(lams[j], a * 1e-6, eta, ty, SET_TIME)
+                if !a_c.is_finite() { continue }
+                let t_tau = -fmax(decay, 1e-30).ln()
+                let over = fmax(ds[j].abs() - a_c, 0.0) / a
+                if ds[j] > 0.0 { rate += 2.0 * over * t_tau } else { gather += over * t_tau }
+            }
+            row[x] = (rate, fmin(gather, 1.0))
+        }
+    }
+    let drain: Vec<f32> = Vec.from_fn(n) { i => if add[i] <= 0.0 { 0.0 } else { add[i] - fmax(add[i] / (1.0 + flow[i].0).sqrt(), fmin(add[i], PEAK_FILM_UM)) } }
+    let wgt: Vec<f32> = Vec.from_fn(n) { i => add[i] * flow[i].1 }
+    let rd = 2 * bands.r1
+    let bd: Vec<f32> = []
+    let bw: Vec<f32> = []
+    b.twice(drain, w, h, rd, mut mid, mut bd)
+    b.twice(wgt, w, h, rd, mut mid, mut bw)
+    let gain: Vec<f32> = Vec.from_fn(n) { i =>
+        if wgt[i] <= 0.0 || bw[i] <= 0.0 { 0.0 } else {
+            let g = wgt[i] * bd[i] / bw[i]
+            if g.is_finite() { fmin(g, (SURFACE_POOL_MAX - 1.0) * add[i]) } else { 0.0 }
+        }
+    }
+    let bg: Vec<f32> = []
+    b.twice(gain, w, h, rd, mut mid, mut bg)
+    let out: Vec<f32> = Vec.from_fn(n) { i =>
+        let a = add[i]
+        if a <= 0.0 { 0.0 } else {
+            let used: f32 = if bd[i] > 0.0 { fclamp(bg[i] / bd[i], 0.0, 1.0) } else { 0.0 }
+            let v = a - drain[i] * used + gain[i]
+            if v.is_finite() { fmax(v, 0.0) } else { a }
+        }
+    }
+    conserve_total(add, mut out, true)
+    c.settle_raise(Rect.of(0, 0, w, h), old, add, out)
+    out
+}

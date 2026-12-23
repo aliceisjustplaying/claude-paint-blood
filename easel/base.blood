@@ -1,0 +1,182 @@
+/// The commands that belong to no tool: printing, chance, arithmetic, the clock.
+namespace easel
+
+pub const BASE_NAMES: [Native; 15] = [
+    Native { name: "print", id: 0 }
+    Native { name: "math.random", id: 1 }
+    Native { name: "math.randomseed", id: 2 }
+    Native { name: "rand", id: 3 }
+    Native { name: "randn", id: 4 }
+    Native { name: "tubes", id: 5 }
+    Native { name: "smoothstep", id: 6 }
+    Native { name: "lerp", id: 7 }
+    Native { name: "clamp", id: 8 }
+    Native { name: "uneven", id: 9 }
+    Native { name: "wait", id: 10 }
+    Native { name: "drying", id: 11 }
+    Native { name: "palette", id: 12 }
+    Native { name: "canvas", id: 13 }
+    Native { name: "soaked", id: 14 }
+]
+/// Ten years, in minutes.
+const MAX_WAIT_MIN: f64 = 5259600.0
+
+fn Studio.base(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    match id {
+        0 => {
+            for i in 0..l.nargs() {
+                if i > 0 { s.out.push("\t") }
+                let v = l.arg(i)
+                // As the script's own `tostring` shows it.
+                let f = l.get_global("tostring")
+                let text = if f is .Native(_) { s.text(mut l, v)? } else { text_from(l, s.call(mut l, f, [v])?)? }
+                s.out.push(text)
+            }
+            s.out.push("\n")
+        }
+        1 => { let v = s.random(l)?; l.ret(v) }
+        2 => s.p.rng = paint.Rng.new(arg_u64(l, 0)?).state
+        3 => {
+            let r = paint.Rng { state: s.p.rng }
+            let v = if opt_f32(l, 0)? is .Some(a) { if opt_f32(l, 1)? is .Some(b) { r.range(a, b) } else { r.range(0.0, a) } } else { r.f() }
+            s.p.rng = r.state
+            ret_f32(mut l, v)
+        }
+        4 => {
+            let mean = opt_f32(l, 0)? ?? 0.0
+            let sd = opt_f32(l, 1)? ?? 1.0
+            let r = paint.Rng { state: s.p.rng }
+            let v = mean + sd * r.normal()
+            s.p.rng = r.state
+            ret_f32(mut l, v)
+        }
+        5 => {
+            let t = l.table(s.tubes.tubes.len(), 0)
+            for i in 0..s.tubes.tubes.len() { let n = l.str(s.tubes.tubes[i].name); l.set_int(t, i.to_i64() + 1, n) }
+            l.ret(t)
+        }
+        6 => { let v = paint.smoothstep(arg_f32(l, 0)?, arg_f32(l, 1)?, arg_f32(l, 2)?); ret_f32(mut l, v) }
+        7 => { let v = paint.lerp(arg_f32(l, 0)?, arg_f32(l, 1)?, arg_f32(l, 2)?); ret_f32(mut l, v) }
+        8 => {
+            let x = arg_f32(l, 0)?
+            let lo = opt_f32(l, 1)? ?? 0.0
+            let hi = opt_f32(l, 2)? ?? 1.0
+            if !(lo <= hi) { fail plain("engine panic: min > max, or either was NaN. min = ${debug_f32(lo)}, max = ${debug_f32(hi)}") }
+            ret_f32(mut l, if x < lo { lo } else if x > hi { hi } else { x })
+        }
+        9 => {
+            let v = paint.uneven(arg_whole(l, 0, "usize")?, arg_f32(l, 1)?, arg_f32(l, 2)?, opt_f32(l, 3)? ?? 0.6, opt_f32(l, 4)? ?? 0.3, (if l.arg(5) is .Nil { 1 } else { arg_whole(l, 5, "u32")? }).to_u32())
+            ret_f32s(mut l, v)
+        }
+        10 => {
+            let m = arg_f64(l, 0)?
+            if !(m >= 0.0 && m <= MAX_WAIT_MIN) { fail bad("wait(${rust_f64(m)}): want minutes from 0 to 5259600 (10 years); days are fine: wait(3 * 24 * 60)") }
+            s.verb_begin(.Wait)?
+            s.edit()?
+            s.canvas.wait(m.to_f32())?
+            s.verb_end(.Wait)?
+            let v = l.str(time_of_day(s.p.clock))
+            l.ret(v)
+        }
+        11 => {
+            let x = arg_f32(l, 0)?
+            let y = arg_f32(l, 1)?
+            s.verb_begin(.Query)?
+            s.need_canvas()?
+            let stage = s.canvas.drying_at(x, y)
+            s.feedback.queried(x, y, stage)
+            s.verb_end(.Query)?
+            let v = l.str(stage_name(stage))
+            l.ret(v)
+        }
+        12 => s.palette_command(mut l)?
+        13 => s.canvas_command(mut l)?
+        14 => s.soaked_command(mut l)?
+        _ => fail bad("no such command")
+    }
+}
+pub fn ret_f32(mut l: lua.Lua, v: f32) { l.ret(.Num(v.to_f64())) }
+/// A list of numbers.
+pub fn ret_f32s(mut l: lua.Lua, v: [f32]) {
+    let t = l.table(v.len(), 0)
+    for i in 0..v.len() { l.set_int(t, i.to_i64() + 1, .Num(v[i].to_f64())) }
+    l.ret(t)
+}
+
+@overflow(wrap)
+fn Studio.random(mut s: Studio, l: lua.Lua) -> lua.Value fails { lua.LuaError } {
+    let r = paint.Rng { state: s.p.rng }
+    let n = l.nargs()
+    if n > 2 { fail bad("wrong number of arguments to 'random'") }
+    let v: lua.Value = if n == 0 { .Num(r.f().to_f64()) } else {
+        let a = random_int(l, 0)?
+        if n == 1 && a == 0 { .Int(r.next_u64().to_i64()) } else {
+            let lo: i64 = if n == 1 { 1 } else { a }
+            let hi: i64 = if n == 1 { a } else { random_int(l, 1)? }
+            if lo > hi { fail bad("bad argument #1 to 'random' (interval is empty)") }
+            let span = (hi - lo).to_u64()
+            if span < 1 << 24 {
+                let w = span.to_i64() + 1
+                .Int(lo + std.num.min((r.f().to_f64() * w.to_f64()).floor().to_i64(), w - 1))
+            } else {
+                let mask = std.u64.MAX >> span.leading_zeros()
+                let x = r.next_u64() & mask
+                while x > span { x = r.next_u64() & mask }
+                .Int((lo.to_u64() + x).to_i64())
+            }
+        }
+    }
+    s.p.rng = r.state
+    v
+}
+fn random_int(l: lua.Lua, i: u64) -> i64 fails { lua.LuaError } {
+    if l.to_int(l.arg(i)) is .Some(k) { return k }
+    if l.to_num(l.arg(i)) is .Some(_) { fail bad("bad argument #${i + 1} to 'random' (number has no integer representation)") }
+    fail bad("bad argument #${i + 1} to 'random' (number expected, got ${l.arg(i).kind_name()})")
+}
+
+fn Studio.palette_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
+    if opt_table(l, 0)? is .Some(t) {
+        check_keys(l, t, ["dirty", "set_out", "clean", "scrape"], "palette")?
+        if num(l, t, "dirty")? is .Some(d) { s.p.board.dirty = check_range(d, 0.0, 1.0, "palette: dirty is how dirty the board is kept, 0 (clean) to 1")? }
+        if opt_part(l, t, "set_out")? is .Some(list) {
+            let set: Vec<u64> = []
+            let i: i64 = 1
+            while !(l.get_int(list, i) is .Nil) {
+                let name = text_from(l, l.get_int(list, i))?
+                let .Some(at) = s.tubes.find(name) else { fail bad("palette: no tube ${quoted(name)} in the box") }
+                set.push(at)
+                i += 1
+            }
+            s.p.board.set_out = if set.is_empty() { .None } else { .Some(move set) }
+        }
+        if opt_flag(l, t, "clean") ?? false { s.p.board.clean() }
+        if opt_part(l, t, "scrape")? is .Some(gone) {
+            let heaps: Vec<u64> = []
+            let i: i64 = 1
+            while !(l.get_int(gone, i) is .Nil) {
+                let v = l.get_int(gone, i)
+                i += 1
+                if v is .Str(_) {
+                    let name = l.text_of(v)
+                    let on: Vec<str> = []
+                    let found = false
+                    for h in s.p.board.heaps {
+                        if h.scraped { continue }
+                        on.push(quoted(h.label()))
+                        if h.label() == name { heaps.push(h.id); found = true }
+                    }
+                    if !found { fail bad("palette: scrape: no pile on the palette is listed as ${quoted(name)} (on it now: ${if on.is_empty() { "none" } else { std.text.join(on, ", ") }})") }
+                } else {
+                    let at = s.pile_at(v, "palette scrape")?
+                    let heap = s.held.piles.at[at].v.heap
+                    if heap == 0 { fail bad("palette: scrape takes piles knifed on this palette") }
+                    heaps.push(heap)
+                }
+            }
+            for h in heaps { s.p.board.scrape(h) }
+        }
+    }
+    let v = l.str(s.p.board.describe(s.tubes))
+    l.ret(v)
+}

@@ -1,0 +1,57 @@
+namespace paint
+
+test "a levelled film keeps its volume, its packed paint and its troughs" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(300, 1.0, hex_rgb(0xc8b89a), .None, Switches {})
+        c.set_size_mm(80.0)
+        c.set_linen(Linen.fine(3))
+        let n: u64 = 300 * 300
+        let add: Vec<f32> = Vec.filled(n, 0.0)
+        let fluid: Vec<f32> = Vec.filled(n, 1.0)
+        for y in 100..200 {
+            for x in 100..200 {
+                let i = y * 300 + x
+                if x < 110 || x >= 190 {
+                    add[i] = 12.0
+                    fluid[i] = 0.0
+                } else if x < 120 || x >= 180 {
+                    add[i] = 20.0
+                    fluid[i] = 0.5
+                } else { add[i] = 40.0 }
+            }
+        }
+        let stiff: Vec<f32> = Vec.filled(n, 0.0)
+        let sets: Vec<f32> = Vec.filled(n, SET_TIME)
+        let k = SettleScratch.new()
+        let moved: Vec<Transfer> = []
+        let t = c.settle_with_transport(mut k, Rect.of(0, 0, 300, 300), SettleFilm { add, stiff, sets, fluid: .Some(fluid.view_of()) }, mut moved)
+        let lo = std.f32.INFINITY
+        let hi: f32 = 0.0
+        let laid: f64 = 0.0
+        let kept: f64 = 0.0
+        let packed = true
+        for i in 0..n {
+            laid += add[i].to_f64()
+            kept += t[i].to_f64()
+            if fluid[i] == 0.0 { packed = packed && t[i] == add[i] } else if fluid[i] == 0.5 { packed = packed && t[i] >= 10.0 } else if add[i] > 0.0 {
+                lo = fmin(t[i], lo)
+                hi = fmax(t[i], hi)
+            }
+        }
+        assert packed
+        assert hi - lo > 1.0
+        assert moved.len() > 0
+        assert ((kept - laid) / laid).abs() < 1e-5
+    }
+}
+test "a thin film runs off peaks into hollows" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(64, 1.0, [0.5; 3], .None, Switches {})
+        c.set_size_mm(12.0)
+        for i in 0..c.height.len() { c.height[i] = if i % 64 / 2 % 2 == 0 { 60.0 } else { 0.0 } }
+        let add: Vec<f32> = Vec.filled(4096, 30.0)
+        let t = c.settle_film(add, 0.05)
+        assert t[32 * 64 + 20] < t[32 * 64 + 22] - 1.0
+        assert (c.height[32 * 64 + 22] - t[32 * 64 + 22]).abs() < 1e-3
+    }
+}

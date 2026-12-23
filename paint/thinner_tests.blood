@@ -1,0 +1,88 @@
+namespace paint
+
+test "flow in bands is flow in one pass, dense or sparse" {
+    provide { std.tasks.PoolTasks } {
+        let strides: [u64; 2] = [1, 17]
+        for stride in strides {
+            let c = Canvas.new(120, 1.0, hex_rgb(0xd8cdb8), .None, Switches {})
+            for i in 0..c.height.len() { c.height[i] = vnoise((i % 120).to_f32() / 3.0, (i / 120).to_f32() / 3.0, 7) * 40.0 }
+            let p = Paint.new(hex_rgb(0x9a5a2a), 0.85, 0.8)
+            let solvent: Vec<u64> = []
+            let i: u64 = 0
+            while i < 120 * 120 {
+                drying_wet(mut c, i, 0.5 + (i % 7).to_f32() * 0.1, p, COAT_UM * 0.3)
+                solvent.push(i)
+                i += stride
+            }
+            let one = c.clone()
+            let all = solvent.clone()
+            let z = FlowScratch.new()
+            one.spread_banded(mut z, 0.1, mut all, 1 << 40)
+            let moved = false
+            for k in 0..one.wet.vol.len() { moved = moved || one.wet.vol[k] != c.wet.vol[k] }
+            assert moved
+            let bands: [u64; 3] = [120, 127, 1027]
+            for band in bands {
+                let d = c.clone()
+                let list = solvent.clone()
+                d.spread_banded(mut z, 0.1, mut list, band)
+                assert list.view_of() == all.view_of()
+                let same = true
+                for k in 0..d.wet.vol.len() {
+                    same = same && d.wet.vol[k] == one.wet.vol[k] && d.wet.solv[k] == one.wet.solv[k] && d.wet.hide[k][0] == one.wet.hide[k][0]
+                    for q in 0..48 { same = same && d.wet.lat[k].color[q] == one.wet.lat[k].color[q] }
+                }
+                assert same
+            }
+        }
+    }
+}
+test "paint that runs into a thirsty ground keeps its pigment" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(120, 1.0, hex_rgb(0xd8cdb8), .None, Switches {})
+        c.ground_finish(1.0)
+        let at: u64 = 60 * 120 + 60
+        drying_wet(mut c, at, 3.0, Paint.new(hex_rgb(0x9a5a2a), 0.85, 0.8), 3.0 * COAT_UM)
+        c.wet.hide[at] = [0.8, 0.0, 1.0, 0.0, 0.9, 0.7, 0.6, 0.0, 0.5, 0.0]
+        c.absorb[at] = 0.0
+        let z = FlowScratch.new()
+        let solvent: Vec<u64> = [at]
+        c.spread(mut z, 10.0, mut solvent)
+        let mass: f64 = 0.0
+        let vol: f32 = 0.0
+        for i in 0..c.wet.vol.len() {
+            mass += (c.wet.vol[i] * c.wet.hide[i][0]).to_f64()
+            vol += c.wet.vol[i]
+        }
+        assert vol < 3.0 - 1e-4
+        assert (mass - 2.4).abs() < 1e-5
+    }
+}
+test "solvent leaves by the law for the paint it is in, and all the paint stays" {
+    provide { std.tasks.PoolTasks } {
+        let films: [f32; 5] = [0.5, 5.0, 20.0, 100.0, 200.0]
+        let last: f64 = 0.0
+        for um in films {
+            assert evaporation_tau_min(um) > last
+            last = evaporation_tau_min(um)
+        }
+        let c = Canvas.new(40, 1.0, [0.8; 3], .None, Switches { drain: false })
+        for i in 0..1600 { drying_wet(mut c, i, if i % 40 < 20 { 0.4 } else { 2.0 }, Paint.new([0.4; 3], 0.9, 0.5), 10.0) }
+        c.wet.dirty = .Some(Rect.of(0, 0, 40, 40))
+        let paint0 = c.wet_total()
+        let was = c.wet.solv.clone()
+        for _ in 0..10 {
+            c.wait(1.0)?
+            // Far from the step between the films nothing flows.
+            let picks: [u64; 2] = [20 * 40 + 5, 20 * 40 + 34]
+            for i in picks {
+                let want = (-1.0 / evaporation_tau_min(c.wet.vol[i] * COAT_UM)).exp()
+                assert ((c.wet.solv[i] / was[i]).to_f64() - want).abs() < 2e-4
+            }
+            was = c.wet.solv.clone()
+        }
+        assert (c.wet_total() - paint0).abs() / paint0 < 1e-5
+        c.wait(60.0)?
+        assert c.solvent_total() == 0.0
+    }
+}

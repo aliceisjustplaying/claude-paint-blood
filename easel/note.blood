@@ -1,0 +1,33 @@
+/// The painter's journal.
+namespace easel
+
+fn journal_entry(clock: f64, text: str) -> str {
+    let lines = text.trim_end().lines()
+    let s = "- ${time_of_day(clock)}: ${if lines.is_empty() { "" } else { lines[0].trim_end() }}\n"
+    for i in 1..lines.len() { if lines[i].trim() == "" { s.push("\n") } else { s.push("  ${lines[i].trim_end()}\n") } }
+    s
+}
+/// Adds an entry to `notes/journal.md`, whole or not at all, one writer at a time.
+pub fn append_note(h: House, clock: f64, text: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    if text.trim() == "" { fail trouble("note: empty") }
+    let p = "${h.root}/notes/journal.md"
+    let lock = "${h.root}/out/easel/journal.lock"
+    ensure_parent(p)?
+    ensure_parent(lock)?
+    let fd = std.sys.Fs.open(lock, .ReadWriteCreate) catch { e => fail path_trouble(lock, e) }
+    let r: Result<(), Trouble> = try {
+        std.sys.Fs.lock(fd, .Exclusive) catch { e => fail path_trouble(lock, e) }
+        let real = normalized(p)?
+        let b = std.bytes.Bytes.new()
+        if there(real) { b.push_bytes(read_file(real)?) }
+        if b.len() > 0 { if b.view_of()[b.len() - 1] != '\n' { b.push_byte('\n') } }
+        b.push_str(journal_entry(clock, text))
+        write_atomic(real, b)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if r is .Err(e) { fail trouble(e.msg) }
+    "noted in $p\n"
+}
+/// `lock-journal`: holds the journal's lock, which is this process's standard input, for the script that gave it.
+pub fn lock_journal(h: House) needs { std.os.Libc } fails { Trouble } { let _ = std.os.Libc.flock(0, 2) catch { std.os.Errno { code } => fail path_trouble("${h.root}/out/easel/journal.lock", std.sys.io_of(code, "")) } }
+test "a journal entry keeps its paragraphs" { assert journal_entry(65.0, "a \n\n b\n") == "- day 1, 10:05: a\n\n   b\n" }

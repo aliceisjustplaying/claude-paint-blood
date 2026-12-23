@@ -1,0 +1,471 @@
+/// The painting surface: colour, paint relief and the woven support.
+namespace paint
+
+pub const OIL_GROUND_GLOSS: f32 = 0.5
+pub const SURFACE_REFLECTANCE: f32 = 0.04
+/// How many coats' worth of oil a fully absorbent ground drinks.
+pub const ABSORB_COATS: f32 = 0.6
+const GLAZE_COATS: f32 = 0.3
+/// The thinnest film that holds together, in um.
+pub const MIN_FILM_UM: f32 = 0.05
+
+/// How much of a film this thin forms, in um.
+@inline pub fn formed_film(um: f32) -> f32 { if um >= MIN_FILM_UM { um } else { um * smoothstep(0.5 * MIN_FILM_UM, MIN_FILM_UM, um) } }
+
+/// The veil a matt surface scatters over a colour.
+@inline
+pub fn haze(p: [f32; 3], g: f32) -> [f32; 3] {
+    let k = SURFACE_REFLECTANCE * (1.0 - fclamp(g, 0.0, 1.0))
+    [p[0] * (1.0 - k) + k, p[1] * (1.0 - k) + k, p[2] * (1.0 - k) + k]
+}
+
+/// A window of `w` by `h` pixels at `x0`, `y0` on a canvas of `full_w` by `full_h`.
+@derive(keep.Keep, Copy, Eq)
+pub struct Frame { pub w: u64, pub h: u64, pub scale: f32, pub x0: u64, pub y0: u64, pub full_w: u64, pub full_h: u64 }
+
+pub fn Frame.new(w: u64, h: u64, scale: f32) -> Frame { Frame { w, h, scale, x0: 0, y0: 0, full_w: w, full_h: h } }
+pub fn Frame.width(f: Frame) -> f32 { 1000.0 }
+pub fn Frame.height(f: Frame) -> f32 { f.full_h.to_f32() / f.scale }
+@inline
+pub fn Frame.index(f: Frame, x: f32, y: f32) -> u64 {
+    let px = umin((x * f.scale).to_u64().saturating_sub(f.x0), f.w - 1)
+    let py = umin((y * f.scale).to_u64().saturating_sub(f.y0), f.h - 1)
+    py * f.w + px
+}
+pub fn Frame.holds(f: Frame, x: f32, y: f32) -> bool {
+    let px = (x * f.scale).floor()
+    let py = (y * f.scale).floor()
+    px >= f.x0.to_f32() && py >= f.y0.to_f32() && px < (f.x0 + f.w).to_f32() && py < (f.y0 + f.h).to_f32()
+}
+@inline pub fn Frame.ux(f: Frame, x: u64) -> f32 { ((x + f.x0).to_f32() + 0.5) * (1.0 / f.scale) }
+@inline pub fn Frame.uy(f: Frame, y: u64) -> f32 { ((y + f.y0).to_f32() + 0.5) * (1.0 / f.scale) }
+pub fn Frame.whole(f: Frame) -> Frame { Frame.new(f.full_w, f.full_h, f.scale) }
+pub fn Frame.is_whole(f: Frame) -> bool { f.w == f.full_w && f.h == f.full_h }
+pub fn Frame.window(f: Frame, r: Rect) -> Frame {
+    let x0 = umin(r.x0, f.full_w - 1)
+    let y0 = umin(r.y0, f.full_h - 1)
+    Frame { w: uclamp(r.x1, x0 + 1, f.full_w) - x0, h: uclamp(r.y1, y0 + 1, f.full_h) - y0, x0, y0, ..f }
+}
+pub fn Frame.rect(f: Frame) -> Rect { Rect.of(f.x0, f.y0, f.x0 + f.w, f.y0 + f.h) }
+/// The part of a whole-canvas rectangle inside this window, in the window's own pixels.
+pub fn Frame.clip(f: Frame, r: Rect) -> Option<Rect> {
+    let .Some(q) = r.meet(f.rect()) else { return .None }
+    .Some(Rect.of(q.x0 - f.x0, q.y0 - f.y0, q.x1 - f.x0, q.y1 - f.y0))
+}
+@inline pub fn Frame.whole_index(f: Frame, i: u64) -> u64 { if f.is_whole() { i } else { (i / f.w + f.y0) * f.full_w + i % f.w + f.x0 } }
+
+/// Part of a canvas to paint, in units, with a margin that is painted but not kept.
+@derive(Copy)
+pub struct Crop { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32, pub margin: f32 }
+
+/// What a painting was recorded with. New paintings turn everything on.
+@derive(keep.Keep, Copy, Eq)
+pub struct Switches {
+    pub drain: bool = true
+    pub knife_skim: bool = true
+    pub glaze_film: bool = true
+    pub blend_feather: bool = true
+    pub brush_skim: bool = true
+    pub rag_lift: bool = true
+    pub liquid_film_levels: bool = true
+    pub sealed_drawing_guide: bool = true
+    pub drawing_optics: bool = true
+    pub material: u32 = 0
+    /// Strokes as the reference's engine 3 lays them: hairs don't clump, and a stroke's tip trails
+    /// to its end. Only brushed grounds are laid so.
+    pub early_brush: bool = false
+}
+
+@derive(keep.Keep)
+pub struct Canvas {
+    pub f: Frame
+    /// The part that is kept, in this window's pixels.
+    pub keep: Rect
+    pub px: Vec<[f32; 3]>
+    /// Spectral backings, one per row; empty until paint is baked.
+    pub backing: Vec<BackingRow>
+    pub height: Vec<f32>
+    pub film: Vec<f32>
+    pub gloss: Vec<f32>
+    pub absorb: Vec<f32>
+    pub absorb_any: bool
+    pub ground_um: f32
+    pub linen: Option<Linen>
+    pub micro: Vec<f32>
+    pub mm_per_unit: f32
+    pub wet: Wet
+    /// Counts edits of `height`.
+    pub surf_gen: u64
+    pub contact: ContactCache
+    pub on: Switches
+    pub film_pass: Option<FilmPass>
+    pub receptive: Option<Vec<f32>>
+    pub win: Window
+    pub paper: Option<Paper>
+    pub drawing: Option<Drawing>
+    pub sheet: Option<Sheet>
+    pub soak: Option<Soak>
+    pub skin: SkinFilm
+    pub tally: Tally
+    pub hand_slice: Option<f32>
+}
+
+pub fn canvas_layout(width_px: u64, aspect: f32, crop: Option<Crop>) -> (Frame, Rect) {
+    let h = (width_px.to_f32() / aspect).round().to_u64()
+    let whole = Frame.new(width_px, h, width_px.to_f32() / 1000.0)
+    let .Some(c) = crop else { return (whole, Rect.of(0, 0, width_px, h)) }
+    let s = whole.scale
+    let m = fmax(c.margin, 0.0)
+    let x0 = fmin(c.x0, c.x1)
+    let y0 = fmin(c.y0, c.y1)
+    let x1 = fmax(c.x0, c.x1)
+    let y1 = fmax(c.y0, c.y1)
+    let want = whole.window(Rect.of((x0 * s).round().to_u64(), (y0 * s).round().to_u64(), (x1 * s).round().to_u64(), (y1 * s).round().to_u64()))
+    let f = whole.window(Rect.of(((x0 - m) * s).round().to_u64(), ((y0 - m) * s).round().to_u64(), ((x1 + m) * s).round().to_u64(), ((y1 + m) * s).round().to_u64()))
+    (f, f.clip(want.rect()) ?? Rect.of(0, 0, f.w, f.h))
+}
+
+pub fn Canvas.new(width_px: u64, aspect: f32, ground: [f32; 3], crop: Option<Crop>, on: Switches) -> Canvas {
+    let (f, keep) = canvas_layout(width_px, aspect, crop)
+    let n = f.w * f.h
+    Canvas {
+        f, keep, px: Vec.filled(n, ground), backing: [], height: Vec.filled(n, 0.0), film: Vec.filled(n, 0.0), gloss: Vec.filled(n, OIL_GROUND_GLOSS),
+        absorb: Vec.filled(n, 0.0), absorb_any: false, ground_um: 0.0, linen: .None, micro: [], mm_per_unit: 0.7, wet: Wet.new(n), surf_gen: 0,
+        contact: ContactCache.new(), on, film_pass: .None, receptive: .None, win: Window.new(),
+        paper: .None, drawing: .None, sheet: .None, soak: .None, skin: SkinFilm.new(), tally: Tally {}, hand_slice: .None,
+    }
+}
+pub fn Canvas.px_mm(c: Canvas) -> f32 { c.mm_per_unit / c.f.scale }
+pub fn Canvas.set_size_mm(mut c: Canvas, width_mm: f32) needs { std.tasks.Tasks } {
+    c.mm_per_unit = width_mm / 1000.0
+    c.build_support()
+}
+pub fn Canvas.set_linen(mut c: Canvas, l: Linen) needs { std.tasks.Tasks } {
+    c.linen = .Some(l)
+    if c.paper.is_some() {
+        c.paper = .None
+        c.micro.clear()
+        std.slice.fill(mut c.absorb, 0.0)
+        c.absorb_any = false
+        std.slice.fill(mut c.gloss, OIL_GROUND_GLOSS)
+    }
+    if c.paper is .Some(_) {
+        c.paper = .None
+        c.micro.clear()
+        std.slice.fill(mut c.absorb, 0.0)
+        c.absorb_any = false
+        std.slice.fill(mut c.gloss, OIL_GROUND_GLOSS)
+    }
+    c.build_support()
+}
+pub fn Canvas.build_support(mut c: Canvas) needs { std.tasks.Tasks } {
+    if c.paper is .Some(p) {
+        let s = paper_lay(p, c.f.x0, c.f.y0, c.f.w, c.f.h, c.px_mm())
+        std.mem.swap(mut c.height, mut s.height)
+        std.mem.swap(mut c.micro, mut s.micro)
+        c.surf_gen += 1
+        return
+    }
+    let .Some(l) = c.linen else { return }
+    c.height = linen_lay(l, c.f, c.px_mm())
+    c.surf_gen += 1
+}
+/// Sets how much oil the ground drinks, and how matt that leaves it.
+pub fn Canvas.ground_finish(mut c: Canvas, absorbent: f32) {
+    let a = fclamp(absorbent, 0.0, 1.0)
+    for i in 0..c.absorb.len() {
+        c.absorb[i] = a * ABSORB_COATS
+        c.gloss[i] = lerp(OIL_GROUND_GLOSS, 0.05, a)
+    }
+    c.absorb_any = a > 0.0
+}
+
+/// Moves the wet planes out for a stroke. Give them back with `close_surf`.
+pub fn Canvas.open_surf(mut c: Canvas) -> Surf needs { std.tasks.Tasks } {
+    let n = c.f.w * c.f.h
+    let px_mm = c.px_mm()
+    if c.on.early_brush { c.contact.refresh_whole(c.height, c.surf_gen, c.f.w, c.f.h, px_mm) } else { c.contact.refresh(c.height, c.surf_gen, c.f.w, c.f.h, px_mm) }
+    if c.wet.lat.len() != n { c.wet.lat = Vec.from_fn(n) { _ => Latent.empty() } }
+    Surf {
+        w: c.f.w, h: c.f.h, ox: c.f.x0, oy: c.f.y0, fw: c.f.full_w, fh: c.f.full_h, scale: c.f.scale, frame: c.f.rect(),
+        vol: std.mem.take(mut c.wet.vol), lat: std.mem.take(mut c.wet.lat), hide: std.mem.take(mut c.wet.hide),
+        stroke: std.mem.take(mut c.wet.stroke), touched: std.mem.take(mut c.wet.touched), floor: std.mem.take(mut c.wet.floor),
+        cover: std.mem.take(mut c.wet.cover), solv: std.mem.take(mut c.wet.solv), laid: std.mem.take(mut c.wet.laid),
+        laid_id: std.mem.take(mut c.wet.laid_id), dry: std.mem.take(mut c.wet.dry),
+        absorb: if c.absorb_any { std.mem.take(mut c.absorb) } else { [] },
+        drain: c.on.drain, early: c.on.early_brush, film: c.film_pass, skim: if c.on.brush_skim { BRUSH_SKIM_COATS } else { 0.0 }, below: [], top: [], dirty: .None,
+    }
+}
+/// Puts the planes back, and marks what changed (in whole-canvas pixels) as wet.
+pub fn Canvas.close_surf(mut c: Canvas, move sf: Surf, changed: Option<Rect>) {
+    std.mem.swap(mut c.wet.vol, mut sf.vol)
+    std.mem.swap(mut c.wet.lat, mut sf.lat)
+    std.mem.swap(mut c.wet.hide, mut sf.hide)
+    std.mem.swap(mut c.wet.stroke, mut sf.stroke)
+    std.mem.swap(mut c.wet.touched, mut sf.touched)
+    std.mem.swap(mut c.wet.floor, mut sf.floor)
+    std.mem.swap(mut c.wet.cover, mut sf.cover)
+    std.mem.swap(mut c.wet.solv, mut sf.solv)
+    std.mem.swap(mut c.wet.laid, mut sf.laid)
+    std.mem.swap(mut c.wet.laid_id, mut sf.laid_id)
+    std.mem.swap(mut c.wet.dry, mut sf.dry)
+    if c.absorb_any { std.mem.swap(mut c.absorb, mut sf.absorb) }
+    if changed is .Some(r) { if c.f.clip(r) is .Some(q) { c.wet.touch(q) } }
+}
+/// What strokes read of the canvas while its planes are out.
+pub fn Canvas.reads(c: Canvas) -> Under {
+    Under { w: c.f.w, ox: c.f.x0, oy: c.f.y0, base: c.contact.base, receptive: if c.receptive is .Some(r) { Option.Some(r.view_of()) } else { Option.None } }
+}
+/// Reserves `n` stroke numbers and returns the first.
+@overflow(wrap)
+pub fn Canvas.next_stroke_ids(mut c: Canvas, n: u32) -> u32 {
+    let old = c.wet.current
+    let first = std.num.max(old + 1, 1)
+    c.wet.current = first + n
+    if first <= old || c.wet.current < first { c.wet.forget_laid() }
+    first
+}
+
+/// Drags a held brush along a gesture.
+pub fn Canvas.drag(mut c: Canvas, mut held: Held, g: Gesture, clip: Clip) needs { std.tasks.Tasks } fails { PaintError } {
+    held.tool.validate()?
+    g.validate()?
+    c.tally.stroke(held.tool, g.pts, c.mm_per_unit)
+    let id = c.next_stroke_ids(1)
+    let sf = c.open_surf()
+    let win = std.mem.replace(mut c.win, Window.new())
+    let changed = drag_on(mut sf, c.reads(), mut held, g, clip, id, mut win)
+    c.win = move win
+    c.close_surf(move sf, changed)
+}
+/// Presses a held brush once.
+pub fn Canvas.press(mut c: Canvas, mut held: Held, t: Touch, clip: Clip) needs { std.tasks.Tasks } fails { PaintError } {
+    held.tool.validate()?
+    t.validate()?
+    c.tally.touch()
+    let id = c.next_stroke_ids(1)
+    let sf = c.open_surf()
+    let win = std.mem.replace(mut c.win, Window.new())
+    let changed = touch_on(mut sf, c.reads(), mut held, t, clip, id, mut win)
+    c.win = move win
+    c.close_surf(move sf, changed)
+}
+
+/// Pixel `i`'s colour with its wet paint, before the surface's sheen.
+pub fn Canvas.look_px(c: Canvas, i: u64) -> [f32; 3] {
+    let v = c.wet.vol[i]
+    if v < 1e-5 { return c.px[i] }
+    let cover = bead_cover(c.wet.cover[i], v, c.px_mm() * 1000.0)
+    if c.on.glaze_film {
+        let b = if c.backing.len() > 0 { c.backing[i / c.f.w].get(i % c.f.w) } else { BACKING_NONE }
+        return b.under(c.px[i]).over_wet(c.wet.lat[i], c.wet.hide[i][0], v, cover).color
+    }
+    over_latent(c.wet.lat[i], c.wet.hide[i][0], c.px[i], v, cover, false)
+}
+/// Pixel `i` as the eye sees it.
+pub fn Canvas.seen_at(c: Canvas, i: u64) -> [f32; 3] {
+    if c.sheet_seen(i) is .Some(s) { return s }
+    let v = c.wet.vol[i]
+    let cover = bead_cover(c.wet.cover[i], v, c.px_mm() * 1000.0)
+    let gs: f32 = if cover > 0.0 { cover * smoothstep(0.0, 0.1, v / cover) } else { 0.0 }
+    haze(c.look_px(i), lerp(c.gloss[i], 1.0, gs))
+}
+pub fn Canvas.seen(c: Canvas) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    let w = c.f.w
+    let out: Vec<[f32; 3]> = Vec.filled(c.px.len(), [0.0; 3])
+    std.tasks.par_for_chunks_mut(mut out, w) { y, row => for x in 0..row.len() { row[x] = c.seen_at(y * w + x) } }
+    out
+}
+/// All the wet paint, in coats times square units.
+pub fn Canvas.wet_total(c: Canvas) -> f64 {
+    let s: f64 = 0.0
+    for v in c.wet.vol { s += v.to_f64() }
+    s / (c.f.scale.to_f64() * c.f.scale.to_f64())
+}
+
+/// The colour under a brush `r` units across at a point: the mean of what shows there.
+pub fn Canvas.under(c: Canvas, x: f32, y: f32, r: f32) -> [f32; 3] {
+    let f = c.f
+    let n: i64 = if r * f.scale < 1.5 { 0 } else { 2 }
+    let sum: [f32; 3] = [0.0; 3]
+    let k: f32 = 0.0
+    for j in -n..=n {
+        for i in -n..=n {
+            let dx = i.to_f32() * 0.5 * r
+            let dy = j.to_f32() * 0.5 * r
+            if n > 0 && dx * dx + dy * dy > r * r * 1.01 { continue }
+            let px = x + dx
+            let py = y + dy
+            if px < 0.0 || py < 0.0 || px >= f.width() || py >= f.height() || !f.holds(px, py) { continue }
+            let p = c.look_px(f.index(px, py))
+            for q in 0..3 { sum[q] += p[q] }
+            k += 1.0
+        }
+    }
+    if k == 0.0 { c.look_px(f.index(x, y)) } else { [sum[0] / k, sum[1] / k, sum[2] / k] }
+}
+@inline pub fn Canvas.sample(c: Canvas, x: f32, y: f32) -> [f32; 3] { c.px[c.f.index(x, y)] }
+/// The kept part's surface: its size, and its height in um.
+pub fn Canvas.kept_surface_um(c: Canvas) -> (u64, u64, Vec<f32>) {
+    let k = c.keep
+    let v: Vec<f32> = Vec.with_capacity(k.w() * k.h())
+    for y in k.y0..k.y1 { for x in k.x0..k.x1 { v.push(c.height[y * c.f.w + x]) } }
+    (k.w(), k.h(), v)
+}
+
+const ROW_BAND: u64 = 32
+/// `g` of every pixel's number. Safe to call from many threads.
+priv fn canvas_each<T: std.Copy + std.Portable>(f: Frame, g: u64 -> T from {}) -> Vec<T> needs { std.tasks.Tasks } {
+    let done: Vec<Vec<T>> = []
+    scope {
+        let bands = Vec.new_linear()
+        for b in 0..div_ceil(f.h, ROW_BAND) { bands.push_linear(fork { canvas_band(f, b, g) }) }
+        while (try bands.pop_linear()) is .Ok(t) { done.push(std.tasks.Task.join_ok(move t)) }
+        bands.drain_with({ move t => std.tasks.Task.cancel(move t) })
+    }
+    let out: Vec<T> = Vec.with_capacity(f.w * f.h)
+    while done.try_pop() is .Some(v) { out.append_copy(v) }
+    out
+}
+priv fn canvas_band<T: std.Copy + std.Portable>(f: Frame, b: u64, g: u64 -> T from {}) -> Vec<T> {
+    let i0 = b * ROW_BAND * f.w
+    let i1 = umin(i0 + ROW_BAND * f.w, f.w * f.h)
+    let v: Vec<T> = Vec.with_capacity(i1 - i0)
+    for i in i0..i1 { v.push(g(i)) }
+    v
+}
+/// `g` of the middle of every pixel, in units. Safe to call from many threads.
+priv fn canvas_at(f: Frame, g: (f32, f32) -> f32 from {}) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.with_capacity(f.w * f.h)
+    scope {
+        let bands = Vec.new_linear()
+        for b in 0..div_ceil(f.h, ROW_BAND) { bands.push_linear(fork { canvas_band_at(f, b, g) }) }
+        bands.drain_with({ move t => out.append_copy(std.tasks.Task.join_ok(move t)) })
+    }
+    out
+}
+priv fn canvas_band_at(f: Frame, b: u64, g: (f32, f32) -> f32 from {}) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(f.w * ROW_BAND)
+    for y in b * ROW_BAND..umin((b + 1) * ROW_BAND, f.h) { for x in 0..f.w { v.push(g(f.ux(x), f.uy(y))) } }
+    v
+}
+/// Changes every pixel's dry colour by `g` of its place and colour.
+pub fn Canvas.apply(mut c: Canvas, g: (f32, f32, [f32; 3]) -> [f32; 3]) { for i in 0..c.px.len() { c.px[i] = g(c.f.ux(i % c.f.w), c.f.uy(i / c.f.w), c.px[i]) } }
+
+/// `under` with `coats` of a dry paint over each pixel.
+pub fn canvas_painted(f: Frame, paint: Paint, under: [[f32; 3]], coats: [f32]) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    if !paint.spectral_films {
+        let p = paint.pigment()
+        return canvas_each(f, { i => p.over(under[i], coats[i]) })
+    }
+    let film = Filmed.new(mixer_normalized9(paint.latent().color))
+    let out: Vec<[f32; 3]> = Vec.filled(f.w * f.h, [0.0; 3])
+    std.tasks.par_for_chunks_mut(mut out, f.w) { y, row =>
+        // Neighbours mostly lie on the same colour.
+        let last = BACKING_NONE
+        for x in 0..row.len() {
+            last = last.under(under[y * f.w + x])
+            row[x] = last.over_filmed(film, paint.scatter, coats[y * f.w + x], 1.0).color
+        }
+    }
+    out
+}
+/// Primes the canvas with a coat `um` thick, uneven by `texture`.
+pub fn Canvas.prime(mut c: Canvas, color: [f32; 3], hiding: f32, um: f32, stiff: f32, texture: f32, seed: u64) needs { std.tasks.Tasks } {
+    c.prime_paint(Paint.new(color, hiding, stiff), um, texture, seed)
+}
+pub fn Canvas.prime_paint(mut c: Canvas, paint: Paint, um: f32, texture: f32, seed: u64) needs { std.tasks.Tasks } {
+    c.dry()
+    let f = c.f
+    let px = c.px_mm()
+    let add = canvas_each(f, { i =>
+        let x = (i % f.w + f.x0).to_f32() * px
+        let y = (i / f.w + f.y0).to_f32() * px
+        let n = 0.65 * vnoise(x / 0.3, y / 0.3, seed) + 0.35 * vnoise(x / 0.9, y / 0.9, seed + 1) - 0.5
+        um * fmax(1.0 + texture * 1.4 * n, 0.0)
+    })
+    let stiff: Vec<f32> = Vec.filled(add.len(), paint.stiff)
+    let t = c.settle(Rect.of(0, 0, f.w, f.h), add, stiff)
+    let coats: Vec<f32> = Vec.from_fn(t.len()) { i => t[i] / COAT_UM }
+    c.px = canvas_painted(f, paint, c.px, coats)
+    for i in 0..t.len() { c.film[i] += coats[i] }
+    c.ground_um += um
+}
+
+/// Floods a transparent film over the dry picture, `thickness` glazes of it at each point.
+pub fn Canvas.glaze(mut c: Canvas, pigment: Pigment, mask: Option<view Mask>, thickness: (f32, f32) -> f32 from {}) needs { std.tasks.Tasks } fails { PaintError } {
+    if mask is .Some(m) { c.check_mask(m)? }
+    let f = c.f
+    let thick = canvas_at(f, thickness)
+    for i in 0..thick.len() {
+        let share: f32 = if mask is .Some(m) { m.data[f.whole_index(i)] } else { 1.0 }
+        thick[i] = if share <= 0.0 { 0.0 } else { glaze_formed(fmax(thick[i], 0.0) * share) }
+    }
+    let add: Vec<f32> = Vec.from_fn(thick.len()) { i => thick[i] * COAT_UM * GLAZE_COATS }
+    let t = c.settle_film(add, 0.05)
+    c.px = canvas_each(f, { i => if add[i] > 0.0 { pigment.over(c.px[i], thick[i] * t[i] / add[i]) } else { c.px[i] } })
+    for i in 0..t.len() { c.film[i] += t[i] / COAT_UM }
+}
+/// A glaze this thick, less what is too thin to form a film.
+priv fn glaze_formed(t: f32) -> f32 {
+    if !(t > 0.0) { return 0.0 }
+    let um = t * COAT_UM * GLAZE_COATS
+    let formed = formed_film(um)
+    if formed >= um { t } else { t * formed / um }
+}
+/// Varnish makes the whole surface glossy, and no more oil sinks in.
+pub fn Canvas.varnished(mut c: Canvas) {
+    std.slice.fill(mut c.gloss, 1.0)
+    std.slice.fill(mut c.absorb, 0.0)
+    c.absorb_any = false
+}
+
+/// Bakes a raking light over the relief into the dry colours.
+pub fn Canvas.relief(mut c: Canvas, strength: f32, gloss: f32) needs { std.tasks.Tasks } {
+    c.dry()
+    let w = c.f.w
+    let h = c.f.h
+    let k = 0.5 / (c.px_mm() * 1000.0)
+    let n: f32 = (0.58f32 * 0.58 + 0.58 * 0.58 + 0.57 * 0.57).sqrt()
+    let l: [f32; 3] = [-0.58 / n, -0.58 / n, 0.57 / n]
+    let hm = (l[0] * l[0] + l[1] * l[1] + (l[2] + 1.0) * (l[2] + 1.0)).sqrt()
+    let flat = ((l[2] + 1.0) / hm).pow(60.0)
+    c.px = canvas_each(c.f, { i =>
+        let x = i % w
+        let y = i / w
+        let dx = (c.height[y * w + umin(x + 1, w - 1)] - c.height[y * w + x.saturating_sub(1)]) * k
+        let dy = (c.height[umin(y + 1, h - 1) * w + x] - c.height[y.saturating_sub(1) * w + x]) * k
+        let lim = 1.0 / (1.0 + (dx * dx + dy * dy).sqrt() / 1.2)
+        let sx = dx * lim
+        let sy = dy * lim
+        let m = (sx * sx + sy * sy + 1.0).sqrt()
+        let shade = 1.0 + strength * ((-sx / m * l[0] + -sy / m * l[1] + 1.0 / m * l[2]) / l[2] - 1.0)
+        let ndh = fmax((-sx / m * l[0] + -sy / m * l[1] + 1.0 / m * (l[2] + 1.0)) / hm, 0.0)
+        let spec = fmin(gloss * fmax(exact_pow(ndh, 60.0) - flat, 0.0), gloss * 0.2)
+        let p = c.px[i]
+        [fmax(p[0] * shade + spec, 0.0), fmax(p[1] * shade + spec, 0.0), fmax(p[2] * shade + spec, 0.0)]
+    })
+}
+
+/// 8-bit sRGB pixels, three bytes each, row by row.
+pub struct Rgb8 { pub w: u64, pub h: u64, pub data: Vec<u8> }
+/// Dries the painting, and gives its kept part as a picture file holds it, dithered.
+pub fn Canvas.save_pixels(mut c: Canvas) -> Rgb8 needs { std.tasks.Tasks } {
+    c.dry()
+    let k = c.keep
+    let w = k.w()
+    let data: Vec<u8> = Vec.filled(w * k.h() * 3, 0)
+    std.tasks.par_for_chunks_mut(mut data, w * 3) { y, row =>
+        for x in 0..w {
+            let i = (y + k.y0) * c.f.w + x + k.x0
+            let p = haze(c.px[i], c.gloss[i])
+            let gx = (x + c.f.x0 + k.x0).to_i64()
+            let gy = (y + c.f.y0 + k.y0).to_i64()
+            for q in 0..3 {
+                let d = hash2(gx, gy, q * 7 + 1) - hash2(gx, gy, q * 7 + 2)
+                row[x * 3 + q] = fclamp((linear_to_srgb(p[q]) * 255.0 + d).round(), 0.0, 255.0).to_u8()
+            }
+        }
+    }
+    Rgb8 { w, h: k.h(), data: move data }
+}

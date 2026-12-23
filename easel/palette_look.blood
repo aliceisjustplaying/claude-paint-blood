@@ -1,0 +1,68 @@
+/// `look --palette`: every heap on the board knifed out thick, and smeared thin over a dark stripe.
+namespace easel
+
+const PALETTE_COLS: u64 = 4
+const CELL_W: f32 = 250.0
+const CELL_H: f32 = 230.0
+
+pub fn palette_look(board: Board, tubes: paint.Palette) -> Picture needs { std.tasks.Tasks } fails { Trouble } {
+    let n = board.live_count()
+    if n == 0 { fail trouble("look --palette: no piles on the palette yet") }
+    let rows = paint.div_ceil(n, PALETTE_COLS)
+    let tall = rows.to_f32() * CELL_H
+    let c = paint.Canvas.new(1600, 1000.0 / tall, paint.hex_rgb(0xd6d1c7), .None, tubes.switches())
+    c.set_size_mm(420.0)
+    let dark = paint.Paint.body(paint.hex_rgb(0x0d0c0c))
+    for i in 0..n {
+        let cx = (i % PALETTE_COLS).to_f32() * CELL_W
+        let y = (i / PALETTE_COLS).to_f32() * CELL_H + 140.0
+        for _k in 0..3 {
+            let k = paint.Knife.new(34.0)
+            k.load(dark, 1.0)
+            c.knife(mut k, [paint.pt(cx + 100.0, y), paint.pt(cx + 240.0, y)], paint.KnifePull { p0: 0.3, p1: 0.3, angle: .Some(1.5707964) })
+        }
+    }
+    c.dry()
+    let labels: Vec<(f32, f32, str)> = []
+    let i: u64 = 0
+    for h in board.heaps {
+        if h.scraped { continue }
+        let cx = (i % PALETTE_COLS).to_f32() * CELL_W
+        let cy = (i / PALETTE_COLS).to_f32() * CELL_H
+        i += 1
+        let mix = tubes.pile(h.fractions())
+        mix.solvent = h.solvent
+        mix.oil_rate = h.oil_rate
+        let load = thinned(mix.laid(h.medium), h.thinner)
+        let k = paint.Knife.new(46.0)
+        k.load(load, 1.0)
+        c.knife(mut k, [paint.pt(cx + 40.0, cy + 70.0), paint.pt(cx + 70.0, cy + 76.0)], paint.KnifePull { p0: 0.12, p1: 0.08, lift: 0.25 })
+        let s = paint.Knife.new(30.0)
+        s.load(load, 0.55)
+        c.knife(mut s, [paint.pt(cx + 120.0, cy + 60.0), paint.pt(cx + 165.0, cy + 130.0), paint.pt(cx + 215.0, cy + 205.0)], paint.KnifePull { p0: 0.35, p1: 1.0, lift: 0.05 })
+        let most = h.fractions()
+        most.sort_by { a, b => std.Ord.cmp((b.f * 1e6).to_u64(), (a.f * 1e6).to_u64()) }
+        let names: Vec<str> = []
+        for q in 0..paint.umin(most.len(), 3) { names.push("${short_tube(tubes.tubes[most[q].i].name)} ${fixed(100.0 * most[q].f.to_f64(), 0)}") }
+        let dirt = if h.dirt_share() > 0.005 { " (${fixed(100.0 * h.dirt_share().to_f64(), 0)}% dirt)" } else { "" }
+        labels.push((cx / 1000.0, (cy + 4.0) / tall, "$i. ${h.label()}$dirt"))
+        labels.push((cx / 1000.0, (cy + 210.0) / tall, std.text.join(names, " ")))
+    }
+    let p = render_picture(c, View { light: .Some(GALLERY_LIGHT) })?
+    label_picture(mut p, labels)
+    p
+}
+/// "cobalt blue" as "cobalb": enough to tell tubes apart in a small space.
+fn short_tube(name: str) -> str {
+    let w: Vec<str> = []
+    for q in name.split(" ") { if q != "" { w.push(q.clone()) } }
+    if w.is_empty() { return "" }
+    if w.len() > 1 { if has(["white", "blue", "yellow", "green", "lake", "black", "violet", "red"], w[1]) { return "${head_chars(w[0], 5)}${head_chars(w[1], 1)}" } }
+    head_chars(w[0], 7)
+}
+fn head_chars(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() { if i == n { break }; push_char(mut out, c); i += 1 }
+    out
+}

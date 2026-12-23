@@ -1,0 +1,77 @@
+/// What a pass tells the painter: that it went onto setting paint, or had almost nothing to cover.
+namespace easel
+
+pub struct Feedback { queries: Vec<(f32, f32, paint.Stage)> = [], lines: u64 = 0, omitted: u64 = 0 }
+
+/// `drying(x, y)` was asked and answered.
+pub fn Feedback.queried(mut fb: Feedback, x: f32, y: f32, stage: paint.Stage) {
+    for q in mut fb.queries { if q.0 == x && q.1 == y { q.2 = stage; return } }
+    fb.queries.push((x, y, stage))
+}
+pub fn stage_name(s: paint.Stage) -> str { match s { .Open => "open", .Setting => "setting", .Tacky => "tacky", .Dry => "dry" } }
+@inline fn through(clip: Option<paint.Mask>, i: u64) -> f32 { if clip is .Some(m) { m.data[i] } else { 1.0 } }
+
+/// Before a pass over `mask` (and through `clip`) inside `b`: how dry is the paint it goes onto?
+pub fn Studio.drying_pass(mut s: Studio, mask: paint.Mask, clip: Option<paint.Mask>, b: paint.Rect, verb: str) {
+    if !s.has_canvas { return }
+    let f = mask.f
+    let w: [f64; 4] = [0.0; 4]
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = y * f.w + x
+            let v = mask.data[i] * through(clip, i)
+            if v > 0.0 { w[stage_index(s.canvas.drying_at(f.ux(x), f.uy(y)))] += v.to_f64() }
+        }
+    }
+    let before = s.feedback.lines
+    let omitted = false
+    let total = w[0] + w[1] + w[2] + w[3]
+    if total > 0.0 && w[1] + w[2] >= total * 0.1 {
+        if s.feedback.lines < 3 {
+            let setting = w[1] * 100.0 / total
+            let tacky = w[2] * 100.0 / total
+            s.out.push("$verb: ${fixed(setting + tacky, 0)}% of this pass went onto setting or tacky paint (setting ${fixed(setting, 0)}%, tacky ${fixed(tacky, 0)}%).\n")
+            s.feedback.lines += 1
+        } else { omitted = true }
+    }
+    for k in 0..s.feedback.queries.len() {
+        let (x, y, stage) = s.feedback.queries[k]
+        if !f.holds(x, y) { continue }
+        let i = f.index(x, y)
+        if mask.data[i] * through(clip, i) <= 0.0 || stage_index(s.canvas.drying_at(x, y)) != stage_index(stage) { continue }
+        if s.feedback.lines < 3 {
+            s.out.push("$verb: the paint at ${rust_f32(x)},${rust_f32(y)} was ${stage_name(stage)} when this pass went over it (drying() said so earlier in this chunk).\n")
+            s.feedback.lines += 1
+        } else if stage is .Setting | .Tacky { omitted = true }
+    }
+    if omitted && s.feedback.lines == before { s.feedback.omitted += 1 }
+}
+pub fn stage_index(s: paint.Stage) -> u64 { match s { .Open => 0, .Setting => 1, .Tacky => 2, .Dry => 3 } }
+/// At the chunk's end.
+pub fn Studio.finish_feedback(mut s: Studio) {
+    if s.feedback.omitted > 0 { s.out.push("(and ${s.feedback.omitted} more passes on setting or tacky paint)\n") }
+}
+/// After a pass that made `marks`. `options` names what narrowed `original` to `mask`: "visible=/clip=".
+pub fn Studio.pass_feedback(mut s: Studio, original: paint.Mask, mask: paint.Mask, clip: Option<paint.Mask>, options: str, verb: str, marks: u64) {
+    if marks > 0 && options.is_empty() { return }
+    let scale2 = mask.f.scale.to_f64() * mask.f.scale.to_f64()
+    let total: f64 = 0.0
+    let kept: f64 = 0.0
+    for i in 0..mask.data.len() {
+        kept += paint.fmax(mask.data[i] * through(clip, i), 0.0).to_f64()
+        if options.is_empty() { if kept >= 25.0 * scale2 { return } } else { total += paint.fmax(original.data[i], 0.0).to_f64() }
+    }
+    let area = kept / scale2
+    if marks == 0 && kept == 0.0 { s.out.push("$verb: nothing to paint: the mask covers 0 sq units (m:area() is 0), so this pass laid no paint.\n") }
+    else if marks == 0 && area < 25.0 { s.out.push("$verb: almost nothing to paint: the mask covers only ${fixed(area, 0)} sq units, so this pass laid almost no paint.\n") }
+    if !options.is_empty() && total > 0.0 && kept < total * 0.05 {
+        s.out.push("$verb: $options kept ${fixed(100.0 * kept / total, 0)}% of the mask to paint (${fixed(area, 0)} of its ${fixed(total / scale2, 0)} sq units).\n")
+    }
+}
+test "questions about one place keep the last answer" {
+    let fb = Feedback {}
+    fb.queried(0.0, 3.0, .Open)
+    fb.queried(2.0, 1.0, .Dry)
+    fb.queried(-0.0, 3.0, .Tacky)
+    assert fb.queries.len() == 2 && stage_name(fb.queries[0].2) == "tacky"
+}

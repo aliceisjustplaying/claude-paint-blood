@@ -1,0 +1,106 @@
+/// A hand in time: every mark costs the time a hand takes to make it, and the paint ages while it works.
+///
+/// The engine prices what the brushes do in seconds (`paint.Tally`). The easel puts that time on the painting's
+/// clock: after every covering command, once a minute has piled up from single strokes, and at a chunk's end.
+/// Every command that marks the canvas, reads the clock or moves it runs between `verb_begin` and `verb_end`:
+///
+///     s.verb_begin(.Marks)?
+///     s.edit()?
+///     s.canvas.drag(...)?
+///     s.verb_end(.Marks)?
+namespace easel
+
+/// A long pass is painted in slices of this many minutes, the paint ageing between them.
+pub const SLICE_MIN: f32 = 15.0
+/// Hand time from single strokes goes on the clock once this many minutes have piled up.
+const GRAIN_MIN: f64 = 1.0
+/// The time of day a painting begins, minutes after midnight.
+const START_MIN: f64 = 540.0
+
+@derive(Copy, Eq)
+pub enum Verb {
+    /// Marks made one at a time.
+    Marks
+    /// A covering command: all its time is on the clock when it ends.
+    Pass
+    /// Reads the canvas's state: time owed goes on the clock first.
+    Query
+    /// Lets time pass, after the time owed.
+    Wait
+}
+
+/// A tool a laid sheet is modelled for sets `s.dry` first; other marks refuse while one lies on the picture.
+pub fn Studio.verb_begin(mut s: Studio, kind: Verb) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if kind is .Query | .Wait { s.flush(true)? }
+    if kind is .Marks | .Pass {
+        if !s.dry && s.has_canvas && s.canvas.sheet is .Some(_) {
+            fail bad("a sheet of paper lies on the picture: only pastel, the finger, a dry brush (b:dust), a puff (blow), a tap (tap), the eraser and fixative are modeled with one down; lift it first (lift_sheet())")
+        }
+    }
+}
+pub fn Studio.verb_end(mut s: Studio, kind: Verb) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.unmarked_end(kind)?
+    if kind is .Marks | .Pass { s.mark_effects += 1 }
+}
+/// `verb_end` for what takes a hand's time but leaves nothing on the canvas.
+pub fn Studio.unmarked_end(mut s: Studio, kind: Verb) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.dry = false
+    match kind {
+        .Marks => s.flush(false)?
+        .Pass => s.flush(true)?
+        .Wait => { s.p.clock = s.canvas.clock() - s.p.clock0; s.flush(true)? }
+        .Query => {}
+    }
+    s.record()
+    if s.live { s.report_verb() }
+}
+/// Gives back the room of films that are gone: now and then, as it reads all the wet paint there is, and once when all
+/// is dry. It takes a hundredth of the time at most.
+fn Studio.tidy(mut s: Studio) needs { std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    let bare = s.canvas.wet.dirty is .None
+    if from < s.next_trim || (bare && s.trimmed_bare) { return }
+    let w = s.canvas.f.w
+    s.canvas.wet.trim(w)
+    let now = std.perf.now_ns()
+    s.next_trim = now + paint.umax((now - from) * 100, 1_000_000_000)
+    s.trimmed_bare = bare
+}
+/// Puts the hand time not yet clocked on the clock, if a `GRAIN_MIN` of it is owed or with `force`.
+pub fn Studio.flush(mut s: Studio, force: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if !s.has_canvas { return }
+    s.tidy()
+    if !force && s.canvas.hand_owed_secs() / 60.0 < GRAIN_MIN { return }
+    // Nothing owed: reading the clock must not put the canvas aside.
+    if s.canvas.tally.secs.to_bits() != s.canvas.tally.clocked.to_bits() {
+        s.edit()?
+        // The recorders come out of the studio while the canvas is lent.
+        let rec = std.mem.take(mut s.frames)
+        let r: Result<f64, paint.PaintError> = try s.canvas.clock_hand_min() { c => frames_passed(mut rec, c) }
+        s.frames = move rec
+        if r is .Err(e) { fail bad(e.msg) }
+    }
+    s.p.clock = s.canvas.clock() - s.p.clock0
+}
+/// A held tool went to the palette for paint of this colour: a reload, or a new knifing if it isn't there.
+pub fn Studio.trip(mut s: Studio, color: [f32; 3]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if !s.has_canvas { return }
+    s.put_aside()?
+    s.p.piles.trip(mut s.canvas.tally, color)
+}
+/// A pile was knifed on the palette.
+pub fn Studio.knifed(mut s: Studio, color: [f32; 3]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if !s.has_canvas { return }
+    s.put_aside()?
+    s.p.piles.knife(mut s.canvas.tally, color)
+}
+/// "day 2, 14:05": day 1 is the day the painting was begun.
+pub fn time_of_day(clock: f64) -> str {
+    let t = START_MIN + if clock > 0.0 { clock } else { 0.0 }
+    let day = (t / 1440.0).floor().to_u64() + 1
+    let m = (t - (t / 1440.0).floor() * 1440.0).floor().to_u64()
+    "day $day, ${pad0(m / 60, 2)}:${pad0(m % 60, 2)}"
+}
+test "the painting's day" {
+    assert time_of_day(0.0) == "day 1, 09:00" && time_of_day(905.0) == "day 2, 00:05" && time_of_day(-3.0) == "day 1, 09:00"
+}

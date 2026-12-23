@@ -1,0 +1,168 @@
+/// The rag in Lua: `rag{}`, `r:wipe`, `r:blot`, `r:dip` and `r:refold`.
+namespace easel
+
+pub const RAG_NAMES: [Native; 1] = [Native { name: "rag", id: DRY + 60 }]
+pub const RAG_METHODS: [Native; 4] = [
+    Native { name: "wipe", id: DRY + 61 }
+    Native { name: "blot", id: DRY + 62 }
+    Native { name: "dip", id: DRY + 63 }
+    Native { name: "refold", id: DRY + 64 }
+]
+
+fn Studio.rags(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    if n == 60 {
+        let o = opt_table(l, 0)? ?? .Nil
+        check_keys(l, o, ["width", "seed"], "rag")?
+        s.need_canvas_call()?
+        let width = paint.PAD_MM / s.canvas.mm_per_unit
+        if num(l, o, "width")? is .Some(w) {
+            if !(w > 0.0 && w.is_finite()) { fail bad("rag: width ${rust_f32(w)}: want > 0 (canvas units)") }
+            width = w
+        }
+        let r = paint.Rag.new(width, s.seed_of(l, o)?)
+        s.verb_begin(.Marks)?
+        s.edit()?
+        s.canvas.tally.secs += paint.RAG_FRESH
+        s.unmarked_end(.Marks)?
+        let v = s.p.tools.rags.give(mut l, RAG, move r)
+        l.ret(v)
+        return
+    }
+    let i = s.p.tools.rags.find(self_id(l, RAG)?)?
+    match n {
+        61 => s.rag_wipe_command(l, i)?
+        62 => {
+            let x = arg_f32(l, 1)?
+            let y = arg_f32(l, 2)?
+            let o = opt_table(l, 3)? ?? .Nil
+            check_keys(l, o, ["pressure", "seed"], "blot")?
+            if !x.is_finite() || !y.is_finite() { fail bad("blot: x and y are canvas units") }
+            let pr = rag_pressures(l, o)?
+            if pr.len() != 1 { fail bad("blot: pressure is one number") }
+            let seed = s.seed_of(l, o)?
+            s.verb_begin(.Marks)?
+            s.edit()?
+            let full = s.p.tools.rags.at[i].v.load >= paint.RAG_FULL
+            let _ = s.canvas.rag_blot(mut s.p.tools.rags.at[i].v, x, y, pr[0], seed)
+            if full { s.say_rag_full(i, .None, "blot") }
+            s.verb_end(.Marks)?
+        }
+        63 => {
+            let a = opt_f32(l, 1)? ?? 0.5
+            if !a.is_finite() { fail bad("dip: amount is 0..1") }
+            s.verb_begin(.Marks)?
+            s.edit()?
+            let now = s.canvas.now_min()
+            s.p.tools.rags.at[i].v.dip(a, now, mut s.canvas.tally)
+            s.unmarked_end(.Marks)?
+        }
+        64 => {
+            s.verb_begin(.Marks)?
+            s.edit()?
+            s.p.tools.rags.at[i].v.refold(mut s.canvas.tally)
+            s.unmarked_end(.Marks)?
+        }
+        _ => fail bad("no such command")
+    }
+}
+fn Studio.rag_wipe_command(mut s: Studio, l: lua.Lua, i: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let a = l.arg(1)
+    let o = opt_table(l, 2)? ?? .Nil
+    check_keys(l, o, ["pressure", "angle", "passes", "refold", "seed"], "wipe")?
+    let pr = rag_pressures(l, o)?
+    match a {
+        .User { .. } => {
+            let m = s.paint_mask_of(a)?
+            if pr.len() != 1 { fail bad("wipe: over a mask, pressure is one number") }
+            let angle = num_or(l, o, "angle", 0.0)?
+            let passes = num_or(l, o, "passes", 1.0)?
+            if !angle.is_finite() { fail bad("wipe: angle is in radians") }
+            if !(passes >= 1.0 && passes <= 20.0 && passes == passes.floor()) { fail bad("wipe: passes ${rust_f32(passes)}: a whole number 1..20") }
+            let refold = num(l, o, "refold")?
+            if refold is .Some(q) {
+                if !q.is_finite() { fail bad("wipe: refold is a load 0..1") }
+                refold = .Some(paint.fclamp(q, 0.0, 1.0))
+            }
+            let pass = paint.RagPass { pressure: pr[0], angle, passes: passes.to_u32(), refold, seed: s.seed_of(l, o)?, graded: s.tubes.calls_agree }
+            s.verb_begin(.Pass)?
+            s.edit()?
+            // The recorders come out of the studio while the canvas is lent.
+            let rec = std.mem.take(mut s.frames)
+            let r: Result<(u64, u64), paint.PaintError> = try s.canvas.rag_region(mut s.p.tools.rags.at[i].v, m, pass) { c => frames_passed(mut rec, c) }
+            s.frames = move rec
+            match r {
+                .Ok((wipes, full)) => if full > 0 { s.say_rag_full(i, .Some((full, wipes)), "wipe") }
+                .Err(e) => fail bad(e.msg)
+            }
+            s.verb_end(.Pass)?
+        }
+        .Table(_) => {
+            for k in ["angle", "passes", "refold"] { if !(field(l, o, k) is .Nil) { fail bad("wipe: $k= is for wiping a mask; along a path, give pressure= (and seed=)") } }
+            let pts = points(l, a)?
+            let ok = !pts.is_empty()
+            for p in pts { if !p.x.is_finite() || !p.y.is_finite() { ok = false } }
+            if !ok { fail bad("wipe: want points {{x, y}, ...} along the path") }
+            let seed = s.seed_of(l, o)?
+            s.verb_begin(.Marks)?
+            s.edit()?
+            let full = s.p.tools.rags.at[i].v.load >= paint.RAG_FULL
+            let _ = s.canvas.rag_wipe(mut s.p.tools.rags.at[i].v, pts, pr, seed)
+            if full { s.say_rag_full(i, .None, "wipe") }
+            s.verb_end(.Marks)?
+        }
+        _ => fail bad("wipe: want a mask or points, got ${a.kind_name()}; use r:wipe(rect(100,100,200,200)) or r:wipe(o:mask()) for a closed outline; an open outline uses o:below(), o:above() or o:band(10)")
+    }
+}
+/// Tells the painter a full rag lifted nothing. `strokes`: how many of how many began on a full face.
+fn Studio.say_rag_full(mut s: Studio, i: u64, strokes: Option<(u64, u64)>, verb: str) {
+    if !s.canvas.on.rag_lift { return }
+    let r = s.p.tools.rags.at[i].v
+    let load = fixed(r.load.to_f64(), 2)
+    let soaked = fixed(r.soaked.to_f64(), 2)
+    let whole = r.soaked >= paint.RAG_FULL
+    if strokes is .Some(q) {
+        let (full, n) = q
+        s.out.push(if whole { "rag: the whole cloth is full: $full of $n strokes lifted almost nothing (load $load, soaked $soaked). rag() takes a fresh one.\n" }
+            else { "rag: the face in use is full: $full of $n strokes began on it and lifted almost nothing (load $load). A refold (r:refold(), or refold= in the wipe) turns out a cleaner face.\n" })
+    } else {
+        s.out.push(if whole { "rag: the whole cloth is full, so this $verb lifted almost nothing (load $load, soaked $soaked). rag() takes a fresh one.\n" }
+            else { "rag: the face in use was full when this $verb began, so it lifted almost nothing (load $load). r:refold() turns out a cleaner face.\n" })
+    }
+}
+fn rag_pressures(l: lua.Lua, o: lua.Value) -> Vec<f32> fails { lua.LuaError } {
+    let v = num_or_list(l, o, "pressure", 0.5, "pressure: a number 0..1 or a list of them along the path")?
+    for p in mut v {
+        if !p.is_finite() { fail bad("pressure: want a number 0..1") }
+        p = paint.fclamp(p, 0.0, 1.0)
+    }
+    v
+}
+fn Studio.rag_field(s: Studio, id: u32, key: str) -> lua.Value fails { lua.LuaError } {
+    let r = s.p.tools.rags.at[s.p.tools.rags.find(id)?].v
+    if key == "width" { .Num(r.width.to_f64()) }
+    else if key == "load" { .Num(r.load.to_f64()) }
+    else if key == "soaked" { .Num(r.soaked.to_f64()) }
+    else if key == "fold" { .Int(r.fold.to_i64()) }
+    else if key == "damp" { .Num((if s.has_canvas { r.damp_at(s.canvas.now_min()) } else { r.damp }).to_f64()) }
+    else { .Nil }
+}
+fn Studio.show_rag(s: Studio, id: u32) -> str fails { lua.LuaError } {
+    let r = s.p.tools.rags.at[s.p.tools.rags.find(id)?].v
+    "rag(width ${fixed(r.width.to_f64(), 0)}, load ${fixed(r.load.to_f64(), 2)})"
+}
+/// `r.width = 3`: a cloth changes only as it is used.
+fn Studio.refuse_rag_field(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let k = l.arg(1)
+    let name = if k is .Num(x) { rust_f64(x) } else { s.text(mut l, k)? }
+    fail bad("a rag's $name can't be set: the cloth changes only as it is used; r:refold() turns a cleaner part outward, rag() takes a fresh one")
+}
+
+test "a full rag says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = dry_test_session("canvas{size=440, aspect=1.5, linen=15, seed=2, ground={{pile={{\"lead white\", 3}, {\"yellow ochre\", 1}}, um=40, apply=\"brush\"}}}")?
+        let out = q.run("work(everywhere(), {hand=\"broad\", pile=pile{{\"bone black\", 1}}, coverage=2, fill=true, seed=1})
+r = rag{width=30}; r:wipe(everywhere(), {pressure=0.6}); r:wipe({{100, 300}, {900, 300}}); r:blot(500, 300)")?.out
+        assert out.contains("rag: the face in use is full: ") && out.contains("when this wipe began") && out.contains("when this blot began")
+        assert refusal(mut q, "r.load = 0").contains("a rag's load can't be set")
+    }
+}

@@ -1,0 +1,191 @@
+/// Paint mixed on the palette: `pile{}`, `mix{}` and what a pile answers to.
+namespace easel
+
+pub const PILE_NAMES: [Native; 2] = [Native { name: "pile", id: PILES + 0 }, Native { name: "mix", id: PILES + 1 }]
+pub const PILE_METHODS: [Native; 2] = [Native { name: "add", id: PILES + 20 }, Native { name: "parts", id: PILES + 21 }]
+const PILE_ONE_TABLE: str = "pile: expected exactly one table; put tube parts and options in the same table: pile{{\"lead white\", 1}, medium=0.2}; not pile(recipe, options)"
+
+fn Studio.piles(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    match n {
+        0 => {
+            let t = arg_table(l, 0)?
+            if l.nargs() > 1 { fail bad(PILE_ONE_TABLE) }
+            check_keys(l, t, ["medium", "thinner", "blot", "turps", "oil", "name"], "pile")?
+            let medium = num_in(l, t, "medium", 0.0, 0.0, 0.95, "pile: medium is the share of oil medium mixed in, 0 (as from the tube) to 0.95")?
+            let blot = num_in(l, t, "blot", 0.0, 0.0, 0.5, "pile: blot is the share of the paint's oil drawn out on blotting paper, 0 to 0.5")?
+            if blot > 0.0 && medium > 0.0 { fail bad("pile: blot draws oil out and medium adds it; give one") }
+            let turps = num_in(l, t, "turps", 0.0, 0.0, 0.9, "pile: turps is the share of turpentine the paint is thinned with, 0 to 0.9")?
+            let th = field(l, t, "thinner")
+            let thinner: f32 = match th { .Nil => 0.0, .Int(i) => i.to_f32(), .Num(x) => x.to_f32(), _ => fail bad("pile: thinner is the share of solvent (turpentine, spirits) by volume, 0 to 0.9; got ${th.kind_name()}") }
+            let _ = check_range(thinner, 0.0, 0.9, "pile: thinner ${rust_f32(thinner)}: the share of solvent (turpentine, spirits) by volume, 0 (none) to 0.9")?
+            let oil = opt_text(l, t, "oil")? ?? "linseed"
+            let rate: f32 = if oil == "linseed" { 1.0 } else if oil == "walnut" { 0.8 } else if oil == "poppy" { 0.6 } else { fail bad("pile: oil ${quoted(oil)}: \"linseed\", \"walnut\" or \"poppy\"") }
+            let (parts, given) = s.parts_of(l, t, "pile")?
+            s.need_canvas()?
+            s.check_set_out(parts, "pile")?
+            let sum: f32 = 0.0
+            for g in given { sum += g.1 }
+            let v = s.make_pile(mut l, move parts, move given, sum, if blot > 0.0 { -blot } else { medium }, turps, .Some(thinner), rate, opt_text(l, t, "name")?, "pile")?
+            l.ret(v)
+        }
+        1 => {
+            let t = arg_table(l, 0)?
+            check_keys(l, t, ["name"], "mix")?
+            s.need_canvas()?
+            let parts: Vec<paint.Share> = []
+            let (w_sum, medium, solvent, thinner, oil): (f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0)
+            let i: i64 = 1
+            while !(l.get_int(t, i) is .Nil) {
+                let e = l.get_int(t, i)
+                i += 1
+                if !(e is .Table(_)) { fail unfit(l, e, "table") }
+                let p = s.visit_pile(item(l, e, 1), "mix", 0.35, [])?
+                let w: f32 = if item(l, e, 2) is .Nil { 1.0 } else { item_f32(l, e, 2)? }
+                if !(w > 0.0 && w.is_finite()) { fail bad("mix: each heap's share is > 0") }
+                let pw = w * dry_part(p.medium)
+                for q in p.mix.parts { add_part(mut parts, q.i, q.f * pw) }
+                medium += p.medium * w
+                solvent += p.mix.solvent * w
+                thinner += (p.thinner ?? 0.0) * w
+                oil += p.mix.oil_rate * w
+                w_sum += w
+            }
+            if w_sum <= 0.0 { fail bad("mix: give the heaps to knife together: mix{{p1, 1}, {p2, 0.5}}") }
+            let p_sum = sum_parts(parts)
+            if s.tubes.calls_agree && !(w_sum.is_finite() && p_sum.is_finite() && medium.is_finite() && solvent.is_finite() && thinner.is_finite() && oil.is_finite()) { fail bad("mix: the shares add up to more than the easel can count; give smaller numbers in the same proportions") }
+            let given: Vec<(str, f32)> = []
+            for q in mut parts { q.f /= p_sum }
+            for q in parts { given.push((s.tubes.tubes[q.i].name.clone(), q.f * w_sum)) }
+            let v = s.make_pile(mut l, move parts, move given, w_sum, medium / w_sum, solvent / w_sum, .Some(thinner / w_sum), oil / w_sum, opt_text(l, t, "name")?, "mix")?
+            l.ret(v)
+        }
+        20 => {
+            let i = s.held.piles.find(self_id(l, PILE)?)?
+            let t = arg_table(l, 1)?
+            check_keys(l, t, ["medium"], "p:add")?
+            let heap = s.held.piles.at[i].v.heap
+            if heap == 0 { fail bad("p:add: this pile isn't on the palette board") }
+            let medium = num_in(l, t, "medium", 0.0, 0.0, 0.95, "p:add: medium is the share of oil medium in the added paint, 0 to 0.95")?
+            let (add, _) = s.tube_parts(l, t, "p:add", false)?
+            s.check_set_out(add, "p:add")?
+            s.p.board.add(heap, add, medium, s.tubes)?
+            let now = s.pile_now(self_id(l, PILE)?)?
+            s.knifed(now.mix.color)?
+            let v = s.held.piles.give(mut l, PILE, move now)
+            l.ret(v)
+        }
+        21 => {
+            let p = s.pile_now(self_id(l, PILE)?)?
+            let t = l.table(p.parts.len(), 0)
+            for i in 0..p.parts.len() {
+                let name = l.str(p.parts[i].0)
+                let row = l.sequence([name, .Num(p.parts[i].1.to_f64())])
+                l.set_int(t, i.to_i64() + 1, row)
+            }
+            l.ret(t)
+        }
+        _ => fail bad("no such command")
+    }
+}
+fn Studio.pile_field(mut s: Studio, mut l: lua.Lua, id: u32, key: str) -> lua.Value fails { lua.LuaError } {
+    if key == "medium" { return .Num(s.pile_now(id)?.medium.to_f64()) }
+    if key == "thinner" { if s.pile_now(id)?.thinner is .Some(t) { return .Num(t.to_f64()) } }
+    .Nil
+}
+/// Tube parts as `{{"name", parts}, ...}`: by index, merged, and as given.
+fn Studio.tube_parts(s: Studio, l: lua.Lua, t: lua.Value, what: str, list: bool) -> (Vec<paint.Share>, Vec<(str, f32)>) fails { lua.LuaError } {
+    let parts: Vec<paint.Share> = []
+    let given: Vec<(str, f32)> = []
+    let i: i64 = 1
+    while !(l.get_int(t, i) is .Nil) {
+        let e = l.get_int(t, i)
+        i += 1
+        if !(e is .Table(_)) { fail bad("$what: each part is {\"tube name\", parts}${if list { " (tubes() lists the names)" } else { "" }}") }
+        if item(l, e, 1) is .Nil { fail bad("$what: each part is {\"tube name\", parts}") }
+        let name = text_from(l, item(l, e, 1))?
+        if item(l, e, 2) is .Nil { fail bad("$what: ${quoted(name)} needs a number of parts") }
+        let k = item_f32(l, e, 2)?
+        if !(k > 0.0 && k.is_finite()) { fail bad("$what: ${quoted(name)}: parts > 0") }
+        let .Some(at) = s.tubes.find(name) else {
+            if !list { fail bad("$what: no tube ${quoted(name)}") }
+            let all: Vec<str> = []
+            for q in s.tubes.tubes { all.push(q.name.clone()) }
+            fail bad("$what: no tube ${quoted(name)} (tubes: ${std.text.join(all, ", ")})")
+        }
+        add_part(mut parts, at, k)
+        given.push((name, k))
+    }
+    if parts.is_empty() { fail bad("$what: needs at least one tube${if list { ": {{\"tube name\", parts}, ...} (tubes() lists the names)" } else { "" }}") }
+    (parts, given)
+}
+/// `tube_parts` in shares of 1.
+pub fn Studio.parts_of(s: Studio, l: lua.Lua, t: lua.Value, what: str) -> (Vec<paint.Share>, Vec<(str, f32)>) fails { lua.LuaError } {
+    let (parts, given) = s.tube_parts(l, t, what, true)?
+    let sum = sum_parts(parts)
+    if s.tubes.calls_agree && !sum.is_finite() { fail bad("$what: the parts add up to more than the easel can count; give smaller numbers in the same proportions") }
+    for p in mut parts { p.f /= sum }
+    (parts, given)
+}
+fn Studio.check_set_out(s: Studio, parts: [paint.Share], what: str) fails { lua.LuaError } {
+    let .Some(set) = s.p.board.set_out else { return }
+    for p in parts { if !set.contains(p.i) { fail bad("$what: ${quoted(s.tubes.tubes[p.i].name)} isn't set out on the palette (palette{set_out={...}} sets out the tubes)") } }
+}
+fn Studio.make_pile(mut s: Studio, mut l: lua.Lua, move parts: Vec<paint.Share>, move given: Vec<(str, f32)>, given_sum: f32, medium: f32, solvent: f32, thinner: Option<f32>, oil_rate: f32, move name: Option<str>, what: str) -> lua.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let mix = s.tubes.pile(parts.clone())
+    mix.solvent = solvent
+    mix.oil_rate = oil_rate
+    let m = mix.effective_medium(medium)
+    let heap = s.p.board.knife(move parts, given_sum, m, solvent, oil_rate, move name) catch { Full {} => fail bad(s.p.board.full(s.tubes, what)) }
+    if s.p.board.find(heap) is .Some(at) { s.p.board.heaps[at].thinner = thinner ?? 0.0 }
+    s.knifed(mix.color)?
+    s.held.piles.give(mut l, PILE, Pile { mix, medium: m, thinner, parts: given, heap })
+}
+/// Where the pile a value holds is in `held.piles.at`.
+pub fn Studio.pile_at(s: Studio, v: lua.Value, what: str) -> u64 fails { lua.LuaError } {
+    if v is .User { kind, id } { if kind == PILE { return s.held.piles.find(id)? } }
+    if v is .Nil { fail bad("$what: needs a pile (p = pile{{\"tube name\", parts}, ...})") }
+    fail bad("$what: want a pile (made with pile{...}), got ${v.kind_name()}")
+}
+/// The pile as its heap is on the board now.
+pub fn Studio.pile_now(s: Studio, id: u32) -> Pile fails { lua.LuaError } { s.projected(s.held.piles.at[s.held.piles.find(id)?].v, s.p.board) }
+pub fn Studio.projected(s: Studio, p: Pile, board: Board) -> Pile { pile_on(s.tubes, p, board) }
+/// `p` as its heap is on `board`.
+fn pile_on(tubes: paint.Palette, p: Pile, board: Board) -> Pile {
+    let q = p.clone()
+    let .Some(at) = board.find(p.heap) else { return q }
+    let h = board.heaps[at]
+    if !h.changed { return q }
+    q.mix = tubes.pile(h.fractions())
+    q.mix.solvent = h.solvent
+    q.mix.oil_rate = h.oil_rate
+    q.medium = h.medium
+    q.parts = []
+    for part in h.parts { q.parts.push((tubes.tubes[part.i].name.clone(), part.f * h.given_sum)) }
+    if p.thinner is .Some(_) { q.thinner = .Some(h.thinner) }
+    q
+}
+/// A tool goes to the pile, leaving there some of the paint it carries, and finds the pile as it is then.
+pub fn Studio.visit_pile(mut s: Studio, v: lua.Value, what: str, carry: f32, carried: [paint.Share]) -> Pile fails { lua.LuaError } {
+    let at = s.pile_at(v, what)?
+    let heap = s.held.piles.at[at].v.heap
+    if heap > 0 {
+        let r: Result<(), Full> = try { if s.tubes.carried_paint { s.p.board.visit(heap, carry, carried)? } else { s.p.board.visit_last(heap, carry)? } }
+        if r is .Err(_) { fail bad(s.p.board.full(s.tubes, "$what: that pile was scraped off, and knifing it again needs room")) }
+    }
+    s.pile_now(s.held.piles.at[at].id)?
+}
+pub fn Pile.recipe(p: Pile) -> str {
+    let total: f64 = 0.0
+    for q in p.parts { total += q.1.to_f64() }
+    let parts: Vec<str> = []
+    for q in p.parts { parts.push("${q.0} ${plain_num(q.1)} (${fixed(100.0 * q.1.to_f64() / total, 0)}%)") }
+    let tail = if p.medium < 0.0 { "blotted ${plain_num(-p.medium)}" } else { "medium ${plain_num(p.medium)}" }
+    if (p.thinner ?? 0.0) > 0.0 { tail.push(", thinner ${plain_num(p.thinner ?? 0.0)}") }
+    if p.mix.solvent > 0.0 { tail.push(", turps ${plain_num(p.mix.solvent)}") }
+    if p.mix.oil_rate != 1.0 { tail.push(if p.mix.oil_rate < 0.7 { ", in poppy oil" } else { ", in walnut oil" }) }
+    "pile(${std.text.join(parts, ", ")}; $tail)"
+}
+pub fn Pile.paint(p: Pile) -> paint.Paint { thinned(p.mix.laid(p.medium), p.thinner ?? 0.0) }
+pub fn thinned(p: paint.Paint, t: f32) -> paint.Paint { if t > 0.0 { p.clone().with_thinner(t) } else { p.clone() } }
+/// Without a needless ".0".
+pub fn plain_num(v: f32) -> str { if (v - v.round()).abs() < 1e-6 { "${v.round().to_i64()}" } else { rust_f32(v) } }

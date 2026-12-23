@@ -1,0 +1,330 @@
+/// Everything a painter's script can hold, and everything a chunk can change.
+///
+/// Lua holds a `User { kind, id }`; the thing itself lives here, in the arena of its kind. The id is a number
+/// from Lua's own count of what it made (`next_serial`), so ids tell what was made first, whatever its kind. Three groups, by what a failed chunk does to them:
+///
+/// - `p`, a `Painting`: small values and the tools whose state changes. Put aside whole before a chunk.
+/// - `held`, a `Things`: what never changes once made (masks, worlds, outlines). Undone by dropping the new ones.
+/// - the canvas: written to a compressed file the first time a chunk is about to change it (`edit`).
+///
+/// A new kind of thing needs: a number and a `KINDS` row here, an arena in `Tools` or `Things`, a line in
+/// `Studio.sweep` (and `Studio.restore` for `Things`), and its methods in `answer.blood`.
+namespace easel
+
+/// Where the lamp stands when a painting is looked at as it would hang: azimuth and elevation, degrees.
+pub const GALLERY_LIGHT: (f32, f32) = (115.0, 55.0)
+
+pub const BRUSH: u32 = 1
+pub const KNIFE: u32 = 2
+pub const RAG: u32 = 3
+pub const PILE: u32 = 4
+pub const MASK: u32 = 5
+pub const NOISE: u32 = 6
+pub const WORLEY: u32 = 7
+pub const SOLID: u32 = 8
+pub const FORM: u32 = 9
+pub const FIELD: u32 = 10
+pub const WORLD: u32 = 11
+pub const SPOT: u32 = 12
+pub const VIEW: u32 = 13
+pub const OUTLINE: u32 = 14
+/// What Lua's own messages call each kind ("attempt to call a M value").
+pub const KINDS: [str; 15] = ["userdata", "Brush", "KnifeU", "RagU", "PileU", "M", "Noise", "WorleyU", "SolidU", "FormU", "FieldU", "WorldU", "SpotU", "ViewU", "OutlineU"]
+
+/// Things of one kind, oldest first.
+@derive(keep.Keep)
+pub struct Slot<T> { pub id: u32, pub v: T }
+@derive(keep.Keep)
+pub struct Arena<T> { pub at: Vec<Slot<T>> }
+pub fn Arena.new<T>() -> Arena<T> { Arena { at: [] } }
+/// Keeps a thing and gives the value for Lua: `l.ret(s.held.piles.give(mut l, PILE, move p))`.
+pub fn Arena.give<T>(mut a: Arena<T>, mut l: lua.Lua, kind: u32, move v: T) -> lua.Value {
+    let id = l.next_serial().to_u32()
+    a.at.push(Slot { id, v })
+    .User { kind, id }
+}
+/// Where `id` is in `at`: `s.held.masks.at[s.held.masks.find(id)?].v`.
+pub fn Arena.find<T>(a: Arena<T>, id: u32) -> u64 fails { lua.LuaError } {
+    let lo: u64 = 0
+    let hi = a.at.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.at[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= a.at.len() || a.at[lo].id != id { fail bad("that is no longer in the studio") }
+    lo
+}
+/// Forgets everything with an id of `next` or more.
+fn Arena.cut<T>(mut a: Arena<T>, next: u32) {
+    let n = a.at.len()
+    while n > 0 && a.at[n - 1].id >= next { n -= 1 }
+    a.at.truncate(n)
+}
+fn Arena.sweep<T>(mut a: Arena<T>, live: Set<u32>, since: u32) { a.at.retain { s => s.id < since || live.contains(s.id) } }
+
+/// The tools whose state changes as they are used.
+@derive(keep.Keep)
+pub struct Tools {
+    pub brushes: Arena<paint.Held>
+    pub knives: Arena<paint.Knife>
+    pub rags: Arena<paint.Rag>
+}
+/// What never changes once made.
+@derive(keep.Keep)
+pub struct Things {
+    pub piles: Arena<Pile>
+    pub masks: Arena<MaskBox>
+    pub noises: Arena<paint.NoiseSource>
+    pub worleys: Arena<paint.Worley>
+    pub solids: Arena<paint.Solid>
+    pub forms: Arena<FormBox>
+    pub fields: Arena<FieldBox>
+    pub worlds: Arena<paint.World>
+    pub spots: Arena<paint.Spot>
+    pub views: Arena<paint.View>
+    pub outlines: Arena<paint.Outline>
+}
+/// One heap as it was mixed. `Studio.pile_now` gives it as it is on the board now.
+@derive(keep.Keep)
+pub struct Pile {
+    pub mix: paint.Mixture
+    pub medium: f32
+    pub thinner: Option<f32>
+    /// Tube names and amounts as the painter gave them.
+    pub parts: Vec<(str, f32)>
+    /// Its heap on the board, or 0.
+    pub heap: u64
+}
+
+/// The state a failed chunk puts back.
+@derive(keep.Keep)
+pub struct Painting {
+    pub seed: u64
+    pub chunk: u64
+    /// Tools and passes made in this chunk, for their seeds.
+    pub calls: u64
+    pub rng: u64
+    /// Minutes since the painting was begun.
+    pub clock: f64
+    /// The canvas's own clock when it was.
+    pub clock0: f64
+    pub setup: Option<str>
+    pub canvas_src: Option<str>
+    pub recording_ground: u64
+    /// Piles on the palette by colour, for the time a dip takes.
+    pub piles: paint.Piles
+    pub board: Board
+    /// The view `visible=` and its kin read, or 0.
+    pub view: u32
+    /// The metatable of pencils and pastel sticks, a table of the Lua that goes with this.
+    pub pencil_meta: u32
+    pub tools: Tools
+}
+
+pub struct Studio {
+    pub width: u64
+    /// Paper and pastel are on.
+    pub paper: bool
+    /// A painter is at the easel: not a replay.
+    pub live: bool
+    pub tubes: paint.Palette
+    /// How this studio paints when a pass doesn't say: `s.style.body()`, `s.style.mix_jitter`.
+    pub style: paint.Style
+    /// Where finished grounds are kept for next time, and this program's mark on them.
+    pub ground_cache: Option<(str, str)>
+    pub p: Painting
+    pub held: Things
+    pub has_canvas: bool
+    /// Change it only after `edit`; a stand-in of one pixel until there is one.
+    pub canvas: paint.Canvas
+    /// How it looks, worked out once until it changes: none or one.
+    pub optics: Vec<paint.PreparedOptics>
+    pub rollback: Rollback
+    /// When the films' spare room may next be given back, and whether it was since all is dry.
+    pub next_trim: u64
+    pub trimmed_bare: bool
+    /// The file a chunk puts the canvas aside in.
+    pub aside: str
+    /// What the chunk has said so far.
+    pub out: str
+    pub mark_effects: u64
+    pub feedback: Feedback
+    /// When the chunk must stop (monotonic ns), and the limit in minutes for the message.
+    pub deadline: u64
+    pub limit_min: u64
+    pub in_callback: u64
+    /// Bytes of masks, forms and views made since the last collection.
+    pub fresh_bytes: u64
+    /// Where this chunk's own things begin, if it can be put back.
+    pub since: u32
+    /// Time spent sampling the painter's functions of a place.
+    pub field_secs: f64
+    /// Whether a dry tool is at work: set it before `verb_begin`.
+    pub dry: bool
+    /// Who is taking frames: none or one.
+    pub frames: Vec<Recorder>
+    pub progress: Progress
+}
+
+/// What stands behind the canvas while a chunk runs.
+pub enum Rollback {
+    Idle
+    /// Written on the first change.
+    Armed
+    Saved(CanvasSnapshot)
+    Failed(str)
+}
+
+pub fn no_canvas_yet() -> paint.Canvas { paint.Canvas.new(1, 1.0, [0.0; 3], .None, paint.Switches {}) }
+
+pub fn Studio.new(width: u64, move tubes: paint.Palette, aside: str) -> Studio {
+    let board = Board { refuses_full: tubes.full_palette_refuses }
+    Studio {
+        width, paper: false, live: false, style: paint.Style.oil_with(tubes.clone()), ground_cache: .None, tubes
+        p: Painting {
+            seed: 1, chunk: 0, calls: 0, rng: paint.Rng.new(1).state, clock: 0.0, clock0: 0.0, setup: .None, canvas_src: .None, recording_ground: 0
+            piles: paint.Piles.new(), board, view: 0, pencil_meta: 0, tools: Tools { brushes: Arena.new(), knives: Arena.new(), rags: Arena.new() }
+        }
+        held: Things { piles: Arena.new(), masks: Arena.new(), noises: Arena.new(), worleys: Arena.new(), solids: Arena.new(), forms: Arena.new(), fields: Arena.new(), worlds: Arena.new(), spots: Arena.new(), views: Arena.new(), outlines: Arena.new() }
+        has_canvas: false, canvas: no_canvas_yet(), optics: [], rollback: .Idle, next_trim: 0, trimmed_bare: true, aside: aside.clone(), frames: [], progress: Progress {}, out: "", mark_effects: 0, feedback: Feedback {}
+        deadline: 0, limit_min: 0, in_callback: 0, fresh_bytes: 0, since: 0, field_secs: 0.0, dry: false
+    }
+}
+/// Starts chunk `n`.
+pub fn Studio.begin(mut s: Studio, n: u64) {
+    s.p.chunk = n
+    s.p.calls = 0
+    s.p.rng = paint.Rng.new(mixseed(s.p.seed, n, 0xC0FFEE)).state
+    s.mark_effects = 0
+    s.out = ""
+    s.feedback = Feedback {}
+    s.in_callback = 0
+    s.field_secs = 0.0
+    s.dry = false
+}
+@overflow(wrap)
+pub fn mixseed(a: u64, b: u64, c: u64) -> u64 {
+    let z = (a * 0x9E3779B97F4A7C15) ^ (b * 0xBF58476D1CE4E5B9) ^ (c * 0x94D049BB133111EB)
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+/// A seed for the next tool or pass without one.
+pub fn Studio.auto_seed(mut s: Studio) -> u64 {
+    s.p.calls += 1
+    mixseed(s.p.seed, s.p.chunk, s.p.calls)
+}
+/// The chunk's next random number.
+pub fn Studio.next_u64(mut s: Studio) -> u64 {
+    let r = paint.Rng { state: s.p.rng }
+    let v = r.next_u64()
+    s.p.rng = r.state
+    v
+}
+
+// ---- the canvas
+
+/// Fails if there is no canvas yet.
+pub fn Studio.need_canvas(s: Studio) fails { lua.LuaError } { if !s.has_canvas { fail bad(NO_CANVAS) } }
+pub const NO_CANVAS: str = "no canvas yet: the first chunk is canvas{size=, aspect=, linen=, ground=}"
+/// Call before every change to `s.canvas`. The first one in a chunk puts the canvas aside.
+pub fn Studio.edit(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.need_canvas()?
+    s.put_aside()?
+    s.optics = []
+}
+/// `edit` where a missing canvas is no error.
+pub fn Studio.put_aside(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if s.rollback is .Armed {
+        let from = std.perf.now_ns()
+        s.rollback = try { Rollback.Saved(CanvasSnapshot.take(s.canvas, s.aside)?) } catch { Trouble { msg } => Rollback.Failed("the canvas couldn't be put aside before the chunk: $msg") }
+        // The painter's time doesn't pay for it.
+        if s.deadline > 0 { s.deadline += std.perf.now_ns() - from }
+    }
+    if s.rollback is .Failed(e) { fail bad(e) }
+}
+
+// ---- before and after a chunk
+
+/// What `restore` needs besides the Lua state.
+pub struct Before { p: Painting, had_canvas: bool, serial: u32 }
+
+pub fn Studio.before(mut s: Studio, mut l: lua.Lua) -> Before {
+    s.since = (l.serial + 1).to_u32()
+    Before { p: s.p.clone(), had_canvas: s.has_canvas, serial: s.since }
+}
+/// Puts everything back as it was. The Lua state is the caller's.
+pub fn Studio.restore(mut s: Studio, move b: Before) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let Before { p, had_canvas, serial } = move b
+    s.p = move p
+    s.held.piles.cut(serial)
+    s.held.masks.cut(serial)
+    s.held.noises.cut(serial)
+    s.held.worleys.cut(serial)
+    s.held.solids.cut(serial)
+    s.held.forms.cut(serial)
+    s.held.fields.cut(serial)
+    s.held.worlds.cut(serial)
+    s.held.spots.cut(serial)
+    s.held.views.cut(serial)
+    s.held.outlines.cut(serial)
+    let back = std.mem.replace(mut s.rollback, Rollback.Idle)
+    s.optics = []
+    if !had_canvas {
+        s.has_canvas = false
+        s.canvas = no_canvas_yet()
+    } else if move back is .Saved(snap) {
+        s.canvas = no_canvas_yet()
+        s.canvas = CanvasSnapshot.put_back(move snap)?
+    }
+}
+/// Forgets what Lua no longer reaches. While a chunk runs, what it could still give back must stay: pass
+/// the serial it began at (`Before.serial`), or 0 between chunks.
+pub fn Studio.sweep(mut s: Studio, live: [lua.Value], since: u32) {
+    let ids: Set<u32> = Set.new()
+    for v in live { if v is .User { id, .. } { let _ = ids.insert(id) } }
+    if s.p.view > 0 { let _ = ids.insert(s.p.view) }
+    s.held.reach(mut ids, since)
+    s.p.tools.brushes.sweep(ids, 0)
+    s.p.tools.knives.sweep(ids, 0)
+    s.p.tools.rags.sweep(ids, 0)
+    s.held.piles.sweep(ids, since)
+    s.held.masks.sweep(ids, since)
+    s.held.noises.sweep(ids, since)
+    s.held.worleys.sweep(ids, since)
+    s.held.solids.sweep(ids, since)
+    s.held.forms.sweep(ids, since)
+    s.held.fields.sweep(ids, since)
+    s.held.worlds.sweep(ids, since)
+    s.held.spots.sweep(ids, since)
+    s.held.views.sweep(ids, since)
+    s.held.outlines.sweep(ids, since)
+}
+
+/// Call before making something of this many bytes: lets go of what is out of reach once much has been made.
+pub fn Studio.make_room(mut s: Studio, mut l: lua.Lua, bytes: u64) {
+    s.fresh_bytes += bytes
+    if s.fresh_bytes <= HOT_BYTES { return }
+    s.fresh_bytes = 0
+    l.gc()
+    let live = l.live_users().to_vec()
+    s.sweep(live, s.since)
+}
+
+// ---- errors
+
+/// An error for the painter's script, which `pcall` can catch.
+pub fn bad(msg: str) -> lua.LuaError { lua.LuaError.new(msg) }
+/// Anything else that went wrong, in words for whoever ran the easel.
+pub struct Trouble { pub msg: str }
+pub fn trouble(msg: str) -> Trouble { Trouble { msg: msg.clone() } }
+
+/// Fails once the chunk has run too long. Long loops outside Lua call it now and then.
+pub fn Studio.check_deadline(s: Studio) fails { lua.LuaError } {
+    if s.deadline > 0 && std.perf.now_ns() > s.deadline { fail bad("the chunk ran longer than ${s.limit_min} minutes and was stopped; nothing it did was kept") }
+}
+/// Whole-canvas work has no place in a function called for every pixel.
+pub fn Studio.forbid_in_callback(s: Studio, op: str) fails { lua.LuaError } {
+    if s.in_callback > 0 { fail bad("$op: cannot build or transform a full-canvas mask inside a per-point callback (it runs once per sampled point and can exhaust memory); compute the mask once outside the callback and sample it with m:at(x, y)") }
+    s.check_deadline()?
+}

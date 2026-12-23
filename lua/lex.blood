@@ -1,0 +1,430 @@
+/// The scanner (llex.c), and the state it shares with the parser and code generator.
+namespace lua
+
+pub const TK_AND: i32 = 256
+pub const TK_BREAK: i32 = 257
+pub const TK_DO: i32 = 258
+pub const TK_ELSE: i32 = 259
+pub const TK_ELSEIF: i32 = 260
+pub const TK_END: i32 = 261
+pub const TK_FALSE: i32 = 262
+pub const TK_FOR: i32 = 263
+pub const TK_FUNCTION: i32 = 264
+pub const TK_GLOBAL: i32 = 265
+pub const TK_GOTO: i32 = 266
+pub const TK_IF: i32 = 267
+pub const TK_IN: i32 = 268
+pub const TK_LOCAL: i32 = 269
+pub const TK_NIL: i32 = 270
+pub const TK_NOT: i32 = 271
+pub const TK_OR: i32 = 272
+pub const TK_REPEAT: i32 = 273
+pub const TK_RETURN: i32 = 274
+pub const TK_THEN: i32 = 275
+pub const TK_TRUE: i32 = 276
+pub const TK_UNTIL: i32 = 277
+pub const TK_WHILE: i32 = 278
+pub const TK_IDIV: i32 = 279
+pub const TK_CONCAT: i32 = 280
+pub const TK_DOTS: i32 = 281
+pub const TK_EQ: i32 = 282
+pub const TK_GE: i32 = 283
+pub const TK_LE: i32 = 284
+pub const TK_NE: i32 = 285
+pub const TK_SHL: i32 = 286
+pub const TK_SHR: i32 = 287
+pub const TK_DBCOLON: i32 = 288
+pub const TK_EOS: i32 = 289
+pub const TK_FLT: i32 = 290
+pub const TK_INT: i32 = 291
+pub const TK_NAME: i32 = 292
+pub const TK_STRING: i32 = 293
+priv const LEX_SYMBOLS: [str; 15] = ["//", "..", "...", "==", ">=", "<=", "~=", "<<", ">>", "::", "<eof>", "<number>", "<integer>", "<name>", "<string>"]
+priv const EOZ: i32 = -1
+
+pub struct SyntaxError { pub message: str }
+
+/// `v` holds the number, or the `Str` of a name or text.
+@derive(Copy)
+pub struct Token { pub t: i32, pub v: Value }
+
+pub struct Compiler {
+    pub ss: Strings
+    pub names: Names
+    pub src: Vec<u8>
+    pub at: u64
+    pub ch: i32
+    pub buf: Vec<u8>
+    pub line: u32
+    pub last_line: u32
+    pub t: Token
+    pub ahead: Token
+    pub source: u32
+    /// Nesting, counted on from the caller's as Lua's C stack is.
+    pub depth: u32
+    pub f: FuncState
+    pub outer: Vec<FuncState>
+    pub vars: Vec<VarDesc>
+    pub gotos: Vec<LabelDesc>
+    pub labels: Vec<LabelDesc>
+    pub done: Vec<FuncState>
+}
+@derive(Copy)
+pub struct VarDesc { pub value: Value, pub kind: u8, pub reg: i32, pub local: u32, pub name: u32 }
+@derive(Copy)
+pub struct LabelDesc { pub name: u32, pub pc: i32, pub line: u32, pub nact: i32, pub close: bool }
+@derive(Copy)
+pub struct Block { pub first_label: u64, pub first_goto: u64, pub nact: i32, pub upval: bool, pub loops: u8, pub in_tbc: bool }
+/// A function being compiled.
+pub struct FuncState {
+    pub code: Vec<u32>
+    pub lines: Vec<u32>
+    pub k: Vec<Value>
+    pub k_at: Map<u64, u32>
+    pub k_str: Map<u32, u32>
+    pub k_other: [i32; 3]
+    pub ups: Vec<UpDesc>
+    pub locals: Vec<LocVar>
+    pub protos: Vec<u32>
+    pub blocks: Vec<Block>
+    pub last_target: i32
+    pub first_local: u64
+    pub first_label: u64
+    pub nact: i32
+    pub free: i32
+    pub need_close: bool
+    pub line: u32
+    pub last_line: u32
+    pub params: u8
+    pub max_stack: i32
+    pub flag: u8
+}
+pub const PF_HIDDEN_ARGS: u8 = 1
+pub const PF_VARARG_TABLE: u8 = 2
+
+pub fn FuncState.new(line: u32, first_local: u64, first_label: u64) -> FuncState {
+    FuncState { code: [], lines: [], k: [], k_at: Map.new(), k_str: Map.new(), k_other: [-1, -1, -1], ups: [], locals: [], protos: [], blocks: [], last_target: 0, first_local, first_label, nact: 0, free: 0, need_close: false, line, last_line: 0, params: 0, max_stack: 2, flag: 0 }
+}
+
+pub fn Compiler.new(move ss: Strings, names: Names, src: [u8], source: u32, depth: u32) -> Compiler {
+    let c = Compiler { ss: move ss, names, src: src.to_vec(), at: 0, ch: EOZ, buf: [], line: 1, last_line: 1, t: Token { t: 0, v: .Nil }, ahead: Token { t: TK_EOS, v: .Nil }, source, depth, f: FuncState.new(0, 0, 0), outer: [], vars: [], gotos: [], labels: [], done: [] }
+    c.advance()
+    c
+}
+
+@inline @overflow(wrap)
+priv fn Compiler.advance(mut c: Compiler) {
+    if c.at < c.src.len() {
+        c.ch = c.src[c.at].to_i32()
+        c.at += 1
+    } else { c.ch = EOZ }
+}
+@inline
+priv fn Compiler.save(mut c: Compiler) {
+    c.buf.push(c.ch.to_u8())
+    c.advance()
+}
+@inline(always) priv fn Compiler.at_newline(c: Compiler) -> bool { c.ch == '\n' || c.ch == '\r' }
+@inline(always) priv fn is_char(ch: i32, f: (u8) -> bool) -> bool { ch >= 0 && f(ch.to_u8()) }
+
+pub fn token_text(t: i32) -> str {
+    if t < 256 {
+        if t >= 32 && t < 127 {
+            let v: Vec<u8> = ['\'', t.to_u8(), '\'']
+            return std.text.from_utf8_lossy(v)
+        }
+        return "'<\\$t>'"
+    }
+    if t < TK_IDIV { return "'${RESERVED[(t - 256).to_u64()]}'" }
+    let s = LEX_SYMBOLS[(t - TK_IDIV).to_u64()]
+    if t < TK_EOS { "'$s'" } else { s.clone() }
+}
+/// `[string "chunk 1"]`, or what a name starting with `=` or `@` asks for.
+pub fn chunk_id(source: [u8]) -> str {
+    let n = source.len()
+    if n > 0 && source[0] == '=' { return std.text.from_utf8_lossy(source[1..umin(n, 60)]) }
+    if n > 0 && source[0] == '@' {
+        if n <= 60 { return std.text.from_utf8_lossy(source[1..n]) }
+        return "...${std.text.from_utf8_lossy(source[n - 56..n])}"
+    }
+    let nl = n
+    for i in 0..n {
+        if source[i] == '\n' || source[i] == 0 {
+            nl = i
+            break
+        }
+    }
+    if n < 45 && nl == n { return "[string \"${std.text.from_utf8_lossy(source)}\"]" }
+    "[string \"${std.text.from_utf8_lossy(source[0..umin(nl, 45)])}...\"]"
+}
+
+@cold
+priv fn Compiler.lex_error(c: Compiler, msg: str, token: i32) -> SyntaxError {
+    let m = "${chunk_id(c.ss.get(c.source))}:${c.line}: $msg"
+    if token != 0 {
+        m.push(" near ")
+        if token == TK_NAME || token == TK_STRING || token == TK_FLT || token == TK_INT {
+            let n = c.buf.len()
+            for i in 0..c.buf.len() {
+                if c.buf[i] == 0 {
+                    n = i
+                    break
+                }
+            }
+            m.push("'${std.text.from_utf8_lossy(c.buf.view_of()[0..n])}'")
+        } else { m.push(token_text(token)) }
+    }
+    SyntaxError { message: move m }
+}
+@cold
+pub fn Compiler.error(c: Compiler, msg: str) -> SyntaxError { c.lex_error(msg, c.t.t) }
+/// An error about meaning, placed at the last token read.
+@cold
+pub fn Compiler.sem_error(mut c: Compiler, msg: str) -> SyntaxError {
+    c.line = c.last_line
+    c.lex_error(msg, 0)
+}
+
+@overflow(wrap)
+priv fn Compiler.newline(mut c: Compiler) {
+    let old = c.ch
+    c.advance()
+    if c.at_newline() && c.ch != old { c.advance() }
+    c.line += 1
+}
+priv fn Compiler.take_one(mut c: Compiler, ch: i32) -> bool {
+    if c.ch != ch { return false }
+    c.advance()
+    true
+}
+priv fn Compiler.save_either(mut c: Compiler, a: i32, b: i32) -> bool {
+    if c.ch != a && c.ch != b { return false }
+    c.save()
+    true
+}
+priv fn Compiler.numeral(mut c: Compiler) -> Token fails { SyntaxError } {
+    let first = c.ch
+    c.save()
+    let hex = first == '0' && c.save_either('x', 'X')
+    while true {
+        if (if hex { c.save_either('p', 'P') } else { c.save_either('e', 'E') }) { let _ = c.save_either('-', '+') }
+        else if c.ch == '.' || (c.ch >= 0 && ch_xdigit(c.ch.to_u8())) { c.save() }
+        else { break }
+    }
+    if c.ch == '_' || (c.ch >= 0 && ch_alpha(c.ch.to_u8())) { c.save() }
+    let v = num_parse(c.buf)
+    match v {
+        .Int(_) => Token { t: TK_INT, v }
+        .Num(_) => Token { t: TK_FLT, v }
+        _ => fail c.lex_error("malformed number", TK_FLT)
+    }
+}
+/// At a bracket: the number of `=` + 2 if a long bracket opens or closes here, 1 for a single
+/// bracket, 0 for a broken one.
+priv fn Compiler.long_sep(mut c: Compiler) -> u64 {
+    let s = c.ch
+    let n: u64 = 0
+    c.save()
+    while c.ch == '=' {
+        c.save()
+        n += 1
+    }
+    if c.ch == s { n + 2 } else if n == 0 { 1 } else { 0 }
+}
+priv fn Compiler.long_text(mut c: Compiler, sep: u64, comment: bool) -> Value fails { SyntaxError } {
+    let line = c.line
+    c.save()
+    if c.at_newline() { c.newline() }
+    while true {
+        if c.ch == EOZ {
+            let what = if comment { "comment" } else { "string" }
+            fail c.lex_error("unfinished long $what (starting at line $line)", TK_EOS)
+        }
+        if c.ch == ']' {
+            if c.long_sep() == sep {
+                c.save()
+                break
+            }
+        } else if c.at_newline() {
+            c.buf.push('\n')
+            c.newline()
+            if comment { c.buf.clear() }
+        } else if comment { c.advance() } else { c.save() }
+    }
+    if comment { return .Nil }
+    .Str(c.ss.intern(c.buf.view_of()[sep..c.buf.len() - sep]))
+}
+priv fn Compiler.esc_check(mut c: Compiler, ok: bool, msg: str) fails { SyntaxError } {
+    if !ok {
+        if c.ch != EOZ { c.save() }
+        fail c.lex_error(msg, TK_STRING)
+    }
+}
+priv fn Compiler.esc_hex(mut c: Compiler) -> u32 fails { SyntaxError } {
+    c.save()
+    c.esc_check(c.ch >= 0 && ch_xdigit(c.ch.to_u8()), "hexadecimal digit expected")?
+    hex_value(c.ch.to_u8())
+}
+/// UTF-8 as Lua writes it: up to six bytes, for values below 2^31.
+@overflow(wrap)
+pub fn push_utf8(mut out: Vec<u8>, x: u32) {
+    if x < 0x80 {
+        out.push(x.to_u8())
+        return
+    }
+    let t: [u8; 8] = [0; 8]
+    let n: u64 = 8
+    let v = x
+    let mfb: u32 = 0x3f
+    while true {
+        n -= 1
+        t[n] = (0x80 | (v & 0x3f)).to_u8()
+        v = v >> 6
+        mfb = mfb >> 1
+        if v <= mfb { break }
+    }
+    n -= 1
+    t[n] = ((~mfb << 1) | v).to_u8()
+    out.push_bytes(t[n..8])
+}
+priv fn Compiler.esc_utf8(mut c: Compiler) fails { SyntaxError } {
+    let n: u64 = 4
+    c.save()
+    c.esc_check(c.ch == '{', "missing '{'")?
+    let r = c.esc_hex()?
+    while true {
+        c.save()
+        if !(c.ch >= 0 && ch_xdigit(c.ch.to_u8())) { break }
+        n += 1
+        c.esc_check(r <= 0x7ffffff, "UTF-8 value too large")?
+        r = (r << 4) + hex_value(c.ch.to_u8())
+    }
+    c.esc_check(c.ch == '}', "missing '}'")?
+    c.advance()
+    c.buf.truncate(c.buf.len() - n)
+    push_utf8(mut c.buf, r)
+}
+priv fn Compiler.quoted(mut c: Compiler) -> Value fails { SyntaxError } {
+    let del = c.ch
+    c.save()
+    while c.ch != del {
+        if c.ch == EOZ { fail c.lex_error("unfinished string", TK_EOS) }
+        if c.at_newline() { fail c.lex_error("unfinished string", TK_STRING) }
+        if c.ch != '\\' {
+            c.save()
+            continue
+        }
+        c.save()
+        let ch = c.ch
+        let to: i32 = -2
+        if ch == 'a' { to = 7 } else if ch == 'b' { to = 8 } else if ch == 'f' { to = 12 } else if ch == 'n' { to = 10 } else if ch == 'r' { to = 13 } else if ch == 't' { to = 9 } else if ch == 'v' { to = 11 }
+        else if ch == '\\' || ch == '"' || ch == '\'' { to = ch }
+        if to >= 0 {
+            c.advance()
+            c.buf.truncate(c.buf.len() - 1)
+            c.buf.push(to.to_u8())
+        } else if ch == 'x' {
+            let r = c.esc_hex()?
+            r = (r << 4) + c.esc_hex()?
+            c.buf.truncate(c.buf.len() - 3)
+            c.advance()
+            c.buf.push(r.to_u8())
+        } else if ch == 'u' { c.esc_utf8()? }
+        else if ch == '\n' || ch == '\r' {
+            c.newline()
+            c.buf.truncate(c.buf.len() - 1)
+            c.buf.push('\n')
+        } else if ch == EOZ { continue }
+        else if ch == 'z' {
+            c.buf.truncate(c.buf.len() - 1)
+            c.advance()
+            while c.ch >= 0 && ch_space(c.ch.to_u8()) { if c.at_newline() { c.newline() } else { c.advance() } }
+        } else {
+            c.esc_check(c.ch >= 0 && ch_digit(c.ch.to_u8()), "invalid escape sequence")?
+            let r: u32 = 0
+            let n: u64 = 0
+            while n < 3 && c.ch >= 0 && ch_digit(c.ch.to_u8()) {
+                r = r * 10 + (c.ch - '0').to_u32()
+                c.save()
+                n += 1
+            }
+            c.esc_check(r <= 255, "decimal escape too large")?
+            c.buf.truncate(c.buf.len() - n - 1)
+            c.buf.push(r.to_u8())
+        }
+    }
+    c.save()
+    .Str(c.ss.intern(c.buf.view_of()[1..c.buf.len() - 1]))
+}
+priv fn tok(t: i32) -> Token { Token { t, v: .Nil } }
+priv fn Compiler.lex(mut c: Compiler) -> Token fails { SyntaxError } {
+    c.buf.clear()
+    while true {
+        let ch = c.ch
+        if ch == EOZ { return tok(TK_EOS) }
+        if ch == '\n' || ch == '\r' {
+            c.newline()
+            continue
+        }
+        if ch_space(ch.to_u8()) {
+            c.advance()
+            continue
+        }
+        if ch == '_' || ch_alpha(ch.to_u8()) {
+            while c.ch == '_' || (c.ch >= 0 && ch_alnum(c.ch.to_u8())) { c.save() }
+            let id = c.ss.intern(c.buf)
+            if id < 23 && id != 9 { return tok(256 + id.to_i32()) }
+            return Token { t: TK_NAME, v: .Str(id) }
+        }
+        if ch_digit(ch.to_u8()) { return c.numeral()? }
+        if ch == '-' {
+            c.advance()
+            if c.ch != '-' { return tok('-') }
+            c.advance()
+            if c.ch == '[' {
+                let sep = c.long_sep()
+                c.buf.clear()
+                if sep >= 2 {
+                    let _ = c.long_text(sep, true)?
+                    c.buf.clear()
+                    continue
+                }
+            }
+            while !c.at_newline() && c.ch != EOZ { c.advance() }
+            continue
+        }
+        if ch == '[' {
+            let sep = c.long_sep()
+            if sep >= 2 { return Token { t: TK_STRING, v: c.long_text(sep, false)? } }
+            if sep == 0 { fail c.lex_error("invalid long string delimiter", TK_STRING) }
+            return tok('[')
+        }
+        if ch == '"' || ch == '\'' { return Token { t: TK_STRING, v: c.quoted()? } }
+        if ch == '.' {
+            c.save()
+            if c.take_one('.') { return tok(if c.take_one('.') { TK_DOTS } else { TK_CONCAT }) }
+            if !(c.ch >= 0 && ch_digit(c.ch.to_u8())) { return tok('.') }
+            return c.numeral()?
+        }
+        c.advance()
+        if ch == '=' { return tok(if c.take_one('=') { TK_EQ } else { ch }) }
+        if ch == '<' { return tok(if c.take_one('=') { TK_LE } else if c.take_one('<') { TK_SHL } else { ch }) }
+        if ch == '>' { return tok(if c.take_one('=') { TK_GE } else if c.take_one('>') { TK_SHR } else { ch }) }
+        if ch == '/' { return tok(if c.take_one('/') { TK_IDIV } else { ch }) }
+        if ch == '~' { return tok(if c.take_one('=') { TK_NE } else { ch }) }
+        if ch == ':' { return tok(if c.take_one(':') { TK_DBCOLON } else { ch }) }
+        return tok(ch)
+    }
+    tok(TK_EOS)
+}
+pub fn Compiler.next(mut c: Compiler) fails { SyntaxError } {
+    c.last_line = c.line
+    if c.ahead.t != TK_EOS {
+        c.t = c.ahead
+        c.ahead.t = TK_EOS
+    } else { c.t = c.lex()? }
+}
+pub fn Compiler.look_ahead(mut c: Compiler) -> i32 fails { SyntaxError } {
+    c.ahead = c.lex()?
+    c.ahead.t
+}

@@ -1,0 +1,6 @@
+/// Copied from Blood 0.0.19's pkg/image, without its tests: PNG, JPEG, WebP and other pictures in pure Blood.
+Package {
+    name: "image"
+    src: "."
+    caps: []
+}

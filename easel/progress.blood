@@ -1,0 +1,77 @@
+/// How far a running chunk is, told to whoever watches this process.
+///
+/// The session runs in a process of its own (see serve.blood); its supervisor answers `status` meanwhile
+/// from these lines. They go to its standard output, with the replies (`tell_supervisor`).
+namespace easel
+
+@derive(keep.Keep, Copy)
+pub struct Progress {
+    pub on: bool = false
+    pub lines: u64 = 0
+    pub line: u64 = 0
+    pub marks0: u64 = 0
+    pub marks: u64 = 0
+    pub clock0: f64 = 0.0
+    pub clock: f64 = 0.0
+    /// When the last line went out.
+    pub told: u64 = 0
+}
+const TELL_EVERY_NS: u64 = 50000000
+
+fn Studio.marks(s: Studio) -> u64 { if s.has_canvas { s.canvas.tally.strokes + s.canvas.tally.touches } else { 0 } }
+pub fn Studio.report_begin(mut s: Studio, lines: u64) needs { std.sys.Stdio } {
+    let m = s.marks()
+    s.progress = Progress { on: s.progress.on, lines, marks0: m, marks: m, clock0: s.p.clock, clock: s.p.clock }
+    s.tell()
+}
+pub fn Studio.report_line(mut s: Studio, line: u64) needs { std.sys.Stdio } {
+    if line > 0 { s.progress.line = line }
+    s.tell()
+}
+pub fn Studio.report_verb(mut s: Studio) needs { std.sys.Stdio } {
+    s.progress.marks = s.marks()
+    s.progress.clock = s.p.clock
+    s.tell()
+}
+fn Studio.tell(mut s: Studio) needs { std.sys.Stdio } {
+    if !s.progress.on { return }
+    let now = std.perf.now_ns()
+    if s.progress.told > 0 && now - s.progress.told < TELL_EVERY_NS { return }
+    s.progress.told = now
+    let q = s.progress
+    tell_supervisor("chunk\t${q.lines}\t${q.line}\t${q.marks - q.marks0}\t${hex_of(q.clock0.to_bits())}\t${hex_of(q.clock.to_bits())}")
+}
+/// What `status` says while a chunk runs. `line` is one `tell` wrote.
+pub fn progress_text(line: str, ran_secs: f64) -> str {
+    let ran = minutes_seconds(ran_secs)
+    let f = line.split("\t")
+    if f.len() == 2 && f[0] == "kept" { return "the chunk is in the log (chunk ${f[1]}); the easel is finishing its reply, running for $ran" }
+    if f.len() != 6 || f[1] == "0" { return "painting a chunk: starting, running for $ran" }
+    let clock0 = f64.from_bits(hex_value(f[4]) ?? 0)
+    let clock = f64.from_bits(hex_value(f[5]) ?? 0)
+    let spent = if clock > clock0 { (clock - clock0) * 60.0 } else { 0.0 }
+    let at = if f[2] != "0" { "at line ${f[2]} of ${f[1]}" } else { "${f[1]} lines" }
+    "painting a chunk ($at): ${f[3]} strokes and touches so far, ${minutes_seconds(spent)} on the painting's clock (now ${time_of_day(clock)}), running for $ran"
+}
+pub fn minutes_seconds(secs: f64) -> str {
+    let s = secs.round().to_u64()
+    if s < 60 { "$s s" } else { "${s / 60} min ${s % 60} s" }
+}
+pub fn hex_value(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16 { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        v = (v << 4) | d.to_u64()
+    }
+    .Some(v)
+}
+test "a running chunk's status" {
+    assert progress_text("", 3.2) == "painting a chunk: starting, running for 3 s"
+    assert progress_text("kept\t4", 61.0) == "the chunk is in the log (chunk 4); the easel is finishing its reply, running for 1 min 1 s"
+    let line = "chunk\t12\t3\t40\t${hex_of((0.0f64).to_bits())}\t${hex_of((2.5f64).to_bits())}"
+    assert progress_text(line, 1.0) == "painting a chunk (at line 3 of 12): 40 strokes and touches so far, 2 min 30 s on the painting's clock (now day 1, 09:02), running for 1 s"
+}
+/// One line to the supervisor, framed as serve.blood reads it.
+pub fn tell_supervisor(line: str) needs { std.sys.Stdio } { let _: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("P$line\n")) }

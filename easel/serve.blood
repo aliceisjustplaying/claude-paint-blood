@@ -1,0 +1,408 @@
+/// The server of a session: one process that keeps the lock and the socket, and one it starts that paints.
+///
+/// The supervisor never touches the painting, so a crash in the engine can't take it down. It hands requests to the
+/// worker one at a time, answers `status` itself while a chunk runs, and starts a new worker from the last
+/// checkpoint and the log if one dies. `check` is a third process, which it stops when nobody waits for it.
+///
+/// A request, on the socket and to the worker: its length in decimal, a newline, then the command and its arguments
+/// between tabs, a newline and the payload. The worker answers with lines on its standard output: `P...` is news
+/// (progress.blood), `R<length>` is followed by that many bytes of reply: "ok" or "err", a newline, the text.
+namespace easel
+
+const STARTING: str = "the easel is starting; retry in a moment"
+const REBUILDING: str = "the easel is rebuilding from the log; retry after it finishes"
+const MAX_REQUEST: u64 = 67108864
+
+// ---- the socket
+
+/// Where a session listens. A path too long for a socket goes to a private folder under a hash.
+pub fn sock_path(h: House, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let dir = h.session_dir(name)
+    let p = "$dir/sock"
+    if p.len() < 100 { return p }
+    let file = "${hex_pad(fnv1a(std.bytes.of_str(dir)), 16)}.sock"
+    let .Some(uid) = std.os.current_euid() else { return p }
+    for base in [set_var("TMPDIR") ?? "/tmp", "/tmp"] {
+        let private = join(base, "easel-$uid")
+        let s = join(private, file)
+        if s.len() >= 100 { continue }
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(private, 448)
+        let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(private)
+        if st is .Ok(q) { if q.kind is .Dir && (q.mode.to_u32() & 63) == 0 { return s } }
+    }
+    p
+}
+/// Reads what is there within `wait_ns`; 0 at the end. Fails if nothing came.
+fn read_within(fd: i32, mut into: std.bytes.Bytes, most: u64, wait_ns: u64) -> u64 needs { std.os.Libc } fails { Trouble } {
+    if !ready(fd, 1, wait_ns) { fail trouble("Resource temporarily unavailable (os error 35)") }
+    let buf: Vec<u8> = Vec.filled(paint.umin(most, 65536), 0)
+    let n = std.os.Libc.read(fd, mut buf) catch { std.os.Errno { code } => fail trouble(os_text(std.sys.io_of(code, ""))) }
+    into.push_bytes(buf.view_of()[0..n.to_u64()])
+    n.to_u64()
+}
+/// Waits until `fd` is ready for `events` (1 to read, 4 to write) or has hung up.
+fn ready(fd: i32, events: i16, wait_ns: u64) -> bool needs { std.os.Libc } {
+    let set = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+    set.items[0] = std.os.PollFd { fd, events, revents: 0 }
+    let n: Result<i32, std.os.Errno> = try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), ((wait_ns + 999_999) / 1_000_000).to_i32())
+    n == Result<i32, std.os.Errno>.Ok(1)
+}
+/// Whether whoever asked is gone and will not read the answer.
+fn client_gone(fd: i32) -> bool needs { std.os.Libc } {
+    let set = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+    set.items[0] = std.os.PollFd { fd, events: 4, revents: 0 }
+    let n: Result<i32, std.os.Errno> = try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), 0)
+    if n.is_err() { return false }
+    let r = set.items[0].revents
+    // A client that only finished sending also shows as hung up, but can still be written to.
+    (r & 0x28) != 0 || ((r & 0x10) != 0 && (std.os.linux() || (r & 4) == 0))
+}
+fn write_all_raw(fd: i32, data: [u8], wait_ns: u64) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    let until = std.perf.now_ns() + wait_ns
+    while at < data.len() {
+        let now = std.perf.now_ns()
+        if now > until || !ready(fd, 4, until - now) { return false }
+        let n: Result<i64, std.os.Errno> = try std.os.Libc.write(fd, data[at..])
+        if n is .Ok(k) { at += k.to_u64() } else { if n is .Err(e) { if e.code == std.os.EAGAIN || e.code == std.os.EINTR { continue } }; return false }
+    }
+    true
+}
+fn close_raw(fd: i32) needs { std.os.Libc } { let _: Result<(), std.os.Errno> = try std.os.close(std.os.from_raw(fd)) }
+
+/// A whole request, or why there is none.
+fn read_request(fd: i32, wait_ns: u64) -> Vec<u8> needs { std.os.Libc } fails { Trouble } {
+    let until = std.perf.now_ns() + wait_ns
+    let secs = wait_ns / 1_000_000_000
+    let b = std.bytes.Bytes.new()
+    let head: u64 = 0
+    let want: u64 = 0
+    loop {
+        // The length line.
+        if want == 0 {
+            while head < b.len() && b.view_of()[head] != '\n' {
+                let c = b.view_of()[head]
+                if c < '0' || c > '9' || head >= 20 { fail trouble("the request has no length line: the easel client and server are different versions; close and reopen the easel") }
+                head += 1
+            }
+            if head < b.len() {
+                let n = std.num.parse_u64(b.to_str_range(0, head) ?? "") ?? std.u64.MAX
+                if n == std.u64.MAX { fail trouble("the request's length line is empty") }
+                if n > MAX_REQUEST { fail trouble("a request of $n bytes is more than the easel reads ($MAX_REQUEST)") }
+                want = head + 1 + n
+            }
+        }
+        if want > 0 && b.len() >= want { return b.view_of()[head + 1..want].to_vec() }
+        let now = std.perf.now_ns()
+        if now >= until { fail trouble("the client didn't send its ${if want == 0 { "" } else { "whole " }}request within $secs s (request deadline reached)") }
+        let got = read_within(fd, mut b, 65536, until - now) catch { Trouble { msg } => fail trouble("the client didn't send its ${if want == 0 { "" } else { "whole " }}request within $secs s ($msg)") }
+        if got == 0 { fail trouble(if want == 0 { "the client closed before sending a request" } else { "the client didn't send its whole request within $secs s (failed to fill whole buffer)" }) }
+    }
+}
+
+// ---- the lock
+
+const LOCK_ON_STDIN: str = "EASEL_LOCK_ON_STDIN"
+/// Takes the session's lock for this process's life, and writes its number in it.
+fn serve_lock(h: House, name: str) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Unix, std.sys.ProcSys } fails { Trouble } {
+    let p = "${h.session_dir(name)}/lock"
+    make_dirs(h.session_dir(name))?
+    let raw: i32 = 0
+    if set_var(LOCK_ON_STDIN) is .None {
+        loop {
+            let fd = std.sys.Fs.open(p, .ReadWriteCreate) catch { e => fail path_trouble(p, e) }
+            raw = std.os.into_raw(move fd)
+            if flock(raw) { break }
+            close_raw(raw)
+            // Someone holds it: a server that answers, or one that is just starting or going.
+            let r: Result<(bool, str), Trouble> = try ask_within(h, name, "status", [], b"", 250_000_000)
+            if r.is_ok() && !lock_is_free(p) { fail trouble("another easel serves session ${quoted(name)} (pid ${(read_file_text(p) ?? "").trim()}); nothing ran") }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    } else if !flock(0) { fail trouble("$p: the lock on standard input is held") }
+    let fd = std.os.from_raw(raw)
+    let _: Result<(), std.sys.IoError> = try { std.sys.Fs.truncate(fd, 0)?; let _ = std.sys.Fs.write_at(fd, 0, std.bytes.of_str("${std.sys.Process.pid()}\n"))? }
+    std.os.into_raw(move fd)
+}
+fn flock(fd: i32) -> bool needs { std.os.Libc } { let r: Result<i32, std.os.Errno> = try std.os.Libc.flock(fd, 6); r.is_ok() }
+
+// ---- the supervisor
+
+struct Waiting { conn: i32, req: Vec<u8> }
+/// Parts of what the worker says, as they come.
+struct Hearing { buf: std.bytes.Bytes, news: str, kept: bool, log_hash: u64, chunks: u64, built: Option<(u64, u64)>, leaving: bool }
+fn Hearing.new() -> Hearing { Hearing { buf: std.bytes.Bytes.new(), news: "", kept: false, log_hash: 0, chunks: 0, built: .None, leaving: false } }
+/// The reply, once it is all there; news is taken in on the way.
+fn Hearing.reply(mut e: Hearing) -> Option<Vec<u8>> {
+    loop {
+        let v = e.buf.view_of()
+        let nl: u64 = 0
+        while nl < v.len() && v[nl] != '\n' { nl += 1 }
+        if nl >= v.len() { return .None }
+        let line = e.buf.to_str_range(0, nl) ?? ""
+        if line.starts_with("R") {
+            let n = std.num.parse_u64(line[1..]) ?? 0
+            if v.len() < nl + 1 + n { return .None }
+            let r = v[nl + 1..nl + 1 + n].to_vec()
+            e.buf.consume(nl + 1 + n)
+            return .Some(r)
+        }
+        e.buf.consume(nl + 1)
+        let f = line.split("\t")
+        if f[0] == "Pbuild" { e.built = .Some((std.num.parse_u64(f[1]) ?? 0, std.num.parse_u64(f[2]) ?? 0)) }
+        else if f[0] == "Pkept" { e.news = "kept\t${f[1]}"; e.kept = true; e.log_hash = hex_value(f[2]) ?? 0 }
+        else if f[0] == "Plog" { e.log_hash = hex_value(f[1]) ?? 0; e.chunks = std.num.parse_u64(f[2]) ?? 0 }
+        else if f[0] == "Pleaving" { e.leaving = true }
+        else if f[0] == "Pchunk" { e.news = line[1..].clone(); e.kept = false }
+    }
+}
+fn spawn_worker(h: House, name: str) -> std.sys.IoChild needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command(h.exe)
+    cmd.args = ["session", name.clone()]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { e => fail trouble("could not start the session: ${os_text(e)}") }
+}
+fn send_worker(mut c: std.sys.IoChild, req: [u8]) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(req.len())
+    b.push_byte('\n')
+    b.push_bytes(req)
+    // A worker that is gone is noticed when it is listened to.
+    let _: Result<(), std.sys.IoError> = try c.write_all(b)
+}
+fn reply_to(conn: i32, ok: bool, text: str) needs { std.os.Libc } { let _ = write_all_raw(conn, std.bytes.of_str("${if ok { "ok" } else { "err" }}\n$text\n"), 5_000_000_000) }
+
+/// The first trap in the server's log from `from` on: what stopped the worker.
+fn last_words(path: str, from: u64) -> str needs { std.sys.Fs } {
+    let b: Vec<u8> = std.sys.Fs.read(path) ?? []
+    let t = std.text.from_utf8_lossy(b.view_of()[paint.umin(from, b.len())..])
+    for l in t.lines() { if l.starts_with("blood trap: ") || l.starts_with("blood crash: ") { return l[6..].clone() } }
+    ""
+}
+fn log_size(path: str) -> u64 needs { std.sys.Fs } { let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path); if r is .Ok(s) { s.len } else { 0 } }
+
+/// Serves until the session is closed.
+pub fn serve(h: House, args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Unix, std.sys.ProcSys } fails { Trouble } {
+    if args.is_empty() { fail trouble("serve <name>") }
+    let name = args[0].clone()
+    valid_name(name)?
+    if h.painter && name != PAINTING { fail trouble("easel: fatal: this studio has one painting, ${quoted(PAINTING)}") }
+    if args.len() != 1 { fail trouble("easel: fatal: no width option (a log replays at its own width; a file `width` beside the easel, or EASEL_WIDTH, sets a new painting's)") }
+    let _lock = serve_lock(h, name) catch { Trouble { msg } => fail trouble("easel: fatal: $msg") }
+    let sock = sock_path(h, name)
+    remove_quiet(sock)
+    let listener = std.os.into_raw(std.sys.Unix.listen(sock, 128) catch { e => fail trouble("easel: fatal: bind $sock: ${os_text(e)}") })
+    std.sys.Process.ignore_sigpipe()
+    let idle = std.num.parse_u64(set_var("EASEL_IDLE_SECS") ?? "120") ?? 120
+    let log = "${h.session_dir(name)}/server.log"
+    let queue: Vec<Waiting> = []
+    let c = spawn_worker(h, name)?
+    let r = supervise(h, name, listener, log, idle, mut queue, mut c)
+    std.sys.IoChild.abort(move c)
+    for q in queue { reply_to(q.conn, false, if r is .Some(e) { e.clone() } else { "the easel closed before this request ran" }); close_raw(q.conn) }
+    remove_quiet(sock)
+    if r is .Some(e) { fail trouble("easel: fatal: $e") }
+}
+/// What went wrong, or nothing after a close.
+fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, mut queue: Vec<Waiting>, mut c: std.sys.IoChild) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Unix, std.sys.ProcSys } {
+    let hear = Hearing.new()
+    // What the worker is doing: opening the painting (with everything else refused after a crash), or a request.
+    let opening = true
+    let refuse = false
+    let running: Option<Waiting> = .None
+    let cmd = ""
+    let from = std.perf.now_ns()
+    let words_from = log_size(log)
+    let check: Option<CheckJob> = .None
+    let last_use = std.perf.now_ns()
+    let resting = false
+    loop {
+        // Hand out the next request.
+        if !opening && running is .None && !queue.is_empty() {
+            let q = queue[0].clone()
+            queue.reverse()
+            let _ = queue.try_pop()
+            queue.reverse()
+            let head = request_head(q.req)
+            cmd = head[0].clone()
+            if client_gone(q.conn) { log_line("$cmd skipped: the client went away before it ran"); close_raw(q.conn); continue }
+            from = std.perf.now_ns()
+            words_from = log_size(log)
+            hear.news = ""
+            hear.kept = false
+            if !metadata_only(cmd) || has(head, "--scratch") { last_use = from; resting = false }
+            send_worker(mut c, q.req)
+            running = .Some(move q)
+        }
+        let busy = opening || running is .Some(_)
+        // Wait for a client, or while the worker is busy for its answer: clients are then looked for every few milliseconds.
+        let rest_in = if idle == 0 || resting { std.u64.MAX } else { (last_use + idle * 1_000_000_000).saturating_sub(std.perf.now_ns()) }
+        let wait: u64 = if busy { 0 } else if check.is_some() { 5_000_000 } else { paint.umin(rest_in, 60_000_000_000) }
+        if ready(listener, 1, wait) { if take_client(listener) is .Some(conn) {
+            let r: Result<Vec<u8>, Trouble> = try read_request(conn, if refuse { 100_000_000 } else if busy { 10_000_000_000 } else { 60_000_000_000 })
+            match r {
+                .Err(e) => { reply_to(conn, false, if busy { e.msg.clone() } else { "the easel couldn't read the request: ${e.msg}" }); if !busy { log_line("request dropped: ${e.msg}") }; close_raw(conn) }
+                .Ok(req) => {
+                    let is_status = request_head(req)[0] == "status"
+                    if is_status && (opening || (cmd == "do" && running is .Some(_))) {
+                        let said: Result<str, Trouble> = try {
+                            if opening {
+                                let .Some(b) = hear.built else { fail trouble(STARTING) }
+                                if refuse { validate_log(h, name, hear.log_hash)? }
+                                "rebuilding from the log (${b.0} of ${b.1} chunks)"
+                            } else {
+                                if !hear.kept { validate_log(h, name, hear.log_hash)? }
+                                progress_text(hear.news, elapsed(from))
+                            }
+                        }
+                        match said { .Ok(t) => reply_to(conn, true, t), .Err(e) => reply_to(conn, false, e.msg) }
+                        close_raw(conn)
+                    } else if refuse && opening { reply_to(conn, false, REBUILDING); close_raw(conn) }
+                    else { queue.push(Waiting { conn, req: req.clone() }) }
+                }
+            }
+        } }
+        if check is .Some(j) { if j.finished(h) { check = .None } }
+        if !busy {
+            if idle > 0 && !resting && std.perf.now_ns() - last_use >= idle * 1_000_000_000 {
+                resting = true
+                send_worker(mut c, b"rest\n")
+                running = .Some(Waiting { conn: -1, req: [] })
+                cmd = "rest"
+            }
+            continue
+        }
+        // Hear the worker out.
+        let got: Result<u64, std.sys.IoError> = try c.read_stdout_within(mut hear.buf, 5_000_000)
+        let gone = if got is .Ok(n) { n == 0 } else if got is .Err(e) { !(e.kind is .TimedOut) } else { false }
+        let reply = hear.reply()
+        if reply is .Some(r) {
+            let ok = r.len() >= 3 && r[0] == 'o'
+            if opening {
+                if !ok { return .Some(std.text.from_utf8_lossy(r.view_of()[4..]).trim_end()) }
+                if refuse { log_line("rebuilt ${secs_since(from)}s") }
+                opening = false
+                refuse = false
+                last_use = std.perf.now_ns()
+                continue
+            }
+            if running is .Some(q) {
+                if q.conn >= 0 {
+                    if cmd == "check" && ok {
+                        // The worker put down what to compare with; the check itself is a process of its own.
+                        if check is .Some(old) { old.stop() }
+                        check = CheckJob.start(h, name, q.conn)
+                    } else { let _ = write_all_raw(q.conn, r, 60_000_000_000); close_raw(q.conn); log_line("$cmd ${secs_since(from)}s ${if ok { "ok" } else { "err" }}") }
+                }
+            }
+            running = .None
+            if !metadata_only(cmd) && cmd != "rest" { last_use = std.perf.now_ns() }
+            if cmd == "close" && ok { if check is .Some(j) { j.stop() }; return .None }
+            if !hear.leaving { continue }
+            gone = true
+        }
+        if !gone { continue }
+        // It died, or left because it couldn't put the painting back.
+        let why = last_words(log, words_from)
+        if opening { return .Some(if why.is_empty() { "the session stopped while it opened the painting" } else { "engine panic: $why" }) }
+        if running is .Some(q) { if q.conn >= 0 {
+            let what = if why.is_empty() { "the session stopped" } else { "engine panic: $why" }
+            reply_to(q.conn, false, if hear.kept { "$what\n(the chunk is in the log; the easel stopped while finishing its reply and rebuilds the painting from its log; status reports the rebuild's progress and other commands must retry after it)" }
+                else if cmd == "do" { "$what\n(the easel rebuilds the painting from its log before it paints again)\n(the chunk failed and is not in the log; status reports the rebuild's progress and other commands must retry after it)" }
+                else { "$what\n(nothing was painted; the easel rebuilds the painting from its log; status reports the rebuild's progress and other commands must retry after it)" })
+            close_raw(q.conn)
+            log_line("$cmd ${secs_since(from)}s err")
+        } }
+        running = .None
+        log_line("rebuilding from the log (${hear.chunks} chunks)")
+        let fresh: Result<std.sys.IoChild, Trouble> = try spawn_worker(h, name)
+        match move fresh {
+            .Err(e) => return .Some(e.msg.clone())
+            .Ok(n) => { let old = std.mem.replace(mut c, move n); std.sys.IoChild.abort(move old) }
+        }
+        let known = hear.log_hash
+        let chunks = hear.chunks
+        hear = Hearing.new()
+        hear.log_hash = known
+        hear.chunks = chunks
+        hear.built = .Some((0, chunks))
+        opening = true
+        refuse = true
+        from = std.perf.now_ns()
+        words_from = log_size(log)
+    }
+}
+fn take_client(listener: i32) -> Option<i32> needs { std.sys.Unix } {
+    let l = std.os.from_raw(listener)
+    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(l)
+    let _ = std.os.into_raw(move l)
+    match move r { .Ok(fd) => .Some(std.os.into_raw(move fd)), .Err(_) => .None }
+}
+/// The command and its arguments.
+fn request_head(req: [u8]) -> Vec<str> {
+    let n: u64 = 0
+    while n < req.len() && req[n] != '\n' { n += 1 }
+    std.text.from_utf8_lossy(req[..n]).split("\t")
+}
+
+// ---- the worker's side
+
+/// `easel session <name>`: the process that paints. It reads requests on its standard input until that closes.
+pub fn work(h0: House, name: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Trouble } {
+    let h = h0.clone()
+    h.serving = true
+    let r: Result<Worker, Trouble> = try Worker.open(h, name, .None)
+    match move r {
+        .Err(e) => { send_reply(false, "${e.msg}\n"); return }
+        .Ok(w) => {
+            w.q.s.progress.on = true
+            tell_supervisor("log\t${hex_of(w.log_hash())}\t${w.q.log.len()}")
+            send_reply(true, "")
+            serve_requests(mut w)
+        }
+    }
+}
+fn send_reply(ok: bool, text: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    let word = if ok { "ok\n" } else { "err\n" }
+    b.push_str("R${word.len() + text.len()}\n$word$text")
+    let _: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(b)
+}
+fn serve_requests(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let nl: u64 = 0
+        while nl < buf.len() && buf.view_of()[nl] != '\n' { nl += 1 }
+        let want = if nl < buf.len() { nl + 1 + (std.num.parse_u64(buf.to_str_range(0, nl) ?? "") ?? 0) } else { std.u64.MAX }
+        if buf.len() < want {
+            let n: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut buf)
+            if n is .Ok(k) { if k > 0 { continue } }
+            return
+        }
+        let req = buf.view_of()[nl + 1..want].to_vec()
+        buf.consume(want)
+        let cut: u64 = 0
+        while cut < req.len() && req[cut] != '\n' { cut += 1 }
+        let head = request_head(req)
+        let payload = std.text.from_utf8_lossy(req.view_of()[paint.umin(cut + 1, req.len())..])
+        let args = head.slice(1, head.len())
+        let r: Result<str, Trouble> = try {
+            if head[0] == "rest" { w.rest_all()?; "" }
+            else if head[0] == "check" { w.check_input()?; "" }
+            else { w.handle(head[0], args, payload)? }
+        }
+        tell_supervisor("log\t${hex_of(w.log_hash())}\t${w.q.log.len()}")
+        // What couldn't be put back is painted again, by a fresh process.
+        if w.q.stale { tell_supervisor("leaving") }
+        match r { .Ok(t) => send_reply(true, t), .Err(e) => send_reply(false, "${e.msg}\n") }
+        if head[0] == "close" && r.is_ok() { return }
+        if w.q.stale { return }
+        w.companions()
+        w.mend_scratch()
+    }
+}
+/// Nobody has painted for a while: the canvases go to disk, and old masks are packed.
+fn Worker.rest_all(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    w.q.rest() catch { Trouble { msg } => log_line("warning: keeping the idle canvas in memory ($msg)") }
+    w.q.s.cool_masks(0)
+    for sc in mut w.scratch { sc.q.rest()?; sc.q.s.cool_masks(0) }
+}

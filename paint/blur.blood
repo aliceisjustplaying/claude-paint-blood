@@ -1,0 +1,150 @@
+/// Box blurs of a plane, its edge values carried on past the border, and loops over planes.
+namespace paint
+
+/// Loops over fewer pixels than this run on one thread.
+pub const SURFACE_PAR_MIN: u64 = 32_768
+
+/// Makes `v` `n` long. What it holds is left as it was, or zero where it grows.
+pub fn vec_fit(mut v: Vec<f32>, n: u64) {
+    if v.len() > n { v.truncate(n) } else if v.len() < n { v = Vec.filled(n, 0.0) }
+}
+/// Makes `v` `n` values of `x`.
+pub fn vec_refill(mut v: Vec<f32>, n: u64, x: f32) {
+    if v.len() != n { v = Vec.filled(n, x) } else { std.slice.fill(mut v, x) }
+}
+/// The chunk length that spreads a loop over `n` pixels across the cores in pieces of `unit`, or
+/// keeps it on this one when `n` is small.
+@inline pub fn par_step(n: u64, unit: u64) -> u64 { if n >= SURFACE_PAR_MIN { unit } else { umax(n, 1) } }
+
+/// Buffers a blur reuses.
+pub struct BlurScratch { tmp: Vec<f32>, columns: Vec<Vec<f32>> }
+pub fn BlurScratch.new() -> BlurScratch { BlurScratch { tmp: [], columns: [] } }
+
+priv fn blur_row(s: [f32], r: u64, mut row: [f32]) {
+    let w = row.len()
+    let n = (2 * r + 1).to_f32()
+    let acc: f32 = 0.0
+    for k in 0..2 * r + 1 { acc += s[umin(k.saturating_sub(r), w - 1)] }
+    if w > 2 * r + 1 {
+        for x in 0..r {
+            row[x] = acc / n
+            acc += s[x + r + 1] - s[0]
+        }
+        let mid = w - r - 1
+        for x in r..mid {
+            row[x] = acc / n
+            acc += s[x + r + 1] - s[x - r]
+        }
+        for x in mid..w {
+            row[x] = acc / n
+            acc += s[w - 1] - s[x - r]
+        }
+        return
+    }
+    for x in 0..w {
+        row[x] = acc / n
+        acc += s[umin(x + r + 1, w - 1)] - s[x.saturating_sub(r)]
+    }
+}
+@inline(always)
+priv fn blur_step(mut out: [f32], mut sums: [f32; 64], top: [f32], bot: [f32], n: f32) {
+    for i in 0..umin(out.len(), 64) {
+        out[i] = sums[i] / n
+        sums[i] += bot[i] - top[i]
+    }
+}
+/// Blurs `nc` columns from `x0` down into `out`, whose rows are `stride` apart from `at`.
+priv fn blur_columns(tmp: [f32], w: u64, h: u64, r: u64, x0: u64, nc: u64, mut out: [f32], at: u64, stride: u64) {
+    let sums: [f32; 64] = [0.0; 64]
+    let n = (2 * r + 1).to_f32()
+    for k in 0..2 * r + 1 {
+        let o = umin(k.saturating_sub(r), h - 1) * w + x0
+        let row = tmp[o..o + nc]
+        for c in 0..nc { sums[c] += row[c] }
+    }
+    for y in 0..h {
+        let t = y.saturating_sub(r) * w + x0
+        let b = umin(y + r + 1, h - 1) * w + x0
+        let top = tmp[t..t + nc]
+        let bot = tmp[b..b + nc]
+        blur_step(mut out[at + y * stride..at + y * stride + nc], mut sums, top, bot, n)
+    }
+}
+/// Blurs `src`, `w` by `h`, over `r` pixels each way into `out`, the edges repeated.
+pub fn BlurScratch.box(mut b: BlurScratch, src: [f32], w: u64, h: u64, r: u64, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    vec_fit(mut out, w * h)
+    if r == 0 {
+        let _ = std.slice.copy_from(mut out, src)
+        return
+    }
+    vec_fit(mut b.tmp, w * h)
+    let par = w * h >= SURFACE_PAR_MIN
+    let step = par_step(w * h, w)
+    std.tasks.par_for_chunks_mut(mut b.tmp, step) { c, part =>
+        for j in 0..part.len() / w {
+            let y = c * step / w + j
+            blur_row(src[y * w..(y + 1) * w], r, mut part[j * w..(j + 1) * w])
+        }
+    }
+    if !par {
+        let x0: u64 = 0
+        while x0 < w {
+            let nc = umin(w - x0, 64)
+            blur_columns(b.tmp, w, h, r, x0, nc, mut out, x0, w)
+            x0 += nc
+        }
+        return
+    }
+    blur_down(b.tmp, w, h, r, mut b.columns, mut out)
+}
+/// Blurs down the columns, 64 to a task.
+priv fn blur_down(tmp: [f32], w: u64, h: u64, r: u64, mut columns: Vec<Vec<f32>>, mut out: [f32]) needs { std.tasks.Tasks } {
+    let nb = div_ceil(w, 64)
+    while columns.len() < nb { columns.push([]) }
+    columns.truncate(nb)
+    std.tasks.par_for_chunks_mut(mut columns, 1) { i, one =>
+        let x0 = i * 64
+        let nc = umin(w - x0, 64)
+        vec_fit(mut one[0], nc * h)
+        blur_columns(tmp, w, h, r, x0, nc, mut one[0], 0, nc)
+    }
+    std.tasks.par_for_chunks_mut(mut out, w) { y, row =>
+        for i in 0..nb {
+            let nc = umin(w - i * 64, 64)
+            let _ = std.slice.copy_from(mut row[i * 64..i * 64 + nc], columns[i].view_of()[y * nc..(y + 1) * nc])
+        }
+    }
+}
+pub fn box_blur_into(src: [f32], w: u64, h: u64, r: u64, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let b = BlurScratch.new()
+    b.box(src, w, h, r, mut out)
+}
+pub fn box_blur(src: [f32], w: u64, h: u64, r: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let b = BlurScratch.new()
+    let out: Vec<f32> = []
+    b.box(src, w, h, r, mut out)
+    out
+}
+pub fn BlurScratch.twice(mut b: BlurScratch, src: [f32], w: u64, h: u64, r: u64, mut mid: Vec<f32>, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    b.box(src, w, h, r, mut mid)
+    b.box(mid, w, h, r, mut out)
+}
+pub fn blur2(src: [f32], w: u64, h: u64, r: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let b = BlurScratch.new()
+    let mid: Vec<f32> = []
+    let out: Vec<f32> = []
+    b.twice(src, w, h, r, mut mid, mut out)
+    out
+}
+
+test "a blur keeps a flat plane and spreads a dot evenly" {
+    provide { std.tasks.PoolTasks } {
+        let two: Vec<f32> = Vec.filled(70 * 9, 2.0)
+        let flat = box_blur(two, 70, 9, 3)
+        for v in flat { assert (v - 2.0).abs() < 1e-5 }
+        let dot: Vec<f32> = Vec.filled(300 * 100, 0.0)
+        dot[50 * 300 + 150] = 25.0
+        let b = box_blur(dot, 300, 100, 2)
+        assert (b[50 * 300 + 150] - 1.0).abs() < 1e-5 && (b[48 * 300 + 148] - 1.0).abs() < 1e-5 && b[47 * 300 + 150].abs() < 1e-5
+    }
+}

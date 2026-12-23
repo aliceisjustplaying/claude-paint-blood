@@ -1,0 +1,438 @@
+/// `easel look` and `easel probe`.
+namespace easel
+
+/// Writes a look under the next free number in the session's folder.
+fn new_look(dir: str, png: [u8]) -> str needs { std.sys.Fs } fails { Trouble } {
+    make_dirs(dir)?
+    let n: u64 = 0
+    for d in [dir.clone(), "$dir/.gallery", "$dir/.relief"] {
+        let list: Vec<std.sys.DirEntry> = std.sys.Fs.list(d) ?? []
+        for e in list {
+            if !e.name.starts_with("look-") || !e.name.ends_with(".png") { continue }
+            n = paint.umax(n, std.num.parse_u64(e.name[5..e.name.len() - 4]) ?? 0)
+        }
+    }
+    loop {
+        n += 1
+        let p = "$dir/look-${pad0(n, 4)}.png"
+        if write_new(p, png)? { return p }
+    }
+}
+fn Worker.view(w: Worker, args: [str]) -> View fails { Trouble } {
+    let v = View.parse(args)?
+    for name in v.mask.clone() { v.overlays.push(w.q.global_mask(name)?) }
+    v
+}
+const NO_CANVAS_LOOK: str = "no canvas yet: the first chunk is canvas{...}"
+fn Worker.need_canvas(w: Worker) fails { Trouble } { if !w.q.s.has_canvas { fail trouble(NO_CANVAS_LOOK) } }
+/// The file for a look: numbered, or with a name nobody can guess while its display versions are pending.
+fn Worker.file_look(mut w: Worker, v: View, png: [u8]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    if !(v.display_eligible() && display_async()) { return new_look(w.dir(), png)? }
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(std.bytes.of_str(w.dir()))
+    seed.push_u64_le(std.perf.now_ns())
+    seed.push_u64_le(std.sys.Clock.wall().ns.to_u64())
+    seed.push_bytes(png)
+    let p = "${w.dir()}/${hex_bytes(sha(seed)[0..16])}.png"
+    make_dirs(w.dir())?
+    if !write_new(p, png)? { fail trouble("$p: that look is there already") }
+    mark_display(p, "pending")?
+    p
+}
+pub fn display_async() -> bool needs { std.sys.Env } { set_var("EASEL_ASYNC_DISPLAY") == Option.Some("1") }
+/// Tells the display how far a look's other lights are: `.display/<look>` holds pending, ready or failed.
+fn mark_display(look: str, state: str) needs { std.sys.Fs } fails { Trouble } { write_atomic("${folder_of(look)}/.display/${name_of(look)}", std.bytes.of_str("$state\n"))? }
+/// The looks again in the display's lights. With an asynchronous display the reply has gone out before.
+pub fn Worker.companions(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let views = std.mem.take(mut w.later)
+    if views.is_empty() { return }
+    // They are of whichever canvas is awake.
+    let sc = !w.scratch.is_empty() && w.scratch[0].q.s.optics.len() > 0 && !w.q.s.has_live_optics()
+    let later = display_async()
+    let ok = true
+    for preset in DISPLAY_PRESETS {
+        for v in views {
+            let lit = v.0.clone()
+            lit.light = .Some(preset.light)
+            let r: Result<(), Trouble> = try {
+                let (_, png) = if sc { render_prepared(w.scratch[0].q.s.optics[0], lit)? } else { render_prepared(w.q.s.optics[0], lit)? }
+                let path = "${folder_of(v.1)}/${preset.folder}/${name_of(v.1)}"
+                // They can be made again: only a display that is told about them waits for the disk.
+                if later { write_atomic(path, png)? } else { ensure_parent(path)?; std.sys.Fs.write_atomic(path, png) catch { e => fail path_trouble(path, e) } }
+            }
+            if r is .Err(e) { ok = false; log_line("warning: couldn't save ${preset.name} companion for ${v.1}: ${e.msg}") }
+        }
+    }
+    if later { for v in views { let _: Result<(), Trouble> = try mark_display(v.1, if ok { "ready" } else { "failed" }) } }
+}
+fn Studio.has_live_optics(s: Studio) -> bool { !s.optics.is_empty() }
+
+pub fn Worker.look(mut w: Worker, args: [str]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Trouble } {
+    let from = std.perf.now_ns()
+    if has(args, "--palette") {
+        let _ = View.parse(args)?
+        let p = palette_look(w.q.s.p.board, w.q.s.tubes)?
+        let path = new_look(w.dir(), p.png()?)?
+        return "$path (${p.w}x${p.h}, ${secs_since(from)}s)\n"
+    }
+    let survey = false
+    let compare: Option<str> = .None
+    let hold: Option<str> = .None
+    let at: Option<str> = .None
+    let motif: Option<str> = .None
+    let pose: Option<str> = .None
+    let side: Option<str> = .None
+    let rest: Vec<str> = []
+    let cur = Args.new(args)
+    while cur.next() is .Some(a) {
+        if a == "--hold" { hold = .Some(cur.value("--hold needs a knife or a pile: the name of a global that holds one")?) }
+        else if a == "--at" { at = .Some(cur.value("--at needs a point on the canvas: x,y in units")?) }
+        else if a == "--pose" { pose = .Some(cur.value("--pose needs force,alt,azimuth[,roll] (N, degrees)")?) }
+        else if a == "--side" { side = .Some(cur.value("--side needs the stroke's direction in degrees")?) }
+        else if a == "--survey" { survey = true }
+        else if a == "--compare" {
+            let need = "--compare needs the path of an image in this studio"
+            let p = cur.value(need)?
+            if p.starts_with("--") { fail trouble(need) }
+            compare = .Some(p)
+        }
+        else if a == "--ref" { motif = .Some(cur.value("--ref needs a picture of the motif (a file in the studio)")?) }
+        else { rest.push(a) }
+    }
+    if survey && compare.is_some() { fail trouble("look: --survey and --compare are two looks; ask for one") }
+    let posed = pose.is_some() || side.is_some()
+    if posed && !w.q.s.paper { fail trouble("look: --pose and --side hold a pastel stick, which needs the paper-and-pastel switch; this painting doesn't have it (its log's head has no ${quoted(PAPER_MARK)} line)") }
+    if posed && hold.is_none() { fail trouble("look: --pose and --side hold a pastel stick: they go with --hold <stick> --at x,y") }
+    if motif is .Some(m) {
+        if survey || compare.is_some() || hold.is_some() || at.is_some() { fail trouble("look: --ref is a look of its own: no --survey, --compare or --hold") }
+        return w.reference(rest, m)?
+    }
+    if hold.is_some() || at.is_some() {
+        if hold is .None || at is .None { fail trouble("look: --hold <knife or pile> and --at x,y go together") }
+        if survey || compare.is_some() { fail trouble("look: --hold is a look of its own: no --survey or --compare") }
+        let spot = at ?? ""
+        let p = parse_f32s(spot) ?? []
+        if p.len() != 2 { fail trouble("--at $spot: want x,y in units") }
+        return w.hold(hold ?? "", paint.pt(p[0], p[1]), pose, side, rest)?
+    }
+    if survey { return w.survey(rest)? }
+    if compare is .Some(p) { return w.compare(rest, p)? }
+    let v = w.view(rest)?
+    w.need_canvas()?
+    w.q.s.prepare(false)
+    let (p, png) = render_prepared(w.q.s.optics[0], v)?
+    let path = w.file_look(v, png)?
+    let scale = crop_scale(w.q.s.canvas.f, v, p.w, p.h)?
+    let said = "$path (${p.w}x${p.h}, ${secs_since(from)}s)$scale\n"
+    w.show_later([(v, path)])
+    said
+}
+/// Queues what the display shows besides; at once unless it is asynchronous.
+fn Worker.show_later(mut w: Worker, move views: Vec<(View, str)>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    views.retain { v => v.0.display_eligible() }
+    w.later = move views
+    if !display_async() { w.companions() }
+}
+/// The whole canvas at full detail, in tiles of up to 500 units.
+fn Worker.survey(mut w: Worker, args: [str]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Trouble } {
+    if has(args, "--crop") || has(args, "--size") { fail trouble("look --survey covers the whole canvas at full detail: no --crop or --size") }
+    w.need_canvas()?
+    let view = w.view(args)?
+    let f = w.q.s.canvas.f
+    let cols = paint.umax((f.width() / 500.0).ceil().to_u64(), 1)
+    let rows = paint.umax((f.height() / 500.0).ceil().to_u64(), 1)
+    let tw = f.width() / cols.to_f32()
+    let th = f.height() / rows.to_f32()
+    w.q.s.prepare(false)
+    let lit: Vec<[f32; 3]> = if view.light is .Some(l) { w.q.s.optics[0].seen_lit(l.0, l.1, 1.0) } else { w.q.s.optics[0].color().to_vec() }
+    let out = "survey: $rows rows x $cols columns of ${fixed(tw.to_f64(), 0)} x ${fixed(th.to_f64(), 0)} units, at full detail\n"
+    let views: Vec<(View, str)> = []
+    for r in 0..rows {
+        for k in 0..cols {
+            let c: [f32; 4] = [k.to_f32() * tw, r.to_f32() * th, (k + 1).to_f32() * tw, (r + 1).to_f32() * th]
+            let v = view.clone()
+            v.crop = .Some(c)
+            let (p, png) = render_pixels(f, v, lit)?
+            let path = w.file_look(v, png)?
+            out.push("$path (${p.w}x${p.h}): row ${r + 1} column ${k + 1} (${rust_f32(c[0])},${rust_f32(c[1])},${rust_f32(c[2])},${rust_f32(c[3])})\n")
+            views.push((v, path))
+        }
+    }
+    w.show_later(move views)
+    out
+}
+/// The part of the canvas `args` ask for, small enough to go beside something.
+fn Worker.side_view(w: Worker, args: [str]) -> View fails { Trouble } {
+    let a = args.to_vec()
+    if !a.contains("--size") && !a.contains("--crop") { a.push("--size"); a.push("800") }
+    w.view(a)?
+}
+/// A picture in the studio: the path as asked, and where it really is.
+fn Worker.studio_picture(w: Worker, path: str, flag: str, outside: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let p = join(w.h.root, path)
+    let studio = normalized(w.h.root)?
+    let real = std.sys.Fs.resolve(p) catch { e => fail trouble("$flag $p: ${os_text(e)}") }
+    if !is_within(real, studio) { fail trouble("$flag $p: $outside ($studio)") }
+    (p, real)
+}
+fn Worker.side_by_side(w: Worker, left: Picture, right: Picture) -> (str, u64, u64) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    let h = paint.umax(left.h, right.h)
+    let both = Picture.filled(left.w + 12 + right.w, h, [24, 24, 28])
+    both.put(left, 0, 0)
+    both.put(right, (left.w + 12).to_i64(), 0)
+    (new_look(w.dir(), both.png()?)?, both.w, h)
+}
+fn Worker.compare(mut w: Worker, args: [str], prev: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let v = w.side_view(args)?
+    w.need_canvas()?
+    let now = render_picture(w.q.s.canvas, v)?
+    let (shown, real) = w.studio_picture(prev, "--compare", "compare takes an image in this studio")?
+    let before = read_picture(read_file(real)?) catch { Trouble { msg } => fail trouble("--compare $shown: $msg") }
+    let bw = paint.umax((before.w.to_f64() * now.h.to_f64() / before.h.to_f64()).round().to_u64(), 1)
+    if bw + 12 + now.w > 16384 || (bw + 12 + now.w) * now.h > 32_000_000 { fail trouble("--compare: the combined picture is too large") }
+    let (p, pw, ph) = w.side_by_side(before.resize(bw, now.h)?, now)?
+    "$p (${pw}x$ph): left $shown, right now${crop_scale(w.q.s.canvas.f, v, now.w, now.h)?}\n"
+}
+/// The motif beside the canvas, the same part of both.
+fn Worker.reference(mut w: Worker, args: [str], pic: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let v = w.side_view(args)?
+    if v.palette { fail trouble("look: --ref sets the motif beside the canvas, not the palette") }
+    let (shown, real) = w.studio_picture(pic, "--ref", "the motif is a picture in this studio")?
+    let im = read_upright(read_file(real)?) catch { Trouble { msg } => fail trouble("--ref $shown: $msg") }
+    w.need_canvas()?
+    let f = w.q.s.canvas.f
+    let motif = fit_motif(im, f)
+    // Both at one size, however small the PNG limit makes one of them.
+    let view = v.clone()
+    let (left, right) = loop {
+        let a = render_pixels(f, view, motif)?
+        let b = render_canvas(w.q.s.canvas, view)?
+        if (a.0.w == b.0.w && a.0.h == b.0.h) || view.crop.is_some() { break (a.0, b.0) }
+        view.size = .Some(paint.umin(paint.umax(a.0.w, a.0.h), paint.umax(b.0.w, b.0.h)))
+    }
+    let scale = crop_scale(f, view, right.w, right.h)?
+    let (p, pw, ph) = w.side_by_side(left, right)?
+    "$p (${pw}x$ph): left the motif ($shown), right the canvas$scale\n"
+}
+/// The middle of a picture, cut to the canvas's shape and spread over its pixels, in light.
+fn fit_motif(im: Picture, f: paint.Frame) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    let iw = im.w.to_f32()
+    let ih = im.h.to_f32()
+    let k = paint.fmin(iw / f.full_w.to_f32(), ih / f.full_h.to_f32())
+    let ox = 0.5 * (iw - k * f.full_w.to_f32())
+    let oy = 0.5 * (ih - k * f.full_h.to_f32())
+    let lin: Vec<f32> = Vec.from_fn(256) { b => paint.srgb_to_linear(b.to_f32() / 255.0) }
+    let out: Vec<[f32; 3]> = Vec.filled(f.w * f.h, [0.0; 3])
+    std.tasks.par_for_chunks_mut(mut out, f.w) { row, line => for col in 0..f.w {
+        let x = paint.fclamp(ox + ((col + f.x0).to_f32() + 0.5) * k - 0.5, 0.0, iw - 1.0)
+        let y = paint.fclamp(oy + ((row + f.y0).to_f32() + 0.5) * k - 0.5, 0.0, ih - 1.0)
+        let x0 = x.to_u64()
+        let y0 = y.to_u64()
+        let x1 = paint.umin(x0 + 1, im.w - 1)
+        let y1 = paint.umin(y0 + 1, im.h - 1)
+        let fx = x - x0.to_f32()
+        let fy = y - y0.to_f32()
+        for q in 0..3 {
+            let a = lin[im.rgb[(y0 * im.w + x0) * 3 + q].to_u64()]
+            let b = lin[im.rgb[(y0 * im.w + x1) * 3 + q].to_u64()]
+            let c = lin[im.rgb[(y1 * im.w + x0) * 3 + q].to_u64()]
+            let d = lin[im.rgb[(y1 * im.w + x1) * 3 + q].to_u64()]
+            line[col][q] = (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy
+        }
+    } }
+    out
+}
+
+// ---- holding a tool up to the canvas
+
+const HOLD_HALF: f32 = 120.0
+/// The point if it is on the canvas; the last half pixel counts.
+fn canvas_point(c: paint.Canvas, p: paint.Pt) -> Option<paint.Pt> {
+    let half = 0.5 / c.f.scale
+    if p.x.is_finite() && p.y.is_finite() && p.x >= 0.0 && p.y >= 0.0 && p.x <= c.f.width() + half && p.y <= c.f.height() + half { .Some(paint.pt(paint.fmin(p.x, c.f.width()), paint.fmin(p.y, c.f.height()))) } else { .None }
+}
+fn Worker.hold(mut w: Worker, name: str, at0: paint.Pt, pose: Option<str>, side: Option<str>, rest: [str]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let from = std.perf.now_ns()
+    let v = w.view(rest)?
+    if w.q.s.paper { if w.q.held_stick(name) is .Some(h) {
+        let ps = stick_pose(pose, side)?
+        let p = paint.Pose { force: ps[0], alt: paint.to_radians(ps[1]), az: paint.to_radians(ps[2]), roll: paint.to_radians(h.1 + ps[3]) }
+        let (at, pv, img) = w.hold_setup(at0, v, 60.0, "look --hold takes --at, --pose or --side, --crop, --mask, --mode value, squint, relief or gallery and --light, nothing else")?
+        let note = show_contact(mut img, w.q.s.canvas, crop_bounds(w.q.s.canvas.f, pv)?, h.0, at, p)
+        let path = new_look(w.dir(), img.png()?)?
+        return "$path (${img.w}x${img.h}, ${secs_since(from)}s): $name held at ${rust_f32(at0.x)},${rust_f32(at0.y)}: $note\n"
+    } }
+    if pose.is_some() || side.is_some() { fail trouble("look --hold $name: --pose and --side hold a pastel stick, not a knife or a pile") }
+    let (load, blade, full) = w.q.held_paint(name)?
+    let (at, pv, passage) = w.hold_setup(at0, v, HOLD_HALF, "look --hold takes --at, --crop, --mask, --mode value, squint, relief or gallery and --light, nothing else")?
+    let c = w.q.s.canvas.f
+    let b = held_blade(w.q.s.canvas, w.q.s.tubes, load, blade, full, v)?
+    let r = crop_bounds(c, pv)?
+    let kx = passage.w.to_f32() / r.w().to_f32()
+    let ky = passage.h.to_f32() / r.h().to_f32()
+    let long = paint.umax(r.w(), r.h())
+    let shown = if c.scale > LOOK_SCALE { paint.umax((long.to_f32() * LOOK_SCALE / c.scale).round().to_u64(), 1) } else { long }
+    let ratio = paint.umax(passage.w, passage.h).to_f32() / shown.to_f32()
+    if ratio < 1.0 { b = b.resize(paint.umax((b.w.to_f32() * ratio).round().to_u64(), 1), paint.umax((b.h.to_f32() * ratio).round().to_u64(), 1))? }
+    let x = (((at.x * c.scale).round() - r.x0.to_f32()) * kx).round().to_i64()
+    let y = (((at.y * c.scale).round() - r.y0.to_f32()) * ky).round().to_i64() - (b.h / 2).to_i64()
+    passage.put(b, x, y)
+    let path = new_look(w.dir(), passage.png()?)?
+    "$path (${passage.w}x${passage.h}, ${secs_since(from)}s): $name held up to the canvas at ${rust_f32(at0.x)},${rust_f32(at0.y)}${crop_scale(c, pv, passage.w, passage.h)?}\n"
+}
+/// The place a tool is held at, the view of the canvas `half` units around it, and that picture.
+fn Worker.hold_setup(w: Worker, at0: paint.Pt, v: View, half: f32, usage: str) -> (paint.Pt, View, Picture) needs { std.tasks.Tasks } fails { Trouble } {
+    if v.size.is_some() || v.grid.is_some() || v.mirror || v.edges || v.palette { fail trouble(usage) }
+    w.need_canvas()?
+    let c = w.q.s.canvas.f
+    let .Some(at) = canvas_point(w.q.s.canvas, at0) else { fail trouble("look --hold: --at ${rust_f32(at0.x)},${rust_f32(at0.y)} is not on the canvas (${rust_f32(c.width())} x ${rust_f32(c.height())} units)") }
+    let crop = v.crop ?? [paint.fmax(at.x - half, 0.0), paint.fmax(at.y - half, 0.0), paint.fmin(at.x + half, c.width()), paint.fmin(at.y + half, c.height())]
+    if !(crop[0] <= at.x && at.x <= crop[2] && crop[1] <= at.y && at.y <= crop[3]) { fail trouble("look --hold: --at ${rust_f32(at.x)},${rust_f32(at.y)} lies outside the --crop") }
+    let pv = v.clone()
+    pv.crop = .Some(crop)
+    (at, pv, render_picture(w.q.s.canvas, pv)?)
+}
+/// Newtons, then degrees: how far the stick leans, which way, and how it is turned.
+fn stick_pose(pose: Option<str>, side: Option<str>) -> [f32; 4] fails { Trouble } {
+    if pose.is_some() && side.is_some() { fail trouble("look --hold: --pose or --side, not both") }
+    let ps: [f32; 4] = [1.5, 60.0, 45.0, 0.0]
+    if (if pose.is_some() { pose } else { side }) is .Some(t) {
+        let .Some(n) = parse_f32s(t) else { fail trouble("$t: want numbers separated by commas") }
+        if side.is_some() {
+            if n.len() != 1 { fail trouble("--side: the stroke's direction, degrees") }
+            ps = [2.0, 0.0, n[0] + 90.0, 0.0]
+        } else {
+            if n.len() < 3 || n.len() > 4 { fail trouble("--pose force,alt,azimuth[,roll]: newtons and degrees") }
+            ps = [n[0], n[1], n[2], if n.len() == 4 { n[3] } else { 0.0 }]
+        }
+    }
+    if !(ps[0] >= 0.0 && ps[0] <= 20.0 && ps[1] >= 0.0 && ps[1] <= 90.0) { fail trouble("--pose: force 0 to 20 N, alt 0 to 90 degrees") }
+    if !(ps[2].is_finite() && ps[3].is_finite()) { fail trouble("--pose, --side: the azimuth, direction and roll are numbers (degrees)") }
+    ps
+}
+/// Tints the picture where the stick would touch, shed crumbs, or only hang over the paper, and says how much.
+fn show_contact(mut img: Picture, c: paint.Canvas, r: paint.Rect, stick: paint.Stick, at: paint.Pt, p: paint.Pose) -> str {
+    let kx = img.w.to_f32() / r.w().to_f32()
+    let ky = img.h.to_f32() / r.h().to_f32()
+    let over: Vec<u8> = Vec.filled(img.w * img.h, 0)
+    let touch: u64 = 0
+    let bed: u64 = 0
+    for q in c.stick_contact(stick, at.x, at.y, p) {
+        let x = q.i % c.f.w + c.f.x0
+        let y = q.i / c.f.w + c.f.y0
+        if x < r.x0 || y < r.y0 || x >= r.x1 || y >= r.y1 { continue }
+        if q.level == 2 { touch += 1 } else if q.level == 1 { bed += 1 }
+        let x1 = paint.umin(((x + 1 - r.x0).to_f32() * kx).ceil().to_u64(), img.w)
+        let y1 = paint.umin(((y + 1 - r.y0).to_f32() * ky).ceil().to_u64(), img.h)
+        for yy in ((y - r.y0).to_f32() * ky).floor().to_u64()..y1 { for xx in ((x - r.x0).to_f32() * kx).floor().to_u64()..x1 {
+            if over[yy * img.w + xx] < q.level + 1 { over[yy * img.w + xx] = q.level + 1 }
+        } }
+    }
+    for i in 0..over.len() {
+        if over[i] == 0 { continue }
+        let share: f32 = if over[i] == 3 { 1.0 } else if over[i] == 2 { 0.45 } else { 0.22 }
+        for ch in 0..3 {
+            let to: f32 = if over[i] == 1 { 20.0 } else { (paint.linear_to_srgb(stick.color[ch]) * 255.0).round() }
+            img.rgb[i * 3 + ch] = (img.rgb[i * 3 + ch].to_f32() * (1.0 - share) + to * share).round().to_u8()
+        }
+    }
+    let mm2 = c.px_mm() * c.px_mm()
+    "touching ${fixed((touch.to_f32() * mm2).to_f64(), 1)} mm², crumbs settle over ${fixed((bed.to_f32() * mm2).to_f64(), 1)} mm² more"
+}
+/// The stick a global (or a field of one: `box.red`) holds, and how far it is turned in the fingers.
+fn Session.held_stick(q: Session, name: str) -> Option<(paint.Stick, f32)> {
+    let v = q.l.globals()
+    for k in name.split(".") { v = if v is .Table(_) { q.l.get_str(v, k) } else { .Nil } }
+    if !(v is .Table(_)) { return .None }
+    let r: Result<(paint.Stick, f32), lua.LuaError> = try {
+        if (opt_text(q.l, v, "kind")? ?? "") != "stick" { return .None }
+        (stick_of(q.l, v)?, stick_turned(q.l, v) ?? 0.0)
+    }
+    if r is .Ok(h) { .Some(h) } else { .None }
+}
+/// The loaded blade alone, as the canvas would see it.
+fn held_blade(c: paint.Canvas, tubes: paint.Palette, load: paint.Paint, blade: f32, full: f32, v: View) -> Picture needs { std.tasks.Tasks } fails { Trouble } {
+    let len = 2.0 * blade
+    let wide = blade + 12.0
+    let h = wide + 20.0
+    let on = tubes.switches()
+    on.glaze_film = c.on.glaze_film
+    let b = paint.Canvas.new(paint.umax(c.f.full_w, 16), 1000.0 / h, paint.hex_rgb(0x9aa0a6), .None, on)
+    b.set_size_mm(1000.0 * c.mm_per_unit)
+    let k = paint.Knife.new(blade)
+    k.load(load, full)
+    b.knife(mut k, [paint.pt(10.0, h / 2.0), paint.pt(50.0 + len, h / 2.0)], paint.KnifePull { p0: 0.15, p1: 0.1, lift: 0.25 })
+    render_picture(b, View { crop: .Some([30.0, h / 2.0 - wide / 2.0, 30.0 + len, h / 2.0 + wide / 2.0]), value: v.value, squint: v.squint, light: v.light })?
+}
+/// The paint on a knife or in a pile that a global holds, how wide it is held and how full.
+fn Session.held_paint(q: Session, name: str) -> (paint.Paint, f32, f32) fails { Trouble } {
+    if q.painted_global(name) is .Some(v) { if v is .User { kind, id } {
+        if kind == PILE {
+            let r: Result<Pile, Trouble> = try {
+                let i = q.s.held.piles.find(id) catch { lua.LuaError { message, .. } => fail trouble(message) }
+                let board = q.s.p.board.clone()
+                // As a clean tool would find it.
+                let _: Result<(), Full> = try board.visit_last(q.s.held.piles.at[i].v.heap, 0.0)
+                q.s.projected(q.s.held.piles.at[i].v, board)
+            }
+            if r is .Ok(p) { return (p.paint(), 30.0, 1.0) }
+        }
+        if kind == KNIFE {
+            let r: Result<u64, lua.LuaError> = try q.s.p.tools.knives.find(id)
+            if r is .Ok(i) {
+                let k = q.s.p.tools.knives.at[i].v
+                if k.paint() is .Some(p) { return (p.clone(), k.width, paint.fclamp(k.fullness(), 0.0, 1.0)) }
+                fail trouble("look --hold $name: the knife is clean; load it first (k:load(pile))")
+            }
+        }
+    } }
+    let names: Vec<str> = []
+    for g in q.globals { if g.chunk > 0 && is_name(g.name) { if g.v is .User { kind, .. } { if kind == PILE || kind == KNIFE { names.push(g.name.clone()) } } } }
+    fail trouble("look --hold $name: no global of that name holds a knife or a pile (${if names.is_empty() { "there is none yet" } else { std.text.join(names, ", ") }})")
+}
+
+// ---- probing
+
+pub fn Worker.probe(mut w: Worker, args: [str]) -> str needs { std.tasks.Tasks } fails { Trouble } {
+    let usage = "probe: want --at x,y or --crop x0,y0,x1,y1 (canvas units)"
+    if args.len() != 2 { fail trouble(usage) }
+    let s = args[1].clone()
+    let (place, r): (str, [f32; 4]) = if args[0] == "--at" {
+        let .Some(p) = parse_finite(s, 2) else { fail trouble("probe: --at $s: want x,y in canvas units") }
+        ("at ${rust_f32(p[0])},${rust_f32(p[1])}", [p[0], p[1], p[0], p[1]])
+    } else if args[0] == "--crop" {
+        let .Some(p) = parse_finite(s, 4) else { fail trouble("probe: --crop $s: want x0,y0,x1,y1 in canvas units (opposite corners)") }
+        ("over ${rust_f32(p[0])},${rust_f32(p[1])},${rust_f32(p[2])},${rust_f32(p[3])}", sorted_crop(p))
+    } else { fail trouble(usage) }
+    w.need_canvas()?
+    let f = w.q.s.canvas.f
+    if canvas_point(w.q.s.canvas, paint.pt(r[0], r[1])) is .None || canvas_point(w.q.s.canvas, paint.pt(r[2], r[3])) is .None {
+        fail trouble("probe: $place is outside the canvas (0,0 to ${rust_f32((f.width() * 100.0).round() / 100.0)},${rust_f32((f.height() * 100.0).round() / 100.0)})")
+    }
+    let x0 = paint.umin((r[0] * f.scale).floor().to_u64().saturating_sub(f.x0), f.w - 1)
+    let y0 = paint.umin((r[1] * f.scale).floor().to_u64().saturating_sub(f.y0), f.h - 1)
+    let box = paint.Rect.of(x0, y0, paint.uclamp((r[2] * f.scale).ceil().to_u64().saturating_sub(f.x0), x0 + 1, f.w), paint.uclamp((r[3] * f.scale).ceil().to_u64().saturating_sub(f.y0), y0 + 1, f.h))
+    w.q.s.prepare(false)
+    let lit = w.q.s.optics[0].lit_region(box, GALLERY_LIGHT.0, GALLERY_LIGHT.1, 1.0)
+    let plain: [f64; 3] = [0.0; 3]
+    let lamp: [f64; 3] = [0.0; 3]
+    let counts: [u64; 4] = [0; 4]
+    let k: u64 = 0
+    for y in box.y0..box.y1 {
+        for x in box.x0..box.x1 {
+            let i = y * f.w + x
+            for q in 0..3 { plain[q] += w.q.s.optics[0].color()[i][q].to_f64(); lamp[q] += lit[k][q].to_f64() }
+            counts[stage_index(w.q.s.canvas.stage_at_index(i))] += 1
+            k += 1
+        }
+    }
+    let names = ["open", "setting", "tacky", "dry"]
+    let drying: Vec<str> = []
+    for i in 0..4 { if counts[i] > 0 { drying.push(if k == 1 { names[i].clone() } else { "${names[i]} ${rust_f64((100.0 * counts[i].to_f64() / k.to_f64()).round())}%" }) } }
+    let what = if k == 1 { place } else { "$place, averaged over ${box.w()} x ${box.h()} pixels" }
+    "$what\ncolor ${probe_color(plain, k)}\nin gallery light ${probe_color(lamp, k)}\ndrying: ${std.text.join(drying, ", ")}\n"
+}
+fn probe_color(sum: [f64; 3], n: u64) -> str {
+    let c: [f64; 3] = [sum[0] / n.to_f64(), sum[1] / n.to_f64(), sum[2] / n.to_f64()]
+    "${srgb8(c[0].to_f32())},${srgb8(c[1].to_f32())},${srgb8(c[2].to_f32())} · value ${srgb8((0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).to_f32())}"
+}

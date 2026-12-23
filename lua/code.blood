@@ -1,0 +1,771 @@
+/// The code generator (lcode.c): turns expressions into register instructions.
+namespace lua
+
+pub const NO_JUMP: i32 = -1
+pub const VVOID: u8 = 0
+pub const VNIL: u8 = 1
+pub const VTRUE: u8 = 2
+pub const VFALSE: u8 = 3
+pub const VK: u8 = 4
+pub const VKFLT: u8 = 5
+pub const VKINT: u8 = 6
+pub const VKSTR: u8 = 7
+pub const VNONRELOC: u8 = 8
+pub const VLOCAL: u8 = 9
+pub const VVARGVAR: u8 = 10
+pub const VGLOBAL: u8 = 11
+pub const VUPVAL: u8 = 12
+pub const VCONST: u8 = 13
+pub const VINDEXED: u8 = 14
+pub const VVARGIND: u8 = 15
+pub const VINDEXUP: u8 = 16
+pub const VINDEXI: u8 = 17
+pub const VINDEXSTR: u8 = 18
+pub const VJMP: u8 = 19
+pub const VRELOC: u8 = 20
+pub const VCALL: u8 = 21
+pub const VVARARG: u8 = 22
+
+/// An expression not yet in its final place (lparser.h `expdesc`).
+@derive(Copy)
+pub struct Exp {
+    pub k: u8
+    pub info: i32
+    /// The number of `VKINT` and `VKFLT`, the `Str` of `VKSTR`.
+    pub v: Value
+    /// Indexed: table register or upvalue, key, whether read only, key's constant or -1.
+    pub tab: i32
+    pub idx: i32
+    pub ro: bool
+    pub key: i32
+    /// Local: register and index among the active variables.
+    pub reg: i32
+    pub var: i32
+    /// Jumps out when true, and when false.
+    pub t: i32
+    pub f: i32
+}
+pub fn exp_of(k: u8, info: i32) -> Exp { Exp { k, info, v: .Nil, tab: 0, idx: 0, ro: false, key: -1, reg: 0, var: 0, t: NO_JUMP, f: NO_JUMP } }
+pub fn exp_str(s: u32) -> Exp { Exp { v: .Str(s), ..exp_of(VKSTR, 0) } }
+pub fn Exp.jumps(e: Exp) -> bool { e.t != e.f }
+pub fn Exp.is_num(e: Exp) -> bool { !e.jumps() && (e.k == VKINT || e.k == VKFLT) }
+pub fn Exp.multi(e: Exp) -> bool { e.k == VCALL || e.k == VVARARG }
+pub fn Exp.indexed(e: Exp) -> bool { e.k >= VINDEXED && e.k <= VINDEXSTR }
+
+// binary operators, in the order of their opcodes and metamethods
+pub const OPR_ADD: u32 = 0
+pub const OPR_SUB: u32 = 1
+pub const OPR_MUL: u32 = 2
+pub const OPR_MOD: u32 = 3
+pub const OPR_POW: u32 = 4
+pub const OPR_DIV: u32 = 5
+pub const OPR_IDIV: u32 = 6
+pub const OPR_BAND: u32 = 7
+pub const OPR_BOR: u32 = 8
+pub const OPR_BXOR: u32 = 9
+pub const OPR_SHL: u32 = 10
+pub const OPR_SHR: u32 = 11
+pub const OPR_CONCAT: u32 = 12
+pub const OPR_EQ: u32 = 13
+pub const OPR_LT: u32 = 14
+pub const OPR_LE: u32 = 15
+pub const OPR_NE: u32 = 16
+pub const OPR_GT: u32 = 17
+pub const OPR_GE: u32 = 18
+pub const OPR_AND: u32 = 19
+pub const OPR_OR: u32 = 20
+pub const OPR_NONE: u32 = 21
+pub const OPR_MINUS: u32 = 0
+pub const OPR_BNOT: u32 = 1
+pub const OPR_NOT: u32 = 2
+pub const OPR_LEN: u32 = 3
+
+pub fn Compiler.limit(mut c: Compiler, v: i32, most: i32, what: str) fails { SyntaxError } {
+    if v > most {
+        let place = if c.f.line == 0 { "main function" } else { "function at line ${c.f.line}" }
+        fail c.error("too many $what (limit is $most) in $place")
+    }
+}
+
+pub fn Compiler.pc(c: Compiler) -> i32 { c.f.code.len().to_i32() }
+pub fn Compiler.emit(mut c: Compiler, i: u32) -> i32 {
+    c.f.code.push(i)
+    c.f.lines.push(c.last_line)
+    c.pc() - 1
+}
+pub fn Compiler.emit_abc(mut c: Compiler, op: u32, a: i32, b: i32, d: i32) -> i32 { c.emit(i_abck(op, a, b, d, false)) }
+pub fn Compiler.fix_line(mut c: Compiler, line: u32) {
+    let n = c.f.lines.len()
+    c.f.lines[n - 1] = line
+}
+/// The last instruction, unless a jump may land after it.
+priv fn Compiler.previous(c: Compiler) -> u32 { if c.pc() > c.f.last_target { c.f.code[(c.pc() - 1).to_u64()] } else { 0xffffffff } }
+priv fn Compiler.set_previous(mut c: Compiler, i: u32) {
+    let n = c.f.code.len()
+    c.f.code[n - 1] = i
+}
+pub fn Compiler.load_nil(mut c: Compiler, from: i32, n: i32) {
+    let first = from
+    let l = from + n - 1
+    let p = c.previous()
+    if i_op(p) == OP_LOADNIL {
+        let pf = i_a(p).to_i32()
+        let pl = pf + i_b(p).to_i32()
+        if (pf <= first && first <= pl + 1) || (first <= pf && pf <= l + 1) {
+            if pf < first { first = pf }
+            if pl > l { l = pl }
+            c.set_previous(i_set_b(i_set_a(p, first), l - first))
+            return
+        }
+    }
+    let _ = c.emit_abc(OP_LOADNIL, first, n - 1, 0)
+}
+priv fn Compiler.jump_of(c: Compiler, pc: i32) -> i32 {
+    let j = i_sj(c.f.code[pc.to_u64()])
+    if j == NO_JUMP { NO_JUMP } else { pc + 1 + j }
+}
+priv fn Compiler.fix_jump(mut c: Compiler, pc: i32, dest: i32) fails { SyntaxError } {
+    let off = dest - (pc + 1)
+    if off < 0 - OFFSET_SJ || off > OFFSET_SJ + 1 { fail c.error("control structure too long") }
+    c.f.code[pc.to_u64()] = i_set_sj(c.f.code[pc.to_u64()], off)
+}
+pub fn Compiler.join(mut c: Compiler, mut l1: i32, l2: i32) fails { SyntaxError } {
+    if l2 == NO_JUMP { return }
+    if l1 == NO_JUMP {
+        l1 = l2
+        return
+    }
+    let list = l1
+    while true {
+        let next = c.jump_of(list)
+        if next == NO_JUMP { break }
+        list = next
+    }
+    c.fix_jump(list, l2)?
+}
+pub fn Compiler.jump(mut c: Compiler) -> i32 { c.emit(i_set_sj(OP_JMP, NO_JUMP)) }
+pub fn Compiler.ret(mut c: Compiler, first: i32, n: i32) fails { SyntaxError } {
+    c.limit(n + 1, MAX_ARG_B, "returns")?
+    let _ = c.emit_abc(if n == 0 { OP_RETURN0 } else if n == 1 { OP_RETURN1 } else { OP_RETURN }, first, n + 1, 0)
+}
+priv fn Compiler.cond_jump(mut c: Compiler, op: u32, a: i32, b: i32, d: i32, k: bool) -> i32 {
+    let _ = c.emit(i_abck(op, a, b, d, k))
+    c.jump()
+}
+pub fn Compiler.label_here(mut c: Compiler) -> i32 {
+    c.f.last_target = c.pc()
+    c.pc()
+}
+/// Where the test deciding a jump is.
+priv fn Compiler.jump_control(c: Compiler, pc: i32) -> u64 {
+    let p = pc.to_u64()
+    if pc >= 1 && op_tests(i_op(c.f.code[p - 1])) { p - 1 } else { p }
+}
+priv fn Compiler.patch_test(mut c: Compiler, node: i32, reg: i32) -> bool {
+    let p = c.jump_control(node)
+    let i = c.f.code[p]
+    if i_op(i) != OP_TESTSET { return false }
+    c.f.code[p] = if reg != NO_REG && reg != i_b(i).to_i32() { i_set_a(i, reg) } else { i_abck(OP_TEST, i_b(i).to_i32(), 0, 0, i_k(i)) }
+    true
+}
+priv fn Compiler.drop_values(mut c: Compiler, list: i32) {
+    let l = list
+    while l != NO_JUMP {
+        let _ = c.patch_test(l, NO_REG)
+        l = c.jump_of(l)
+    }
+}
+priv fn Compiler.patch_aux(mut c: Compiler, list: i32, vtarget: i32, reg: i32, dtarget: i32) fails { SyntaxError } {
+    let l = list
+    while l != NO_JUMP {
+        let next = c.jump_of(l)
+        c.fix_jump(l, if c.patch_test(l, reg) { vtarget } else { dtarget })?
+        l = next
+    }
+}
+pub fn Compiler.patch(mut c: Compiler, list: i32, target: i32) fails { SyntaxError } { c.patch_aux(list, target, NO_REG, target)? }
+pub fn Compiler.patch_here(mut c: Compiler, list: i32) fails { SyntaxError } {
+    let h = c.label_here()
+    c.patch(list, h)?
+}
+priv fn Compiler.load_k(mut c: Compiler, reg: i32, k: i32) -> i32 {
+    if k <= MAX_ARG_BX { return c.emit(i_abx(OP_LOADK, reg, k)) }
+    let p = c.emit(i_abx(OP_LOADKX, reg, 0))
+    let _ = c.emit(OP_EXTRAARG | k.to_u32() << 7)
+    p
+}
+pub fn Compiler.check_stack(mut c: Compiler, n: i32) fails { SyntaxError } {
+    let want = c.f.free + n
+    if want > c.f.max_stack {
+        c.limit(want, NO_REG, "registers")?
+        c.f.max_stack = want
+    }
+}
+pub fn Compiler.reserve(mut c: Compiler, n: i32) fails { SyntaxError } {
+    c.check_stack(n)?
+    c.f.free += n
+}
+priv fn Compiler.free_reg(mut c: Compiler, reg: i32) { if reg >= c.nvarstack() { c.f.free -= 1 } }
+priv fn Compiler.free_regs(mut c: Compiler, a: i32, b: i32) {
+    c.free_reg(if a > b { a } else { b })
+    c.free_reg(if a > b { b } else { a })
+}
+priv fn Compiler.free_exp(mut c: Compiler, e: Exp) { if e.k == VNONRELOC { c.free_reg(e.info) } }
+priv fn Compiler.free_exps(mut c: Compiler, a: Exp, b: Exp) { c.free_regs(if a.k == VNONRELOC { a.info } else { -1 }, if b.k == VNONRELOC { b.info } else { -1 }) }
+
+priv fn Compiler.add_k(mut c: Compiler, v: Value) -> i32 {
+    c.f.k.push(v)
+    c.f.k.len().to_i32() - 1
+}
+pub fn Compiler.k_of(mut c: Compiler, v: Value) -> i32 {
+    match v {
+        .Str(s) => {
+            if c.f.k_str.lookup(s) is .Some(i) { return i.to_i32() }
+            let i = c.add_k(v)
+            c.f.k_str.insert(s, i.to_u32())
+            i
+        }
+        .Int(n) => {
+            if c.f.k_at.lookup(n.to_u64()) is .Some(i) && value_same(c.f.k[i], v) { return i.to_i32() }
+            let i = c.add_k(v)
+            c.f.k_at.insert(n.to_u64(), i.to_u32())
+            i
+        }
+        .Num(x) => {
+            if c.f.k_at.lookup(x.to_bits()) is .Some(i) && c.f.k[i] is .Num(y) && y.to_bits() == x.to_bits() { return i.to_i32() }
+            let i = c.add_k(v)
+            c.f.k_at.insert(x.to_bits(), i.to_u32())
+            i
+        }
+        _ => {
+            let at: u64 = if v is .Bool(b) { if b { 1 } else { 2 } } else { 0 }
+            if c.f.k_other[at] < 0 { c.f.k_other[at] = c.add_k(v) }
+            c.f.k_other[at]
+        }
+    }
+}
+priv fn fits_c(i: i64) -> bool { i >= -127 && i <= 128 }
+priv fn fits_bx(i: i64) -> bool { i >= -65535 && i <= 65536 }
+pub fn Compiler.load_int(mut c: Compiler, reg: i32, i: i64) {
+    if fits_bx(i) { let _ = c.emit(i_abx(OP_LOADI, reg, i.to_i32() + OFFSET_SBX)) } else {
+        let k = c.k_of(.Int(i))
+        let _ = c.load_k(reg, k)
+    }
+}
+priv fn Compiler.load_float(mut c: Compiler, reg: i32, x: f64) {
+    if exact_int(x) is .Some(i) && fits_bx(i) && !(i == 0 && x.to_bits() != 0) { let _ = c.emit(i_abx(OP_LOADF, reg, i.to_i32() + OFFSET_SBX)) } else {
+        let k = c.k_of(.Num(x))
+        let _ = c.load_k(reg, k)
+    }
+}
+pub fn Compiler.check_global_new(mut c: Compiler, e0: Exp, k: i32, line: u32) fails { SyntaxError } {
+    let e = e0
+    let _ = c.to_any_reg(mut e)?
+    c.fix_line(line)
+    let _ = c.emit(i_abx(OP_ERRNNIL, e.info, if k >= MAX_ARG_BX { 0 } else { k + 1 }))
+    c.fix_line(line)
+    c.free_exp(e)
+}
+/// The value of an expression that is a constant; `None` otherwise.
+pub fn Compiler.const_of(c: Compiler, e: Exp) -> Option<Value> {
+    if e.jumps() { return .None }
+    if e.k == VFALSE { .Some(.Bool(false)) } else if e.k == VTRUE { .Some(.Bool(true)) } else if e.k == VNIL { .Some(.Nil) }
+    else if e.k == VKSTR || e.k == VKINT || e.k == VKFLT { .Some(e.v) }
+    else if e.k == VCONST { .Some(c.vars[e.info.to_u64()].value) } else { .None }
+}
+priv fn Compiler.exp_code(c: Compiler, e: Exp) -> u32 { c.f.code[e.info.to_u64()] }
+priv fn Compiler.set_exp_code(mut c: Compiler, e: Exp, i: u32) { c.f.code[e.info.to_u64()] = i }
+pub fn Compiler.set_returns(mut c: Compiler, e: Exp, n: i32) fails { SyntaxError } {
+    c.limit(n + 1, MAX_ARG_C, "multiple results")?
+    let i = i_set_c(c.exp_code(e), n + 1)
+    if e.k == VCALL { c.set_exp_code(e, i) } else {
+        c.set_exp_code(e, i_set_a(i, c.f.free))
+        c.reserve(1)?
+    }
+}
+pub fn Compiler.set_one_ret(mut c: Compiler, mut e: Exp) {
+    if e.k == VCALL {
+        e.k = VNONRELOC
+        e.info = i_a(c.exp_code(e)).to_i32()
+    } else if e.k == VVARARG {
+        c.set_exp_code(e, i_set_c(c.exp_code(e), 2))
+        e.k = VRELOC
+    }
+}
+pub fn Compiler.discharge_vars(mut c: Compiler, mut e: Exp) {
+    let k = e.k
+    if k == VCONST {
+        let v = c.vars[e.info.to_u64()].value
+        e.v = v
+        e.k = match v { .Int(_) => VKINT, .Num(_) => VKFLT, .Bool(b) => if b { VTRUE } else { VFALSE }, .Str(_) => VKSTR, _ => VNIL }
+    } else if k == VVARGVAR || k == VLOCAL {
+        if k == VVARGVAR { c.f.flag |= PF_VARARG_TABLE }
+        e.info = e.reg
+        e.k = VNONRELOC
+    } else if k == VUPVAL {
+        e.info = c.emit_abc(OP_GETUPVAL, 0, e.info, 0)
+        e.k = VRELOC
+    } else if k == VINDEXUP {
+        e.info = c.emit_abc(OP_GETTABUP, 0, e.tab, e.idx)
+        e.k = VRELOC
+    } else if k == VINDEXI || k == VINDEXSTR {
+        c.free_reg(e.tab)
+        e.info = c.emit_abc(if k == VINDEXI { OP_GETI } else { OP_GETFIELD }, 0, e.tab, e.idx)
+        e.k = VRELOC
+    } else if k == VINDEXED || k == VVARGIND {
+        c.free_regs(e.tab, e.idx)
+        e.info = c.emit_abc(if k == VINDEXED { OP_GETTABLE } else { OP_GETVARG }, 0, e.tab, e.idx)
+        e.k = VRELOC
+    } else if k == VVARARG || k == VCALL { c.set_one_ret(mut e) }
+}
+priv fn Compiler.discharge_to(mut c: Compiler, mut e: Exp, reg: i32) {
+    c.discharge_vars(mut e)
+    let k = e.k
+    if k == VNIL { c.load_nil(reg, 1) }
+    else if k == VFALSE { let _ = c.emit_abc(OP_LOADFALSE, reg, 0, 0) }
+    else if k == VTRUE { let _ = c.emit_abc(OP_LOADTRUE, reg, 0, 0) }
+    else if k == VKSTR {
+        let i = c.k_of(e.v)
+        let _ = c.load_k(reg, i)
+    }
+    else if k == VK { let _ = c.load_k(reg, e.info) }
+    else if k == VKFLT { if e.v is .Num(x) { c.load_float(reg, x) } }
+    else if k == VKINT { if e.v is .Int(x) { c.load_int(reg, x) } }
+    else if k == VRELOC { c.set_exp_code(e, i_set_a(c.exp_code(e), reg)) }
+    else if k == VNONRELOC { if reg != e.info { let _ = c.emit_abc(OP_MOVE, reg, e.info, 0) } }
+    else { return }
+    e.info = reg
+    e.k = VNONRELOC
+}
+priv fn Compiler.discharge_any(mut c: Compiler, mut e: Exp) fails { SyntaxError } {
+    if e.k != VNONRELOC {
+        c.reserve(1)?
+        c.discharge_to(mut e, c.f.free - 1)
+    }
+}
+priv fn Compiler.need_value(c: Compiler, list: i32) -> bool {
+    let l = list
+    while l != NO_JUMP {
+        if i_op(c.f.code[c.jump_control(l)]) != OP_TESTSET { return true }
+        l = c.jump_of(l)
+    }
+    false
+}
+priv fn Compiler.exp_to_reg(mut c: Compiler, mut e: Exp, reg: i32) fails { SyntaxError } {
+    c.discharge_to(mut e, reg)
+    if e.k == VJMP { c.join(mut e.t, e.info)? }
+    if e.jumps() {
+        let p_f = NO_JUMP
+        let p_t = NO_JUMP
+        if c.need_value(e.t) || c.need_value(e.f) {
+            let fj = if e.k == VJMP { NO_JUMP } else { c.jump() }
+            let _ = c.label_here()
+            p_f = c.emit_abc(OP_LFALSESKIP, reg, 0, 0)
+            let _ = c.label_here()
+            p_t = c.emit_abc(OP_LOADTRUE, reg, 0, 0)
+            c.patch_here(fj)?
+        }
+        let last = c.label_here()
+        c.patch_aux(e.f, last, reg, p_f)?
+        c.patch_aux(e.t, last, reg, p_t)?
+    }
+    e.f = NO_JUMP
+    e.t = NO_JUMP
+    e.info = reg
+    e.k = VNONRELOC
+}
+pub fn Compiler.to_next_reg(mut c: Compiler, mut e: Exp) fails { SyntaxError } {
+    c.discharge_vars(mut e)
+    c.free_exp(e)
+    c.reserve(1)?
+    c.exp_to_reg(mut e, c.f.free - 1)?
+}
+pub fn Compiler.to_any_reg(mut c: Compiler, mut e: Exp) -> i32 fails { SyntaxError } {
+    c.discharge_vars(mut e)
+    if e.k == VNONRELOC {
+        if !e.jumps() { return e.info }
+        if e.info >= c.nvarstack() {
+            c.exp_to_reg(mut e, e.info)?
+            return e.info
+        }
+    }
+    c.to_next_reg(mut e)?
+    e.info
+}
+pub fn Compiler.to_any_reg_up(mut c: Compiler, mut e: Exp) fails { SyntaxError } {
+    if (e.k != VUPVAL && e.k != VVARGVAR) || e.jumps() { let _ = c.to_any_reg(mut e)? }
+}
+pub fn Compiler.to_val(mut c: Compiler, mut e: Exp) fails { SyntaxError } {
+    if e.k == VJMP || e.jumps() { let _ = c.to_any_reg(mut e)? } else { c.discharge_vars(mut e) }
+}
+/// Makes `e` a constant with a small index, if it can be one.
+priv fn Compiler.to_k(mut c: Compiler, mut e: Exp) -> bool {
+    if e.jumps() { return false }
+    let info: i32 = -1
+    if e.k == VTRUE { info = c.k_of(.Bool(true)) } else if e.k == VFALSE { info = c.k_of(.Bool(false)) } else if e.k == VNIL { info = c.k_of(.Nil) }
+    else if e.k == VKINT || e.k == VKFLT || e.k == VKSTR { info = c.k_of(e.v) } else if e.k == VK { info = e.info } else { return false }
+    if info > MAX_ARG_B { return false }
+    e.k = VK
+    e.info = info
+    true
+}
+priv fn Compiler.to_rk(mut c: Compiler, mut e: Exp) -> bool fails { SyntaxError } {
+    if c.to_k(mut e) { return true }
+    let _ = c.to_any_reg(mut e)?
+    false
+}
+priv fn Compiler.emit_store(mut c: Compiler, op: u32, a: i32, b: i32, mut e: Exp) fails { SyntaxError } {
+    let k = c.to_rk(mut e)?
+    let _ = c.emit(i_abck(op, a, b, e.info, k))
+}
+pub fn Compiler.store(mut c: Compiler, v: Exp, e0: Exp) fails { SyntaxError } {
+    let e = e0
+    if v.k == VLOCAL {
+        c.free_exp(e)
+        c.exp_to_reg(mut e, v.reg)?
+        return
+    }
+    if v.k == VUPVAL {
+        let r = c.to_any_reg(mut e)?
+        let _ = c.emit_abc(OP_SETUPVAL, r, v.info, 0)
+    } else if v.k == VINDEXUP { c.emit_store(OP_SETTABUP, v.tab, v.idx, mut e)? }
+    else if v.k == VINDEXI { c.emit_store(OP_SETI, v.tab, v.idx, mut e)? }
+    else if v.k == VINDEXSTR { c.emit_store(OP_SETFIELD, v.tab, v.idx, mut e)? }
+    else {
+        if v.k == VVARGIND { c.f.flag |= PF_VARARG_TABLE }
+        c.emit_store(OP_SETTABLE, v.tab, v.idx, mut e)?
+    }
+    c.free_exp(e)
+}
+priv fn Compiler.negate(mut c: Compiler, e: Exp) {
+    let p = c.jump_control(e.info)
+    c.f.code[p] = c.f.code[p] ^ 32768
+}
+priv fn Compiler.jump_on(mut c: Compiler, mut e: Exp, cond: bool) -> i32 fails { SyntaxError } {
+    if e.k == VRELOC {
+        let i = c.exp_code(e)
+        if i_op(i) == OP_NOT {
+            let _ = c.f.code.try_pop()
+            let _ = c.f.lines.try_pop()
+            return c.cond_jump(OP_TEST, i_b(i).to_i32(), 0, 0, !cond)
+        }
+    }
+    c.discharge_any(mut e)?
+    c.free_exp(e)
+    c.cond_jump(OP_TESTSET, NO_REG, e.info, 0, cond)
+}
+pub fn Compiler.go_if_true(mut c: Compiler, mut e: Exp) fails { SyntaxError } {
+    c.discharge_vars(mut e)
+    let pc = NO_JUMP
+    if e.k == VJMP {
+        c.negate(e)
+        pc = e.info
+    } else if !((e.k >= VK && e.k <= VKSTR) || e.k == VTRUE) { pc = c.jump_on(mut e, false)? }
+    c.join(mut e.f, pc)?
+    c.patch_here(e.t)?
+    e.t = NO_JUMP
+}
+priv fn Compiler.go_if_false(mut c: Compiler, mut e: Exp) fails { SyntaxError } {
+    c.discharge_vars(mut e)
+    let pc = if e.k == VJMP { e.info } else if e.k == VNIL || e.k == VFALSE { NO_JUMP } else { c.jump_on(mut e, true)? }
+    c.join(mut e.t, pc)?
+    c.patch_here(e.f)?
+    e.f = NO_JUMP
+}
+priv fn Compiler.code_not(mut c: Compiler, mut e: Exp) fails { SyntaxError } {
+    if e.k == VNIL || e.k == VFALSE { e.k = VTRUE }
+    else if (e.k >= VK && e.k <= VKSTR) || e.k == VTRUE { e.k = VFALSE }
+    else if e.k == VJMP { c.negate(e) }
+    else {
+        c.discharge_any(mut e)?
+        c.free_exp(e)
+        e.info = c.emit_abc(OP_NOT, 0, e.info, 0)
+        e.k = VRELOC
+    }
+    let t = e.f
+    e.f = e.t
+    e.t = t
+    c.drop_values(e.f)
+    c.drop_values(e.t)
+}
+priv fn Compiler.is_k_str(c: Compiler, e: Exp) -> bool {
+    if e.k != VK || e.jumps() || e.info > MAX_ARG_B { return false }
+    if c.f.k[e.info.to_u64()] is .Str(s) { c.ss.objs[s].len <= SHORT_LEN } else { false }
+}
+priv fn small_int(e: Exp) -> Option<i64> { if e.k == VKINT && !e.jumps() && e.v is .Int(i) { .Some(i) } else { .None } }
+/// A small number that fits in an instruction: its value there, and whether it was a float.
+priv fn small_num(e: Exp) -> Option<(i32, bool)> {
+    if e.jumps() { return .None }
+    if e.k == VKINT && e.v is .Int(i) && fits_c(i) { return .Some((i.to_i32() + OFFSET_SC, false)) }
+    if e.k == VKFLT && e.v is .Num(x) && exact_int(x) is .Some(i) && fits_c(i) { return .Some((i.to_i32() + OFFSET_SC, true)) }
+    .None
+}
+pub fn Compiler.self_call(mut c: Compiler, mut e: Exp, key0: Exp) fails { SyntaxError } {
+    let key = key0
+    let _ = c.to_any_reg(mut e)?
+    let reg = e.info
+    c.free_exp(e)
+    let base = c.f.free
+    e.info = base
+    e.k = VNONRELOC
+    c.reserve(2)?
+    let short = if key.v is .Str(s) { c.ss.objs[s].len <= SHORT_LEN } else { false }
+    if short && c.to_k(mut key) { let _ = c.emit_abc(OP_SELF, base, reg, key.info) } else {
+        let _ = c.to_any_reg(mut key)?
+        let _ = c.emit_abc(OP_MOVE, base + 1, reg, 0)
+        let _ = c.emit_abc(OP_GETTABLE, base, reg, key.info)
+    }
+    c.free_exp(key)
+}
+/// Makes `t` stand for `t[k]`.
+pub fn Compiler.index(mut c: Compiler, mut t: Exp, k0: Exp) fails { SyntaxError } {
+    let k = k0
+    let key: i32 = -1
+    if k.k == VKSTR {
+        key = c.k_of(k.v)
+        k.info = key
+        k.k = VK
+    }
+    if t.k == VUPVAL && !c.is_k_str(k) { let _ = c.to_any_reg(mut t)? }
+    if t.k == VUPVAL {
+        t.tab = t.info
+        t.idx = k.info
+        t.k = VINDEXUP
+    } else if t.k == VVARGVAR {
+        let r = c.to_any_reg(mut k)?
+        t.tab = t.reg
+        t.idx = r
+        t.k = VVARGIND
+    } else {
+        t.tab = if t.k == VLOCAL { t.reg } else { t.info }
+        if c.is_k_str(k) {
+            t.idx = k.info
+            t.k = VINDEXSTR
+        } else if small_int(k) is .Some(i) && i >= 0 && i <= 255 {
+            t.idx = i.to_i32()
+            t.k = VINDEXI
+        } else {
+            t.idx = c.to_any_reg(mut k)?
+            t.k = VINDEXED
+        }
+    }
+    t.key = key
+    t.ro = false
+}
+/// Does an operation on two number constants now, unless it could fail or give NaN or 0.0.
+priv fn fold(tm: u32, mut e: Exp, o: Exp) -> bool {
+    if !e.is_num() || !o.is_num() { return false }
+    if tm == TM_DIV || tm == TM_IDIV || tm == TM_MOD { if num_of(o.v) == 0.0 { return false } }
+    match raw_arith(tm, e.v, o.v) {
+        .Some(r) => {
+            if r is .Num(x) {
+                if x.is_nan() || x == 0.0 { return false }
+                e.k = VKFLT
+            } else { e.k = VKINT }
+            e.v = r
+            true
+        }
+        .None => false
+    }
+}
+priv fn Compiler.finish_bin(mut c: Compiler, mut a: Exp, b: Exp, op: u32, v2: i32, flip: bool, line: u32, mm: u32, tm: u32) fails { SyntaxError } {
+    let v1 = c.to_any_reg(mut a)?
+    let pc = c.emit_abc(op, 0, v1, v2)
+    c.free_exps(a, b)
+    a.info = pc
+    a.k = VRELOC
+    c.fix_line(line)
+    let _ = c.emit(i_abck(mm, v1, v2, tm.to_i32(), flip))
+    c.fix_line(line)
+}
+priv fn Compiler.bin_regs(mut c: Compiler, opr: u32, mut a: Exp, mut b: Exp, line: u32) fails { SyntaxError } {
+    let v2 = c.to_any_reg(mut b)?
+    c.finish_bin(mut a, b, OP_ADD + opr, v2, false, line, OP_MMBIN, TM_ADD + opr)?
+}
+priv fn Compiler.bin_small(mut c: Compiler, op: u32, mut a: Exp, b: Exp, flip: bool, line: u32, tm: u32) fails { SyntaxError } {
+    let v2 = if b.v is .Int(i) { i.to_i32() + OFFSET_SC } else { 0 }
+    c.finish_bin(mut a, b, op, v2, flip, line, OP_MMBINI, tm)?
+}
+priv fn Compiler.bin_neg(mut c: Compiler, mut a: Exp, b: Exp, op: u32, line: u32, tm: u32) -> bool fails { SyntaxError } {
+    let .Some(i) = small_int(b) else { return false }
+    if !(fits_c(i) && fits_c(0 - i)) { return false }
+    let v = i.to_i32()
+    c.finish_bin(mut a, b, op, OFFSET_SC - v, false, line, OP_MMBINI, tm)?
+    c.set_previous(i_set_b(c.f.code[c.f.code.len() - 1], v + OFFSET_SC))
+    true
+}
+priv fn Compiler.bin_arith(mut c: Compiler, opr: u32, mut a: Exp, mut b: Exp, flip: bool, line: u32, only_int: bool) fails { SyntaxError } {
+    if (if only_int { b.k == VKINT } else { b.is_num() }) && c.to_k(mut b) {
+        c.finish_bin(mut a, b, OP_ADDK + opr, b.info, flip, line, OP_MMBINK, TM_ADD + opr)?
+        return
+    }
+    if flip {
+        let t = a
+        a = b
+        b = t
+    }
+    c.bin_regs(opr, mut a, mut b, line)?
+}
+priv fn Compiler.compare(mut c: Compiler, opr: u32, mut a: Exp, mut b: Exp) fails { SyntaxError } {
+    let r1: i32 = 0
+    let r2: i32 = 0
+    let isf = false
+    let op = OP_LT + (opr - OPR_LT)
+    if small_num(b) is .Some(s) {
+        r1 = c.to_any_reg(mut a)?
+        r2 = s.0
+        isf = s.1
+        op = OP_LTI + (opr - OPR_LT)
+    } else if small_num(a) is .Some(s) {
+        r1 = c.to_any_reg(mut b)?
+        r2 = s.0
+        isf = s.1
+        op = OP_GTI + (opr - OPR_LT)
+    } else {
+        r1 = c.to_any_reg(mut a)?
+        r2 = c.to_any_reg(mut b)?
+    }
+    c.free_exps(a, b)
+    a.info = c.cond_jump(op, r1, r2, if isf { 1 } else { 0 }, true)
+    a.k = VJMP
+}
+priv fn Compiler.compare_eq(mut c: Compiler, opr: u32, mut a: Exp, mut b: Exp) fails { SyntaxError } {
+    if a.k != VNONRELOC {
+        let t = a
+        a = b
+        b = t
+    }
+    let r1 = c.to_any_reg(mut a)?
+    let r2: i32 = 0
+    let isf = false
+    let op = OP_EQ
+    if small_num(b) is .Some(s) {
+        op = OP_EQI
+        r2 = s.0
+        isf = s.1
+    } else if c.to_rk(mut b)? {
+        op = OP_EQK
+        r2 = b.info
+    } else { r2 = c.to_any_reg(mut b)? }
+    c.free_exps(a, b)
+    a.info = c.cond_jump(op, r1, r2, if isf { 1 } else { 0 }, opr == OPR_EQ)
+    a.k = VJMP
+}
+pub fn Compiler.prefix(mut c: Compiler, opr: u32, mut e: Exp, line: u32) fails { SyntaxError } {
+    c.discharge_vars(mut e)
+    if opr == OPR_NOT {
+        c.code_not(mut e)?
+        return
+    }
+    if opr != OPR_LEN && fold(TM_UNM + opr, mut e, Exp { v: .Int(0), ..exp_of(VKINT, 0) }) { return }
+    let r = c.to_any_reg(mut e)?
+    c.free_exp(e)
+    e.info = c.emit_abc(if opr == OPR_MINUS { OP_UNM } else if opr == OPR_BNOT { OP_BNOT } else { OP_LEN }, 0, r, 0)
+    e.k = VRELOC
+    c.fix_line(line)
+}
+pub fn Compiler.infix(mut c: Compiler, opr: u32, mut e: Exp) fails { SyntaxError } {
+    c.discharge_vars(mut e)
+    if opr == OPR_AND { c.go_if_true(mut e)? }
+    else if opr == OPR_OR { c.go_if_false(mut e)? }
+    else if opr == OPR_CONCAT { c.to_next_reg(mut e)? }
+    else if opr <= OPR_SHR { if !e.is_num() { let _ = c.to_any_reg(mut e)? } }
+    else if opr == OPR_EQ || opr == OPR_NE { if !e.is_num() { let _ = c.to_rk(mut e)? } }
+    else if small_num(e) is .None { let _ = c.to_any_reg(mut e)? }
+}
+pub fn Compiler.posfix(mut c: Compiler, opr: u32, mut a: Exp, mut b: Exp, line: u32) fails { SyntaxError } {
+    c.discharge_vars(mut b)
+    if opr <= OPR_SHR && fold(TM_ADD + opr, mut a, b) { return }
+    if opr == OPR_AND {
+        c.join(mut b.f, a.f)?
+        a = b
+    } else if opr == OPR_OR {
+        c.join(mut b.t, a.t)?
+        a = b
+    } else if opr == OPR_CONCAT {
+        c.to_next_reg(mut b)?
+        let p = c.previous()
+        if i_op(p) == OP_CONCAT {
+            c.free_exp(b)
+            c.set_previous(i_set_b(i_set_a(p, a.info), i_b(p).to_i32() + 1))
+        } else {
+            let _ = c.emit_abc(OP_CONCAT, a.info, 2, 0)
+            c.free_exp(b)
+            c.fix_line(line)
+        }
+    } else if opr == OPR_ADD || opr == OPR_MUL {
+        let flip = a.is_num()
+        if flip {
+            let t = a
+            a = b
+            b = t
+        }
+        if opr == OPR_ADD && small_int(b) is .Some(i) && fits_c(i) { c.bin_small(OP_ADDI, mut a, b, flip, line, TM_ADD)? } else { c.bin_arith(opr, mut a, mut b, flip, line, false)? }
+    } else if opr == OPR_SUB { if !c.bin_neg(mut a, b, OP_ADDI, line, TM_SUB)? { c.bin_arith(opr, mut a, mut b, false, line, false)? } }
+    else if opr <= OPR_IDIV { c.bin_arith(opr, mut a, mut b, false, line, false)? }
+    else if opr <= OPR_BXOR {
+        let flip = a.k == VKINT
+        if flip {
+            let t = a
+            a = b
+            b = t
+        }
+        c.bin_arith(opr, mut a, mut b, flip, line, true)?
+    } else if opr == OPR_SHL {
+        if small_int(a) is .Some(i) && fits_c(i) {
+            let t = a
+            a = b
+            b = t
+            c.bin_small(OP_SHLI, mut a, b, true, line, TM_SHL)?
+        } else if !c.bin_neg(mut a, b, OP_SHRI, line, TM_SHL)? { c.bin_regs(opr, mut a, mut b, line)? }
+    } else if opr == OPR_SHR { if small_int(b) is .Some(i) && fits_c(i) { c.bin_small(OP_SHRI, mut a, b, false, line, TM_SHR)? } else { c.bin_regs(opr, mut a, mut b, line)? } }
+    else if opr == OPR_EQ || opr == OPR_NE { c.compare_eq(opr, mut a, mut b)? }
+    else if opr == OPR_GT || opr == OPR_GE {
+        let t = a
+        a = b
+        b = t
+        c.compare(opr - OPR_GT + OPR_LT, mut a, mut b)?
+    } else { c.compare(opr, mut a, mut b)? }
+}
+pub fn Compiler.table_size(mut c: Compiler, pc: i32, reg: i32, asize: i32, hsize: i32) {
+    let extra = asize / 1024
+    let h = if hsize != 0 { ceil_log2(hsize.to_u32()).to_i32() + 1 } else { 0 }
+    c.f.code[pc.to_u64()] = i_vabck(OP_NEWTABLE, reg, h, asize % 1024, extra > 0)
+    c.f.code[pc.to_u64() + 1] = OP_EXTRAARG | extra.to_u32() << 7
+}
+pub fn Compiler.set_list(mut c: Compiler, base: i32, had: i32, n: i32) {
+    if had <= MAX_ARG_VC { let _ = c.emit(i_vabck(OP_SETLIST, base, n, had, false)) } else {
+        let _ = c.emit(i_vabck(OP_SETLIST, base, n, had % 1024, true))
+        let _ = c.emit(OP_EXTRAARG | (had / 1024).to_u32() << 7)
+    }
+    c.f.free = base + 1
+}
+/// The last pass over a function: returns that must do more, and jumps to jumps.
+pub fn Compiler.finish(mut c: Compiler) fails { SyntaxError } {
+    if c.f.flag & PF_VARARG_TABLE != 0 { c.f.flag = PF_VARARG_TABLE }
+    let hidden = c.f.flag & PF_HIDDEN_ARGS != 0
+    for i in 0..c.f.code.len() {
+        let x = c.f.code[i]
+        let op = i_op(x)
+        if op == OP_RETURN0 || op == OP_RETURN1 {
+            if !(c.f.need_close || hidden) { continue }
+            x = i_set_op(x, OP_RETURN)
+            op = OP_RETURN
+        }
+        if op == OP_RETURN || op == OP_TAILCALL {
+            if c.f.need_close { x = i_set_k(x, true) }
+            if hidden { x = i_set_c(x, c.f.params.to_i32() + 1) }
+            c.f.code[i] = x
+        } else if op == OP_GETVARG { if !hidden { c.f.code[i] = i_set_op(x, OP_GETTABLE) } }
+        else if op == OP_VARARG { if !hidden { c.f.code[i] = i_set_k(x, true) } }
+        else if op == OP_JMP {
+            let to = i.to_i32()
+            for _ in 0..100 {
+                let j = c.f.code[to.to_u64()]
+                if i_op(j) != OP_JMP { break }
+                to += i_sj(j) + 1
+            }
+            c.fix_jump(i.to_i32(), to)?
+        }
+    }
+}

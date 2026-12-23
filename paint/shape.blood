@@ -1,0 +1,135 @@
+/// Vector shapes in canvas units, filled into masks.
+namespace paint
+
+/// Contours filled together, and parts filled one after another under them.
+pub struct Shape { pub path: Path, pub parts: Vec<Path> }
+
+pub fn Shape.new() -> Shape { Shape { path: Path {}, parts: [] } }
+pub fn Shape.move_to(mut s: Shape, x: f32, y: f32) { s.path.move_to(x, y) }
+pub fn Shape.line_to(mut s: Shape, x: f32, y: f32) { s.path.line_to(x, y) }
+pub fn Shape.quad_to(mut s: Shape, cx: f32, cy: f32, x: f32, y: f32) { s.path.quad_to(pt(cx, cy), pt(x, y)) }
+pub fn Shape.cubic_to(mut s: Shape, c1: Pt, c2: Pt, p: Pt) { s.path.cubic_to(c1, c2, p) }
+pub fn Shape.close(mut s: Shape) { s.path.close() }
+/// A box that can be drawn: numbers, and not inside out.
+priv fn shape_box(x: f32, y: f32, w: f32, h: f32) -> bool {
+    x.is_finite() && y.is_finite() && (w + x).is_finite() && (h + y).is_finite() && x <= w + x && y <= h + y && (w + x - x).is_finite() && (h + y - y).is_finite()
+}
+pub fn Shape.rect(mut s: Shape, x: f32, y: f32, w: f32, h: f32) {
+    if !shape_box(x, y, w, h) { return }
+    s.path.move_to(x, y)
+    s.path.line_to(w + x, y)
+    s.path.line_to(w + x, h + y)
+    s.path.line_to(x, h + y)
+    s.path.close()
+}
+pub fn Shape.ellipse(mut s: Shape, cx: f32, cy: f32, rx: f32, ry: f32) {
+    if shape_box(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry) { s.path.push_oval(cx - rx, cy - ry, 2.0 * rx + (cx - rx), 2.0 * ry + (cy - ry)) }
+}
+pub fn Shape.poly(mut s: Shape, pts: [Pt]) {
+    if pts.len() == 0 { return }
+    s.path.move_to(pts[0].x, pts[0].y)
+    for i in 1..pts.len() { s.path.line_to(pts[i].x, pts[i].y) }
+    s.path.close()
+}
+/// A closed curve through every point.
+pub fn Shape.smooth_poly(mut s: Shape, pts: [Pt]) {
+    let n = pts.len()
+    if n < 3 {
+        s.poly(pts)
+        return
+    }
+    s.path.move_to(pts[0].x, pts[0].y)
+    for i in 0..n {
+        let p0 = pts[(i + n - 1) % n]
+        let p1 = pts[i]
+        let p2 = pts[(i + 1) % n]
+        let p3 = pts[(i + 2) % n]
+        s.path.cubic_to(pt(p1.x + (p2.x - p0.x) / 6.0, p1.y + (p2.y - p0.y) / 6.0), pt(p2.x - (p3.x - p1.x) / 6.0, p2.y - (p3.y - p1.y) / 6.0), p2)
+    }
+    s.path.close()
+}
+/// Everything between a curve and `bottom`.
+pub fn Shape.below(mut s: Shape, curve: [Pt], bottom: f32) {
+    let n = curve.len()
+    if n < 2 { return }
+    s.path.move_to(curve[0].x, bottom)
+    for p in curve { s.path.line_to(p.x, p.y) }
+    s.path.line_to(curve[n - 1].x, bottom)
+    s.path.close()
+}
+/// A line of varying width with round ends and joints. The last width serves the points left over.
+pub fn Shape.ribbon(mut s: Shape, pts: [Pt], widths: [f32]) {
+    let n = pts.len()
+    if n < 2 { return }
+    for i in 0..n - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l = dx.hypot(dy)
+        if l < 1e-4 { continue }
+        let nx = -dy / l
+        let ny = dx / l
+        let ha = widths[umin(i, widths.len() - 1)] * 0.5
+        let hb = widths[umin(i + 1, widths.len() - 1)] * 0.5
+        let p = Path {}
+        p.move_to(a.x + nx * ha, a.y + ny * ha)
+        p.line_to(b.x + nx * hb, b.y + ny * hb)
+        p.line_to(b.x - nx * hb, b.y - ny * hb)
+        p.line_to(a.x - nx * ha, a.y - ny * ha)
+        p.close()
+        if p.is_drawn() { s.parts.push(move p) }
+    }
+    for i in 0..n {
+        let r = widths[umin(i, widths.len() - 1)] * 0.5
+        if r > 0.03 && shape_box(pts[i].x - r, pts[i].y - r, r + r, r + r) {
+            let p = Path {}
+            p.push_oval(pts[i].x - r, pts[i].y - r, r + r + (pts[i].x - r), r + r + (pts[i].y - r))
+            if p.is_drawn() { s.parts.push(move p) }
+        }
+    }
+}
+pub fn Shape.add(mut s: Shape, move other: Shape) {
+    let more = (move other).into_paths()
+    for p in move more { s.parts.push(move p) }
+}
+/// What there is to fill, in order.
+pub fn Shape.into_paths(move s: Shape) -> Vec<Path> {
+    let Shape { path, parts } = move s
+    if path.is_drawn() { parts.push(move path) }
+    parts
+}
+
+/// The canvas under a shape.
+pub fn Mask.from_shape(f: Frame, move shape: Shape) -> Mask {
+    let paths = (move shape).into_paths()
+    if paths.len() == 0 { return Mask.empty(f) }
+    let plane: Vec<u8> = Vec.filled(f.w * f.h, 0)
+    for p in mut paths {
+        for q in mut p.pts { q = pt(q.x * f.scale, q.y * f.scale) }
+        raster_fill(p, f.w, f.h, mut plane)
+    }
+    let m = Mask.empty(f)
+    for i in 0..plane.len() { m.data[i] = plane[i].to_f32() / 255.0 }
+    m
+}
+
+test "a filled square covers its pixels and half its edge" {
+    let s = Shape.new()
+    s.rect(200.0, 200.0, 305.0, 300.0)
+    let m = Mask.from_shape(Frame.new(100, 100, 0.1), move s)
+    assert m.data[30 * 100 + 30] == 1.0 && m.data[30 * 100 + 19] == 0.0 && m.data[20 * 100 + 20] == 1.0
+    assert (m.data[30 * 100 + 50] - 0.5).abs() < 0.01 && m.data[50 * 100 + 30] == 0.0
+}
+test "a circle has a circle's area, on the canvas and off its edge" {
+    let s = Shape.new()
+    s.ellipse(500.0, 500.0, 300.0, 300.0)
+    let sum: f32 = 0.0
+    for v in Mask.from_shape(Frame.new(200, 200, 0.2), move s).data { sum += v }
+    assert (sum - std.f32.PI * 3600.0).abs() < 15.0
+    let half = Shape.new()
+    half.ellipse(0.0, 500.0, 300.0, 300.0)
+    sum = 0.0
+    for v in Mask.from_shape(Frame.new(200, 200, 0.2), move half).data { sum += v }
+    assert (sum - std.f32.PI * 1800.0).abs() < 15.0
+}

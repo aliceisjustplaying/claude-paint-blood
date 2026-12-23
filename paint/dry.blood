@@ -1,0 +1,88 @@
+/// Dry pigment, in air instead of oil: pastel sticks and toned paper pulp.
+namespace paint
+
+pub fn refractive_index(name: str) -> f32 {
+    match name {
+        "lead white" | "raw sienna" => 2.0
+        "zinc white" => 2.02
+        "cobalt blue" => 1.74
+        "ultramarine blue" | "ultramarine ash" | "smalt" | "pale smalt" => 1.5
+        "cerulean blue" => 1.84
+        "Prussian blue" | "Antwerp blue" => 1.56
+        "emerald green" => 1.75
+        "viridian" => 1.8
+        "chrome yellow" | "lemon chrome" => 2.4
+        "orange chrome" => 2.55
+        "barium yellow" => 1.96
+        "strontium yellow" => 1.97
+        "zinc yellow" => 1.87
+        "pale cadmium" | "cadmium yellow" | "deep cadmium" => 2.5
+        "cadmium red" => 2.6
+        "Naples yellow" => 2.15
+        "Indian yellow" | "bone black" | "bone brown" => 1.65
+        "yellow lake" => 1.55
+        "yellow ochre" | "brown ochre" | "raw umber" => 2.1
+        "Mars yellow" => 2.2
+        "red earth" | "Mars red" | "Indian red" => 2.7
+        "burnt sienna" | "Mars brown" | "Mars orange" => 2.3
+        "vermilion" | "orange vermilion" | "Chinese vermilion" => 3.0
+        "red lead" => 2.42
+        "rose madder" | "carmine lake" | "magenta" | "permanent alizarin" => 1.6
+        "cobalt violet" => 1.68
+        _ => 1.9
+    }
+}
+
+/// Index, scattering cross-section in air, and how much more it scatters in air than in oil.
+const DRY_MIE: [(f32, f32, f32); 12] = [
+    (1.50, 0.68, 700.0), (1.56, 0.71, 43.0), (1.65, 0.73, 9.0), (1.70, 0.80, 5.8),
+    (1.74, 0.75, 3.9), (1.84, 0.82, 2.5), (2.00, 0.88, 1.9), (2.15, 0.91, 1.7),
+    (2.30, 0.89, 1.6), (2.40, 1.04, 1.8), (2.45, 0.95, 1.5), (3.00, 1.03, 1.4),
+]
+priv fn dry_mie_air(n: f32) -> (f32, f32) {
+    if n <= DRY_MIE[0].0 { return (DRY_MIE[0].1, DRY_MIE[0].2) }
+    for i in 1..12 {
+        let a = DRY_MIE[i - 1]
+        let b = DRY_MIE[i]
+        if n <= b.0 {
+            let u = (n - a.0) / (b.0 - a.0)
+            return (a.1 + (b.1 - a.1) * u, exact_exp(a.2.ln() + (b.2.ln() - a.2.ln()) * u))
+        }
+    }
+    (DRY_MIE[11].1, DRY_MIE[11].2)
+}
+/// Carbon blacks scatter by a ratio of their oil scattering instead of by index.
+pub fn carbon_ratio(name: str) -> Option<f32> {
+    match name {
+        "bone black" | "bone brown" | "ivory black" => .Some(9.0)
+        "vine black" | "lamp black" => .Some(2.4)
+        _ => .None
+    }
+}
+@inline
+priv fn dry_s(n: f32, s_oil: f32, s_dry_white: f32, sigma_white: f32) -> f32 {
+    if n < 0.0 { return -n * s_oil }
+    let (sigma, ratio) = dry_mie_air(n)
+    if n >= 1.9 { ratio * s_oil } else { s_dry_white * sigma / sigma_white }
+}
+
+/// One pigment of a dry mixture: its K and S in oil, index (or minus a carbon's ratio) and share.
+pub struct DryPart { pub pig: SpectralPigment, pub n: f32, pub f: f32 }
+/// A dry mixture's colour; `white` is lead white's scattering in oil.
+pub fn dry_spectral_color(parts: [DryPart], white: [f32; 38]) -> [f32; 3] {
+    let total: f32 = 0.0
+    for p in parts { total += p.f }
+    total = fmax(total, 1e-9)
+    let (sigma_w, r_w) = dry_mie_air(2.0)
+    let r: [f32; 38] = [0.0; 38]
+    for w in 0..38 {
+        let k: f32 = 0.0
+        let s: f32 = 0.0
+        for p in parts {
+            k += p.f / total * p.pig.k[w]
+            s += p.f / total * dry_s(p.n, p.pig.s[w], r_w * white[w], sigma_w)
+        }
+        r[w] = spectral_km(k / fmax(s, 1e-9))
+    }
+    spectrum_to_rgb(r)
+}

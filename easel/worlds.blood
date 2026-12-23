@@ -1,0 +1,374 @@
+/// Worlds, spots and views in Lua: `world{}`, `w:place(spot, body)`, `w:view()`.
+///
+/// A world never changes: placing a body gives a new one. A view holds its own copy of its world.
+namespace easel
+
+pub const WORLD_NAMES: [Native; 1] = [Native { name: "world", id: WORLDS + 0 }]
+pub const WORLD_METHODS: [Native; 19] = [
+    Native { name: "spot", id: WORLDS + 10 }
+    Native { name: "spot_at", id: WORLDS + 11 }
+    Native { name: "spot_bed", id: WORLDS + 12 }
+    Native { name: "project", id: WORLDS + 13 }
+    Native { name: "to_ground", id: WORLDS + 14 }
+    Native { name: "scale_at", id: WORLDS + 15 }
+    Native { name: "height", id: WORLDS + 16 }
+    Native { name: "aerial", id: WORLDS + 17 }
+    Native { name: "ground_at", id: WORLDS + 18 }
+    Native { name: "is_water", id: WORLDS + 19 }
+    Native { name: "shadow_angle", id: WORLDS + 20 }
+    Native { name: "sun_canvas", id: WORLDS + 21 }
+    Native { name: "place", id: WORLDS + 22 }
+    Native { name: "proxy", id: WORLDS + 23 }
+    Native { name: "layer", id: WORLDS + 24 }
+    Native { name: "ribbon", id: WORLDS + 25 }
+    Native { name: "line", id: WORLDS + 26 }
+    Native { name: "recede", id: WORLDS + 27 }
+    Native { name: "view", id: WORLDS + 28 }
+]
+pub const SPOT_METHODS: [Native; 3] = [Native { name: "p", id: WORLDS + 40 }, Native { name: "m", id: WORLDS + 41 }, Native { name: "size", id: WORLDS + 42 }]
+pub const VIEW_METHODS: [Native; 23] = [
+    Native { name: "at", id: WORLDS + 60 }
+    Native { name: "what", id: WORLDS + 61 }
+    Native { name: "cast", id: WORLDS + 62 }
+    Native { name: "ground_depth", id: WORLDS + 63 }
+    Native { name: "part", id: WORLDS + 64 }
+    Native { name: "mirror", id: WORLDS + 65 }
+    Native { name: "seen", id: WORLDS + 66 }
+    Native { name: "layers", id: WORLDS + 67 }
+    Native { name: "sky", id: WORLDS + 80 }
+    Native { name: "land", id: WORLDS + 81 }
+    Native { name: "water", id: WORLDS + 82 }
+    Native { name: "shadows", id: WORLDS + 83 }
+    Native { name: "contact", id: WORLDS + 84 }
+    Native { name: "reflections", id: WORLDS + 85 }
+    Native { name: "bodies_mask", id: WORLDS + 86 }
+    Native { name: "mask", id: WORLDS + 87 }
+    Native { name: "visible", id: WORLDS + 100 }
+    Native { name: "front", id: WORLDS + 101 }
+    Native { name: "behind", id: WORLDS + 102 }
+    Native { name: "at_depth", id: WORLDS + 103 }
+    Native { name: "between", id: WORLDS + 104 }
+    Native { name: "cast_shadow", id: WORLDS + 105 }
+    Native { name: "contact_shadow", id: WORLDS + 106 }
+]
+
+pub fn Things.world(t: Things, id: u32) -> view paint.World from { t } fails { lua.LuaError } { t.worlds.at[t.worlds.find(id)?].v }
+pub fn Things.view(t: Things, id: u32) -> view paint.View from { t } fails { lua.LuaError } { t.views.at[t.views.find(id)?].v }
+pub fn Things.world_field(t: Things, id: u32, key: str) -> lua.Value fails { lua.LuaError } {
+    let w = t.world(id)?
+    if key == "horizon" { .Num(w.horizon.to_f64()) } else if key == "eye" { .Num(w.eye.to_f64()) } else if key == "bodies" { .Int(w.bodies.len().to_i64()) } else { .Nil }
+}
+pub fn Things.spot_field(t: Things, mut l: lua.Lua, id: u32, key: str) -> lua.Value fails { lua.LuaError } {
+    let q = t.spots.at[t.spots.find(id)?].v
+    if key == "x" { .Num(q.x.to_f64()) } else if key == "y" { .Num(q.y.to_f64()) } else if key == "s" { .Num(q.s.to_f64()) } else if key == "z" { .Num(q.z.to_f64()) }
+    else if key == "at" { f32s_table(mut l, q.at) } else { .Nil }
+}
+pub fn Things.show_world(t: Things, id: u32) -> str fails { lua.LuaError } {
+    let w = t.world(id)?
+    "world(horizon y ${fixed(w.horizon.to_f64(), 0)}, eye ${rust_f32(w.eye)} m, sun az ${fixed(paint.to_degrees(w.sun.azimuth).to_f64(), 0)}° el ${fixed(paint.to_degrees(w.sun.elevation).to_f64(), 0)}°, ${w.bodies.len()} bodies)"
+}
+pub fn Things.show_spot(t: Things, id: u32) -> str fails { lua.LuaError } {
+    let q = t.spots.at[t.spots.find(id)?].v
+    "spot(x ${fixed(q.x.to_f64(), 1)}, y ${fixed(q.y.to_f64(), 1)}, ${fixed(q.s.to_f64(), 2)} units/m, at ${fixed(q.at[0].to_f64(), 1)}, ${fixed(q.at[1].to_f64(), 1)}, ${fixed(q.at[2].to_f64(), 1)} m)"
+}
+
+fn Studio.worlds(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if n == 0 {
+        let w = s.world_command(mut l)?
+        let v = s.held.worlds.give(mut l, WORLD, move w)
+        l.ret(v)
+    } else if n < 40 { s.world_method(mut l, n)? }
+    else if n < 60 {
+        let q = s.held.spots.at[s.held.spots.find(self_id(l, SPOT)?)?].v
+        let a = arg_f32(l, 1)?
+        match n {
+            40 => { let up = arg_f32(l, 2)?; let toward = opt_f32(l, 3)? ?? 0.0; ret_f32s(mut l, q.p(a, up, toward)) }
+            41 => ret_f32(mut l, q.m(a))
+            _ => { let h = arg_f32(l, 2)?; let d = arg_f32(l, 3)?; ret_f32s(mut l, q.size(a, h, d)) }
+        }
+    } else if n < 80 { s.view_reading(mut l, n)? }
+    else {
+        let m = if n < 100 { s.view_mask(mut l, n)? } else { s.depth_mask(mut l, n)? }
+        let v = s.give_mask(mut l, move m)
+        l.ret(v)
+    }
+}
+
+fn Studio.world_command(mut s: Studio, mut l: lua.Lua) -> paint.World needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let o = arg_table(l, 0)?
+    check_keys(l, o, ["horizon", "eye", "fov", "view", "ground", "water", "sun", "visibility", "backdrop"], "world")?
+    let f = s.frame()?
+    let view: [f32; 4] = [0.0, 0.0, f.width(), f.height()]
+    let vv = field(l, o, "view")
+    if !(vv is .Nil) {
+        let q = f32s_of(l, vv)?
+        if q.len() != 4 { fail bad("world view: {x, y, w, h}") }
+        for i in 0..4 { view[i] = q[i] }
+    }
+    let sun = paint.Sun.deg(-120.0, 35.0)
+    if opt_part(l, o, "sun")? is .Some(t) {
+        check_keys(l, t, ["azimuth", "elevation"], "sun")?
+        let az = num(l, t, "azimuth")? ?? -120.0
+        sun = paint.Sun.deg(az, num(l, t, "elevation")? ?? 35.0)
+    }
+    let water: Option<paint.Water> = .None
+    if opt_part(l, o, "water")? is .Some(t) {
+        check_keys(l, t, ["level", "ripple"], "water")?
+        let a = paint.Water.new(0.0)
+        if opt_part(l, t, "ripple")? is .Some(r) {
+            let slope = item_f32(l, r, 1)?
+            let across = opt_item_f32(l, r, 2)? ?? 1.4
+            let deep = opt_item_f32(l, r, 3)? ?? 0.3
+            let sv = item(l, r, 4)
+            a.set_ripple(slope, across, deep, if sv is .Nil { 1 } else { (whole_of(l, sv, "u32") ?? fail unfit(l, sv, "u32")).to_u32() })
+        }
+        a.level = num(l, t, "level")? ?? 0.0
+        water = .Some(move a)
+    }
+    let horizon = num(l, o, "horizon")? ?? view[1] + view[3] * 0.5
+    let w = paint.World.new(view, horizon, num(l, o, "eye")? ?? 1.6)
+    w.set_fov(view[2], num(l, o, "fov")? ?? 45.0)
+    w.water = move water
+    w.set_sun(sun)
+    if num(l, o, "visibility")? is .Some(v) { w.visibility = v }
+    if num(l, o, "backdrop")? is .Some(b) { w.backdrop = b }
+    let g = field(l, o, "ground")
+    if g is .Nil { return w }
+    if !is_fn(g) { fail unfit(l, g, "function") }
+    let half = view[2] * 0.5 / w.focal * 1.6
+    let l0 = (0.25f32).ln()
+    let du = 2.0 * half / 256.0
+    let dl = (paint.fmax(w.far, 1.0).ln() - l0) / 256.0
+    let h: Vec<f32> = Vec.with_capacity(257 * 257)
+    for j in 0..257 {
+        let z = (l0 + j.to_f32() * dl).exp()
+        for i in 0..257 {
+            let v = s.call(mut l, g, [.Num(((-half + i.to_f32() * du) * z).to_f64()), .Num(z.to_f64())])?
+            h.push(as_f32(l, v)?)
+        }
+    }
+    w.ground = .Some(.Grid(paint.GroundGrid { u0: -half, du, l0, dl, nu: 257, nl: 257, h }))
+    w
+}
+
+fn Things.spot_in(t: Things, v: lua.Value) -> paint.Spot fails { lua.LuaError } {
+    let .User { kind, id } = v else { fail bad("want a spot (w:spot_at(X, Z), w:spot(x, y)), got ${v.kind_name()}") }
+    if kind != SPOT { fail plain("userdata is not expected type") }
+    t.spots.at[t.spots.find(id)?].v
+}
+fn Studio.give_spot(mut s: Studio, mut l: lua.Lua, q: paint.Spot) -> lua.Value { s.held.spots.give(mut l, SPOT, q) }
+fn pt_table(mut l: lua.Lua, p: paint.Pt) -> lua.Value { l.sequence([.Num(p.x.to_f64()), .Num(p.y.to_f64())]) }
+
+fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let id = self_id(l, WORLD)?
+    match n {
+        15 => { let z = arg_f32(l, 1)?; ret_f32(mut l, s.held.world(id)?.scale_at(z)) }
+        17 => { let z = arg_f32(l, 1)?; ret_f32(mut l, s.held.world(id)?.aerial(z)) }
+        21 => { let v = if s.held.world(id)?.sun_canvas() is .Some(p) { pt_table(mut l, p) } else { lua.Value.Nil }; l.ret(v) }
+        22 | 23 => {
+            let spot = s.held.spot_in(l.arg(1))?
+            let b = s.held.standing_body(l.arg(2))?
+            let w = s.held.world(id)?.to_owned()
+            let k = if n == 22 { w.place(spot, move b) } else { w.proxy(spot, move b) }
+            let v = s.held.worlds.give(mut l, WORLD, move w)
+            l.ret(v)
+            l.ret(.Int(k.to_i64() + 1))
+        }
+        24 => {
+            let nv = l.arg(1)
+            if !(nv is .Str(_)) { fail bad("layer(name, mask, depth): name is a string, got ${nv.kind_name()}") }
+            let name = l.text_of(nv)
+            for taken in ["sky", "ground", "land", "water", "surface", "bodies", "layers"] { if name == taken { fail bad("layer name ${quoted(name)} is taken (it names a part of the world)") } }
+            let m = s.mask_of(l.arg(2))?
+            let depth = s.held.layer_depth(l, s.held.world(id)?, l.arg(3))?
+            s.make_room(mut l, m.data.len() * 4)
+            let w = s.held.world(id)?.to_owned()
+            let k = w.layer(name, move m, depth)
+            let v = s.held.worlds.give(mut l, WORLD, move w)
+            l.ret(v)
+            l.ret(.Int(k.to_i64() + 1))
+        }
+        25 => {
+            let pts = points(l, l.arg(1))?
+            let wv = l.arg(2)
+            let ws: Vec<f32> = []
+            if is_fn(wv) {
+                for i in 0..65 {
+                    let v = s.call(mut l, wv, [.Num((i.to_f32() / 64.0).to_f64())])?
+                    ws.push(as_f32(l, v)?)
+                }
+            } else { ws = Vec.filled(65, only_f32(wv)?) }
+            let shape = s.held.world(id)?.ribbon(pts, { t => ws[paint.umin((paint.fclamp(t, 0.0, 1.0) * 64.0).round().to_u64(), 64)] })
+            let m = paint.Mask.from_shape(s.frame()?, move shape)
+            let v = s.give_mask(mut l, move m)
+            l.ret(v)
+        }
+        26 => {
+            let line = s.held.world(id)?.line(points(l, l.arg(1))?)
+            let v = pts_table(mut l, line)
+            l.ret(v)
+        }
+        27 => {
+            let start = list_arg(l, 1)?
+            let step = list_arg(l, 2)?
+            let k = arg_whole(l, 3, "usize")?
+            if start.len() < 2 || step.len() < 2 { fail bad("recede({X, Z}, {dX, dZ}, n)") }
+            let t = l.table(0, 0)
+            let all = s.held.world(id)?.recede(paint.pt(start[0], start[1]), paint.pt(step[0], step[1]), k)
+            for i in 0..all.len() { let v = s.give_spot(mut l, all[i]); l.set_int(t, i.to_i64() + 1, v) }
+            l.ret(t)
+        }
+        28 => {
+            let f = s.frame()?
+            s.make_room(mut l, f.w * f.h * 40)
+            let w = s.held.world(id)?.to_owned()
+            let v = s.held.views.give(mut l, VIEW, (move w).view(f))
+            if v is .User { id: made, .. } { s.p.view = made }
+            l.ret(v)
+        }
+        _ => {
+            let at = pt_args(l)?
+            let third = if n == 13 || n == 16 { arg_f32(l, 3)? } else { 0.0f32 }
+            let w = s.held.world(id)?
+            match n {
+                10 => { let v = if w.spot(at.x, at.y) is .Some(q) { s.give_spot(mut l, q) } else { lua.Value.Nil }; l.ret(v) }
+                11 => { let v = s.give_spot(mut l, w.spot_at(at.x, at.y)); l.ret(v) }
+                12 => { let v = s.give_spot(mut l, w.spot_bed(at.x, at.y)); l.ret(v) }
+                13 => { let v = if w.project([at.x, at.y, third]) is .Some(p) { pt_table(mut l, p) } else { lua.Value.Nil }; l.ret(v) }
+                14 => { let v = if w.to_ground(at.x, at.y) is .Some(p) { f32s_table(mut l, p) } else { lua.Value.Nil }; l.ret(v) }
+                16 => ret_f32(mut l, w.height(at.x, at.y, third))
+                18 => ret_f32(mut l, w.ground_at(at.x, at.y))
+                19 => l.ret(.Bool(w.is_water(at.x, at.y)))
+                20 => if w.shadow_angle(at.x, at.y) is .Some(a) { ret_f32(mut l, a) } else { l.ret(.Nil) }
+                _ => fail bad("no such command")
+            }
+        }
+    }
+}
+fn list_arg(l: lua.Lua, i: u64) -> Vec<f32> fails { lua.LuaError } { f32s_of(l, l.arg(i)) catch { lua.LuaError { message, .. } => fail plain("bad argument #${i + 1}: $message") } }
+
+// ---- views
+
+fn what_name(w: paint.What) -> str { match w { .Off => "off", .Sky => "sky", .Ground => "ground", .Water => "water", .Body(_) => "body" } }
+
+/// What `v:at` and `v:mask` hand out.
+struct PointTable { t: lua.Value, at: lua.Value, n: lua.Value, shade: lua.Value, names: Vec<lua.Value>, light: Vec<lua.Value>, whats: Vec<lua.Value> }
+fn PointTable.new(mut l: lua.Lua) -> PointTable {
+    let q = PointTable {
+        t: l.table(0, 7), at: l.table(3, 0), n: l.table(3, 0), shade: l.table(0, 6), names: name_values(mut l, ["what", "body", "dist", "lit"])
+        light: name_values(mut l, SHADE_NAMES), whats: name_values(mut l, ["off", "sky", "ground", "water", "body"])
+    }
+    l.set_str(q.t, "at", q.at)
+    l.set_str(q.t, "n", q.n)
+    l.set_str(q.t, "shade", q.shade)
+    q
+}
+fn PointTable.fill(q: PointTable, mut l: lua.Lua, p: paint.Point) fails { lua.LuaError } {
+    let (k, body): (u64, lua.Value) = match p.what { .Off => (0, .Nil), .Sky => (1, .Nil), .Ground => (2, .Nil), .Water => (3, .Nil), .Body(b) => (4, .Int(b.to_i64() + 1)) }
+    l.set(q.t, q.names[0], q.whats[k])?
+    l.set(q.t, q.names[1], body)?
+    l.set(q.t, q.names[2], .Num(p.dist.to_f64()))?
+    l.set(q.t, q.names[3], .Num(p.shade.lit(0.12).to_f64()))?
+    fill_f32s(mut l, q.at, p.at)
+    fill_f32s(mut l, q.n, p.n)
+    fill_shade(mut l, q.shade, q.light, p.shade)?
+}
+/// Body numbers from 0: those given from 1, or all.
+fn bodies_in(l: lua.Lua, v: lua.Value, n: u64) -> Vec<u64> fails { lua.LuaError } {
+    match v {
+        .Nil => Vec.from_fn(n) { i => i }
+        .Int(b) => [b.to_u64().saturating_sub(1)]
+        .Table(_) => { let out = wholes_of(l, v, "usize")?; for b in mut out { b = b.saturating_sub(1) }; out }
+        _ => fail bad("bodies: want a body number or a list, got ${v.kind_name()}")
+    }
+}
+
+fn Studio.view_reading(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks } fails { lua.LuaError } {
+    let id = self_id(l, VIEW)?
+    if n == 64 {
+        let b = arg_whole(l, 1, "usize")?.saturating_sub(1)
+        let all = s.held.view(id)?.world.bodies.len()
+        if b >= all { fail bad("part: this view has $all bodies, not ${b + 1}") }
+        l.ret(.Int(s.held.view(id)?.part(b).to_i64()))
+        return
+    }
+    if n == 67 {
+        let t = l.table(0, 0)
+        let v = s.held.view(id)?
+        for i in 0..v.world.layers.len() { let name = l.str(v.world.layers[i].name); l.set_int(t, i.to_i64() + 1, name) }
+        l.ret(t)
+        return
+    }
+    let at = pt_args(l)?
+    match n {
+        60 => {
+            let p = s.held.view(id)?.at(at.x, at.y)
+            let t = PointTable.new(mut l)
+            t.fill(mut l, p)?
+            l.ret(t.t)
+        }
+        61 => { let v = l.str(what_name(s.held.view(id)?.at(at.x, at.y).what)); l.ret(v) }
+        62 => ret_f32(mut l, s.held.view(id)?.cast(at.x, at.y))
+        63 => ret_f32(mut l, s.held.view(id)?.ground_depth(at.x, at.y))
+        65 => {
+            let .Some(m) = s.held.view(id)?.mirror(at.x, at.y) else { l.ret(.Nil); return }
+            let t = l.table(0, 7)
+            if m.body is .Some(b) { l.set_str(t, "body", .Int(b.to_i64() + 1)) }
+            let src = pt_table(mut l, m.src)
+            l.set_str(t, "src", src)
+            let q = f32s_table(mut l, m.at)
+            l.set_str(t, "at", q)
+            q = f32s_table(mut l, m.n)
+            l.set_str(t, "n", q)
+            q = shade_table(mut l, m.shade)?
+            l.set_str(t, "shade", q)
+            l.set_str(t, "fresnel", .Num(m.fresnel.to_f64()))
+            l.set_str(t, "travel", .Num(m.travel.to_f64()))
+            l.ret(t)
+        }
+        66 => s.view_seen(mut l, id, at)?
+        _ => fail bad("no such command")
+    }
+}
+
+fn Studio.view_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let id = self_id(l, VIEW)?
+    if n == 87 {
+        let g = arg_fn(l, 1)?
+        s.forbid_in_callback("view:mask")?
+        let m = paint.Mask.empty(s.held.view(id)?.f)
+        s.in_callback += 1
+        let r: Result<(), lua.LuaError> = try s.fill_from_view(mut l, id, g, mut m)
+        s.in_callback -= 1
+        if move r is .Err(e) { fail e }
+        return m
+    }
+    let reach = if n == 84 { opt_f32(l, 1)? ?? 0.25 } else { 0.0 }
+    let name = match n { 80 => "sky", 81 => "land", 82 => "water", 83 => "shadows", 84 => "contact", 85 => "reflections", _ => "bodies_mask" }
+    s.forbid_in_callback("view:$name")?
+    let v = s.held.view(id)?
+    match n {
+        80 => v.sky()
+        81 => v.land()
+        82 => v.water()
+        83 => v.shadows()
+        84 => v.contact(reach)
+        85 => v.reflections(bodies_in(l, l.arg(1), v.world.bodies.len())?)
+        _ => {
+            let b = bodies_in(l, l.arg(1), v.world.bodies.len())?
+            v.mask({ p => if p.what is .Body(i) && b.contains(i) { 1.0 } else { 0.0 } })
+        }
+    }
+}
+fn Studio.fill_from_view(mut s: Studio, mut l: lua.Lua, id: u32, g: lua.Value, mut m: paint.Mask) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let t = PointTable.new(mut l)
+    let f = m.f
+    for i in 0..m.data.len() {
+        if i & 63 == 0 { s.check_deadline()? }
+        let p = s.held.view(id)?.at(paint.mask_mid(f, i % f.w), paint.mask_mid(f, i / f.w))
+        if p.what is .Off { continue }
+        t.fill(mut l, p)?
+        let v = s.call(mut l, g, [t.t])?
+        m.data[i] = paint.fclamp(as_f32(l, v)?, 0.0, 1.0)
+    }
+}

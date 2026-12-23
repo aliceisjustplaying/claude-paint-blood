@@ -1,0 +1,399 @@
+/// Pigment mixing (Sochorova and Jamriska 2021) with measured and researched K/S tables.
+///
+/// A latent is 48 numbers: 18 mixer pigments, 3 of RGB residual, 27 researched tubes.
+namespace paint
+
+pub const LAT: u64 = 48
+pub const LAT_PIGMENTS: u64 = 18
+pub const LAT_EXTRA: u64 = 21
+
+const MIXER_NAMES: [str; 18] = [
+    "CobaltBlue", "ChromeYellowOtero", "Eosin", "BoneBlack", "ZincWhite",
+    "BariumSulphate", "CalciumCarbonate", "ChromeYellow", "Cochineal", "EmeraldGreen",
+    "Eosin1Wax", "Eosin2PbWax", "LeadWhite", "Minium", "PrussianBlue", "UltramarineBlue",
+    "Vermillion", "ViridianGreen",
+]
+
+/// The measured pigment a tube holds, as an index.
+priv fn mixer_tube_index(name: str) -> Option<u64> {
+    let pig = match name {
+        "lead white" => "LeadWhite"
+        "zinc white" => "ZincWhite"
+        "bone black" => "BoneBlack"
+        "cobalt blue" => "CobaltBlue"
+        "ultramarine blue" => "UltramarineBlue"
+        "Prussian blue" => "PrussianBlue"
+        "vermilion" | "orange vermilion" | "Chinese vermilion" => "Vermillion"
+        "chrome yellow" => "ChromeYellow"
+        "lemon chrome" => "ChromeYellowOtero"
+        "viridian" => "ViridianGreen"
+        "emerald green" => "EmeraldGreen"
+        "red lead" => "Minium"
+        "carmine lake" => "Cochineal"
+        _ => return .None
+    }
+    mixer_measured_index(pig)
+}
+priv fn mixer_measured_index(name: str) -> Option<u64> {
+    for i in 0..18 { if MIXER_NAMES[i] == name { return .Some(i) } }
+    .None
+}
+priv fn mixer_researched_index(name: str) -> Option<u64> {
+    for i in 0..27 { if RESEARCHED_TUBES[i] == name { return .Some(i) } }
+    .None
+}
+
+/// A measured pigment's latent, by the measurement's name.
+pub fn mixer_measured(name: str) -> Option<[f32; 48]> {
+    let .Some(i) = mixer_measured_index(name) else { return .None }
+    let lat: [f32; 48] = [0.0; 48]
+    lat[i] = 1.0
+    .Some(lat)
+}
+/// The latent of a named tube with its own K/S.
+pub fn mixer_tube9(name: str) -> Option<[f32; 48]> {
+    let lat: [f32; 48] = [0.0; 48]
+    if mixer_tube_index(name) is .Some(i) {
+        lat[i] = 1.0
+        return .Some(lat)
+    }
+    let .Some(j) = mixer_researched_index(name) else { return .None }
+    lat[LAT_EXTRA + j] = 1.0
+    .Some(lat)
+}
+pub fn mixer_tube_strength9(name: str) -> Option<f32> {
+    if mixer_tube_index(name) is .Some(i) { return .Some(CALIBRATED_STRENGTH[i]) }
+    if mixer_researched_index(name) is .Some(_) { .Some(1.0) } else { .None }
+}
+pub fn mixer_measured_density9(name: str) -> Option<f32> {
+    let .Some(i) = mixer_measured_index(name) else { return .None }
+    .Some(CALIBRATED_DENSITY[i])
+}
+
+@inline priv fn mixer_outside(r: f32) -> f32 { (1.0 - 0.04) * (1.0 - 0.49) * r / (1.0 - 0.49 * r) }
+
+/// A finite 100 um film over the reference ground.
+@inline
+priv fn mixer_film(k: f32, s: f32, rg: f32) -> f32 {
+    let tau2 = k * (k + 2.0 * s)
+    let tau = tau2.sqrt()
+    if tau < 1e-3 {
+        let u = 1.0 - tau2 / 3.0
+        return (rg + (s * (1.0 - rg) - rg * k) * u) / (1.0 + (k + s * (1.0 - rg)) * u)
+    }
+    let r = s / (k + s + tau)
+    let e = exact_exp(-2.0 * tau)
+    let a = 1.0 - rg * r
+    let b = r - rg
+    (r * a - b * e) / (a - r * b * e)
+}
+priv fn mixer_film_rgb(p: SpectralPigment) -> [f32; 3] {
+    let r: [f32; 38] = [0.0; 38]
+    for w in 0..38 { r[w] = mixer_outside(mixer_film(p.k[w], p.s[w], REFERENCE_R[w])) }
+    let c = spectrum_to_rgb(r)
+    [fclamp(c[0], 0.0, 1.0), fclamp(c[1], 0.0, 1.0), fclamp(c[2], 0.0, 1.0)]
+}
+
+@inline
+priv fn mixer_accum(mut p: SpectralPigment, k: [f32; 38], s: [f32; 38], c: f32) {
+    for w in 0..38 {
+        p.k[w] += c * k[w]
+        p.s[w] += c * s[w]
+    }
+}
+/// The latent's K and S by volume.
+pub fn mixer_pigment9(lat: [f32; 48]) -> SpectralPigment {
+    let p = SpectralPigment { k: [0.0; 38], s: [0.0; 38] }
+    for i in 0..18 {
+        let c = fmax(lat[i], 0.0)
+        if c != 0.0 { mixer_accum(mut p, CALIBRATED_KS[i][0], CALIBRATED_KS[i][1], c) }
+    }
+    for i in 0..27 {
+        let c = fmax(lat[LAT_EXTRA + i], 0.0)
+        if c != 0.0 { mixer_accum(mut p, RESEARCHED_KS[i][0], RESEARCHED_KS[i][1], c) }
+    }
+    p
+}
+/// The measured-table K and S, normalized, per 100 um of tube paint.
+priv fn mixer_pigment(lat: [f32; 48]) -> SpectralPigment {
+    let p = SpectralPigment { k: [0.0; 38], s: [0.0; 38] }
+    let total: f32 = 0.0
+    for i in 0..18 { total += fmax(lat[i], 0.0) }
+    let inv = 1.0 / fmax(total, 1e-12)
+    for i in 0..18 {
+        let c = fmax(lat[i], 0.0) * inv
+        if c != 0.0 { mixer_accum(mut p, MEASURED_KS[i][0], MEASURED_KS[i][1], c) }
+    }
+    p
+}
+
+/// The latent scaled so its pigments sum to one.
+pub fn mixer_normalized9(lat: [f32; 48]) -> [f32; 48] {
+    let total: f32 = 0.0
+    for i in 0..18 { total += fmax(lat[i], 0.0) }
+    for i in 21..48 { total += fmax(lat[i], 0.0) }
+    let out: [f32; 48] = [0.0; 48]
+    if total <= 0.0 { return out }
+    for i in 0..48 { out[i] = lat[i] / total }
+    out
+}
+pub fn mixer_scattering9(lat: [f32; 48]) -> f32 { mixer_mean(mixer_pigment9(lat).s) * COAT_UM / 100.0 }
+@inline
+priv fn mixer_mean(s: [f32; 38]) -> f32 {
+    let sum: f32 = 0.0
+    for w in 0..38 { sum += s[w] }
+    sum / 38.0
+}
+
+/// The masstone of a latent.
+pub fn mixer_decode9(raw: [f32; 48]) -> [f32; 3] {
+    let lat = mixer_normalized9(raw)
+    let base = mixer_film_rgb(mixer_pigment9(lat))
+    [fclamp(base[0] + lat[18], 0.0, 1.0), fclamp(base[1] + lat[19], 0.0, 1.0), fclamp(base[2] + lat[20], 0.0, 1.0)]
+}
+priv fn mixer_decode(lat: [f32; 48]) -> [f32; 3] {
+    let base = mixer_film_rgb(mixer_pigment(lat))
+    [fclamp(base[0] + lat[18], 0.0, 1.0), fclamp(base[1] + lat[19], 0.0, 1.0), fclamp(base[2] + lat[20], 0.0, 1.0)]
+}
+
+/// The five primaries that make an RGB, without a residual.
+priv fn mixer_primaries(rgb: [f32; 3]) -> [f32; 48] {
+    let lo: [u64; 3] = [0; 3]
+    let t: [f32; 3] = [0.0; 3]
+    for k in 0..3 {
+        let p = linear_to_srgb(rgb[k]) * 32.0
+        lo[k] = umin(p.to_u64(), 31)
+        t[k] = p - lo[k].to_f32()
+    }
+    let lat: [f32; 48] = [0.0; 48]
+    for corner in 0..8 {
+        let weight: f32 = 1.0
+        let index: u64 = 0
+        for k in 0..3 {
+            let bit: u64 = (corner >> k) & 1
+            weight *= if bit == 0 { 1.0 - t[k] } else { t[k] }
+            index = index * 33 + lo[k] + bit
+        }
+        for ch in 0..4 {
+            let off = (index * 4 + ch) * 2
+            let raw = INVERSE[off].to_u32() | (INVERSE[off + 1].to_u32() << 8)
+            lat[ch] += weight * raw.to_f32() / 65535.0
+        }
+    }
+    lat[4] = fmax(1.0 - (lat[0] + lat[1] + lat[2] + lat[3]), 0.0)
+    lat
+}
+/// The latent of an RGB colour.
+pub fn mixer_encode9(rgb: [f32; 3]) -> [f32; 48] {
+    let lat = mixer_primaries(rgb)
+    let base = mixer_decode9(lat)
+    for k in 0..3 { lat[18 + k] = rgb[k] - base[k] }
+    lat
+}
+priv fn mixer_encode(rgb: [f32; 3]) -> [f32; 48] {
+    let lat = mixer_primaries(rgb)
+    let base = mixer_film_rgb(mixer_pigment(lat))
+    for k in 0..3 { lat[18 + k] = rgb[k] - base[k] }
+    lat
+}
+/// Two colours blended as paint.
+pub fn mixer_lerp(a: [f32; 3], b: [f32; 3], t0: f32) -> [f32; 3] {
+    let t = fclamp(t0, 0.0, 1.0)
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    let p = mixer_encode(a)
+    let q = mixer_encode(b)
+    for k in 0..48 { p[k] += (q[k] - p[k]) * t }
+    mixer_decode(p)
+}
+
+/// What lies under a film: its spectrum, the residual still showing, and its colour.
+@derive(keep.Keep, Copy)
+pub struct Backing { pub reflectance: [f32; 38], pub residual: [f32; 3], pub color: [f32; 3] }
+
+pub const BACKING_NONE: Backing = Backing { reflectance: [0.0; 38], residual: [0.0; 3], color: [-1.0; 3] }
+
+/// This backing if it still has `color`, else one made from the colour alone.
+@inline
+pub fn Backing.under(b: Backing, color: [f32; 3]) -> Backing {
+    if b.color[0] == color[0] && b.color[1] == color[1] && b.color[2] == color[2] { return b }
+    Backing { reflectance: spectrum_from_rgb(color), residual: [0.0; 3], color }
+}
+
+/// `exp(-x)` for `x` from 0 up, within 2e-7 of it, written to expand into a loop.
+@inline(always)
+priv fn mixer_exp_neg(x: f32) -> f32 {
+    let y = -(if x < 80.0 { x } else { 80.0 })
+    let n = (y * 1.442_695_0 + 0.5).floor()
+    let r = (y - n * 0.693_359_4) + n * 0.000_212_194_44
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_888_9)))))
+    p * std.f32.from_bits(n.to_i32().wrapping_add(127).to_u32() << 23)
+}
+
+/// A normalized latent with what its films' colours are worked out from.
+pub struct Filmed { lat: [f32; 48], ks: SpectralPigment, mean: f32 }
+pub fn Filmed.new(lat: [f32; 48]) -> Filmed {
+    let ks = mixer_pigment9(lat)
+    let mean = fmax(mixer_mean(ks.s), 1e-12)
+    Filmed { lat, ks, mean }
+}
+/// This backing under `coats` of a normalized latent.
+pub fn Backing.over(b: Backing, lat: [f32; 48], scatter: f32, coats: f32, cover: f32) -> Backing {
+    if coats <= 0.0 || scatter <= 0.0 || !(cover > 0.0) { b } else { b.over_filmed(Filmed.new(lat), scatter, coats, cover) }
+}
+pub fn Backing.over_filmed(b: Backing, film: Filmed, scatter: f32, coats: f32, cover0: f32) -> Backing {
+    if coats <= 0.0 || scatter <= 0.0 || !(cover0 > 0.0) { return b }
+    let cover = fmin(cover0, 1.0)
+    let p = film.ks
+    let lat = film.lat
+    let x = fmin(coats / cover, 1e4) * scatter / film.mean
+    let trans: [f32; 38] = [0.0; 38]
+    let refl: [f32; 38] = [0.0; 38]
+    for w in 0..38 {
+        let raw = b.reflectance[w]
+        let sub = raw / ((1.0 - 0.04) * (1.0 - 0.49) + 0.49 * raw)
+        let k = p.k[w]
+        let s = p.s[w]
+        // Every case is worked out and one chosen, so that the loop has no branches.
+        let clear = s < 1e-6
+        let u = k / (if clear { 1.0 } else { s })
+        let a = 1.0 + u
+        let q = (u * (u + 2.0)).sqrt()
+        let sx = s * x
+        let deep = q * sx
+        let em = mixer_exp_neg(if clear { k * x } else if deep < 40.0 { deep } else { 40.0 })
+        let em2 = em * em
+        let sh2 = 1.0 - em2
+        let flat = deep < 1e-3
+        let inv = 1.0 / (if flat { 1.0 + a * sx } else { a * sh2 + q * (1.0 + em2) })
+        let r = if clear { 0.0 } else if flat { sx * inv } else { sh2 * inv }
+        let t = if clear { em } else if flat { inv } else { 2.0 * q * em * inv }
+        trans[w] = t * t
+        let gap = 1.0 - r * sub
+        let v = r + t * t * sub / (if gap > 1e-6 { gap } else { 1e-6 })
+        refl[w] = (1.0 - 0.04) * (1.0 - 0.49) * v / (1.0 - 0.49 * v)
+    }
+    let through = spectrum_to_rgb(trans)
+    let rgb = spectrum_to_rgb(refl)
+    let out = b
+    for k in 0..3 {
+        let residual = b.residual[k] + fclamp(1.0 - through[k], 0.0, 1.0) * (lat[18 + k] - b.residual[k])
+        out.color[k] = b.color[k] + (fclamp(rgb[k] + residual, 0.0, 1.0) - b.color[k]) * cover
+        out.residual[k] = if cover == 1.0 { residual } else { b.residual[k] + cover * (residual - b.residual[k]) }
+    }
+    for w in 0..38 { out.reflectance[w] = if cover == 1.0 { refl[w] } else { b.reflectance[w] + cover * (refl[w] - b.reflectance[w]) } }
+    out
+}
+
+/// This backing under a wet film, layer by layer if it has layers.
+pub fn Backing.over_wet(b: Backing, lat: Latent, scatter: f32, coats: f32, cover0: f32) -> Backing {
+    if lat.layers.len() == 0 { return b.over(mixer_normalized9(lat.color), scatter, coats, cover0) }
+    if coats <= 0.0 || scatter <= 0.0 || !(cover0 > 0.0) { return b }
+    let cover = fmin(cover0, 1.0)
+    let mean: f32 = 0.0
+    for l in lat.layers { mean += l.share * l.hide[0] }
+    let scale: f32 = if mean > 0.0 { scatter / mean } else { 1.0 }
+    let out = b
+    for l in lat.layers { out = out.over(mixer_normalized9(l.lat.color), l.hide[0] * scale, fmin(coats * l.share / cover, 1e4), 1.0) }
+    if cover < 1.0 {
+        for w in 0..38 { out.reflectance[w] = b.reflectance[w] + cover * (out.reflectance[w] - b.reflectance[w]) }
+        for k in 0..3 {
+            out.residual[k] = b.residual[k] + cover * (out.residual[k] - b.residual[k])
+            out.color[k] = b.color[k] + (out.color[k] - b.color[k]) * cover
+        }
+    }
+    out
+}
+
+/// `coats` of a latent over a plain colour.
+pub fn mixer_over9(lat: [f32; 48], scatter: f32, under: [f32; 3], coats: f32) -> [f32; 3] {
+    BACKING_NONE.under(under).over(mixer_normalized9(lat), scatter, coats, 1.0).color
+}
+
+/// One canvas row's backings, in pages made as paint is baked there.
+@derive(keep.Keep)
+pub struct BackingRow { pub pages: Vec<Vec<Backing>> }
+
+const BACKING_GROUP: u64 = 23
+
+pub fn BackingRow.new(width: u64) -> BackingRow { BackingRow { pages: Vec.filled(div_ceil(width, BACKING_GROUP), []) } }
+pub fn BackingRow.get(r: BackingRow, x: u64) -> Backing {
+    let g = x / BACKING_GROUP
+    if r.pages[g].len() == 0 { BACKING_NONE } else { r.pages[g][x % BACKING_GROUP] }
+}
+/// The colour of a backing that has been set.
+pub fn BackingRow.color_at(r: BackingRow, x: u64) -> [f32; 3] { r.pages[x / BACKING_GROUP][x % BACKING_GROUP].color }
+pub fn BackingRow.set(mut r: BackingRow, x: u64, b: Backing) {
+    let g = x / BACKING_GROUP
+    if r.pages[g].len() == 0 { r.pages[g] = Vec.filled(BACKING_GROUP, BACKING_NONE) }
+    r.pages[g][x % BACKING_GROUP] = b
+}
+
+/// The latent of a tube known only by its colour and hiding: the pair of measured pigments nearest
+/// in colour among those that scatter alike, refined, scaled to hide as asked.
+pub fn mixer_encode_tube9(rgb: [f32; 3], hiding: f32) -> [f32; 48] {
+    let means: [f32; 18] = [0.0; 18]
+    let least: f32 = std.f32.INFINITY
+    let most: f32 = 0.0
+    for i in 0..18 {
+        let v: [f32; 48] = [0.0; 48]
+        v[i] = 1.0
+        means[i] = mixer_scattering9(v)
+        least = fmin(means[i], least)
+        most = fmax(means[i], most)
+    }
+    let scatter = fclamp(scatter_for(luminance(rgb), hiding), least, most)
+    let target = to_oklab(rgb)
+    let cands: Vec<[f32; 48]> = []
+    let best: [f32; 48] = [0.0; 48]
+    let dist: f32 = std.f32.INFINITY
+    for i in 0..18 {
+        for j in i + 1..18 {
+            if scatter < fmin(means[i], means[j]) || scatter > fmax(means[i], means[j]) || means[i] == means[j] { continue }
+            let t = (scatter - means[i]) / (means[j] - means[i])
+            let lat: [f32; 48] = [0.0; 48]
+            lat[i] = 1.0 - t
+            lat[j] = t
+            let d = mixer_oklab_error(lat, target)
+            if d < dist {
+                best = lat
+                dist = d
+            }
+            cands.push(lat)
+        }
+    }
+    let steps: [f32; 4] = [0.125, 0.25, 0.5, 1.0]
+    for _ in 0..4 {
+        let start = best
+        for c in cands {
+            for t in steps {
+                let lat: [f32; 48] = [0.0; 48]
+                for k in 0..48 { lat[k] = start[k] * (1.0 - t) + c[k] * t }
+                let d = mixer_oklab_error(lat, target)
+                if d < dist {
+                    best = lat
+                    dist = d
+                }
+            }
+        }
+    }
+    let base = mixer_decode9(best)
+    for k in 0..3 { best[18 + k] = rgb[k] - base[k] }
+    let own = mixer_scattering9(best)
+    let want = fclamp(hiding, 1e-4, 0.9995)
+    let lo: f32 = -9.0
+    let hi: f32 = 9.0
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi)
+        let s = own * exact_exp(mid)
+        let ratio = luminance(mixer_over9(best, s, [0.0; 3], 1.0)) / fmax(luminance(mixer_over9(best, s, [1.0; 3], 1.0)), 1e-6)
+        if ratio < want { lo = mid } else { hi = mid }
+    }
+    let amount = exact_exp(0.5 * (lo + hi))
+    for k in 0..48 { best[k] *= amount }
+    best
+}
+priv fn mixer_oklab_error(lat: [f32; 48], target: [f32; 3]) -> f32 {
+    let c = to_oklab(mixer_decode9(lat))
+    sq(c[0] - target[0]) + sq(c[1] - target[1]) + sq(c[2] - target[2])
+}

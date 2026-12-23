@@ -1,0 +1,317 @@
+/// The commands of scripts: replaying a log to a picture, and working from a save.
+namespace easel
+
+const RUN_USAGE: str = "run <file.lua> [--out path.png] [--light az,el | --gallery] [--look] [--checkpoint-out path.ckpt] [--state-digest digests.txt] [--replay-checkpoint replay.ckpt [--require-replay-checkpoint] [--checkpoint-at N,M,...] [--until-chunk N] [--for-minutes M]] [--frames-every <s> --frames-dir <dir> [--frame-width 1000]] [--width <px>] (replays at the width it was painted at, 2400px or the width its head names, a sketch 600px, unless --width: a smaller preview for development, not the painting)"
+const FINISH_USAGE: str = "finish <save file> <out.png> [--log painting.lua] [--coats C] [--no-varnish] [--no-cracks] [--relief]\n       finish --print-chunk [--coats C] [--no-varnish] [--no-cracks] [--relief]"
+const RENDER_USAGE: str = "render-checkpoint <save.ckpt[.zst]> <out.png> [--mode color|gallery|relief] [--look] [--log painting.lua]"
+const RUN_VALUES: [str; 14] = ["--out", "--dump-surface", "--dump-state", "--checkpoint-out", "--frames-every", "--frames-dir", "--frame-width", "--state-digest", "--width", "--light", "--replay-checkpoint", "--checkpoint-at", "--until-chunk", "--for-minutes"]
+
+/// Options with a value; the first of each counts.
+struct RunOptions { file: str, vals: Vec<(str, str)>, look: bool, gallery: bool, must_resume: bool }
+fn RunOptions.get(o: RunOptions, k: str) -> Option<str> { for v in o.vals { if v.0 == k { return .Some(v.1.clone()) } }; .None }
+fn RunOptions.parse(args: [str]) -> RunOptions fails { Trouble } {
+    if args.is_empty() || args[0].starts_with("-") { fail trouble(RUN_USAGE) }
+    let o = RunOptions { file: args[0].clone(), vals: [], look: false, gallery: false, must_resume: false }
+    let cur = Args.new(args)
+    let _ = cur.next()
+    while cur.next() is .Some(a) {
+        if has(RUN_VALUES, a) { let v = cur.value("run: unknown argument ${quoted(a)} ($RUN_USAGE)")?; o.vals.push((a, v)) }
+        else if a == "--look" { o.look = true }
+        else if a == "--gallery" { o.gallery = true }
+        else if a == "--require-replay-checkpoint" { o.must_resume = true }
+        else { fail trouble("run: unknown argument ${quoted(a)} ($RUN_USAGE)") }
+    }
+    o
+}
+/// No output may land on another, on the source or inside a folder that is written to.
+fn preflight(o: RunOptions, out: str, chunks: u64) needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let ckpt = o.get("--replay-checkpoint")
+    if o.must_resume && ckpt is .None { fail trouble("--require-replay-checkpoint requires --replay-checkpoint") }
+    let outs: Vec<(str, str)> = [("source", o.file.clone()), ("--out", out.clone()), ("replay progress", with_ext(ckpt.clone() ?? out, "replay-progress.json"))]
+    if o.look { outs.push(("--look", with_ext(out, "look.png"))) }
+    for k in ["--checkpoint-out", "--replay-checkpoint", "--state-digest", "--dump-surface"] { if o.get(k) is .Some(p) { outs.push((k.clone(), p.clone())) } }
+    let dirs: Vec<(str, str)> = []
+    for k in ["--frames-dir", "--dump-state"] {
+        let .Some(d) = o.get(k) else { continue }
+        let dir = normalized(d)?
+        for x in outs { let p = normalized(x.1)?; if is_within(p, dir) || is_within(dir, p) { fail trouble("${x.0} must be outside $k") } }
+        for x in dirs { if is_within(x.1, dir) || is_within(dir, x.1) { fail trouble("$k must be separate from ${x.0}") } }
+        // What will be written there, and frames that are there already.
+        let made: Vec<str> = []
+        if k == "--frames-dir" { made.push(join(d, "frames.tsv")); made.push(join(d, "frames.states")) }
+        else { for n in 1..chunks + 1 { made.push(join(d, "chunk-${pad0(n, 3)}.state")) }; made.push(join(d, "final.ckpt")) }
+        let inside: Vec<std.sys.DirEntry> = std.sys.Fs.list(d) ?? []
+        for e in inside {
+            let p = join(d, e.name)
+            for x in outs { if same_file(x.1, p)? { fail trouble("${x.0} must not alias an output in $k") } }
+            if k == "--frames-dir" && is_frame(p).is_some() { made.push(p) }
+        }
+        // A frame's name may not lead to another frame.
+        if k == "--frames-dir" { for p in made {
+            let to = normalized(p)?
+            if folder_of(to) == dir && is_frame(to).is_some() && to != join(dir, name_of(p)) { fail trouble("$k must differ from source, progress and outputs") }
+        } }
+        for p in made { outs.push((k.clone(), p.clone())) }
+        dirs.push((k.clone(), dir))
+    }
+    let seen: Vec<str> = []
+    let ids: Vec<(u64, u64)> = []
+    for x in outs {
+        let p = normalized(x.1)?
+        let clash = false
+        for q in seen { if is_within(p, q) || is_within(q, p) { clash = true } }
+        if file_id(x.1) is .Some(id) { for q in ids { if q.0 == id.0 && q.1 == id.1 { clash = true } }; ids.push(id) }
+        if clash { fail trouble("${x.0} must differ from source, progress and outputs") }
+        seen.push(p)
+    }
+}
+
+/// A replay in parts: where it stopped last, and when it stops this time.
+struct Batch { ckpt: Option<str>, at: Option<Vec<u64>>, progress: str, identity: Identity, done: u64, total: u64, until: u64, minutes: f64, before: f64, from: u64, digests: Option<Vec<str>> }
+fn Batch.open(h: House, o: RunOptions, text: str, width: u64, mut q: Session, chunks: [str], out: str) -> Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let n = chunks.len()
+    let until = if o.get("--until-chunk") is .Some(v) {
+        let k = std.num.parse_u64(v) ?? std.u64.MAX
+        if k == std.u64.MAX { fail trouble("--until-chunk needs a positive chunk number") }
+        k
+    } else { n }
+    if until == 0 || until > n { fail trouble("--until-chunk must be in 1..=$n") }
+    let minutes: f64 = 0.0
+    if o.get("--for-minutes") is .Some(v) {
+        let .Some(m) = parse_num(v) else { fail trouble("--for-minutes needs a positive duration") }
+        if !(m > 0.0 && m.is_finite()) { fail trouble("--for-minutes needs a positive finite duration") }
+        minutes = m
+    }
+    let ckpt = o.get("--replay-checkpoint")
+    if ckpt is .None && (until < n || minutes > 0.0) { fail trouble("batch limits require --replay-checkpoint") }
+    let at: Option<Vec<u64>> = .None
+    if o.get("--checkpoint-at") is .Some(v) {
+        let list: Vec<u64> = []
+        for p in v.split(",") {
+            let k = std.num.parse_u64(p.trim()) ?? 0
+            if k == 0 || k > n { fail trouble("--checkpoint-at needs chunk numbers in 1..=$n, comma-separated") }
+            list.push(k)
+        }
+        if ckpt is .None { fail trouble("--checkpoint-at requires --replay-checkpoint") }
+        at = .Some(move list)
+    }
+    let b = Batch {
+        ckpt: ckpt.clone(), at, progress: with_ext(ckpt.clone() ?? out, "replay-progress.json"), identity: Identity.new(h, text, width)?
+        done: 0, total: n, until, minutes, before: 0.0, from: std.perf.now_ns(), digests: if o.get("--state-digest").is_some() { .Some([]) } else { .None }
+    }
+    if ckpt is .Some(path) { if o.must_resume || there(path) {
+        let mine = b.identity.clone()
+        let r = q.resume_from(path, chunks) { id, k => id == mine || (o.must_resume && id == mine.of(source_prefix(text, k) ?? "", width)) }?
+        if r.done > until { fail trouble("replay checkpoint: invalid chunk cursor or elapsed time") }
+        if r.digests.is_some() != b.digests.is_some() { fail trouble("replay checkpoint: --state-digest must be kept consistently across batches") }
+        b.done = r.done
+        b.before = r.elapsed
+        b.digests = r.digests.clone()
+        log_line("reconstructed ${b.done} chunks from $path")
+    } }
+    b
+}
+fn Batch.spent(b: Batch) -> f64 { b.before + elapsed(b.from) }
+fn Batch.stopped(b: Batch) -> bool { b.done >= b.until || b.done == b.total }
+/// Tells whoever watches the progress file. `now` is the chunk being painted, or 0.
+fn Batch.publish(b: Batch, status: str, now: u64) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let t = b.spent()
+    let rate = if t > 0.0 && b.done > 0 { b.done.to_f64() / t } else { 0.0 }
+    let eta = if rate > 0.0 { (b.total - b.done).to_f64() / rate } else { 0.0 }
+    let current = if now > 0 { "$now" } else { "null" }
+    let (r, e) = if rate > 0.0 { (debug_f64(rate), debug_f64(eta)) } else { ("null", "null") }
+    let json = "{\"chunks_done\":${b.done},\"chunks_per_second\":$r,\"chunks_total\":${b.total},\"current_chunk\":$current,\"elapsed_secs\":${debug_f64(t)},\"eta_secs\":$e,\"status\":\"$status\",\"version\":1}"
+    write_atomic(b.progress, std.bytes.of_str(json))?
+    log_line("replay $status: ${b.done}/${b.total} chunks, current ${if now > 0 { "$now" } else { "-" }}, ${fixed(t, 1)}s elapsed, ${if rate > 0.0 { fixed(rate, 4) } else { "-" }} chunks/s, ETA ${if rate > 0.0 { fixed(eta, 0) } else { "-" }}s")
+}
+fn Batch.status(b: Batch) -> str { if b.done == b.total { "complete" } else if b.stopped() { "paused" } else { "running" } }
+/// Chunk `n` is painted: the checkpoint, and whether to stop.
+fn Batch.completed(mut b: Batch, q: Session, n: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+    b.done = n
+    if b.ckpt is .Some(p) { if b.at is .None || (if b.at is .Some(l) { l.contains(n) } else { false }) { q.write_checkpoint(p, b.identity, b.digests, b.spent())? } }
+    let stop = n >= b.until || (b.minutes > 0.0 && elapsed(b.from) >= b.minutes * 60.0)
+    b.publish(if n == b.total { "complete" } else if stop { "paused" } else { "running" }, if n < b.total && !stop { n + 1 } else { 0 })?
+    stop
+}
+
+pub fn run(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+    let o = RunOptions.parse(args)?
+    if o.get("--replay-checkpoint").is_some() && o.get("--dump-state").is_some() { fail trouble("--replay-checkpoint cannot resume a state store or per-chunk state dumps") }
+    let text = read_file_text(o.file)?
+    let stem = stem_of(o.file)
+    let width = h.width_for(stem, .Some(text.clone()))?
+    if o.get("--width") is .Some(v) {
+        width = std.num.parse_u64(v) ?? 0
+        if width < 16 || width > LIVE_WIDTH * 4 { fail trouble("--width $v: want px, 16 to ${LIVE_WIDTH * 4}") }
+    }
+    let out = o.get("--out") ?? "${h.root}/out/lua/$stem.png"
+    let chunks = parse_program(text)
+    if chunks.is_empty() { fail trouble("${o.file}: no chunks (each starts with a line \"$MARK\")") }
+    preflight(o, out, chunks.len())?
+    let tubes = h.box_for(.Some(text.clone())) catch { Trouble { msg } => fail trouble("${o.file}: $msg") }
+    if o.gallery && o.get("--light").is_some() { fail trouble("run: --light and --gallery are two lights; give one ($RUN_USAGE)") }
+    let light: Option<(f32, f32)> = if o.gallery { .Some(GALLERY_LIGHT) } else if o.get("--light") is .Some(l) { .Some(light_of(l)?) } else { .None }
+    let every = o.get("--frames-every")
+    let dir = o.get("--frames-dir")
+    if every.is_some() != dir.is_some() { fail trouble("run: --frames-every and --frames-dir go together ($RUN_USAGE)") }
+    let frames = every.is_some()
+    let secs = parse_num(every ?? "0") ?? std.f64.NAN
+    if secs.is_nan() { fail trouble("--frames-every ${every ?? ""}: want seconds of hand time") }
+    let frame_width = std.num.parse_u64(o.get("--frame-width") ?? "1000") ?? 0
+    if frame_width == 0 { fail trouble("--frame-width ${o.get("--frame-width") ?? ""}: want px") }
+
+    let q = Session.new(width, move tubes, logged_paper(text), "/nonexistent")?
+    q.replay = true
+    q.s.ground_cache = h.ground_cache()
+    let b = Batch.open(h, o, text, width, mut q, chunks, out)?
+    if frames { q.s.frames = [Recorder.start(secs, dir ?? "", frame_width, light, b.identity, if b.done > 0 { .Some(b.done) } else { .None })?] }
+    b.publish(b.status(), if b.stopped() { 0 } else { b.done + 1 })?
+    let digest_file = o.get("--state-digest")
+    if digest_file is .Some(p) { std.sys.write_text(p, std.text.join(b.digests ?? [], "")) catch { e => fail path_trouble(p, e) } }
+    let from = std.perf.now_ns()
+    for i in b.done..chunks.len() {
+        if b.stopped() { break }
+        b.publish("running", i + 1)?
+        let r = q.run(chunks[i]) catch { Trouble { msg } => fail trouble("chunk ${i + 1} failed:\n$msg") }
+        say(r.out)
+        log_line("  chunk ${right("${i + 1}", 3)}  ${right(fixed(r.secs, 2), 7)}s")
+        if digest_file is .Some(p) {
+            let line = state_digest(q, i + 1, r.secs)
+            append_text(p, line)?
+            let all = b.digests ?? []
+            all.push(line)
+            b.digests = .Some(move all)
+        }
+        if o.get("--dump-state") is .Some(d) { dump_state(q, i + 1, d)? }
+        if frames { q.s.frames_chunk_end(i + 1, b.identity, .None)? }
+        if b.completed(q, i + 1)? { break }
+    }
+    if b.done < chunks.len() { return }
+    let painted = elapsed(from)
+    if o.get("--dump-state") is .Some(d) { let _ = q.save_state(text, join(d, "final.ckpt"))? }
+    if !q.s.has_canvas { fail trouble("the program never made a canvas") }
+    if frames {
+        q.s.frames_finish()
+        let rec = q.s.frames[0].clone()
+        if rec.err is .Some(e) { fail trouble("frames: $e") }
+        log_line("frames: ${rec.s.written} written (${rec.s.ticks} hand-time intervals of ${every ?? ""}s crossed, ${chunks.len()} chunks) over ${fixed(rec.s.hand / 60.0, 1)} min of hand time → ${dir ?? ""}")
+    }
+    deliver(q.s.canvas, out, light)?
+    log_line("wrote $out (${chunks.len()} chunks, painted in ${fixed(painted, 1)}s, total ${fixed(elapsed(from), 1)}s)")
+    if o.get("--dump-surface") is .Some(p) {
+        let raw = std.bytes.Bytes.with_capacity(q.s.canvas.height.len() * 4)
+        for v in q.s.canvas.height { raw.push_u32_le(v.to_bits()) }
+        std.sys.Fs.write(p, raw.view_of().to_vec()) catch { e => fail path_trouble(p, e) }
+        log_line("surface ${q.s.canvas.f.w}x${q.s.canvas.f.h} µm → $p")
+    }
+    if o.look {
+        let (p, png) = render_canvas(q.s.canvas, View {})?
+        let path = with_ext(out, "look.png")
+        std.sys.Fs.write(path, png) catch { e => fail path_trouble(path, e) }
+        say("$path (${p.w}x${p.h})\n")
+    }
+    if o.get("--checkpoint-out") is .Some(p) {
+        let _ = q.save_state(text, p)?
+        log_line("checkpoint → $p (finishable, not a resumable Lua session)")
+    }
+}
+fn right(s: str, n: u64) -> str { let t = s.clone(); while t.len() < n { t = " $t" }; t }
+/// One line that tells two replays of a chunk apart.
+fn state_digest(q: Session, n: u64, secs: f64) -> str needs { std.tasks.Tasks } {
+    let t = q.s.p.tools.clone()
+    let small = q.s.p.clone()
+    small.tools = Studio.new(16, q.s.tubes.clone(), "").p.tools
+    let h: u64 = if q.s.has_canvas { FNV } else { 0 }
+    if q.s.has_canvas { for part in keep.shares(q.s.canvas, SHARES) { h = fnv1a_from(h, part) } }
+    let knives = if t.knives.at.is_empty() { "" } else { " knives=${hex_pad(fnv1a(keep.bytes(t.knives)), 16)} nknives=${t.knives.at.len()}" }
+    let hands = fnv1a_from(fnv1a(keep.bytes(t.brushes)), keep.bytes(t.rags))
+    "chunk $n secs=${fixed(secs, 3)} canvas=${hex_pad(h, 16)} brushes=${hex_pad(hands, 16)} nbrushes=${t.brushes.at.len()} studio=${hex_pad(fnv1a(keep.bytes(small)), 16)}$knives\n"
+}
+
+/// Opens a save, which must be of this log and not where the output goes.
+fn verified_save(h: House, cmd: str, save: str, out: str, log: Option<str>) -> Restored needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let clash = same_file(save, out)?
+    if log is .Some(l) { if same_file(l, out)? { clash = true } }
+    if clash { fail trouble("$cmd output must differ from the save and source log") }
+    let r = read_save(h, save)?
+    if log is .Some(l) {
+        let text = read_file_text(l)?
+        let n = parse_program(text).len()
+        if fnv1a(std.bytes.of_str(text)) != r.log_fnv || n != r.chunks { fail trouble("$save is not a save of $l (${r.chunks} chunks in the save, $n in the log, or the text differs)") }
+    }
+    r
+}
+pub fn render_checkpoint(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let files: Vec<str> = []
+    let mode: str = "gallery"
+    let log: Option<str> = .None
+    let bounded = false
+    let cur = Args.new(args)
+    while cur.next() is .Some(a) {
+        let bad_arg = "render-checkpoint: unknown argument ${quoted(a)}\n$RENDER_USAGE"
+        if a == "--mode" { mode = cur.value(bad_arg)? } else if a == "--log" { log = .Some(cur.value(bad_arg)?) } else if a == "--look" { bounded = true }
+        else if !a.starts_with("-") { files.push(a) } else { fail trouble(bad_arg) }
+    }
+    if files.len() != 2 { fail trouble(RENDER_USAGE) }
+    let light: Option<(f32, f32)> = if mode == "color" || mode == "normal" { .None } else if mode == "gallery" { .Some(GALLERY_LIGHT) } else if mode == "relief" { .Some(RAKING) } else { fail trouble("--mode $mode: color, gallery, relief") }
+    let from = std.perf.now_ns()
+    let r = verified_save(h, "render-checkpoint", files[0], files[1], log)?
+    if bounded {
+        let (_, png) = render_canvas(r.q.s.canvas, View { light })?
+        ensure_parent(files[1])?
+        std.sys.Fs.write(files[1], png) catch { e => fail path_trouble(files[1], e) }
+    } else { deliver(r.q.s.canvas, files[1], light)? }
+    log_line("wrote ${files[1]} (${r.chunks} saved chunks, $mode, no replay, ${secs_since(from)}s)")
+}
+pub fn finish(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let coats: str = "0.4"
+    let varnish = true
+    let cracks = true
+    let relief = false
+    let show = false
+    let log: Option<str> = .None
+    let files: Vec<str> = []
+    let cur = Args.new(args)
+    while cur.next() is .Some(a) {
+        let bad_arg = "finish: unknown argument ${quoted(a)}\n$FINISH_USAGE"
+        if a == "--coats" { coats = cur.value(bad_arg)? } else if a == "--log" { log = .Some(cur.value(bad_arg)?) }
+        else if a == "--no-varnish" { varnish = false } else if a == "--no-cracks" { cracks = false } else if a == "--relief" { relief = true } else if a == "--print-chunk" { show = true }
+        else if !a.starts_with("-") { files.push(a) } else { fail trouble(bad_arg) }
+    }
+    let dots: u64 = 0
+    let ok = !coats.is_empty() && coats != "."
+    for i in 0..coats.len() { let c = coats.byte(i); if c == '.' { dots += 1 } else if c < '0' || c > '9' { ok = false } }
+    if !ok || dots > 1 { fail trouble("--coats takes a number, not '$coats'") }
+    let chunk = finish_chunk(coats, varnish, cracks, relief)
+    if show {
+        if !files.is_empty() { fail trouble(FINISH_USAGE) }
+        say("$chunk\n")
+        return
+    }
+    if files.len() != 2 { fail trouble(FINISH_USAGE) }
+    let from = std.perf.now_ns()
+    let r = verified_save(h, "finish", files[0], files[1], log)?
+    let restored = elapsed(from)
+    let secs: f64 = 0.0
+    if !chunk.is_empty() {
+        let ran = r.q.run(chunk) catch { Trouble { msg } => fail trouble("the finishing chunk failed:\n$msg") }
+        say(ran.out)
+        secs = ran.secs
+    }
+    deliver(r.q.s.canvas, files[1], .None)?
+    log_line("wrote ${files[1]} (restored ${r.chunks} chunks in ${fixed(restored, 1)}s, finished in ${fixed(secs, 1)}s, total ${fixed(elapsed(from), 1)}s)")
+}
+pub fn tubes(h: House, args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    if args.len() > 1 || (args.len() == 1 && args[0] != "--markdown") { fail trouble("tubes [--markdown]") }
+    let b = h.box_for(.None)?
+    if args.len() == 1 { say(b.table()) } else { for t in b.tubes { say("${t.name}\n") } }
+}
+/// The order this Lua walks a table in, which every replay depends on.
+pub fn hash_probe() needs { std.sys.Stdio } {
+    let l = lua.Lua.new(lua.Limits {})
+    let t = l.table(0, 0)
+    for i in 0i64..32 { l.set_str(t, "k${i * 7919}", .Int(i)) }
+    let out = ""
+    for k in l.keys(t) { if l.get(t, k) is .Int(i) { out.push("$i,") } }
+    say("$out\n")
+}

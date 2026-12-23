@@ -1,0 +1,113 @@
+/// Arithmetic and comparison of numbers as Lua 5.5 does them (lvm.c, lobject.c).
+namespace lua
+
+@inline(always)
+pub fn num_of(v: Value) -> f64 { match v { .Num(x) => x, .Int(i) => i.to_f64(), _ => 0.0 } }
+@inline(always)
+pub fn is_num(v: Value) -> bool { v is .Int(_) | .Num(_) }
+/// An integer, or a float with an exact integer value.
+@inline(always)
+pub fn int_of(v: Value) -> Option<i64> { match v { .Int(i) => .Some(i), .Num(x) => exact_int(x), _ => .None } }
+
+@inline @overflow(wrap)
+pub fn int_idiv(m: i64, n: i64) -> i64 {
+    if n == -1 { return 0 - m }
+    let q = m / n
+    if (m ^ n) < 0 && q * n != m { q - 1 } else { q }
+}
+@inline @overflow(wrap)
+pub fn int_mod(m: i64, n: i64) -> i64 {
+    if n == -1 { return 0 }
+    let r = m % n
+    if r != 0 && (r ^ n) < 0 { r + n } else { r }
+}
+@inline
+pub fn num_mod(m: f64, n: f64) -> f64 {
+    let r = m % n
+    if (if r > 0.0 { n < 0.0 } else { r < 0.0 && n > 0.0 }) { r + n } else { r }
+}
+@inline(always)
+pub fn num_pow(a: f64, b: f64) -> f64 { if b == 2.0 { a * a } else { a.pow(b) } }
+@inline @overflow(wrap)
+pub fn int_shl(x: i64, y: i64) -> i64 {
+    if y <= -64 || y >= 64 { return 0 }
+    if y < 0 { (x.to_u64() >> (0 - y).to_u64()).to_i64() } else { (x.to_u64() << y.to_u64()).to_i64() }
+}
+
+/// `a op b` for the metamethod number of the operator, where both are numbers it takes; `None`
+/// otherwise, and for an integer division or modulo by zero.
+@overflow(wrap)
+pub fn raw_arith(tm: u32, a: Value, b: Value) -> Option<Value> {
+    if (tm >= TM_BAND && tm <= TM_SHR) || tm == TM_BNOT {
+        let .Some(x) = int_of(a) else { return .None }
+        let .Some(y) = int_of(b) else { return .None }
+        return .Some(.Int(
+            if tm == TM_BAND { x & y } else if tm == TM_BOR { x | y } else if tm == TM_BXOR { x ^ y }
+            else if tm == TM_SHL { int_shl(x, y) } else if tm == TM_SHR { if y == std.i64.MIN { 0 } else { int_shl(x, 0 - y) } } else { ~x }
+        ))
+    }
+    if a is .Int(x) && b is .Int(y) {
+        if tm == TM_ADD { return .Some(.Int(x + y)) }
+        if tm == TM_SUB { return .Some(.Int(x - y)) }
+        if tm == TM_MUL { return .Some(.Int(x * y)) }
+        if tm == TM_UNM { return .Some(.Int(0 - x)) }
+        if tm == TM_MOD { return if y == 0 { .None } else { .Some(.Int(int_mod(x, y))) } }
+        if tm == TM_IDIV { return if y == 0 { .None } else { .Some(.Int(int_idiv(x, y))) } }
+    }
+    if !(is_num(a) && is_num(b)) { return .None }
+    let x = num_of(a)
+    let y = num_of(b)
+    .Some(.Num(
+        if tm == TM_ADD { x + y } else if tm == TM_SUB { x - y } else if tm == TM_MUL { x * y } else if tm == TM_DIV { x / y }
+        else if tm == TM_POW { num_pow(x, y) } else if tm == TM_IDIV { (x / y).floor() } else if tm == TM_MOD { num_mod(x, y) } else { -x }
+    ))
+}
+
+priv const TWO63: f64 = 9223372036854775808.0
+@inline(always) @overflow(wrap)
+priv fn int_fits(i: i64) -> bool { (9007199254740992 + i.to_u64()) <= 18014398509481984 }
+/// a < b, or with `eq` a <= b, for two numbers.
+@inline
+pub fn num_less(a: Value, b: Value, eq: bool) -> bool {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => if eq { x <= y } else { x < y }
+            .Num(y) => {
+                if int_fits(x) { return if eq { x.to_f64() <= y } else { x.to_f64() < y } }
+                if y.is_nan() { return false }
+                if y >= TWO63 { return true }
+                if y < 0.0 - TWO63 { return false }
+                if eq { x <= y.floor().to_i64() } else { if y.ceil() >= TWO63 { true } else { x < y.ceil().to_i64() } }
+            }
+            _ => false
+        }
+        .Num(x) => match b {
+            .Num(y) => if eq { x <= y } else { x < y }
+            .Int(y) => {
+                if int_fits(y) { return if eq { x <= y.to_f64() } else { x < y.to_f64() } }
+                if x.is_nan() || x >= TWO63 { return false }
+                if x < 0.0 - TWO63 { return true }
+                if eq { if x.ceil() >= TWO63 { false } else { x.ceil().to_i64() <= y } } else { x.floor().to_i64() < y }
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+/// Equality without metamethods.
+@inline(always)
+pub fn raw_equal(a: Value, b: Value) -> bool {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => x == y
+            .Num(y) => exact_int(y) is .Some(i) && i == x
+            _ => false
+        }
+        .Num(x) => match b {
+            .Num(y) => x == y
+            .Int(y) => exact_int(x) is .Some(i) && i == y
+            _ => false
+        }
+        _ => value_same(a, b)
+    }
+}

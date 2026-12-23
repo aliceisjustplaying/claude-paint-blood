@@ -1,0 +1,319 @@
+/// A painting under way: its Lua, its studio and its log. A chunk that fails changes nothing.
+namespace easel
+
+pub struct Chunk { pub src: str, pub mark_effects: u64 }
+/// A global: what it holds, and the chunk that last set it (0: the easel's own).
+struct Global { name: str, v: lua.Value, chunk: u64 }
+
+pub struct Session {
+    pub l: lua.Lua
+    pub s: Studio
+    pub log: Vec<Chunk>
+    /// Nobody is waiting at the easel: no snapshots, no time limit.
+    pub replay: bool
+    pub limit_min: u64
+    globals: Vec<Global>
+    own: Vec<Global>
+    /// Chunks in the save this session began from.
+    pub chunks_before: u64
+    /// The canvas, while it is put away to save memory.
+    resting: Option<CanvasSnapshot>
+    /// Something couldn't be put back: the painting must be built again from its log.
+    pub stale: bool
+    /// Commands kept from this session's painter. Checkpoints have them, for the scripts that go on from there.
+    hidden: Vec<(str, lua.Value)>
+}
+pub struct Ran { pub out: str, pub secs: f64 }
+
+/// How long a chunk may run, in minutes: more for a bigger canvas.
+pub fn chunk_limit(width: u64) -> u64 { if width > LIVE_WIDTH { 10 * paint.div_ceil(width * width, LIVE_WIDTH * LIVE_WIDTH) } else { 10 } }
+
+/// A session with an empty studio. `dir` is where it may put its canvas aside.
+pub fn Session.new(width: u64, move tubes: paint.Palette, paper: bool, dir: str) -> Session fails { Trouble } {
+    let l = lua.Lua.new(lua.Limits { tick_every: 200000 })
+    let s = Studio.new(width, move tubes, join(dir, "canvas.aside"))
+    s.paper = paper
+    try {
+        install(mut l)?
+        s.install_dry(mut l)?
+    } catch { lua.LuaError { message, .. } => fail trouble(message) }
+    let q = Session { l, s, log: [], replay: false, limit_min: chunk_limit(width), globals: [], own: [], chunks_before: 0, resting: .None, stale: false, hidden: [] }
+    q.own = q.read_globals()
+    for g in q.own { q.l.pin(g.v) }
+    q
+}
+
+/// Keeps the studio's own commands `names` from the painter.
+pub fn Session.hide(mut q: Session, names: [str]) {
+    for n in names { q.hidden.push((n.clone(), q.l.get_global(n))) }
+    q.hide_again()
+}
+fn Session.hide_again(mut q: Session) {
+    for h in q.hidden { if same_value(q.l.get_global(h.0), h.1) { q.l.set_global(h.0, .Nil) } }
+}
+/// Lua as a checkpoint keeps it, with everything the studio has.
+fn Session.whole_lua(q: Session) -> lua.Lua {
+    let l = q.l.clone()
+    for h in q.hidden { if l.get_global(h.0) is .Nil { l.set_global(h.0, h.1) } }
+    l
+}
+
+/// The log as text, which replays to this painting.
+pub fn Session.program(q: Session, name: str) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str(log_head(name, q.s.tubes, q.s.width, q.s.paper))
+    for i in 0..q.log.len() { s.push_str("\n$MARK ${i + 1}\n"); s.push_str(q.log[i].src); s.push_byte('\n') }
+    s.to_str() ?? ""
+}
+
+/// Runs a chunk and adds it to the log. The error is for the painter.
+pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let src = src0.trim_end()
+    let lines = src.lines()
+    for l in lines { if l.trim_start().starts_with(MARK) { fail trouble("a chunk can't contain a line starting with ${quoted(MARK)} (it separates chunks in the log)") } }
+    if src.trim() == "" { fail trouble("empty chunk") }
+    q.wake() catch { Trouble { msg } => fail trouble("the canvas couldn't be brought back: $msg") }
+    let had_canvas = q.s.has_canvas
+    // What a failure puts back. A replay that fails is over.
+    let before: Vec<(Before, lua.Lua)> = if q.replay { [] } else { [(q.s.before(mut q.l), q.l.clone())] }
+    let n = q.chunks_before + q.log.len() + 1
+    q.s.begin(n)
+    q.s.live = !q.replay
+    if q.s.live { q.s.report_begin(lines.len()) }
+    let from = std.perf.now_ns()
+    q.s.limit_min = q.limit_min
+    q.s.deadline = if q.replay { 0 } else { from + q.limit_min * 60_000_000_000 }
+    if q.s.live && had_canvas { q.s.rollback = .Armed }
+    q.l.clear_capped()
+    let r: Result<Vec<Global>, Trouble> = try {
+        let g = q.run_inside(src, n)?
+        // Even if the script caught it.
+        if q.l.capped() { fail trouble("the chunk asked for more memory than a painting may hold (2 GiB), so nothing it did was kept") }
+        g
+    }
+    q.s.deadline = 0
+    let secs = elapsed(from)
+    q.s.finish_feedback()
+    if r is .Err(e) {
+        let out = q.s.out.clone()
+        let why = e.msg.clone()
+        if before.try_pop() is .Some(b) {
+            let (small, back) = move b
+            q.l = move back
+            q.s.restore(move small) catch { Trouble { msg } => {
+                q.stale = true
+                why.push("\n(the easel couldn't put back what the chunk did ($msg), so it rebuilds the painting from its log before it paints again)")
+            } }
+        }
+        q.collect()
+        fail trouble("$out$why")
+    }
+    if std.mem.replace(mut q.s.rollback, Rollback.Idle) is .Saved(snap) { remove_quiet(snap.path) }
+    if r is .Ok(g) { q.globals = g.clone() }
+    q.collect()
+    q.log.push(Chunk { src, mark_effects: q.s.mark_effects + if !had_canvas && q.s.has_canvas { 1 } else { 0 } })
+    Ran { out: q.s.out.clone(), secs }
+}
+fn Session.run_inside(mut q: Session, src: str, n: u64) -> Vec<Global> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let f = q.l.load(std.bytes.of_str(src), "chunk $n") catch { lua.LuaError { message, .. } => fail trouble("syntax error: $message") }
+    let r: Result<(), lua.LuaError> = try q.s.run_chunk(mut q.l, f)
+    if r is .Err(e) { fail trouble(if e.kind is .Memory { "memory error: ${e.message}" } else if e.kind is .Plain { located(e.message, e.traceback) ?? e.message.clone() } else { clean_error(e.message, e.traceback) }) }
+    if q.s.has_canvas { if q.s.canvas.sheet is .Some(_) { fail trouble("runtime error: the chunk ended with a sheet laid on the picture: lift it (lift_sheet()) in the chunk that laid it") } }
+    q.s.flush(true) catch { lua.LuaError { message, .. } => fail trouble("runtime error: $message") }
+    q.next_globals(n)
+}
+/// Frees what the chunk left behind.
+fn Session.collect(mut q: Session) {
+    q.l.gc()
+    let live = q.l.live_users().to_vec()
+    q.s.sweep(live, 0)
+}
+
+// ---- resting: the canvas out of memory while nobody paints
+
+pub fn Session.rest(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    if q.resting is .Some(_) || !q.s.has_canvas { return }
+    q.resting = .Some(CanvasSnapshot.take(q.s.canvas, q.s.aside)?)
+    q.s.canvas = no_canvas_yet()
+    q.s.optics = []
+}
+pub fn Session.wake(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let was = std.mem.replace(mut q.resting, Option<CanvasSnapshot>.None)
+    if move was is .Some(snap) { q.s.canvas = CanvasSnapshot.put_back(move snap) catch { Trouble { msg } => { q.stale = true; fail trouble(msg) } } }
+}
+
+// ---- globals
+
+fn Session.read_globals(q: Session) -> Vec<Global> {
+    let out: Vec<Global> = []
+    let g = q.l.globals()
+    for k in q.l.keys(g) { if k is .Str(_) { out.push(Global { name: q.l.text_of(k), v: q.l.get(g, k), chunk: 0 }) } }
+    out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+    out
+}
+fn find_global(gs: [Global], name: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = gs.len()
+    while lo < hi { let mid = (lo + hi) / 2; if gs[mid].name < name { lo = mid + 1 } else { hi = mid } }
+    if lo < gs.len() && gs[lo].name == name { .Some(lo) } else { .None }
+}
+fn same_value(a: lua.Value, b: lua.Value) -> bool {
+    if a is .Num(x) { if b is .Num(y) { return x.to_bits() == y.to_bits() } }
+    a == b
+}
+/// The globals now, each with the chunk that set it. They are pinned, so that a value replaced later can't lend its
+/// number to a new one before it is compared.
+fn Session.next_globals(mut q: Session, n: u64) -> Vec<Global> {
+    let now = q.read_globals()
+    for g in mut now {
+        g.chunk = n
+        if find_global(q.globals, g.name) is .Some(i) { if same_value(q.globals[i].v, g.v) { g.chunk = q.globals[i].chunk; continue } }
+        if find_global(q.own, g.name) is .Some(i) { if same_value(q.own[i].v, g.v) { g.chunk = 0 } }
+    }
+    for g in now { q.l.pin(g.v) }
+    for g in q.globals { q.l.unpin(g.v) }
+    now
+}
+fn is_name(k: str) -> bool {
+    if k.is_empty() { return false }
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+/// One a line: the chunk that set it, its name, what it holds.
+pub fn Session.show_globals(q: Session) -> str {
+    let last: u64 = 0
+    for g in q.globals { last = paint.umax(last, g.chunk) }
+    let s = ""
+    for c in 1..last + 1 { for g in q.globals { if g.chunk == c && is_name(g.name) { s.push("$c\t${g.name}\t${q.describe(g.v)}\n") } } }
+    s
+}
+fn Session.describe(q: Session, v: lua.Value) -> str {
+    match v {
+        .Nil => "nil"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(i) => "number $i"
+        .Num(x) => "number ${rust_f64(x)}"
+        .Str(_) => {
+            let t = q.l.text_of(v)
+            let n: u64 = 0
+            let head = ""
+            for c in t.chars() { n += 1; if n <= 40 { push_char(mut head, c) } }
+            if n <= 60 { "string ${quoted(t)}" } else { "string ${quoted(head)}… ($n characters)" }
+        }
+        .Table(_) => { let n = q.l.keys(v).len(); "table with $n ${if n == 1 { "entry" } else { "entries" }}" }
+        .Fn(_) => { if q.l.function_info(v) is .Some(i) { if i.0.starts_with("chunk ") { return "function (${i.0}, line ${i.1})" } }; "function" }
+        .Native(_) => "function (the easel's)"
+        .User { kind, id } => {
+            let own = q.s.describe_user(kind, id) ?? ""
+            if own.is_empty() { own = USER_WORDS[kind.to_u64()] }
+            if kind == PILE {
+                let r: Result<u64, lua.LuaError> = try q.s.held.piles.find(id)
+                if r is .Ok(i) { if q.s.p.board.find(q.s.held.piles.at[i].v.heap) is .Some(at) {
+                    let h = q.s.p.board.heaps[at]
+                    own.push(if h.scraped { " [scraped]" } else { " [on palette as ${quoted(h.label())}]" })
+                } }
+            }
+            own
+        }
+    }
+}
+const USER_WORDS: [str; 15] = ["userdata", "brush", "knife", "rag", "pile", "m", "noise", "worley", "solid", "form", "field", "world", "spot", "view", "outline"]
+/// The value a painter's own global holds.
+fn Session.painted_global(q: Session, name: str) -> Option<lua.Value> {
+    if find_global(q.globals, name) is .Some(i) { if q.globals[i].chunk > 0 { return .Some(q.globals[i].v) } }
+    .None
+}
+/// The mask a global holds, for a look through it.
+pub fn Session.global_mask(q: Session, name: str) -> paint.Mask fails { Trouble } {
+    if q.painted_global(name) is .Some(v) { let r: Result<paint.Mask, lua.LuaError> = try q.s.mask_of(v); if r is .Ok(m) { return m.clone() } }
+    fail trouble("look --mask $name: no global mask with that name")
+}
+/// "3 chunks · 600px · size=300, ... · palette 1/16"
+pub fn Session.status(q: Session) -> str {
+    let n = q.s.p.board.live_count()
+    "${q.log.len()} chunks · ${q.s.width}px · ${q.s.p.setup ?? "no canvas yet"}${if n > 0 { " · palette $n/$BOARD_LIVE" } else { "" }}"
+}
+
+// ---- errors, in the painter's terms
+
+/// What the painter sees of a Lua error: the command and its line instead of how Lua counts arguments.
+fn clean_error(message: str, traceback: str) -> str { located(message, traceback) ?? "runtime error: $message" }
+fn located(msg: str, traceback: str) -> Option<str> {
+    let frames = traceback.lines()
+    if frames.is_empty() { return .None }
+    let first = frames[0].trim()
+    if !first.starts_with("[C]: in ") { return .None }
+    let rest = first[8..].clone()
+    let cut = rest.find("'") ?? rest.len()
+    if cut >= rest.len() || !rest.ends_with("'") { return .None }
+    let kind = rest[..cut].trim()
+    let name = rest[cut + 1..rest.len() - 1].clone()
+    let at = name.clone()
+    for f in frames {
+        let t = f.trim()
+        if !t.starts_with("[string \"chunk ") { continue }
+        let from = (t.find("\"]:") ?? t.len()) + 3
+        if from >= t.len() { break }
+        let line = t[from..].clone()
+        at = "$name at line ${line[..line.find(":") ?? line.len()]}"
+        break
+    }
+    if msg.starts_with("bad argument #") {
+        let rest = msg[14..].clone()
+        let d: u64 = 0
+        while d < rest.len() && rest.byte(d) >= '0' && rest.byte(d) <= '9' { d += 1 }
+        let n = std.num.parse_u64(rest[..d]) ?? 0
+        if kind == "method" && n > 1 { n -= 1 }
+        let c = rest.find(": ") ?? rest.len()
+        if n == 0 || c >= rest.len() { return .None }
+        let cause = rest[c + 2..].clone()
+        return .Some("$at: argument $n: ${converted(cause) ?? cause}")
+    }
+    if converted(msg) is .Some(c) { return .Some("$at: $c") }
+    let after = msg.clone()
+    let colon = msg.find(": ") ?? msg.len()
+    if colon < msg.len() && is_key(msg[..colon]) { after = msg[colon + 2..].clone() }
+    if msg.starts_with("points: ") || msg.starts_with("the curve: ") || after.starts_with("want a number, got ") { return .Some("$at: $msg") }
+    .None
+}
+fn is_key(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false } }
+    true
+}
+/// "error converting Lua nil to f32" as "want a number, got nil".
+fn converted(m: str) -> Option<str> {
+    if !m.starts_with("error converting Lua ") { return .None }
+    let rest = m[21..].clone()
+    let cut = rest.find(" to ") ?? rest.len()
+    if cut >= rest.len() { return .None }
+    let to = rest[cut + 4..].clone()
+    let word = to[..to.find(" ") ?? to.len()].clone()
+    let want = if word == "f32" || word == "f64" { "a number" }
+        else if word == "u64" || word == "i64" || word == "u32" || word == "i32" || word == "u16" || word == "usize" { "a whole number" }
+        else if word == "table" || word == "Table" { "a table" }
+        else if word == "String" || word == "string" { "text" }
+        else if word == "bool" || word == "boolean" { "true or false" }
+        else if word == "function" || word == "Function" { "a function" }
+        else { word.clone() }
+    .Some("want $want, got ${rest[..cut]}")
+}
+test "a chunk that asks for too much memory is refused, caught or not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = dry_test_session("x = 1")?
+        q.replay = false
+        assert refusal(mut q, "s = string.rep('x', 1 << 33)") == "memory error: not enough memory"
+        assert refusal(mut q, "x = pcall(string.rep, 'x', 1 << 33)").starts_with("the chunk asked for more memory than a painting may hold (2 GiB)")
+        assert q.run("assert(x == 1 and s == nil)")?.out == ""
+    }
+}
+test "errors name the command and its line" {
+    let tb = "[C]: in method 'stroke'\n\t[string \"chunk 3\"]:2: in main chunk\n\t[C]: in ?"
+    assert clean_error("bad argument #2: error converting Lua nil to f32 (expected number)", tb) == "stroke at line 2: argument 1: want a number, got nil"
+    assert clean_error("points: want {{x, y}, ...}, got integer", tb) == "stroke at line 2: points: want {{x, y}, ...}, got integer"
+    assert clean_error("pressure: want a number, got string", tb) == "stroke at line 2: pressure: want a number, got string"
+    assert clean_error("stroke: needs at least two points", tb) == "runtime error: stroke: needs at least two points"
+    assert clean_error("[string \"chunk 3\"]:1: boom", "[C]: in function 'error'\n[string \"chunk 3\"]:1: in main chunk") == "runtime error: [string \"chunk 3\"]:1: boom"
+}

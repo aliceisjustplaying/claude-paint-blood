@@ -1,0 +1,377 @@
+/// Palettes: tube paints, the oil of each period's grind, and mixing piles from them.
+namespace paint
+
+/// A tube of paint. `drying` is the rate before engine 3; engine 9 dries by `drying_3`.
+pub struct Tube {
+    pub name: str
+    pub pigment: str
+    pub color: [f32; 3]
+    /// The catalog's colour, used where the mixer has no measurement.
+    pub hex: u32
+    pub hiding: f32
+    pub stiff: f32
+    pub strength: f32
+    pub drying: f32
+    pub drying_3: f32
+    /// Oil absorption (g per 100 g), pigment density, and how far a ground drains its paint.
+    pub oa: f32
+    pub density: f32
+    pub drain: f32
+}
+struct TubeShare { box: str, tube: str, f: f32 }
+
+const PALETTE_MAX_PACKED: f32 = 0.9
+pub const DEFAULT_BOX: str = "tube box"
+
+@derive(Copy, Eq)
+pub enum Period { Bladder, Tube19, Tube20, Modern }
+
+pub fn period_of(box_name: str) -> Period {
+    match box_name {
+        "tube box" | "friedrich" => .Bladder
+        "hopper" => .Tube20
+        "tonn" => .Modern
+        _ => .Tube19
+    }
+}
+priv fn palette_period_key(p: Period) -> str {
+    match p {
+        .Bladder => "bladder"
+        .Tube19 => "tube19"
+        .Tube20 => "tube20"
+        .Modern => "modern"
+    }
+}
+priv fn palette_share(rows: [TubeShare], box: str, tube: str) -> Option<f32> {
+    for r in rows { if r.box == box && r.tube == tube { return .Some(r.f) } }
+    .None
+}
+/// The box whose grind the "every" box uses for a tube that the 19th century's tubes lack.
+priv fn palette_every_source(name: str) -> Option<str> {
+    if palette_share(TUBE_OIL, "tube19", name) is .Some(_) { return .None }
+    if palette_share(TUBE_OIL, "bladder", name) is .Some(_) { return .Some("friedrich") }
+    if palette_share(TUBE_OIL, "modern", name) is .Some(_) { return .Some("tonn") }
+    if palette_share(TUBE_OIL, "tube20", name) is .Some(_) { return .Some("hopper") }
+    .None
+}
+/// Oil by weight in a box's tube, and its pigment's oil absorption.
+priv fn palette_tube_oil(box_name: str, period: Period, name: str, oa: f32) -> (f32, f32) {
+    if box_name == "every" { if palette_every_source(name) is .Some(b) { return palette_tube_oil(b, period_of(b), name, oa) } }
+    let grind = match box_name {
+        "friedrich" => "tube box"
+        "seurat" => "impressionist"
+        _ => box_name.clone()
+    }
+    if palette_share(BOX_GRIND, grind, name) is .Some(w) { return (w, oa) }
+    let w = palette_share(TUBE_OIL, palette_period_key(period), name) ?? 1.45 * oa / (100.0 + 1.45 * oa)
+    (w, if period == .Tube20 { palette_share(EXTENDED_20, "tube20", name) ?? oa } else { oa })
+}
+/// A tube's packed oil, drained floor and oil volume in a box.
+pub fn tube_packing(t: Tube, box_name: str) -> [f32; 3] {
+    let (w, oa) = palette_tube_oil(box_name, period_of(box_name), t.name, t.oa)
+    let packed = fmin(oa * (1.0 - w) / (100.0 * w), PALETTE_MAX_PACKED)
+    let r = w / (1.0 - w) * t.density / 0.93
+    [packed, t.drain * packed, r / (1.0 + r)]
+}
+
+priv fn palette_tube_at(i: u64) -> Tube {
+    let t = TUBE_ROWS[i].clone()
+    t.color = if mixer_tube_index(t.name) is .Some(_) { mixer_decode(mixer_tube9(t.name) ?? [0.0; 48]) } else { hex_rgb(t.hex) }
+    if mixer_tube_index(t.name) is .Some(k) { t.strength = MEASURED_STRENGTH[k] }
+    t
+}
+priv fn palette_row(name: str) -> Option<u64> {
+    for i in 0..TUBE_ROWS.len() { if TUBE_ROWS[i].name == name { return .Some(i) } }
+    .None
+}
+/// Every tube there is.
+pub fn catalog() -> Vec<Tube> { Vec.from_fn(TUBE_ROWS.len()) { i => palette_tube_at(i) } }
+/// A tube of the catalog.
+pub fn catalog_tube(name: str) -> Option<Tube> { if palette_row(name) is .Some(i) { .Some(palette_tube_at(i)) } else { .None } }
+
+/// Whether a tube still has its catalog colour and hiding, so the catalog's own K and S hold.
+priv fn palette_is_original(t: Tube) -> bool {
+    let .Some(o) = catalog_tube(t.name) else { return false }
+    o.color[0] == t.color[0] && o.color[1] == t.color[1] && o.color[2] == t.color[2] && o.hiding == t.hiding
+}
+/// The tube's own measured or researched latent, if it has one.
+priv fn palette_own_latent(t: Tube) -> Option<[f32; 48]> {
+    if mixer_tube_index(t.name) is .Some(_) { return mixer_tube9(t.name) }
+    if palette_is_original(t) { mixer_tube9(t.name) } else { .None }
+}
+priv fn palette_latent(t: Tube) -> [f32; 48] {
+    if palette_own_latent(t) is .Some(l) { return l }
+    if palette_is_original(t) { for i in 0..PROXY_TUBES.len() { if PROXY_TUBES[i] == t.name { return PROXY_LATENTS[i] } } }
+    mixer_encode_tube9(t.color, t.hiding)
+}
+
+/// Paint mixed from tubes, before medium is worked in.
+@derive(keep.Keep)
+pub struct Mixture {
+    pub pigment_latent: [f32; 48]
+    pub spectral_films: bool
+    /// Tube indices and their amounts.
+    pub parts: Vec<Share>
+    pub color: [f32; 3]
+    pub hiding: f32
+    pub scatter: f32
+    pub stiff: f32
+    pub drying: f32
+    pub solvent: f32
+    pub oil_rate: f32
+    pub packed: f32
+    pub floor: f32
+    pub oil_volume: f32
+    pub drain: bool
+    pub carried_paint: bool
+}
+/// What `Palette` works out for each tube, and the tube it was worked out for.
+struct TubeMix { name: str, color: [f32; 3], hiding: f32, strength: f32, lat9: [f32; 48], scat: f32, strength9: f32, pack: [f32; 3] }
+
+/// The tubes on the table, and the switches a painting's log can set. A palette starts with every
+/// switch on; `material` starts at 0, as the reference's does.
+///
+/// Call `refresh` after changing `tubes` in place.
+pub struct Palette {
+    pub name: str
+    pub tubes: Vec<Tube>
+    pub drain: bool
+    pub liquid_film_levels: bool
+    pub sealed_drawing_guide: bool
+    pub drawing_optics: bool
+    pub limbs_join_nearest: bool
+    pub carried_paint: bool
+    pub glaze_film: bool
+    pub rag_lift: bool
+    pub full_palette_refuses: bool
+    pub reload_finite: bool
+    pub blend_at_masks: bool
+    pub knife_skim: bool
+    pub blend_feather: bool
+    pub brush_skim: bool
+    pub pastel_current_heap: bool
+    pub calls_agree: bool
+    pub material: u32
+    priv mix: Vec<TubeMix>
+    /// The box whose grind the tubes have, whatever the palette is called.
+    priv stock: str
+}
+
+priv fn palette_mix_of(t: Tube, stock: str) -> TubeMix {
+    TubeMix {
+        name: t.name.clone(), color: t.color, hiding: t.hiding, strength: t.strength, lat9: palette_latent(t),
+        scat: scatter_for(luminance(t.color), t.hiding), strength9: mixer_tube_strength9(t.name) ?? t.strength, pack: tube_packing(t, stock),
+    }
+}
+pub fn Palette.new(name: str, move tubes: Vec<Tube>) -> Palette {
+    let p = Palette {
+        name: name.clone(), tubes: move tubes, drain: true, liquid_film_levels: true, sealed_drawing_guide: true, drawing_optics: true,
+        limbs_join_nearest: true, carried_paint: true, glaze_film: true, rag_lift: true, full_palette_refuses: true, reload_finite: true,
+        blend_at_masks: true, knife_skim: true, blend_feather: true, brush_skim: true, pastel_current_heap: true, calls_agree: true,
+        material: 0, mix: [], stock: name.clone(),
+    }
+    p.refresh()
+    p
+}
+/// Works out the mixing data of tubes that changed.
+pub fn Palette.refresh(mut p: Palette) {
+    let old = std.mem.take(mut p.mix)
+    for t in p.tubes {
+        let at = old.len()
+        for i in 0..old.len() {
+            let m = old[i]
+            if m.name == t.name && m.color[0] == t.color[0] && m.color[1] == t.color[1] && m.color[2] == t.color[2] && m.hiding == t.hiding && m.strength == t.strength {
+                at = i
+                break
+            }
+        }
+        if at < old.len() {
+            let m = old[at].clone()
+            // Oil absorption, density and drain are not part of the match.
+            m.pack = tube_packing(t, p.stock)
+            p.mix.push(move m)
+        } else { p.mix.push(palette_mix_of(t, p.stock)) }
+    }
+}
+/// These tubes under this palette's name, box and switches.
+pub fn Palette.with_tubes(p: Palette, move tubes: Vec<Tube>) -> Palette {
+    let q = p.clone()
+    q.tubes = move tubes
+    q.refresh()
+    q
+}
+pub fn Palette.with(p: Palette, extra: [Tube]) -> Palette {
+    let t = p.tubes.clone()
+    for x in extra { t.push(x.clone()) }
+    p.with_tubes(move t)
+}
+pub fn Palette.only(p: Palette, names: [str]) -> Palette fails { PaintError } {
+    let t: Vec<Tube> = []
+    for n in names {
+        let .Some(i) = p.find(n) else { fail PaintError { msg: "no tube \"$n\" in palette ${p.name}" } }
+        t.push(p.tubes[i].clone())
+    }
+    p.with_tubes(move t)
+}
+pub fn Palette.named(move p: Palette, name: str) -> Palette {
+    p.name = name.clone()
+    p
+}
+/// The index of a tube by name.
+pub fn Palette.find(p: Palette, name: str) -> Option<u64> {
+    for i in 0..p.tubes.len() { if p.tubes[i].name == name { return .Some(i) } }
+    .None
+}
+/// The canvas's part of the switches.
+pub fn Palette.switches(p: Palette) -> Switches {
+    Switches {
+        drain: p.drain, knife_skim: p.knife_skim, glaze_film: p.glaze_film, blend_feather: p.blend_feather, brush_skim: p.brush_skim, rag_lift: p.rag_lift,
+        liquid_film_levels: p.liquid_film_levels, sealed_drawing_guide: p.sealed_drawing_guide, drawing_optics: p.drawing_optics, material: p.material,
+    }
+}
+
+priv fn palette_pick(names: [str]) -> Vec<Tube> {
+    let t: Vec<Tube> = []
+    for n in names { if catalog_tube(n) is .Some(x) { t.push(x.clone()) } }
+    t
+}
+pub fn Palette.smalt_box() -> Palette {
+    Palette.new("smalt box", palette_pick(["lead white", "smalt", "pale smalt", "yellow ochre", "red earth", "vermilion", "raw umber", "bone black"]))
+}
+pub fn Palette.cobalt_box() -> Palette {
+    Palette.new("cobalt box", palette_pick(["lead white", "pale smalt", "yellow ochre", "red earth", "vermilion", "raw umber", "bone black", "cobalt blue", "chrome yellow"]))
+}
+pub fn Palette.green_tubes() -> Vec<Tube> { palette_pick(["Prussian blue", "green earth"]) }
+pub fn Palette.smalt_box_greens() -> Palette { Palette.smalt_box().with(Palette.green_tubes()).named("smalt box, greens") }
+pub fn Palette.cobalt_box_greens() -> Palette {
+    Palette.cobalt_box().with(palette_pick(["Prussian blue", "green earth", "Rinmann's green"])).named("cobalt box, greens")
+}
+pub fn Palette.box_names() -> Vec<str> {
+    let v: Vec<str> = []
+    for b in BOX_NAMES { v.push(b.clone()) }
+    v.push("every")
+    v
+}
+pub fn Palette.fallback_box() -> str { DEFAULT_BOX }
+pub fn Palette.named_box(name: str) -> Option<Palette> {
+    if name == "every" { return .Some(Palette.new("every", catalog())) }
+    let t: Vec<Tube> = []
+    for b in BOX_TUBES { if b.0 == name { if catalog_tube(b.1) is .Some(x) { t.push(x.clone()) } } }
+    if t.len() == 0 { return .None }
+    .Some(Palette.new(name, move t))
+}
+
+pub fn Palette.drying_of(p: Palette, t: Tube) -> f32 { t.drying_3 }
+/// The tubes as a Markdown table.
+pub fn Palette.table(p: Palette) -> str {
+    let s: str = "| tube | pigment | hiding | stiffness | tinting strength | drying |\n|---|---|---|---|---|---|\n"
+    for t in p.tubes {
+        s.push("| ${t.name} | ${t.pigment} |")
+        let nums: [f32; 4] = [t.hiding, t.stiff, t.strength, p.drying_of(t)]
+        for x in nums {
+            s.push(" ")
+            s.push_f32_shortest(x)
+            s.push(" |")
+        }
+        s.push("\n")
+    }
+    s
+}
+
+/// Mixes tubes by amount.
+pub fn Palette.pile(p: Palette, move parts: Vec<Share>) -> Mixture {
+    let lat: [f32; 48] = [0.0; 48]
+    let scatter: f32 = 0.0
+    let stiff: f32 = 0.0
+    let total: f32 = 0.0
+    let dried: f32 = 0.0
+    let oil: f32 = 0.0
+    let packed: f32 = 0.0
+    let floor: f32 = 0.0
+    for q in parts {
+        let m = p.mix[q.i]
+        let t = p.tubes[q.i]
+        let w = q.f * m.strength9
+        for k in 0..48 { lat[k] += m.lat9[k] * w }
+        scatter += m.scat * q.f
+        stiff += t.stiff * q.f
+        total += q.f
+        dried += p.drying_of(t) * q.f
+        oil += q.f * m.pack[2]
+        packed += q.f * m.pack[2] * m.pack[0]
+        floor += q.f * m.pack[2] * m.pack[1]
+    }
+    if p.glaze_film { scatter = mixer_scattering9(lat) }
+    let color = mixer_decode9(lat)
+    let oily = oil > 1e-9
+    Mixture {
+        pigment_latent: lat, spectral_films: p.glaze_film, parts: move parts, color, hiding: hiding_of(luminance(color), scatter), scatter, stiff,
+        drying: dried / fmax(total, 1e-9), solvent: 0.0, oil_rate: 1.0, packed: if oily { packed / oil } else { PACKED_OIL },
+        floor: if oily { floor / oil } else { DRAINED_FLOOR }, oil_volume: if total > 1e-9 && oily { oil / total } else { OIL_VOLUME },
+        drain: p.drain, carried_paint: p.carried_paint,
+    }
+}
+/// The same tubes in slightly other amounts, as a hand mixes them again.
+pub fn Palette.remix(p: Palette, m: Mixture, amount: f32, mut rng: Rng) -> Mixture {
+    if amount <= 0.0 || m.parts.len() < 2 { return m.clone() }
+    let parts: Vec<Share> = []
+    let s: f32 = 0.0
+    for q in m.parts {
+        let f = fmax(q.f * (1.0 + rng.normal() * amount), 0.0)
+        s += f
+        parts.push(Share { i: q.i, f })
+    }
+    for i in 0..parts.len() { parts[i].f /= fmax(s, 1e-9) }
+    let out = p.pile(move parts)
+    out.solvent = m.solvent
+    out.oil_rate = m.oil_rate
+    out
+}
+/// A mixture in words: "lead white 0.60 + raw umber 0.40".
+pub fn Palette.recipe(p: Palette, m: Mixture) -> str {
+    let s: str = ""
+    for i in 0..m.parts.len() {
+        if i > 0 { s.push(" + ") }
+        s.push(p.tubes[m.parts[i].i].name)
+        s.push(" ")
+        s.push_f32_ties_even(m.parts[i].f, 2)
+    }
+    s
+}
+priv fn palette_dry_pigment(t: Tube, scat: f32) -> SpectralPigment {
+    if palette_own_latent(t) is .Some(l) { mixer_pigment9(l).scaled(COAT_UM / 100.0) } else { SpectralPigment.masstone(t.color, scat) }
+}
+/// The colour of these pigments dry, without oil: a pastel stick's.
+pub fn Palette.dry_color(p: Palette, parts: [Share]) -> [f32; 3] {
+    let white = if p.find("lead white") is .Some(i) { palette_dry_pigment(p.tubes[i], p.mix[i].scat).s } else { mixer_pigment9(mixer_tube9("lead white") ?? [0.0; 48]).scaled(COAT_UM / 100.0).s }
+    let list: Vec<DryPart> = []
+    for q in parts {
+        let t = p.tubes[q.i]
+        let n = if carbon_ratio(t.name) is .Some(r) { -r } else { refractive_index(t.name) }
+        list.push(DryPart { pig: palette_dry_pigment(t, p.mix[q.i].scat), n, f: q.f })
+    }
+    dry_spectral_color(list, white)
+}
+
+/// How lean a medium this paint really gets: oil leaves it only down to its drained floor.
+pub fn Mixture.effective_medium(m: Mixture, medium: f32) -> f32 { if m.drain { fmax(medium, fmin(m.floor, 1.0) - 1.0) } else { medium } }
+/// The pile with `medium` worked in (negative: oil blotted out), drying at the plain rate.
+pub fn Mixture.paint(m: Mixture, medium0: f32) -> Paint {
+    let medium = m.effective_medium(medium0)
+    let k = fclamp(1.0 - medium, 0.0, 1.5)
+    let share = fmax(k, 1e-3)
+    let lat = m.pigment_latent
+    for i in 0..48 { lat[i] *= share }
+    let p = Paint.km(m.color, m.scatter * share, fmin(m.stiff * k * k, 1.0))
+    p.pigment_latent = .Some(lat)
+    p.spectral_films = m.spectral_films
+    if m.carried_paint { for q in m.parts { p.parts.push(Share { i: q.i, f: q.f * share }) } }
+    p.solvent = m.solvent
+    p.oil = if medium < 0.0 { fmax(1.0 + medium, 0.1) } else { 1.0 + 1.5 * medium }
+    p.packed = m.packed
+    p.floor = m.floor
+    p.oil_volume = m.oil_volume
+    p
+}
+/// The same, drying as its pigments do.
+pub fn Mixture.laid(m: Mixture, medium: f32) -> Paint { m.paint(medium).with_drying(m.drying * m.oil_rate) }

@@ -1,0 +1,185 @@
+/// What a host relies on, apart from the language itself (`cases/` compares that with real Lua).
+namespace lua
+
+priv struct TestHost { ticks: u64, line: u64, stop: bool, calls: u64, log: Vec<str> }
+priv fn TestHost.new() -> TestHost { TestHost { ticks: 0, line: 0, stop: false, calls: 0, log: [] } }
+priv fn TestHost.run(mut h: TestHost, mut l: Lua, f: Value, args: [Value]) -> Value fails { LuaError } { l.call(f, args) { k, a => try h.answer(mut k, a) }? }
+/// 1: note(...), 2: fail(text), 3: call(f, ...), 4: thing(), 5: thing.name(), 6: two tables made while Lua runs
+priv fn TestHost.answer(mut h: TestHost, mut l: Lua, a: Ask) fails { LuaError } {
+    h.calls += 1
+    match a {
+        .Call(1) => h.log.push(l.text_of(l.arg(0)))
+        .Call(2) => fail LuaError.new(l.text_of(l.arg(0)))
+        .Call(3) => {
+            let v = h.run(mut l, l.arg(0), [l.arg(1)])?
+            l.ret(v)
+        }
+        .Call(4) => l.ret(.User { kind: 7, id: l.next_serial().to_u32() })
+        .Call(5) => l.ret(.Int(l.nargs().to_i64()))
+        .Call(6) => {
+            let t = l.table(0, 0)
+            let u = l.sequence([.Int(1), .Int(2)])
+            let _ = h.run(mut l, l.arg(0), [])?
+            l.set_str(t, "seq", u)
+            l.ret(t)
+        }
+        .Index => if l.text_of(l.arg(1)) == "name" { l.ret(.Native(5)) } else { l.ret(.Nil) }
+        .Tick(n) => {
+            h.ticks += 1
+            h.line = n
+            if h.stop { fail LuaError.new("too long") }
+        }
+        _ => l.decline()
+    }
+}
+priv fn test_lua(limits: Limits) -> Lua {
+    let l = Lua.new(limits)
+    let names: [str; 5] = ["note", "fail", "call", "thing", "pair"]
+    let ids: [u32; 5] = [1, 2, 3, 4, 6]
+    for i in 0..5 { l.set_global(names[i], .Native(ids[i])) }
+    l
+}
+/// Runs a chunk; its result as text, or the error's.
+priv fn eval(mut l: Lua, mut h: TestHost, src: str) -> str {
+    let r = try eval_in(mut l, mut h, src)
+    match move r { .Ok(s) => s, .Err(e) => e.message }
+}
+priv fn eval_in(mut l: Lua, mut h: TestHost, src: str) -> str fails { LuaError } {
+    let f = l.load(src, "chunk 1")?
+    let v = h.run(mut l, f, [])?
+    l.to_text(v) { k, a => try h.answer(mut k, a) }?
+}
+
+test "a clone is a snapshot: globals, tables, closures, iterators and the random state go back" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    let _ = eval(mut l, mut h, "t = {1, 2, x = {y = 5}} n = 0 function inc() n = n + 1 return n end it = ('a b c'):gmatch('%a') it() do local up = 0 function bump() up = up + 1 return up end end bump() math.randomseed(4)")
+    let snap = l.clone()
+    let probe = "local r = {n, #t, tostring(t.x.y), bump(), it(), math.random(1000000)} return table.concat(r, ' ')"
+    let before = eval(mut l, mut h, probe)
+    let _ = eval(mut l, mut h, "inc() inc() t[3] = 9 t.x.y = nil t.z = 1 x = 5 bump() it()")
+    assert eval(mut l, mut h, "return n .. #t .. tostring(t.x.y)") == "23nil"
+    l = move snap
+    assert eval(mut l, mut h, "return tostring(x) .. tostring(t.z)") == "nilnil"
+    let again = eval(mut l, mut h, probe)
+    assert again == before
+}
+test "to_bytes and from_bytes give the same state back, borders and orders included" {
+    let l = test_lua(Limits { tick_every: 1000 })
+    let h = TestHost.new()
+    let _ = eval(mut l, mut h, "t = {} t[1] = 1 t[2] = 2 t[4] = 4 for i = 1, 40 do t['k' .. i] = i end t[3] = nil f = function() local s = #t .. ':' for k, v in pairs(t) do s = s .. tostring(k) .. '=' .. v .. ' ' end return s end g = pairs(t) g() g() obj = {[print or 1] = 1, [{}] = 2, [f] = 3} math.randomseed(8)")
+    let data = l.to_bytes()
+    let .Some(m) = Lua.from_bytes(data) else {
+        assert false
+        return
+    }
+    let probe = "local a, b = g() return f() .. tostring(a) .. tostring(b) .. math.random(100000) .. #t"
+    let one = eval(mut l, mut h, probe)
+    assert one.len() > 100
+    assert eval(mut m, mut h, probe) == one
+    assert Lua.from_bytes(data.view_of()[0..data.len() / 2]) is .None
+    assert Lua.from_bytes(b"nonsense") is .None
+}
+test "errors reach the host with text, lines and a traceback, and leave the state usable" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    let top = l.top
+    assert eval(mut l, mut h, "local a\n\nreturn a.b") == "[string \"chunk 1\"]:3: attempt to index a nil value (local 'a')"
+    let r = try eval_in(mut l, mut h, "local x = 1\nfail('no paint')")
+    let got = if move r is .Err(e) { "${e.message}|${e.traceback}|${e.text()}" } else { "" }
+    assert got.starts_with("no paint|[C]: in global 'fail'\n\t[string \"chunk 1\"]:2: in main chunk")
+    assert got.contains("runtime error: no paint\nstack traceback:\n")
+    let r2 = try eval_in(mut l, mut h, "x = = 2")
+    assert (if move r2 is .Err(e) { e.text() } else { "" }) == "syntax error: [string \"chunk 1\"]:1: unexpected symbol near '='"
+    assert eval(mut l, mut h, "return pcall(call, function() error({code = 3}) end) and 1 or 2") == "2"
+    assert l.top == top && l.depth == 0 && l.frames.len() == 0
+    assert eval(mut l, mut h, "return call(function(x) return x * 2 end, 21)") == "42"
+}
+test "the collector keeps what is reached, pinned or held by a running host call, and lists live things" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    let _ = eval(mut l, mut h, "keep = thing() local lost = thing() other = {thing()}")
+    let kept = l.table(0, 0)
+    l.set_str(kept, "a", .Int(5))
+    l.pin(kept)
+    let extra: Value = .User { kind: 9, id: 1 }
+    l.pin(extra)
+    let _ = eval(mut l, mut h, "for i = 1, 1000 do local t = {i} end")
+    l.gc()
+    let after = l.used()
+    assert l.live_users().len() == 3
+    assert l.get_str(kept, "a") == .Int(5)
+    l.unpin(extra)
+    let _ = eval(mut l, mut h, "other = nil")
+    l.gc()
+    assert l.live_users().len() == 1
+    let _ = eval(mut l, mut h, "local t = {} for i = 1, 200000 do t[i % 100] = {tostring(i)} end t = nil")
+    l.gc()
+    assert l.used() < after + 100000
+    // tables the host holds while Lua collects under it
+    assert eval(mut l, mut h, "local r = pair(function() for i = 1, 300000 do local t = {i, {}} end end) return #r.seq") == "2"
+}
+test "the memory limit stops a chunk and says so" {
+    let l = test_lua(Limits { max_bytes: 20000000 })
+    let h = TestHost.new()
+    assert eval(mut l, mut h, "local t = {} for i = 1, 1e9 do t[i] = {i} end") == "not enough memory"
+    assert l.capped()
+    l.clear_capped()
+    assert eval(mut l, mut h, "return ('x'):rep(1e9)") == "not enough memory"
+    l.clear_capped()
+    assert eval(mut l, mut h, "local s = 'x' while true do s = s .. s end") == "not enough memory"
+    l.clear_capped()
+    assert eval(mut l, mut h, "return 'fine'") == "fine"
+    assert !l.capped()
+}
+test "ticks come with the chunk's line and can stop an endless loop, also past pcall" {
+    let l = test_lua(Limits { tick_every: 1000 })
+    let h = TestHost.new()
+    let _ = eval(mut l, mut h, "local n = 0\nfor i = 1, 5000 do\n  n = n + i\nend")
+    assert h.ticks >= 4 && h.line >= 2 && h.line <= 4
+    h.stop = true
+    assert eval(mut l, mut h, "while true do end") == "too long"
+    assert eval(mut l, mut h, "while true do pcall(function() while true do end end) end") == "too long"
+    assert eval(mut l, mut h, "local function f() return f() end return f()") == "too long"
+}
+test "host values: methods, order as keys, and tables read and written from the host" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    assert eval(mut l, mut h, "local a = thing() local mid = {} local b = thing() local t = {[b] = 'b', [mid] = 'm', [a] = 'a'} local s = '' for k, v in pairs(t) do s = s .. v end return s .. a:name(1) .. tostring(a)") == "amb2userdata: (hidden)"
+    let t = l.sequence([.Num(1.5), .Int(2)])
+    let s = l.str("key")
+    assert (try l.set(t, s, .Bool(true))) is .Ok(_)
+    assert (try l.set(t, .Nil, .Int(1))) is .Err(_)
+    l.set_int(t, 3, .Int(9))
+    assert l.len(t) == 3 && l.get(t, s) == .Bool(true) && l.keys(t).len() == 4
+    assert l.get_str(t, "none") is .Nil && l.get_int(t, 1) == .Num(1.5)
+    l.set_global("shared", t)
+    assert eval(mut l, mut h, "return shared[1] + shared[3]") == "10.5"
+    assert l.to_int(.Num(3.0)) is .Some(3) && l.to_int(.Num(3.5)) is .None
+}
+test "a chunk is refused if it leaves a metatable with finalizers or weak keys" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    let f = try l.load("local m = {} setmetatable({}, m) m.__gc = 1 m2 = m", "chunk 1")
+    let r: str = "ran"
+    if f is .Ok(v) {
+        let ran = try l.run_chunk(v) { k, a => try h.answer(mut k, a) }
+        if ran is .Err(e) { r = e.message.clone() }
+    }
+    assert r.starts_with("a metatable holds __gc or __mode: ")
+}
+test "calling a colour field makes no allocation" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    let _ = eval(mut l, mut h, "field = function(x, y) local d = math.sqrt(x * x + y * y) if d < 10 then return 1 - d / 10 end return 0 end")
+    let f = l.get_global("field")
+    let sum = 0.0f64
+    let n = std.perf.heap_allocs()
+    let ok = true
+    for i in 0..1000 {
+        let r = try h.run(mut l, f, [.Num(i.to_f64()), .Num(3.0)])
+        if r is .Ok(v) { sum += num_of(v) } else { ok = false }
+    }
+    assert ok && sum > 3.0
+    assert std.perf.heap_allocs() == n
+}

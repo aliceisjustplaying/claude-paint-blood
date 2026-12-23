@@ -1,0 +1,63 @@
+/// Brushes, piles and passes in a session.
+namespace easel
+
+const TEST_TOOLS: str = "p = pile{{\"lead white\", 1}, {\"yellow ochre\", 0.3}}; q = pile{{\"cobalt blue\", 1}, medium=0.2}; b = brush('flat', 40); k = knife{width=30}; m = rect(300, 300, 200, 150)"
+
+test "chance follows the painting's own generator" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(false, "/nonexistent")?
+        let said = q.run("math.randomseed(7); local t = {}
+            for _ = 1, 6 do t[#t+1] = math.random(2, 4) end; for _ = 1, 3 do t[#t+1] = math.random(100) end
+            t[#t+1] = math.random(-3, 3); t[#t+1] = math.random(5.0); t[#t+1] = string.format('%.9f', math.random())
+            print(table.concat(t, ' '))")?.out
+        assert said == "4 4 3 2 2 3 85 32 34 0 3 0.080516815\n"
+        assert refusal(mut q, "math.random(5, 1)").contains("interval is empty")
+    }
+}
+test "paint goes through a mask's values above 1 as through 1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: Vec<Vec<f32>> = []
+        for clip in ["d", "d:map(function(v) return clamp(v, 0, 1) end)"] {
+            let q = test_session(false, "/nonexistent")?
+            let _ = q.run(TEST_TOOLS)?
+            let _ = q.run("d = rect(250, 250, 500, 500):distance(); b:load(q, 0.8); b:stroke({{100, 500}, {900, 500}}, {pressure={0.8, 0.8}, ramps={0, 0}, clip=$clip})")?
+            seen.push(q.s.canvas.wet.vol.clone())
+        }
+        let total: f32 = 0.0
+        for v in seen[0] { total += v }
+        assert total > 1.0 && seen[0] == seen[1]
+    }
+}
+test "a failed chunk puts tools, piles and the board back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("painting")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("$TEST_TOOLS; palette{dirty=1}; b:load(p); k:load(q, 0.5)")?
+        let read = "print(b, k:fullness(), p, q, palette(), wait(0))"
+        let was = q.run(read)?.out
+        let paint = q.s.canvas.wet.vol.clone()
+        assert refusal(mut q, "b:load(q, 1); b:stroke({{100, 100}, {900, 600}}); k:lay({{100, 300}, {800, 300}}); p:add{{\"vermilion\", 1}}; work(m, {pile=q, coverage=1}); palette{scrape={p}}; error('no')").contains("no")
+        assert q.run(read)?.out == was && q.s.canvas.wet.vol == paint
+    }
+}
+test "a pass's brush leaves paint in the piles of a dirty board, and none on a clean one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for dirty in ["0", "1"] {
+            let q = test_session(false, "/nonexistent")?
+            let _ = q.run("$TEST_TOOLS; palette{dirty=$dirty}; work(m, {piles={{p, 1}, {q, function(x, y) return x / 500 end}}, coverage=1})")?
+            assert q.run("print(palette())")?.out.contains("% dirt]") == (dirty == "1")
+        }
+    }
+}
+test "finishing waits for dry paint; bad arguments name the command" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(false, "/nonexistent")?
+        let _ = q.run("$TEST_TOOLS; b:load(p); b:stroke({{100, 300}, {900, 300}})")?
+        assert refusal(mut q, "varnish()").contains("the paint is not all dry yet")
+        assert refusal(mut q, "\nb:load(p, 'x')") == "load at line 2: argument 2: want a number, got string"
+        assert refusal(mut q, "local ok, e = pcall(b.touch, b, 1); error(e)").contains("bad argument #3 to `Brush.touch`: error converting Lua nil to f32")
+        assert refusal(mut q, "work(m, {pile=p, colour=1})").contains("work: unknown option \"colour\" (options: hand, pile, ")
+        assert q.run("wait(60 * 24 * 365); varnish{coats=0.5}; cracks{}; relief()")?.out == ""
+    }
+}

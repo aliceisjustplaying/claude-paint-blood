@@ -1,0 +1,320 @@
+/// RGB pictures as PNGs, by several tasks: rows are filtered at once, then strips of them are compressed at once, each
+/// to whole bytes and into an IDAT chunk of its own. Together the chunks are one zlib stream.
+///
+/// Not part of Blood's package. A strip is one DEFLATE block with codes of its own. Matches are looked for greedily, one
+/// candidate a place, and may reach back into the strips before; a strip that begins without any is only literals.
+namespace image.png
+
+const STRIP_BYTES: u64 = 131072
+const STRIP_WINDOW: u64 = 32768
+const STRIP_HASH: u64 = 32768
+/// Longest match: lengths past this need codes that `entropy.canonical` has no room for.
+const STRIP_LONGEST: u64 = 114
+
+@inline(always) fn strip_size(v: simd<u8, 16>, acc: simd<u32, 4>) -> simd<u32, 4> {
+    std.simd.u8x16.udot(acc, std.simd.u8x16.min(v, std.simd.u8x16.wrapping_sub(std.simd.u8x16.splat(0), v)), std.simd.u8x16.splat(1))
+}
+/// Writes a row's filter and its filtered bytes: the filter whose bytes, as signed numbers, add up to the least.
+/// `cur` and `up` have 16 bytes before the row (0 where there is no pixel) and 16 after it.
+@overflow(wrap)
+fn strip_filter(cur: [u8], up: [u8], n: u64, mut out: [u8]) {
+    if cur.len() < n + 32 || up.len() < n + 32 || out.len() < n + 17 { return }
+    let zero = std.simd.u32x4.splat(0)
+    let (s0, s1, s2, s3, s4) = (zero, zero, zero, zero, zero)
+    let i: u64 = 0
+    while i < n {
+        let x = std.simd.u8x16.load(cur, i + 16)
+        let a = std.simd.u8x16.load(cur, i + 13)
+        let b = std.simd.u8x16.load(up, i + 16)
+        let c = std.simd.u8x16.load(up, i + 13)
+        s0 = strip_size(x, s0)
+        s1 = strip_size(x - a, s1)
+        s2 = strip_size(x - b, s2)
+        s3 = strip_size(x - average16(a, b), s3)
+        s4 = strip_size(x - paeth16(a, b, c), s4)
+        i += 16
+    }
+    let sums = [std.simd.u32x4.reduce_add(s0), std.simd.u32x4.reduce_add(s1), std.simd.u32x4.reduce_add(s2), std.simd.u32x4.reduce_add(s3), std.simd.u32x4.reduce_add(s4)]
+    let best: u64 = 0
+    for k in 1..5u64 { if sums[k] < sums[best] { best = k } }
+    out[0] = best.to_u8()
+    i = 0
+    // The last step may write up to 15 bytes past the row, which the next row overwrites.
+    while i < n {
+        let x = std.simd.u8x16.load(cur, i + 16)
+        let a = std.simd.u8x16.load(cur, i + 13)
+        let b = std.simd.u8x16.load(up, i + 16)
+        let v = if best == 0 { x } else if best == 1 { x - a } else if best == 2 { x - b } else if best == 3 { x - average16(a, b) } else { x - paeth16(a, b, std.simd.u8x16.load(up, i + 13)) }
+        std.simd.u8x16.store(v, mut out, i + 1)
+        i += 16
+    }
+}
+/// Filters the rows `y0..` of `rgb` into `out`.
+fn strip_rows(rgb: [u8], n: u64, y0: u64, mut out: [u8]) {
+    let rows = out.len() / (n + 1)
+    let cur: Vec<u8> = Vec.filled(n + 32, 0)
+    let up: Vec<u8> = Vec.filled(n + 32, 0)
+    let line: Vec<u8> = Vec.filled(n + 32, 0)
+    if y0 > 0 { copy_bytes_slice(mut up, 16, rgb, (y0 - 1) * n, n) }
+    for r in 0..rows {
+        copy_bytes_slice(mut cur, 16, rgb, (y0 + r) * n, n)
+        strip_filter(cur, up, n, mut line)
+        copy_bytes_slice(mut out, r * (n + 1), line, 0, n + 1)
+        std.mem.swap(mut cur, mut up)
+    }
+}
+/// The Adler-32 of two runs of bytes from those of each; the second is `n` long.
+fn adler32_joined(a: u32, b: u32, n: u64) -> u32 {
+    let m: u64 = 65521
+    let k = n % m
+    let (a1, a2) = (a.to_u64() & 65535, a.to_u64() >> 16)
+    let (b1, b2) = (b.to_u64() & 65535, b.to_u64() >> 16)
+    let s1 = (a1 + b1 + m - 1) % m
+    let s2 = (a2 + b2 + k * (a1 + m - 1)) % m
+    ((s2 << 16) | s1).to_u32()
+}
+
+const LEN_FROM: [u64; 23] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99]
+const LEN_MORE: [u64; 23] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4]
+@inline fn strip_length_code(len: u64) -> u64 {
+    if len < 11 { return len - 3 }
+    let e = 61 - (len - 3).leading_zeros()
+    4 * e + 4 + (((len - 3) >> e) & 3)
+}
+/// A distance's code, its extra bits' count and their value.
+@inline fn strip_distance_code(dist: u64) -> (u64, u64, u64) {
+    let d = dist - 1
+    if d < 4 { return (d, 0, 0) }
+    let e = 62 - d.leading_zeros()
+    (2 * e + 2 + ((d >> e) & 1), e, d & ((1 << e) - 1))
+}
+@inline(always) fn strip_hash(v: u32) -> u64 { (v.wrapping_mul(0x9e37_79b1) >> 17).to_u64() }
+/// How far the bytes at `a` and `b` agree, up to `most`.
+@inline fn strip_agree(raw: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    while n + 8 <= most {
+        let x = std.bytes.load_u64_le(raw, a + n) ^ std.bytes.load_u64_le(raw, b + n)
+        if x != 0 { return n + x.trailing_zeros() / 8 }
+        n += 8
+    }
+    while n < most && raw[a + n] == raw[b + n] { n += 1 }
+    n
+}
+/// Adds `raw[from..to]` to how often each byte comes, in four counts that sum to it.
+fn strip_count(raw: [u8], from: u64, to: u64, mut counts: [[u32; 256]; 4]) {
+    let at = from
+    while at + 4 <= to {
+        let v = std.bytes.load_u32_le(raw, at)
+        counts[0][(v & 255).to_u64()] += 1
+        counts[1][((v >> 8) & 255).to_u64()] += 1
+        counts[2][((v >> 16) & 255).to_u64()] += 1
+        counts[3][(v >> 24).to_u64()] += 1
+        at += 4
+    }
+    while at < to { counts[0][raw[at].to_u64()] += 1; at += 1 }
+}
+/// The bits a byte of `raw[from..to]` takes by itself, on average, in sixteenths: one bit at least.
+fn strip_byte_cost(raw: [u8], from: u64, to: u64) -> u64 {
+    let counts: [[u32; 256]; 4] = [[0; 256]; 4]
+    strip_count(raw, from, to, mut counts)
+    let n = (to - from).to_f64()
+    let bits: f64 = 0.0
+    for i in 0..256u64 {
+        let c = (counts[0][i] + counts[1][i] + counts[2][i] + counts[3][i]).to_f64()
+        if c > 0.0 { bits += c * (n / c).log2() }
+    }
+    std.num.max<u64>((bits / n * 16.0).to_u64(), 16)
+}
+/// Literals before a match (low 32 bits), the match's length (16 bits) and its distance (16 bits, 32768 as it is).
+fn strip_matches(raw: [u8], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(4096)
+    let last: Vec<u32> = Vec.filled(STRIP_HASH, 0)
+    let begin = from.saturating_sub(STRIP_WINDOW)
+    // Places are kept from `begin`, plus one: 0 is none.
+    let p = begin
+    while p + 4 <= from { last[strip_hash(std.bytes.load_u32_le(raw, p))] = (p - begin + 1).to_u32(); p += 3 }
+    let lit = from
+    let at = from
+    let missed: u64 = 0
+    // Paint has few repeats worth having: if a first part shows none, the rest goes as it is.
+    let trial = from + (to - from) / 8
+    let gain: u64 = 0
+    let byte = strip_byte_cost(raw, from, to)
+    while at + 8 <= to {
+        if at >= trial && trial > from {
+            if gain * 8 < (trial - from) * byte { break }
+            trial = from
+        }
+        let v = std.bytes.load_u32_le(raw, at)
+        let h = strip_hash(v)
+        let was = last[h].to_u64()
+        last[h] = (at - begin + 1).to_u32()
+        if was != 0 {
+            let q = begin + was - 1
+            let dist = at - q
+            if dist <= STRIP_WINDOW && std.bytes.load_u32_le(raw, q) == v {
+                let len = 4 + strip_agree(raw, at + 4, q + 4, std.num.min<u64>(to - at, STRIP_LONGEST) - 4)
+                // About what its two codes take, in sixteenths of a bit.
+                let cost = 16 * (12 + strip_distance_code(dist).1)
+                if len * byte > cost {
+                    out.push((at - lit) | (len << 32) | (dist << 48))
+                    let k = at + 1
+                    at += len
+                    while k < at && k + 4 <= to { last[strip_hash(std.bytes.load_u32_le(raw, k))] = (k - begin + 1).to_u32(); k += 2 }
+                    gain += len * byte - cost
+                    lit = at
+                    missed = 0
+                    continue
+                }
+            }
+        }
+        missed += 1
+        at += 1 + (missed >> 6)
+    }
+    out.push(to - lit)
+    out
+}
+@inline(always) fn strip_word(w: u32) -> u32 { ((w >> 4) << 6) | (w & 15) }
+/// Code words as `fast_put` wants them. A code with one symbol gets a bit.
+fn strip_codes(freq: [u32], limit: u32) -> Vec<u32> {
+    let c = image.entropy.canonical(freq, limit)
+    let out: Vec<u32> = Vec.from_fn(freq.len()) { i => strip_word(c.words[i]) }
+    if c.single is .Some(s) { if freq[s.to_u64()] > 0 { out[s.to_u64()] = 1 } }
+    out
+}
+/// `raw[from..to]` as one block that ends on a byte; the last strip ends the stream.
+fn strip_deflate(raw: [u8], from: u64, to: u64, last: bool) -> Vec<u8> {
+    let found = strip_matches(raw, from, to)
+    let lits: Vec<u32> = Vec.filled(280, 0)
+    let dists: Vec<u32> = Vec.filled(30, 0)
+    let at = from
+    let counts: [[u32; 256]; 4] = [[0; 256]; 4]
+    for t in found {
+        let end = at + (t & 0xffff_ffff)
+        strip_count(raw, at, end, mut counts)
+        at = end
+        let len = (t >> 32) & 0xffff
+        if len > 0 {
+            lits[257 + strip_length_code(len)] += 1
+            dists[strip_distance_code(t >> 48).0] += 1
+            at += len
+        }
+    }
+    for i in 0..256u64 { lits[i] += counts[0][i] + counts[1][i] + counts[2][i] + counts[3][i] }
+    lits[256] = 1
+    let lw = strip_codes(lits, 12)
+    let dw = strip_codes(dists, 12)
+    // The lengths of both codes, runs of them shortened.
+    let nl: u64 = 280
+    while nl > 257 && lw[nl - 1] == 0 { nl -= 1 }
+    let nd: u64 = 30
+    while nd > 1 && dw[nd - 1] == 0 { nd -= 1 }
+    let lens: Vec<u64> = []
+    for i in 0..nl { lens.push((lw[i] & 15).to_u64()) }
+    for i in 0..nd { lens.push((dw[i] & 15).to_u64()) }
+    // Symbol, extra bits' value, their count.
+    let runs: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    while i < lens.len() {
+        let v = lens[i]
+        let n: u64 = 1
+        while i + n < lens.len() && lens[i + n] == v { n += 1 }
+        i += n
+        if v == 0 {
+            while n >= 11 { let k = std.num.min<u64>(n, 138); runs.push((18, k - 11, 7)); n -= k }
+            if n >= 3 { runs.push((17, n - 3, 3)); n = 0 }
+        } else {
+            runs.push((v, 0, 0))
+            n -= 1
+            while n >= 3 { let k = std.num.min<u64>(n, 6); runs.push((16, k - 3, 2)); n -= k }
+        }
+        for _k in 0..n { runs.push((v, 0, 0)) }
+    }
+    let cl: Vec<u32> = Vec.filled(19, 0)
+    for r in runs { cl[r.0] += 1 }
+    let cw = strip_codes(cl, 7)
+    let order: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let nc: u64 = 19
+    while nc > 4 && cw[order[nc - 1]] == 0 { nc -= 1 }
+
+    let bits: u64 = 0
+    for k in 0..280u64 { bits += lits[k].to_u64() * ((lw[k] & 15).to_u64() + 4) }
+    for k in 0..30u64 { bits += dists[k].to_u64() * ((dw[k] & 15).to_u64() + 13) }
+    let out: Vec<u8> = Vec.filled(bits / 8 + 1024, 0)
+    let w = FastWriter { pos: 0, acc: 0, used: 0 }
+    {
+        let os = out.view_of_mut()
+        fast_put(mut w, mut os, if last { 5 } else { 4 }, 3)
+        fast_put(mut w, mut os, ((nl - 257) | ((nd - 1) << 5) | ((nc - 4) << 10)).to_u32(), 14)
+        for k in 0..nc { fast_put(mut w, mut os, cw[order[k]] & 15, 3) }
+        for r in runs { fast_put(mut w, mut os, cw[r.0] >> 6, cw[r.0] & 15); if r.2 > 0 { fast_put(mut w, mut os, r.1.to_u32(), r.2.to_u32()) } }
+        at = from
+        let words: [u32] = lw
+        for t in found {
+            let end = at + (t & 0xffff_ffff)
+            while at + 4 <= end {
+                let v = std.bytes.load_u32_le(raw, at)
+                fast_quad(mut w, mut os, words[(v & 255).to_u64()], words[((v >> 8) & 255).to_u64()], words[((v >> 16) & 255).to_u64()], words[(v >> 24).to_u64()])
+                at += 4
+            }
+            while at < end { let k = words[raw[at].to_u64()]; fast_put(mut w, mut os, k >> 6, k & 15); at += 1 }
+            let len = (t >> 32) & 0xffff
+            if len > 0 {
+                let c = strip_length_code(len)
+                let k = words[257 + c]
+                fast_put(mut w, mut os, (k >> 6) | ((len - LEN_FROM[c]).to_u32() << (k & 15)), (k & 15) + LEN_MORE[c].to_u32())
+                let (d, more, v) = strip_distance_code(t >> 48)
+                let q = dw[d]
+                fast_put(mut w, mut os, (q >> 6) | (v.to_u32() << (q & 15)), (q & 15) + more.to_u32())
+                at += len
+            }
+        }
+        fast_put(mut w, mut os, words[256] >> 6, words[256] & 15)
+        if !last {
+            // An empty stored block takes the stream to a whole byte.
+            fast_put(mut w, mut os, 0, 3)
+            fast_align(mut w, mut os)
+            fast_put(mut w, mut os, 0xffff_0000, 32)
+        }
+        fast_align(mut w, mut os)
+    }
+    out.truncate(w.pos)
+    out
+}
+
+/// A picture of `w` by `h` pixels, three bytes each, as a PNG.
+pub fn encode_rgb(rgb: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error } {
+    if w == 0 || h == 0 || rgb.len() != w * h * 3 || w > 1 << 24 || h > 1 << 24 { fail image.Error.Malformed }
+    let n = w * 3
+    let rows = (STRIP_BYTES + n) / (n + 1)
+    let raw: Vec<u8> = Vec.filled((n + 1) * h, 0)
+    std.tasks.par_for_chunks_mut(mut raw, rows * (n + 1)) { k, part => strip_rows(rgb, n, k * rows, mut part) }
+    let count = (h + rows - 1) / rows
+    let each: Vec<u64> = Vec.from_fn(count) { k => k }
+    let ends: Vec<u64> = Vec.from_fn(count + 1) { k => std.num.min<u64>(k * rows, h) * (n + 1) }
+    let sums: Vec<u32> = std.tasks.par_map_dynamic(each, 1) { k => std.compress.deflate.adler32_from(1, raw[ends[k]..ends[k + 1]]) }
+    let adler: u32 = 1
+    for k in 0..count { adler = adler32_joined(adler, sums[k], ends[k + 1] - ends[k]) }
+    let parts: Vec<Vec<u8>> = std.tasks.par_map_dynamic(each, 1) { k =>
+        let body = strip_deflate(raw, ends[k], ends[k + 1], k + 1 == count)
+        let data: Vec<u8> = Vec.with_capacity(body.len() + 6)
+        if k == 0 { data.push(0x78); data.push(0x01) }
+        data.push_bytes(body)
+        if k + 1 == count { push32(mut data, adler.to_u64()) }
+        let out: Vec<u8> = Vec.with_capacity(data.len() + 12)
+        chunk(mut out, b"IDAT", data)
+        out
+    }
+    let size = CONTAINER_BYTES
+    for p in parts { size += p.len() }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head: Vec<u8> = []
+    push32(mut head, w)
+    push32(mut head, h)
+    head.push(8); head.push(2); head.push(0); head.push(0); head.push(0)
+    chunk(mut out, b"IHDR", head)
+    for p in parts { out.push_bytes(p) }
+    chunk(mut out, b"IEND", [])
+    out
+}

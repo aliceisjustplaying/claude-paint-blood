@@ -1,0 +1,640 @@
+/// Calls, metamethods and errors (ldo.c, ltm.c, lfunc.c).
+namespace lua
+
+/// Functions of the interpreter's own have `Native` numbers from here up.
+pub const BUILTIN: u32 = 0x80000000
+pub const MAX_STACK: u64 = 1000000
+pub const MAX_DEPTH: u32 = 200
+
+// ---------------------------------------------------------------- the stack
+
+/// Makes room for `n` more values above `top`.
+@inline
+pub fn Lua.need(mut l: Lua, n: u64) fails { LuaError } { if l.top + n + 8 > l.stack.len() { l.grow_stack(n)? } }
+@cold
+priv fn Lua.grow_stack(mut l: Lua, n: u64) fails { LuaError } {
+    let want = l.top + n + 8
+    if want > MAX_STACK {
+        // some room is left for handling the error
+        if l.stack.len() < MAX_STACK + 1000 { l.stack_to(MAX_STACK + 1000) }
+        if want > MAX_STACK + 1000 { fail thrown(.Str(l.ss.intern("error in error handling"))) }
+        if !l.overflowing {
+            l.overflowing = true
+            fail l.rt("stack overflow")
+        }
+        return
+    }
+    l.stack_to(umax(want, umin(l.stack.len() * 3 / 2, MAX_STACK)))
+}
+priv fn Lua.stack_to(mut l: Lua, n: u64) {
+    let more = n - l.stack.len()
+    l.stack.reserve(more)
+    for _ in 0..more { l.stack.push(.Nil) }
+}
+@inline
+pub fn Lua.push(mut l: Lua, v: Value) {
+    if l.top >= l.stack.len() { l.stack_to(l.stack.len() + 64) }
+    l.stack[l.top] = v
+    l.top += 1
+}
+
+// ---------------------------------------------------------------- upvalues
+
+@inline(always)
+pub fn Lua.up_get(l: Lua, n: u32) -> Value {
+    let u = l.ups[l.fnups[l.cur.ub + n]]
+    if u.at == CLOSED { u.v } else { l.stack[u.at] }
+}
+@inline(always)
+pub fn Lua.up_set(mut l: Lua, n: u32, v: Value) {
+    let i = l.fnups[l.cur.ub + n]
+    let at = l.ups[i].at
+    if at == CLOSED { l.ups[i].v = v } else { l.stack[at] = v }
+}
+pub fn Lua.new_up(mut l: Lua, u: UpVal) -> u32 {
+    l.used += 56
+    if l.free_ups.try_pop() is .Some(i) {
+        l.ups[i] = u
+        return i
+    }
+    l.ups.push(u)
+    l.ups.len().to_u32() - 1
+}
+/// The upvalue for a stack place, made if there is none yet.
+priv fn Lua.find_up(mut l: Lua, at: u32) -> u32 {
+    let i = l.open.len()
+    while i > 0 && l.ups[l.open[i - 1]].at > at { i -= 1 }
+    if i > 0 && l.ups[l.open[i - 1]].at == at { return l.open[i - 1] }
+    let u = l.new_up(UpVal { at, live: true, v: .Nil })
+    try { l.open.insert(i, u)? } catch { NotFound { .. } => l.open.push(u) }
+    u
+}
+@inline
+pub fn Lua.close_ups(mut l: Lua, level: u64) {
+    while l.open.len() > 0 {
+        let u = l.open[l.open.len() - 1]
+        let at = l.ups[u].at
+        if at.to_u64() < level { return }
+        l.ups[u].v = l.stack[at]
+        l.ups[u].at = CLOSED
+        l.open.truncate(l.open.len() - 1)
+    }
+}
+/// A closure of prototype `p` (its number in the arena) over the running function's variables.
+pub fn Lua.closure(mut l: Lua, p: u32) -> Value {
+    let n = l.protos[p].ups.len()
+    let at = l.fnups.len()
+    for i in 0..n {
+        let d = l.protos[p].ups[i]
+        let u = if d.in_stack { l.find_up(l.cur.base + d.idx.to_u32()) } else { l.fnups[l.cur.ub + d.idx.to_u32()] }
+        l.fnups.push(u)
+    }
+    .Fn(l.new_fn(Closure { proto: p, up: at.to_u32(), n: n.to_u32(), serial: 0 }))
+}
+pub fn Lua.new_fn(mut l: Lua, c: Closure) -> u32 {
+    let serial = l.next_serial()
+    let f = Closure { serial, ..c }
+    l.used += 48 + c.n.to_i64() * 8
+    if l.free_fns.try_pop() is .Some(i) {
+        l.fns[i] = f
+        return i
+    }
+    l.fns.push(f)
+    l.fns.len().to_u32() - 1
+}
+/// A number that grows with each table, function or `User` made, which orders them as `pairs` keys.
+/// A host takes one for each `User` it makes and uses it as the `id`.
+pub fn Lua.next_serial(mut l: Lua) -> u64 {
+    l.serial += 1
+    l.serial
+}
+pub fn Lua.new_table(mut l: Lua) -> u32 {
+    let serial = l.next_serial()
+    l.used += 72
+    if l.free_tabs.try_pop() is .Some(i) {
+        l.tabs[i] = Table.new(serial)
+        return i
+    }
+    l.tabs.push(Table.new(serial))
+    l.tabs.len().to_u32() - 1
+}
+pub fn Lua.sized_table(mut l: Lua, asize: u32, hsize: u32) -> u32 {
+    let t = l.new_table()
+    if asize > 0 || hsize > 0 {
+        l.tabs[t].resize(l.ss, asize, hsize)
+        l.used += l.tabs[t].bytes() - 72
+    }
+    t
+}
+
+// ---------------------------------------------------------------- metamethods
+
+/// A table's metamethod, or `Nil`. For the first six the absence is remembered.
+@inline
+pub fn Lua.table_tm(mut l: Lua, t: u32, tm: u32) -> Value {
+    let m = l.tabs[t].meta
+    if m == NONE { return .Nil }
+    if tm <= TM_EQ && l.tabs[m].absent >> tm & 1 == 1 { return .Nil }
+    let v = l.tabs[m].get_str(l.ss, l.tm[tm])
+    if tm <= TM_EQ && v is .Nil { l.tabs[m].absent |= 1 << tm }
+    v
+}
+/// The metamethod of any value but a host's.
+pub fn Lua.tm_of(mut l: Lua, v: Value, tm: u32) -> Value {
+    match v {
+        .Table(t) => l.table_tm(t, tm)
+        .Str(_) => if l.string_meta == NONE { .Nil } else { l.tabs[l.string_meta].get_str(l.ss, l.tm[tm]) }
+        .User { kind, .. } => if kind == ERROR_KIND && tm == NONE { v } else { .Nil }
+        _ => .Nil
+    }
+}
+@inline(always)
+pub fn is_host(v: Value) -> bool { v is .User { kind, .. } && kind != ERROR_KIND }
+priv fn tm_op(tm: u32) -> Op {
+    if tm == TM_ADD { .Add } else if tm == TM_SUB { .Sub } else if tm == TM_MUL { .Mul } else if tm == TM_MOD { .Mod } else if tm == TM_POW { .Pow } else if tm == TM_DIV { .Div } else if tm == TM_IDIV { .IDiv }
+    else if tm == TM_BAND { .BAnd } else if tm == TM_BOR { .BOr } else if tm == TM_BXOR { .BXor } else if tm == TM_SHL { .Shl } else if tm == TM_SHR { .Shr } else if tm == TM_UNM { .Unm } else if tm == TM_BNOT { .BNot }
+    else if tm == TM_CONCAT { .Concat } else if tm == TM_LEN { .Len } else if tm == TM_EQ { .Eq } else if tm == TM_LT { .Lt } else { .Le }
+}
+/// Asks the host about one of its values; `None` if it declines.
+pub fn Lua.ask_user(mut l: Lua, ask: Ask, args: [Value], host: (mut Lua, Ask) -> Result<(), LuaError>) -> Option<Value> fails { LuaError } {
+    let mark = l.top
+    l.need(args.len() + 1)?
+    l.push(.Native(BUILTIN))
+    for a in args { l.push(a) }
+    l.enter_native(mark, 1, 0)
+    l.declined = false
+    let temps = l.temps.len()
+    match move host(mut l, ask) {
+        .Ok(_) => {}
+        .Err(e) => fail l.host_error(e)
+    }
+    l.temps.truncate(temps)
+    let v: Value = if l.top > mark + 1 + args.len() { l.stack[mark + 1 + args.len()] } else { .Nil }
+    let no = l.declined
+    l.declined = false
+    l.leave_frame()
+    l.top = mark
+    if no { .None } else { .Some(v) }
+}
+/// Calls `f` with the arguments and gives its first result.
+pub fn Lua.call_tm(mut l: Lua, f: Value, args: [Value], host: (mut Lua, Ask) -> Result<(), LuaError>) -> Value fails { LuaError } {
+    let at = l.top
+    l.need(args.len() + 1)?
+    l.push(f)
+    for a in args { l.push(a) }
+    l.call_at(at, 1, host)?
+    l.top = at
+    l.stack[at]
+}
+/// A binary operator's metamethod, the first operand's before the second's; `None` if neither has one.
+pub fn Lua.try_bin(mut l: Lua, a: Value, b: Value, tm: u32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> Option<Value> fails { LuaError } {
+    for v in [a, b] {
+        if is_host(v) {
+            let r = l.ask_user(.Op(tm_op(tm)), [a, b], host)?
+            if r is .Some(_) { return r }
+        } else {
+            let f = l.tm_of(v, tm)
+            if !(f is .Nil) { return .Some(l.call_tm(f, [a, b], host)?) }
+        }
+    }
+    .None
+}
+/// An arithmetic or bitwise operator on operands it doesn't take as they are.
+pub fn Lua.arith_tm(mut l: Lua, a: Value, b: Value, tm: u32, la: i32, lb: i32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> Value fails { LuaError } {
+    if l.try_bin(a, b, tm, host)? is .Some(v) { return v }
+    if (tm >= TM_BAND && tm <= TM_SHR) || tm == TM_BNOT {
+        if is_num(a) && is_num(b) {
+            let loc = if int_of(a) is .None { la } else { lb }
+            let info = l.var_info(loc)
+            fail l.rt("number$info has no integer representation")
+        }
+        fail l.bad_type(if is_num(a) { b } else { a }, "perform bitwise operation on", if is_num(a) { lb } else { la }, host)
+    }
+    fail l.bad_type(if is_num(a) { b } else { a }, "perform arithmetic on", if is_num(a) { lb } else { la }, host)
+}
+/// Any arithmetic: numbers directly, division by zero as Lua's error, the rest by metamethods.
+pub fn Lua.arith(mut l: Lua, a: Value, b: Value, tm: u32, la: i32, lb: i32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> Value fails { LuaError } {
+    if raw_arith(tm, a, b) is .Some(v) { return v }
+    if a is .Int(_) && b is .Int(y) && y == 0 {
+        if tm == TM_IDIV { fail l.rt("attempt to divide by zero") }
+        if tm == TM_MOD { fail l.rt("attempt to perform 'n%0'") }
+    }
+    l.arith_tm(a, b, tm, la, lb, host)?
+}
+
+/// `t[k]` with metamethods.
+pub fn Lua.index(mut l: Lua, t0: Value, k: Value, loc: i32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> Value fails { LuaError } {
+    let t = t0
+    for step in 0..2000 {
+        let f: Value = .Nil
+        if t is .Table(h) {
+            let v = l.tabs[h].get(l.ss, k)
+            if !(v is .Nil) { return v }
+            f = l.table_tm(h, TM_INDEX)
+            if f is .Nil { return .Nil }
+        } else if is_host(t) {
+            if l.ask_user(.Index, [t, k], host)? is .Some(v) { return v }
+            fail l.bad_type(t, "index", if step == 0 { loc } else { LOC_NONE }, host)
+        } else {
+            f = l.tm_of(t, TM_INDEX)
+            if f is .Nil { fail l.bad_type(t, "index", if step == 0 { loc } else { LOC_NONE }, host) }
+        }
+        if f is .Fn(_) | .Native(_) { return l.call_tm(f, [t, k], host)? }
+        t = f
+    }
+    fail l.rt("'__index' chain too long; possible loop")
+}
+/// `t[k] = v` with metamethods.
+pub fn Lua.set_index(mut l: Lua, t0: Value, k: Value, v: Value, loc: i32, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    let t = t0
+    for step in 0..2000 {
+        let f: Value = .Nil
+        if t is .Table(h) {
+            if l.tabs[h].meta == NONE || !(l.tabs[h].get(l.ss, k) is .Nil) {
+                l.raw_set(h, k, v)?
+                return
+            }
+            f = l.table_tm(h, TM_NEWINDEX)
+            if f is .Nil {
+                l.raw_set(h, k, v)?
+                return
+            }
+        } else if is_host(t) {
+            if l.ask_user(.SetIndex, [t, k, v], host)? is .Some(_) { return }
+            fail l.bad_type(t, "index", if step == 0 { loc } else { LOC_NONE }, host)
+        } else {
+            f = l.tm_of(t, TM_NEWINDEX)
+            if f is .Nil { fail l.bad_type(t, "index", if step == 0 { loc } else { LOC_NONE }, host) }
+        }
+        if f is .Fn(_) | .Native(_) {
+            let _ = l.call_tm(f, [t, k, v], host)?
+            return
+        }
+        t = f
+    }
+    fail l.rt("'__newindex' chain too long; possible loop")
+}
+/// Raw assignment, refusing nil and NaN keys.
+pub fn Lua.raw_set(mut l: Lua, t: u32, k: Value, v: Value) fails { LuaError } {
+    if k is .Nil { fail l.rt("table index is nil") }
+    if k is .Num(x) && x.is_nan() { fail l.rt("table index is NaN") }
+    let d = l.tabs[t].set(mut l.ss, k, v)
+    if d != 0 {
+        l.used += d
+        if l.used > l.limits.max_bytes.to_i64() { l.over_limit()? }
+    }
+}
+
+pub fn Lua.equal(mut l: Lua, a: Value, b: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) -> bool fails { LuaError } {
+    if raw_equal(a, b) { return true }
+    let both_tables = a is .Table(_) && b is .Table(_)
+    if !(both_tables || (is_host(a) && is_host(b))) { return false }
+    if l.try_bin(a, b, TM_EQ, host)? is .Some(v) { v.truthy() } else { false }
+}
+/// `a < b`, or `a <= b` with `eq`.
+pub fn Lua.less(mut l: Lua, a: Value, b: Value, eq: bool, host: (mut Lua, Ask) -> Result<(), LuaError>) -> bool fails { LuaError } {
+    if is_num(a) && is_num(b) { return num_less(a, b, eq) }
+    if a is .Str(x) && b is .Str(y) {
+        let c = l.ss.compare(x, y)
+        return if eq { c <= 0 } else { c < 0 }
+    }
+    if l.try_bin(a, b, if eq { TM_LE } else { TM_LT }, host)? is .Some(v) { return v.truthy() }
+    let x = l.shown_type(a, host)
+    let y = l.shown_type(b, host)
+    if x == y { fail l.rt("attempt to compare two $x values") }
+    fail l.rt("attempt to compare $x with $y")
+}
+@inline(always)
+pub fn Value.truthy(v: Value) -> bool { !(v is .Nil | .Bool(false)) }
+
+/// `#v` with metamethods.
+pub fn Lua.length_of(mut l: Lua, v: Value, loc: i32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> Value fails { LuaError } {
+    match v {
+        .Str(s) => return .Int(l.ss.len_of(s).to_i64())
+        .Table(t) => {
+            let f = l.table_tm(t, TM_LEN)
+            if f is .Nil { return .Int(l.tabs[t].length().to_i64()) }
+            return l.call_tm(f, [v, v], host)?
+        }
+        .User { .. } => if is_host(v) { if l.ask_user(.Op(.Len), [v, v], host)? is .Some(r) { return r } }
+        _ => {}
+    }
+    fail l.bad_type(v, "get length of", loc, host)
+}
+
+/// Appends a string or number as text; false for anything else.
+pub fn Lua.append_text(l: Lua, mut out: Vec<u8>, v: Value) -> bool {
+    match v {
+        .Str(s) => out.push_bytes(l.ss.get(s))
+        .Int(i) => push_int(mut out, i)
+        .Num(x) => push_float(mut out, x)
+        _ => return false
+    }
+    true
+}
+/// Joins the top `n` values into one, leaving it in the first one's place.
+pub fn Lua.concat(mut l: Lua, n: u64, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    let total = n
+    while total > 1 {
+        let top = l.top
+        let a = l.stack[top - 2]
+        let b = l.stack[top - 1]
+        let took: u64 = 2
+        if !((a is .Str(_) | .Int(_) | .Num(_)) && (b is .Str(_) | .Int(_) | .Num(_))) {
+            let r = l.try_bin(a, b, TM_CONCAT, host)?
+            let .Some(v) = r else {
+                let first_bad = !(a is .Str(_) | .Int(_) | .Num(_))
+                let at = if first_bad { top - 2 } else { top - 1 }
+                let loc = if l.cur.is_lua() { (at - l.cur.base.to_u64()).to_i32() } else { LOC_NONE }
+                fail l.bad_type(if first_bad { a } else { b }, "concatenate", loc, host)
+            }
+            l.stack[top - 2] = v
+        } else {
+            while took < total && (l.stack[top - took - 1] is .Str(_) | .Int(_) | .Num(_)) { took += 1 }
+            let buf = std.mem.take(mut l.buf)
+            buf.clear()
+            for i in 0..took { let _ = l.append_text(mut buf, l.stack[top - took + i]) }
+            l.stack[top - took] = .Str(l.ss.intern(buf))
+            l.buf = move buf
+        }
+        total -= took - 1
+        l.top = top - took + 1
+    }
+}
+
+// ---------------------------------------------------------------- calls
+
+@inline
+pub fn Lua.enter_native(mut l: Lua, func: u64, want: i32, flags: u32) {
+    l.frames.push(l.cur)
+    l.cur = Frame { func: func.to_u32(), base: func.to_u32() + 1, top: l.top.to_u32(), pc: 0, kb: 0, ub: 0, proto: NONE, extra: (l.top - func - 1).to_u32(), want, flags: FR_NATIVE | flags }
+}
+@inline
+pub fn Lua.leave_frame(mut l: Lua) {
+    let n = l.frames.len() - 1
+    l.cur = l.frames[n]
+    l.frames.truncate(n)
+}
+/// Moves the top `n` values to where the running call's results go, and returns from it.
+@inline
+pub fn Lua.finish_call(mut l: Lua, n: u64) {
+    let to = l.cur.func.to_u64()
+    let from = l.top - n
+    let want = l.cur.want
+    if want < 0 {
+        for i in 0..n { l.stack[to + i] = l.stack[from + i] }
+        l.top = to + n
+    } else {
+        for i in 0..want.to_u64() { l.stack[to + i] = if i < n { l.stack[from + i] } else { .Nil } }
+        l.top = to + want.to_u64()
+    }
+    l.leave_frame()
+}
+/// Starts the function at `func` with the arguments above it. True if it is Lua code, whose frame
+/// is then ready to run; anything else has run, its results in place.
+pub fn Lua.pre_call(mut l: Lua, func: u64, want: i32, host: (mut Lua, Ask) -> Result<(), LuaError>) -> bool fails { LuaError } {
+    let calls: u32 = 0
+    while true {
+        match l.stack[func] {
+            .Fn(f) => {
+                let c = l.fns[f]
+                if c.proto >= PROTO_PAIRS {
+                    l.need(20)?
+                    l.enter_native(func, want, calls << FR_CALLS_SHIFT)
+                    let n = l.run_iter(c)?
+                    l.finish_call(n)
+                    return false
+                }
+                l.push_lua_frame(func, c, want, calls << FR_CALLS_SHIFT)?
+                return true
+            }
+            .Native(id) => {
+                l.need(20)?
+                l.enter_native(func, want, calls << FR_CALLS_SHIFT)
+                let n = l.run_native(id, host)?
+                l.finish_call(n)
+                return false
+            }
+            v => {
+                l.need(1)?
+                let f = if is_host(v) { Value.Native(BUILTIN + 1) } else { l.tm_of(v, TM_CALL) }
+                if f is .Nil { fail l.call_error(v, func, host) }
+                let p = l.top
+                while p > func {
+                    l.stack[p] = l.stack[p - 1]
+                    p -= 1
+                }
+                l.top += 1
+                l.stack[func] = f
+                if calls == 15 { fail l.rt("'__call' chain too long") }
+                calls += 1
+            }
+        }
+    }
+    false
+}
+@inline
+pub fn Lua.push_lua_frame(mut l: Lua, func: u64, c: Closure, want: i32, flags: u32) fails { LuaError } {
+    let k = l.protos[c.proto].k
+    let code = l.protos[c.proto].code
+    let size = l.protos[c.proto].max_stack.to_u64()
+    let params = l.protos[c.proto].params.to_u64()
+    l.need(size)?
+    while l.top < func + 1 + params {
+        l.stack[l.top] = .Nil
+        l.top += 1
+    }
+    l.frames.push(l.cur)
+    l.cur = Frame { func: func.to_u32(), base: func.to_u32() + 1, top: (func + 1 + size).to_u32(), pc: code, kb: k, ub: c.up, proto: c.proto, extra: 0, want, flags }
+}
+@cold
+priv fn Lua.call_error(mut l: Lua, v: Value, func: u64, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
+    let nm = l.called_by_cur()
+    let info = if nm.kind.len() > 0 { " (${nm.kind} '${nm.name}')" } else if l.cur.is_lua() && func >= l.cur.base.to_u64() { l.var_info((func - l.cur.base.to_u64()).to_i32()) } else { "" }
+    l.bad_type_said(v, "call", info, host)
+}
+/// Calls the function at `func` and waits for it.
+pub fn Lua.call_at(mut l: Lua, func: u64, want: i32, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    l.depth += 1
+    if l.depth >= MAX_DEPTH { l.too_deep()? }
+    if l.pre_call(func, want, host)? {
+        l.cur.flags |= FR_FRESH
+        l.exec(host)?
+    }
+    l.depth -= 1
+}
+@cold
+priv fn Lua.too_deep(mut l: Lua) fails { LuaError } {
+    if l.depth == MAX_DEPTH { fail l.rt("C stack overflow") }
+    if l.depth >= MAX_DEPTH / 10 * 11 { fail thrown(.Str(l.ss.intern("error in error handling"))) }
+}
+
+// ---------------------------------------------------------------- variables to be closed
+
+pub fn Lua.mark_tbc(mut l: Lua, at: u64, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    let v = l.stack[at]
+    if !v.truthy() { return }
+    if l.tm_of(v, TM_CLOSE) is .Nil {
+        let n = l.local_name(l.cur.proto, (at - l.cur.base.to_u64()).to_u32() + 1, l.cur.pc - 1 - l.protos[l.cur.proto].code)
+        if n.len() == 0 { n = "?" }
+        fail l.rt("variable '$n' got a non-closable value")
+    }
+    l.tbc.push(at.to_u32())
+}
+/// Closes upvalues and variables from `level` up. `keep_top`: calls go above `top`, not over the
+/// closed variables.
+pub fn Lua.close_all(mut l: Lua, level: u64, keep_top: bool, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    l.close_ups(level)
+    while l.tbc.len() > 0 && l.tbc[l.tbc.len() - 1].to_u64() >= level {
+        let at = l.tbc[l.tbc.len() - 1].to_u64()
+        l.tbc.truncate(l.tbc.len() - 1)
+        if !keep_top { l.top = at + 1 }
+        let v = l.stack[at]
+        let f = l.tm_of(v, TM_CLOSE)
+        let func = l.top
+        l.need(3)?
+        l.push(f)
+        l.push(v)
+        l.call_at(func, 0, host)?
+    }
+}
+/// The same after an error, which is passed to each closing function and which one of them may
+/// replace. Gives the error in the end.
+pub fn Lua.close_failed(mut l: Lua, level: u64, move err: LuaError, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
+    let e = move err
+    let keep = l.cur
+    let frames = l.frames.len()
+    let depth = l.depth
+    l.close_ups(level)
+    while l.tbc.len() > 0 && l.tbc[l.tbc.len() - 1].to_u64() >= level {
+        let at = l.tbc[l.tbc.len() - 1].to_u64()
+        l.tbc.truncate(l.tbc.len() - 1)
+        let v = l.stack[at]
+        let f = l.tm_of(v, TM_CLOSE)
+        l.top = at + 2
+        let r = try l.close_one(f, v, e.value, host)
+        if r is .Err(_) {
+            l.cur = keep
+            l.frames.truncate(frames)
+            l.depth = depth
+            l.close_ups(level)
+            if move r is .Err(e2) { e = move e2 }
+        }
+    }
+    e
+}
+priv fn Lua.close_one(mut l: Lua, f: Value, v: Value, e: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    let func = l.top
+    l.need(4)?
+    l.push(f)
+    l.push(v)
+    l.push(e)
+    l.call_at(func, 0, host)?
+}
+
+/// Calls the function at `func`; on failure puts everything back as it was, `top` at `func`.
+/// `handler` is called with the error where it was raised, or is `Nil`.
+pub fn Lua.guarded(mut l: Lua, func: u64, want: i32, handler: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) -> Result<(), LuaError> {
+    let keep = l.cur
+    let frames = l.frames.len()
+    let depth = l.depth
+    let temps = l.temps.len()
+    let r = try l.call_at(func, want, host)
+    if r is .Ok(_) { return .Ok(()) }
+    let e = thrown(.Nil)
+    if move r is .Err(x) { e = move x }
+    if !(handler is .Nil) && e.kind != .Memory && e.kind != .Stopped { e = l.handled(handler, move e, host) }
+    if e.value is .Nil { e.value = .Str(l.ss.intern("<no error object>")) }
+    l.cur = keep
+    l.frames.truncate(frames)
+    l.depth = depth
+    l.temps.truncate(temps)
+    e = l.close_failed(func, move e, host)
+    l.top = func
+    l.overflowing = false
+    .Err(move e)
+}
+/// What a message handler makes of an error. An error in the handler is handled in turn.
+priv fn Lua.handled(mut l: Lua, handler: Value, move err: LuaError, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
+    let e = move err
+    if l.cur.is_lua() { l.top = umax(l.top, l.cur.top.to_u64()) }
+    for _ in 0..220 {
+        let r = try l.call_tm(handler, [e.value], host)
+        match move r {
+            .Ok(v) => return thrown(v)
+            .Err(x) => e = move x
+        }
+        if l.depth >= MAX_DEPTH / 10 * 11 { break }
+    }
+    l.throw_text("error in error handling")
+}
+
+// ---------------------------------------------------------------- the host's errors
+
+/// An error of the host's on its way into Lua: a value holding its text and the traceback here.
+@cold
+pub fn Lua.host_error(mut l: Lua, e: LuaError) -> LuaError {
+    let trace = l.trace(false)
+    let o = ErrObj { kind: e.kind, message: e.message.clone(), inner: if e.traceback.len() > 0 { "stack traceback:\n${e.traceback}" } else { "" }, traces: [], live: true }
+    if e.value is .User { kind, id } && kind == ERROR_KIND && id < l.errs.len() { o = l.errs[id].clone() }
+    o.traces.push(move trace)
+    if e.kind == .Memory { return LuaError { value: .Str(l.ss.intern("not enough memory")), message: "", traceback: "", kind: .Memory } }
+    let at = l.errs.len().to_u32()
+    if l.free_errs.try_pop() is .Some(i) {
+        l.errs[i] = move o
+        at = i
+    } else { l.errs.push(move o) }
+    LuaError { kind: if e.kind == .Stopped { .Stopped } else { .Runtime }, ..thrown(.User { kind: ERROR_KIND, id: at }) }
+}
+priv fn err_prefix(k: ErrKind) -> str { match k { .Runtime | .Stopped => "runtime error: ", .Syntax => "syntax error: ", .Memory => "memory error: ", .Plain => "" } }
+/// The text `tostring` gives for a host's error, as mlua writes it.
+pub fn ErrObj.text(o: ErrObj) -> str {
+    let s = "${err_prefix(o.kind)}${o.message}"
+    if o.inner.len() > 0 { s.push("\n${o.inner}") }
+    s.push("\n")
+    let n = o.traces.len()
+    if n == 0 { return s }
+    let full = o.traces[0].trim()
+    if n > 1 {
+        let last = o.traces[n - 1].trim()
+        let part = last[umin(16, last.len())..].trim()
+        let found = try full.find(part)
+        if found is .Ok(at) {
+            s.push(full[..at])
+            s.push(">")
+            s.push(full[at..])
+            s.push("\n")
+            return s
+        }
+    }
+    s.push(full)
+    s.push("\n")
+    s
+}
+/// The whole text of an error that reached the host: kind, message and traceback, as mlua writes it.
+pub fn LuaError.text(e: LuaError) -> str {
+    let s = "${err_prefix(e.kind)}${e.message}"
+    if e.traceback.len() > 0 { s.push("\nstack traceback:\n${e.traceback}") }
+    s
+}
+/// An error leaving Lua for the host, looked at where it was raised.
+@cold
+pub fn Lua.to_host(mut l: Lua, e: LuaError, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
+    if e.value is .User { kind, id } && kind == ERROR_KIND {
+        let o = l.errs[id]
+        let t = o.text()
+        let head = umin(err_prefix(o.kind).len() + o.message.len(), t.len())
+        let rest: view str = t[head..]
+        let from: u64 = 0
+        while from < rest.len() && ch_space(rest.byte(from)) { from += 1 }
+        if rest[from..].starts_with("stack traceback:") { from = umin(from + 17, rest.len()) }
+        return LuaError { value: e.value, message: o.message.clone(), traceback: rest[from..].trim(), kind: if e.kind == .Stopped { .Stopped } else { o.kind } }
+    }
+    let trace = l.trace(true)
+    if e.value is .Nil { return LuaError { value: .Nil, message: "<no error object>", traceback: trace[17..].clone(), kind: e.kind } }
+    let msg = if e.value is .Str(s) { l.lossy(s) } else {
+        if l.cur.is_lua() { l.top = umax(l.top, l.cur.top.to_u64()) }
+        try { l.to_text(e.value, host)? } catch { LuaError { .. } => "(error object is a ${e.value.type_name()} value)" }
+    }
+    LuaError { value: .Nil, message: move msg, traceback: trace[17..].clone(), kind: e.kind }
+}

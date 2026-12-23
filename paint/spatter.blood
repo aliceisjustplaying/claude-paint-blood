@@ -1,0 +1,165 @@
+/// Paint flicked off a brush in droplets.
+namespace paint
+
+@derive(Copy)
+pub struct Spatter { pub at: Pt, pub toward: Pt, pub spread: f32, pub force: f32, pub seed: u64 }
+pub fn Spatter.validate(s: Spatter) fails { PaintError } {
+    let named: [(str, f32); 6] = [("at.x", s.at.x), ("at.y", s.at.y), ("toward.x", s.toward.x), ("toward.y", s.toward.y), ("spread", s.spread), ("force", s.force)]
+    for i in 0..6 { if !named[i].1.is_finite() { fail PaintError { msg: "Spatter ${named[i].0} is not finite: ${named[i].1}" } } }
+}
+
+/// A droplet's paint as it lands.
+priv struct Droplet { phi: f32, cap: f32, id: u32, lat: Latent, hide: [f32; 10], cure: f32 }
+@derive(Copy)
+priv struct DropCell { x: u64, y: u64, v: f32 }
+
+/// Lays up to `v` coats of liquid, and returns how much the pixel had room for.
+priv fn droplet_lay(mut sf: Surf, i: u64, v: f32, d: Droplet) -> f32 {
+    let laid = fmax(v, 0.0)
+    if d.phi > 0.0 { laid = sf.stroke_lay(i, d.cap, d.id, laid) }
+    if laid <= 0.0 { return laid }
+    sf.cover[i] = 1.0
+    sf.add(i, laid * (1.0 - d.phi), d.lat, props_of(d.hide), d.cure)
+    if d.phi > 0.0 { sf.solv[i] += laid * d.phi * COAT_UM }
+    sf.stroke[i] = d.id
+    laid
+}
+
+/// Flicks a loaded brush. Returns how many droplets landed.
+pub fn Canvas.spatter(mut c: Canvas, mut held: Held, sp: Spatter, clip: Clip) -> u64 needs { std.tasks.Tasks } fails { PaintError } {
+    held.tool.validate()?
+    sp.validate()?
+    c.tally.touch()
+    let id = c.next_stroke_ids(1)
+    let mm_per_px = c.px_mm()
+    let sf = c.open_surf()
+    let changed: Option<Rect> = .None
+    let n = spatter_on(mut sf, mut held, sp, clip, id, mm_per_px, mut changed)
+    c.close_surf(move sf, changed)
+    n
+}
+priv fn spatter_on(mut sf: Surf, mut held: Held, sp: Spatter, clip: Clip, id: u32, mm_per_px: f32, mut changed: Option<Rect>) -> u64 {
+    let s = sf.scale
+    let rng = Rng.new(sp.seed)
+    let force = fclamp(sp.force, 0.0, 1.0)
+    let full = held.full()
+    let nb = held.bristles.len()
+    let n = umax(nb, 1).to_f32()
+    let per_vol = 0.08 * cube(fmax(held.tool.width * s * mm_per_px, 0.5)) / (full * n)
+    // What each hair can let go of, and how stiff the paint is.
+    let budget: Vec<f32> = Vec.with_capacity(nb)
+    let total: f32 = 0.0
+    let stiff_sum: f32 = 0.0
+    for b in held.bristles {
+        let liquid = b.vol + b.solvent
+        let own = b.hide[1] * b.vol / fmax(liquid, 1e-9)
+        stiff_sum += own
+        let stiff = fclamp(own, 0.0, 1.0)
+        let fluid = fclamp((1.0 - stiff) * (1.0 + fclamp(b.hide[3], 0.0, 0.9)), 0.0, 1.5)
+        let v = fmax(liquid - full * (0.2 + 0.6 * stiff), 0.0) * fclamp(force.pow(0.8) * (0.15 + 0.6 * fluid), 0.0, 0.95)
+        budget.push(v)
+        total += v
+    }
+    if total <= 0.0 { return 0 }
+    let r_med = fclamp(0.32 * (1.25 - force) * (0.6 + 0.8 * (stiff_sum / n)), 0.04, 1.2)
+    let reach = fmax(sp.toward.x.hypot(sp.toward.y), 1e-3)
+    let dir = sp.toward.y.atan2(sp.toward.x)
+    let spread = fclamp(sp.spread, 0.0, 1.5)
+    let count: u64 = 0
+    let left = total
+    let guard: u64 = 0
+    let cells: Vec<DropCell> = []
+    let spill: Vec<DropCell> = []
+    while left > total * 0.002 && guard < 40000 {
+        guard += 1
+        let acc: f32 = 0.0
+        for v in budget { acc += v }
+        if acc <= 0.0 { break }
+        let pick = rng.f() * acc
+        let bi = nb - 1
+        let run: f32 = 0.0
+        for i in 0..nb {
+            run += budget[i]
+            if run >= pick {
+                bi = i
+                break
+            }
+        }
+        let r = fclamp(r_med * exact_exp(0.55 * rng.normal()), 0.03, 2.5)
+        let take = fmin(1.333_333_4 * std.f32.PI * r * r * r / per_vol, budget[bi])
+        budget[bi] -= take
+        left -= take
+        let phi = held.bristles[bi].solvent / fmax(held.bristles[bi].vol + held.bristles[bi].solvent, 1e-9)
+        held.bristles[bi].vol = fmax(held.bristles[bi].vol - take * (1.0 - phi), 0.0)
+        held.bristles[bi].solvent = fmax(held.bristles[bi].solvent - take * phi, 0.0)
+        // Where it lands, and how it stretches along its flight.
+        let th = dir + fclamp(0.5 * spread * rng.normal(), -1.2 * spread, 1.2 * spread)
+        let d = reach * (0.35 + 0.65 * rng.f()) * fclamp((r / r_med).pow(0.25), 0.5, 1.6)
+        let (st, ct) = exact_sin_cos(th)
+        let px = sp.at.x * s + ct * d * s
+        let py = sp.at.y * s + st * d * s
+        let r_land = r * (2.2 - 0.9 * fclamp(held.bristles[bi].hide[1] * (1.0 - phi), 0.0, 1.0)) / mm_per_px
+        let long = (1.0 + 1.2 * force * (d / reach) * rng.f()).sqrt()
+        let ra = fmax(r_land * long, 0.35)
+        let rb = fmax(r_land / long, 0.35)
+        let area_px = std.f32.PI * ra * rb
+        let coats = take * per_vol / fmax(area_px * (mm_per_px * mm_per_px), 1e-9) * 1000.0 / COAT_UM
+        let ext = fmax(ra, rb) + 1.0
+        cells.clear()
+        let wsum: f32 = 0.0
+        for y in (py - ext).floor().to_i64()..=(py + ext).ceil().to_i64() {
+            for x in (px - ext).floor().to_i64()..=(px + ext).ceil().to_i64() {
+                if x < 0 || y < 0 || x >= sf.fw.to_i64() || y >= sf.fh.to_i64() { continue }
+                let dx = x.to_f32() + 0.5 - px
+                let dy = y.to_f32() + 0.5 - py
+                let q = sq((dx * ct + dy * st) / ra) + sq((-dx * st + dy * ct) / rb)
+                let w: f32 = if q < 1.0 { (1.0 - q).sqrt() } else if ra < 1.0 && q < 2.0 { 0.15 * (2.0 - q) } else { 0.0 }
+                if w > 0.0 {
+                    wsum += w
+                    cells.push(DropCell { x: x.to_u64(), y: y.to_u64(), v: w })
+                }
+            }
+        }
+        if wsum <= 0.0 { continue }
+        let drop = Droplet {
+            phi, cap: if phi > 0.0 { stroke_limit_um(phi) / COAT_UM } else { std.f32.INFINITY }, id,
+            lat: held.bristles[bi].lat.clone(), hide: held.bristles[bi].hide, cure: held.bristles[bi].cure,
+        }
+        let own = sf.rect()
+        let landed = false
+        spill.clear()
+        for k in cells {
+            if k.x < own.x0 || k.y < own.y0 || k.x >= own.x1 || k.y >= own.y1 { continue }
+            let m = clip.at(k.y * sf.fw + k.x).0
+            if m <= 0.0 { continue }
+            let v = coats * area_px * k.v / wsum * m
+            let got = droplet_lay(mut sf, (k.y - sf.oy) * sf.w + k.x - sf.ox, v, drop)
+            if v - got > 0.0 { spill.push(DropCell { x: k.x, y: k.y, v: v - got }) }
+            if got > 0.0 {
+                bounds_grow(mut changed, Rect.of(k.x, k.y, k.x + 1, k.y + 1))
+                landed = true
+            }
+        }
+        // Liquid a pixel had no room for runs into the ones round it.
+        for k in spill {
+            let share = k.v / 8.0
+            let rem = k.v
+            for q in 0..8 {
+                let x = k.x.to_i64() + SPILL_TO[q][0]
+                let y = k.y.to_i64() + SPILL_TO[q][1]
+                if rem <= 0.0 || x < own.x0.to_i64() || y < own.y0.to_i64() || x >= own.x1.to_i64() || y >= own.y1.to_i64() { continue }
+                let nx = x.to_u64()
+                let ny = y.to_u64()
+                if clip.at(ny * sf.fw + nx).0 <= 0.0 { continue }
+                let got = droplet_lay(mut sf, (ny - sf.oy) * sf.w + nx - sf.ox, fmin(share, rem), drop)
+                if got > 0.0 {
+                    rem -= got
+                    bounds_grow(mut changed, Rect.of(nx, ny, nx + 1, ny + 1))
+                }
+            }
+        }
+        if landed { count += 1 }
+    }
+    count
+}
+const SPILL_TO: [[i64; 2]; 8] = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]]

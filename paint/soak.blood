@@ -1,0 +1,109 @@
+/// Bare cloth: cotton duck or linen with no ground.
+namespace paint
+
+const S_CLOTH: f32 = 6.0
+const CLOTH_BACKING: f32 = 0.35
+pub const WEAVE_AMP: f32 = 0.16
+pub const FABRIC_NAME_MAX: u64 = 64
+
+@derive(keep.Keep)
+pub struct Fabric { pub name: str, pub color: [f32; 3], pub cap_um: f32, pub warp_bias: f32 }
+pub fn Fabric.cotton_duck() -> Fabric { Fabric { name: "cotton duck", color: hex_rgb(0xe3d9c4), cap_um: 300.0, warp_bias: 1.3 } }
+pub fn Fabric.linen() -> Fabric { Fabric { name: "linen", color: hex_rgb(0xa8966f), cap_um: 220.0, warp_bias: 1.2 } }
+pub fn Fabric.all() -> Vec<Fabric> { [Fabric.cotton_duck(), Fabric.linen()] }
+pub fn Fabric.named(n: str) -> Option<Fabric> {
+    if n == "cotton duck" || n == "cotton" || n == "duck" { return .Some(Fabric.cotton_duck()) }
+    if n == "linen" { .Some(Fabric.linen()) } else { .None }
+}
+pub fn Fabric.names() -> str { "\"cotton duck\" or \"linen\"" }
+pub fn Fabric.is_valid(f: Fabric) -> bool {
+    for v in f.color { if !(v.is_finite() && v >= 0.0) { return false } }
+    f.name.len() <= FABRIC_NAME_MAX && f.cap_um.is_finite() && f.cap_um > 0.0 && f.warp_bias.is_finite() && f.warp_bias > 0.0
+}
+
+/// The cloth under a painting on raw canvas: its fibres' absorption, and how thick the weave is at each pixel.
+@derive(keep.Keep)
+pub struct Soak { pub fabric: Fabric, pub t0: f64, pub seed: u64, pub kf: [f32; 3], pub weave: Vec<f32> }
+
+@inline
+priv fn soak_cloth(k: f32, s: f32) -> f32 {
+    let (r, t) = layer1(fmax(k, 0.0), fmax(s, 1e-4), 1.0)
+    r + t * t * CLOTH_BACKING / fmax(1.0 - r * CLOTH_BACKING, 1e-6)
+}
+priv fn soak_solve_k(target: f32) -> f32 {
+    if target >= soak_cloth(0.0, S_CLOTH) { return 0.0 }
+    let lo: f32 = 0.0
+    let hi: f32 = 60.0
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi)
+        if soak_cloth(mid, S_CLOTH) > target { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
+pub fn Soak.new(move fabric: Fabric, t0: f64, seed: u64, move weave: Vec<f32>) -> Soak {
+    let k = fabric.color
+    Soak { fabric: move fabric, t0, seed, kf: [soak_solve_k(k[0]), soak_solve_k(k[1]), soak_solve_k(k[2])], weave: move weave }
+}
+pub fn Soak.shade(s: Soak, i: u64) -> [f32; 3] {
+    let sf = S_CLOTH * s.weave[i]
+    [soak_cloth(s.kf[0], sf), soak_cloth(s.kf[1], sf), soak_cloth(s.kf[2], sf)]
+}
+
+/// Makes the support raw cloth, shaded by its weave.
+pub fn Canvas.raw_canvas(mut c: Canvas, move fabric: Fabric, seed: u64) needs { std.tasks.Tasks } fails { PaintError } {
+    if !c.f.is_whole() { fail PaintError { msg: "a raw canvas is painted whole, not as a crop render: the weave is measured over the whole cloth" } }
+    if !fabric.is_valid() { fail PaintError { msg: "an invalid fabric: ${fabric.name}" } }
+    let bare = c.ground_um == 0.0
+    for v in c.film { bare = bare && v == 0.0 }
+    for v in c.wet.vol { bare = bare && v == 0.0 }
+    if !bare { fail PaintError { msg: "a raw canvas is set up bare: no ground, no paint" } }
+    let n = umax(c.f.w * c.f.h, 1).to_f64()
+    let sum: f64 = 0.0
+    for z in c.height { sum += z.to_f64() }
+    let mean = sum / n
+    let var: f64 = 0.0
+    for z in c.height { var += (z.to_f64() - mean) * (z.to_f64() - mean) }
+    let sd = dmax((var / n).sqrt(), 1e-6).to_f32()
+    let m = mean.to_f32()
+    let weave: Vec<f32> = Vec.with_capacity(c.height.len())
+    for z in c.height { weave.push(1.0 + WEAVE_AMP * fclamp((z - m) / (2.0 * sd), -1.0, 1.0)) }
+    c.soak = .Some(Soak.new(move fabric, c.wet.now, seed, move weave))
+    c.soak_render(Rect.of(0, 0, c.f.w, c.f.h))
+}
+pub fn Canvas.is_raw(c: Canvas) -> bool { c.soak.is_some() }
+pub fn Canvas.fabric(c: Canvas) -> Option<Fabric> { if c.soak is .Some(s) { .Some(s.fabric.clone()) } else { .None } }
+/// What the cloth is like at a point, in words.
+pub fn Canvas.soaked_at(c: Canvas, x: f32, y: f32) -> Option<str> {
+    if c.soak is .None { return .None }
+    let f = c.f
+    if !f.holds(x, y) { return .None }
+    let i = ((y * f.scale).floor().to_u64() - f.y0) * f.w + ((x * f.scale).floor().to_u64() - f.x0)
+    .Some(if c.film[i] > 1e-3 { "raw, under a paint film" } else if c.wet.vol[i] > 1e-3 { "raw, under wet paint" } else { "raw" })
+}
+/// Shades the bare cloth again within a rectangle of the window.
+pub fn Canvas.soak_render(mut c: Canvas, b: Rect) needs { std.tasks.Tasks } {
+    let w = c.f.w
+    let x1 = umin(b.x1, w)
+    let y1 = umin(b.y1, c.f.h)
+    if x1 <= b.x0 || y1 <= b.y0 { return }
+    let Option.Some(s) = std.mem.replace(mut c.soak, .None) else { return }
+    let px = std.mem.take(mut c.px)
+    std.tasks.par_for_chunks_mut(mut px, w) { y, row =>
+        if y >= b.y0 && y < y1 { for x in b.x0..x1 { if c.film[y * w + x] < 1e-3 { row[x] = s.shade(y * w + x) } } }
+    }
+    c.px = move px
+    c.soak = .Some(move s)
+}
+
+test "raw cloth is shaded to its colour" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(60, 1.0, [0.8; 3], .None, Switches {})
+        c.set_size_mm(20.0)
+        c.set_linen(Linen.fine(3))
+        c.raw_canvas(Fabric.cotton_duck(), 1)?
+        let sum: f32 = 0.0
+        for p in c.px { sum += p[1] }
+        assert (sum / 3600.0 - Fabric.cotton_duck().color[1]).abs() < 0.03
+        assert (c.soaked_at(500.0, 500.0) ?? "") == "raw"
+    }
+}

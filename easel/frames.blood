@@ -1,0 +1,146 @@
+/// Hand-time frames: a small picture of the canvas each time the hand's time crosses the next multiple of an
+/// interval, after each chunk and at the end, so a film of them shows the painting at the pace of the hand.
+///
+/// Time is looked at after every command and after every slice a long pass puts on the clock. One look writes one
+/// frame at most, however many intervals went by. `frames.tsv` lists the frames; after each chunk the recorder's
+/// own state goes into `frames.states`, so that a resumed replay carries on where that chunk left them.
+namespace easel
+
+@derive(std.Json, Eq)
+pub struct RecorderState {
+    pub identity: Identity
+    pub every: f64
+    pub width: u64
+    /// Azimuth and elevation, or null for colour alone.
+    pub light: Option<Vec<f64>>
+    /// The ledger's hand time when the painting began.
+    pub base: Option<f64>
+    pub next: f64
+    pub hand: f64
+    pub written: u64
+    pub ticks: u64
+    pub chunk: u64
+}
+pub struct Recorder {
+    pub dir: str
+    pub s: RecorderState
+    /// The first thing that went wrong; nothing is written after it.
+    pub err: Option<str>
+    /// The last chunk whose state is in `frames.states`.
+    saved: Option<u64>
+}
+fn Recorder.lit(r: Recorder) -> Option<(f32, f32)> { if r.s.light is .Some(l) { .Some((l[0].to_f32(), l[1].to_f32())) } else { .None } }
+
+fn is_frame(path: str) -> Option<u64> { if ext_of(path) != "png" { return .None }; let n: Option<u64> = .Some(std.num.parse_u64(stem_of(path)) ?? std.u64.MAX); if n == Option.Some(std.u64.MAX) { .None } else { n } }
+
+/// A frame every `every` seconds of hand time. With `resume`, carries on after that many chunks.
+pub fn Recorder.start(every: f64, dir: str, width: u64, light: Option<(f32, f32)>, identity: Identity, resume: Option<u64>) -> Recorder needs { std.sys.Fs } fails { Trouble } {
+    if !(every.is_finite() && every > 0.0) { fail trouble("--frames-every ${rust_f64(every)}: want seconds > 0") }
+    if width < 16 { fail trouble("--frame-width $width: want at least 16 px") }
+    let lit: Option<Vec<f64>> = if light is .Some(l) { .Some([l.0.to_f64(), l.1.to_f64()]) } else { .None }
+    if resume is .Some(done) { return resume_frames(every, dir, width, lit, identity, done)? }
+    make_dirs(dir)?
+    for e in std.sys.Fs.list(dir) catch { e => fail path_trouble(dir, e) } { if is_frame(e.name) is .Some(_) { remove_quiet(join(dir, e.name)) } }
+    std.sys.write_text(join(dir, "frames.tsv"), "file\thand_secs\tticks\tchunks_done\tkind\n") catch { e => fail path_trouble(dir, e) }
+    std.sys.write_text(join(dir, "frames.states"), "") catch { e => fail path_trouble(dir, e) }
+    Recorder { dir: dir.clone(), s: RecorderState { identity: identity.clone(), every, width, light: lit, base: .None, next: every, hand: 0.0, written: 0, ticks: 0, chunk: 0 }, err: .None, saved: .None }
+}
+fn resume_frames(every: f64, dir: str, width: u64, light: Option<Vec<f64>>, identity: Identity, done: u64) -> Recorder needs { std.sys.Fs } fails { Trouble } {
+    let states = join(dir, "frames.states")
+    let text = read_file_text(states) catch { Trouble { msg } => fail trouble("$msg (frames can't resume)") }
+    let kept = ""
+    let found: Option<RecorderState> = .None
+    for line in text.lines() {
+        let s: RecorderState = std.json.decode<RecorderState>(line) catch { _ => break }
+        if s.chunk > done { break }
+        kept.push("$line\n")
+        if s.chunk == done { found = .Some(move s); break }
+    }
+    let .Some(s) = move found else { fail trouble("$states: no frames state after chunk $done; frames can't resume") }
+    if s.identity != identity { fail trouble("replay checkpoint: source, executable, width or engine environment differs; refusing resume") }
+    if s.every != every || s.width != width || s.light != light { fail trouble("frames: --frames-every, --frame-width and the light must match the replay being resumed") }
+    let tsv = join(dir, "frames.tsv")
+    let rows = read_file_text(tsv)?.lines()
+    let short = "$tsv: fewer frames than the state after chunk $done records"
+    if rows.len() < s.written + 1 { fail trouble(short) }
+    let list = "${rows[0]}\n"
+    for i in 1..s.written + 1 {
+        let name = "${pad0(i, 5)}.png"
+        if !rows[i].starts_with("$name\t") { fail trouble(short) }
+        if !there(join(dir, name)) { fail trouble("${join(dir, name)}: frames can't resume") }
+        list.push("${rows[i]}\n")
+    }
+    write_atomic(tsv, std.bytes.of_str(list))?
+    write_atomic(states, std.bytes.of_str(kept))?
+    for e in std.sys.Fs.list(dir) catch { e => fail path_trouble(dir, e) } { if is_frame(e.name) is .Some(n) { if n > s.written { remove_quiet(join(dir, e.name)) } } }
+    Recorder { dir: dir.clone(), s, err: .None, saved: .Some(done) }
+}
+/// Hand time counts from here: the canvas is new.
+pub fn Studio.frames_begin(mut s: Studio) { let base = s.canvas.tally.secs; for r in mut s.frames { r.s.base = .Some(base) } }
+/// Looks at the ledger's hand time after a command.
+pub fn Studio.record(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs } { if s.has_canvas { recorders_see(mut s.frames, s.canvas, s.canvas.tally.secs) } }
+/// The hook for passes. The recorders come out of the studio first, since the canvas is lent to the pass:
+///
+///     let rec = std.mem.take(mut s.frames)
+///     let r: Result<(), paint.PaintError> = try s.canvas.work_with(...) { c => frames_passed(mut rec, c) }
+///     s.frames = move rec
+pub fn frames_passed(mut rs: Vec<Recorder>, c: paint.Canvas) needs { std.tasks.Tasks, std.sys.Fs } { recorders_see(mut rs, c, c.tally.clocked) }
+fn recorders_see(mut rs: Vec<Recorder>, c: paint.Canvas, secs: f64) needs { std.tasks.Tasks, std.sys.Fs } {
+    for r in mut rs {
+        let .Some(base) = r.s.base else { continue }
+        let h = std.num.max(secs - base, r.s.hand)
+        r.s.hand = h
+        if h < r.s.next { continue }
+        let n = ((h - r.s.next) / r.s.every).floor() + 1.0
+        r.s.next += n * r.s.every
+        r.s.ticks += n.to_u64()
+        r.write(c, n.to_u64(), "tick", .None)
+    }
+}
+/// The end of chunk `n`. An error in any frame so far fails it, so a checkpoint never gets ahead of the frames.
+pub fn Studio.frames_chunk_end(mut s: Studio, n: u64, identity: Identity, gallery: Option<Picture>) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    for r in mut s.frames {
+        r.s.chunk = n
+        if s.has_canvas { r.write(s.canvas, 0, "chunk", gallery) }
+        if r.err is .Some(e) { fail trouble("frames: $e") }
+        r.s.identity = identity.clone()
+        append_text(join(r.dir, "frames.states"), "${std.json.encode(r.s)}\n")?
+        r.saved = .Some(n)
+    }
+}
+/// The finished picture.
+pub fn Studio.frames_finish(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs } { if s.has_canvas { for r in mut s.frames { r.write(s.canvas, 0, "final", .None) } } }
+fn Recorder.write(mut r: Recorder, c: paint.Canvas, ticks: u64, kind: str, gallery: Option<Picture>) needs { std.tasks.Tasks, std.sys.Fs } {
+    if r.err is .Some(_) { return }
+    let done: Result<(), Trouble> = try r.try_write(c, ticks, kind, gallery)
+    if done is .Err(e) { r.err = .Some(e.msg.clone()) }
+}
+fn Recorder.try_write(mut r: Recorder, c: paint.Canvas, ticks: u64, kind: str, gallery: Option<Picture>) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    let same_light = if r.lit() is .Some(l) { l.0 == GALLERY_LIGHT.0 && l.1 == GALLERY_LIGHT.1 } else { false }
+    let small = if gallery is .Some(p) { if same_light { r.fit(p)? } else { r.fit(picture_of(seen_for(c, r.lit()), c.f.w))? } } else { r.fit(picture_of(seen_for(c, r.lit()), c.f.w))? }
+    r.s.written += 1
+    let name = "${pad0(r.s.written, 5)}.png"
+    let path = join(r.dir, name)
+    let png = small.png()?
+    std.sys.Fs.write(path, png) catch { e => fail path_trouble(path, e) }
+    append_text(join(r.dir, "frames.tsv"), "$name\t${fixed(r.s.hand, 1)}\t$ticks\t${r.s.chunk}\t$kind\n")?
+}
+fn Recorder.fit(r: Recorder, p: Picture) -> Picture needs { std.tasks.Tasks } fails { Trouble } {
+    let w = paint.umin(r.s.width, p.w)
+    if w == p.w { p.clone() } else { p.thumbnail(w, paint.umax((p.h.to_f64() * w.to_f64() / p.w.to_f64()).round().to_u64(), 1))? }
+}
+pub fn append_text(path: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    let fd = std.sys.Fs.open(path, .Append) catch { e => fail path_trouble(path, e) }
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close_quiet(move fd)
+    if r is .Err(e) { fail path_trouble(path, e) }
+}
+/// Picks up again after something went wrong: from the last state that was saved, with the hand time since.
+fn Recorder.mended(r: Recorder) -> Recorder needs { std.sys.Fs } fails { Trouble } {
+    let q = Recorder.start(r.s.every, r.dir, r.s.width, r.lit(), r.s.identity, r.saved)?
+    q.s.base = r.s.base
+    q.s.next = r.s.next
+    q.s.hand = r.s.hand
+    q.s.ticks = r.s.ticks
+    q
+}
