@@ -142,7 +142,7 @@ pub fn run(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
     let width = h.width_for(stem, .Some(text.clone()))?
     if o.get("--width") is .Some(v) {
         width = std.num.parse_u64(v) ?? 0
-        if width < 16 || width > LIVE_WIDTH * 4 { fail trouble("--width $v: want px, 16 to ${LIVE_WIDTH * 4}") }
+        if width < 16 || width > paint.WIDTH_MAX { fail trouble("--width $v: want px, 16 to ${paint.WIDTH_MAX}") }
     }
     let out = o.get("--out") ?? "${h.root}/out/lua/$stem.png"
     let chunks = parse_program(text)
@@ -214,7 +214,7 @@ pub fn run(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
         q.save_canvas(text, p)?
         log_line("checkpoint → $p (finishable, not a resumable Lua session)")
     }
-    if o.get("--native-save-out") is .Some(p) { q.save_state(text, p)? }
+    if o.get("--native-save-out") is .Some(p) { publish(q.staged_state(text, p)?, p)? }
 }
 fn right(s: str, n: u64) -> str { let t = s.clone(); while t.len() < n { t = " $t" }; t }
 /// One line that tells two replays of a chunk apart.

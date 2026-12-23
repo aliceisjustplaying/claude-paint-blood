@@ -51,7 +51,7 @@ fn resume_frames(every: f64, dir: str, width: u64, light: Option<Vec<f64>>, iden
     let kept = ""
     let found: Option<RecorderState> = .None
     for line in text.lines() {
-        let s: RecorderState = std.json.decode<RecorderState>(line) catch { _ => break }
+        let s: RecorderState = std.json.decode<RecorderState>(line) catch { std.json.Bad { .. } => fail trouble("$states: a damaged line before the state after chunk $done; frames can't resume") }
         if s.chunk > done { break }
         kept.push("$line\n")
         if s.chunk == done { found = .Some(move s); break }

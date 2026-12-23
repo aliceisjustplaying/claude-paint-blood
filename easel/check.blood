@@ -10,7 +10,7 @@ fn Worker.check_input(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sy
     for sc in mut w.scratch { sc.q.rest()? }
     w.q.wake()?
     let c = CheckInput { log: w.q.program(w.name), seen: if w.q.s.has_canvas { w.q.s.canvas.seen() } else { [] }, height: if w.q.s.has_canvas { w.q.s.canvas.height.clone() } else { [] }, has_canvas: w.q.s.has_canvas }
-    let _ = (Pack { facts: std.bytes.of_str("check"), parts: [keep.shares(c, SHARES)] }).write("${w.dir()}/check.input")?
+    (Pack { facts: std.bytes.of_str("check"), parts: [keep.shares(c, SHARES)] }).write("${w.dir()}/check.input")?
 }
 
 /// A check under way for a client.
@@ -51,7 +51,7 @@ fn CheckJob.finished(j: CheckJob, h: House) -> bool needs { std.sys.Fs, std.sys.
     let ended = reaped(j.pid)
     if !ended { return false }
     let said: Vec<u8> = std.sys.Fs.read(j.out) ?? []
-    if said.is_empty() { reply_to(j.conn, false, "the check stopped without an answer") } else { let _ = write_within(j.conn, said, 5_000_000_000) }
+    if said.is_empty() { reply_to(j.conn, false, "the check stopped without an answer") } else { answer_client(j.conn, said) }
     close_raw(j.conn)
     remove_quiet(j.out)
     log_line("check ${secs_since(j.from)}s ${if said.len() > 1 && said[0] == 'o' { "ok" } else { "err" }}")

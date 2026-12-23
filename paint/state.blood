@@ -20,4 +20,3 @@ impl keep.Keep for Window {
     fn save(x: Window, mut out: keep.Out) {}
     fn load(mut r: keep.In) -> Window fails { keep.Bad } { Window.new() }
 }
-

@@ -20,15 +20,13 @@ fn ask_within(h: House, name: str, cmd: str, args: [str], payload: [u8], wait_ns
     b.push_byte('\n')
     b.push_str(head)
     b.push_bytes(payload)
-    let sent = write_within(fd, b, 600_000_000_000)
+    // A server that refuses a request may answer and close before it has read it all.
+    let sent: Result<(), std.sys.IoError> = try write_within(fd, b, 600_000_000_000)
     let r = std.bytes.Bytes.new()
-    loop {
-        if !ready(fd, POLL_READ, wait_ns) { close_raw(fd); return (false, "no answer") }
-        let n = read_within(fd, mut r, wait_ns) catch { _ => break }
-        if n == 0 { break }
-    }
+    let heard: Result<(), std.sys.IoError> = try { while read_within(fd, mut r, wait_ns)? > 0 {} }
     close_raw(fd)
-    if r.is_empty() { fail trouble(if sent { "the easel closed without answering ${quoted(cmd)}" } else { "Broken pipe (os error 32)" }) }
+    if heard is .Err(e) { if e.kind is .TimedOut { return (false, "no answer") }; fail trouble("the easel's answer to ${quoted(cmd)} was cut off: ${os_text(e)}") }
+    if r.is_empty() { fail trouble(if sent is .Err(e) { os_text(e) } else { "the easel closed without answering ${quoted(cmd)}" }) }
     let text = std.text.from_utf8_lossy(r)
     let nl = text.find("\n") ?? text.len()
     (text[..nl] == "ok", if nl < text.len() { text[nl + 1..].clone() } else { "" })

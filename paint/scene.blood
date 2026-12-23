@@ -1089,9 +1089,10 @@ test "still water mirrors a body above it" {
 }
 test "the quick logarithm is within a single's last place" {
     let x: f32 = 0.001
-    while x < 50000.0 {
+    loop {
         let want = x.ln()
         assert (quick_ln(x) - want).abs() <= want.abs() * 1.3e-7 + 1e-9
         x *= 1.0007
+        if x >= 50000.0 { break }
     }
 }

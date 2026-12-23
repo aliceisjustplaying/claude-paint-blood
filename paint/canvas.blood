@@ -149,13 +149,6 @@ pub fn Canvas.set_linen(mut c: Canvas, l: Linen) needs { std.tasks.Tasks } {
         c.absorb_any = false
         std.slice.fill(mut c.gloss, OIL_GROUND_GLOSS)
     }
-    if c.paper is .Some(_) {
-        c.paper = .None
-        c.micro.clear()
-        std.slice.fill(mut c.absorb, 0.0)
-        c.absorb_any = false
-        std.slice.fill(mut c.gloss, OIL_GROUND_GLOSS)
-    }
     c.build_support()
 }
 pub fn Canvas.build_support(mut c: Canvas) needs { std.tasks.Tasks } {

@@ -1,7 +1,6 @@
 #!/bin/sh
 # build.sh [--pgo] [OUT]: the easel, at out/easel unless told otherwise.
-# With --pgo it is built twice, about three minutes: once to count what runs while it paints easel/cases/paint, and again
-# with the counts. That paints about 10% faster, and the same pictures.
+# With --pgo it is built twice: once to count what runs while it paints easel/cases/paint, and again with the counts.
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
@@ -10,8 +9,8 @@ out=${1:-out/easel}; mkdir -p "$(dirname "$out")"
 [ "$pgo" ] || exec blood build easel.main --lto=full -o "$out"
 t=$(mktemp -d); trap 'rm -rf "${t:?}"' EXIT
 blood build easel.main --lto=full --pgo generate -o "$t/easel"
-# A script that is meant to fail still counts.
-ls easel/cases/paint/*.lua | T="$t" xargs -P 4 -I{} sh -c 'd="$T/$(basename {} .lua)"; mkdir "$d"
-    LLVM_PROFILE_FILE="$d.profraw" XDG_CACHE_HOME="$d" BLOOD_THREADS=2 "$T/easel" run {} --width 240 --out "$d/o.png" >/dev/null 2>&1 || true'
+export T="$t"
+printf '%s\0' easel/cases/paint/*.lua | xargs -0 -P 4 -n 1 sh -c 'd="$T/$(basename "$1" .lua)"; mkdir "$d"
+    LLVM_PROFILE_FILE="$d.profraw" XDG_CACHE_HOME="$d" BLOOD_THREADS=2 "$T/easel" run "$1" --width 240 --out "$d/o.png" >"$d/said" 2>&1 || { tail -3 "$d/said" >&2; exit 1; }' sh
 xcrun llvm-profdata merge -o "$t/all.profdata" "$t"/*.profraw
 blood build easel.main --lto=full --pgo "use=$t/all.profdata" -o "$out"

@@ -191,29 +191,15 @@ pub fn Drawing.new(n: u64, whole: u64, optics: bool) -> Drawing {
 }
 /// How the cells are written down: 4 with optics, 3 with pastel, 1 for pencil alone.
 pub fn Drawing.layout(d: Drawing) -> u64 { if d.optics { 4 } else if d.sticks { 3 } else { 1 } }
-pub fn Drawing.to_f32s(d: Drawing) -> Vec<f32> {
-    let sticks = d.sticks || d.optics
-    let out: Vec<f32> = Vec.with_capacity(d.cells.len() * (if d.optics { 19 } else if sticks { 11 } else { 5 }) + 2 * d.guide.len() + 1)
-    for c in d.cells {
-        if !sticks {
-            for v in [c.a, c.r[0], c.lift, c.floor, c.film] { out.push(v) }
-            continue
-        }
-        for v in [c.a, c.r[0], c.r[1], c.r[2], c.lift, c.floor, c.film, c.loose, c.bound, c.non_pastel, c.non_pastel_floor] { out.push(v) }
-        if d.optics {
-            let o = c.optics ?? CellOptics {}
-            for v in [o.fixed, o.graphite, o.bound[0], o.bound[1], o.bound[2], o.under[0], o.under[1], o.under[2]] { out.push(v) }
-        }
-    }
-    for v in d.guide { out.push(v) }
-    if d.guide_floor is .Some(fl) {
-        out.push(1.0)
-        for v in fl { out.push(v) }
-    } else { out.push(0.0) }
-    out
+/// A cell's numbers in layout 4's order; layout 3 has the first eleven. Layout 1 has the lightness once, and no more after `film`.
+pub fn DrawCell.numbers(c: DrawCell) -> [f32; 19] {
+    let o = c.optics ?? CellOptics {}
+    [c.a, c.r[0], c.r[1], c.r[2], c.lift, c.floor, c.film, c.loose, c.bound, c.non_pastel, c.non_pastel_floor, o.fixed, o.graphite, o.bound[0], o.bound[1], o.bound[2], o.under[0], o.under[1], o.under[2]]
 }
+/// How many numbers a cell has. Layout 2, which older easels wrote, stops before the pencil's own share.
+pub fn drawing_numbers(layout: u64) -> u64 { if layout == 4 { 19 } else if layout == 3 { 11 } else if layout == 2 { 9 } else { 5 } }
 const LOOSE_RESIDUE_UM: f32 = 1e-3
-@inline priv fn drawing_unit(v: f32) -> bool { v >= 0.0 && v <= 1.0 }
+@inline pub fn drawing_unit(v: f32) -> bool { v >= 0.0 && v <= 1.0 }
 @inline priv fn drawing_unit3(c: [f32; 3]) -> bool { drawing_unit(c[0]) && drawing_unit(c[1]) && drawing_unit(c[2]) }
 priv fn drawing_cell_ok(c: DrawCell) -> bool {
     if !(drawing_unit(c.a) && drawing_unit3(c.r) && drawing_unit(c.lift) && drawing_unit(c.floor) && drawing_unit(c.non_pastel) && drawing_unit(c.non_pastel_floor)) { return false }
@@ -222,45 +208,17 @@ priv fn drawing_cell_ok(c: DrawCell) -> bool {
     drawing_unit(o.fixed) && drawing_unit(o.graphite) && drawing_unit3(o.bound) && o.under[0].is_finite() && o.under[1].is_finite() && o.under[2].is_finite()
         && c.non_pastel_floor <= c.non_pastel && c.non_pastel_floor <= c.floor && c.floor + c.non_pastel - c.non_pastel_floor <= c.a + 1e-5
 }
-/// Reads back `to_f32s`; none when the numbers can't be a drawing.
-pub fn Drawing.from_f32s(n: u64, whole: u64, layout: u64, q: [f32]) -> Option<Drawing> {
-    let k: u64 = if layout == 4 { 19 } else if layout == 3 { 11 } else { 5 }
-    let at = n * k
-    if q.len() < at + whole + 1 { return .None }
-    let has_floor = q[at + whole]
-    if !(has_floor == 0.0 || has_floor == 1.0) { return .None }
-    if q.len() != at + whole + 1 + (if has_floor == 1.0 { whole } else { 0 }) { return .None }
-    let d = Drawing.new(n, 0, layout == 4)
-    d.sticks = layout >= 2
-    for i in 0..n {
-        let j = i * k
-        let c = if k == 5 {
-            DrawCell { a: q[j], r: [q[j + 1]; 3], lift: q[j + 2], floor: q[j + 3], film: q[j + 4], non_pastel: q[j], non_pastel_floor: q[j + 3] }
-        } else {
-            DrawCell {
-                a: q[j], r: [q[j + 1], q[j + 2], q[j + 3]], lift: q[j + 4], floor: q[j + 5], film: q[j + 6], loose: q[j + 7], bound: q[j + 8],
-                non_pastel: q[j + 9], non_pastel_floor: q[j + 10],
-            }
-        }
-        if k == 19 {
-            c.optics = .Some(CellOptics { fixed: q[j + 11], graphite: q[j + 12], bound: [q[j + 13], q[j + 14], q[j + 15]], under: [q[j + 16], q[j + 17], q[j + 18]] })
-        }
-        if !drawing_cell_ok(c) { return .None }
-        d.cells[i] = c
+/// The cell with these numbers; none if there can't be one.
+pub fn DrawCell.from_numbers(layout: u64, q: [f32]) -> Option<DrawCell> {
+    let c = if layout == 1 { DrawCell { a: q[0], r: [q[1]; 3], lift: q[2], floor: q[3], film: q[4], non_pastel: q[0], non_pastel_floor: q[3] } }
+        else { DrawCell { a: q[0], r: [q[1], q[2], q[3]], lift: q[4], floor: q[5], film: q[6], loose: q[7], bound: q[8] } }
+    if layout == 2 && c.bound == 0.0 {
+        c.non_pastel = if c.loose == 0.0 { c.a } else { c.floor }
+        c.non_pastel_floor = c.floor
     }
-    for i in 0..whole {
-        if !drawing_unit(q[at + i]) { return .None }
-        d.guide.push(q[at + i])
-    }
-    if has_floor == 1.0 {
-        let fl: Vec<f32> = Vec.with_capacity(whole)
-        for i in at + whole + 1..q.len() {
-            if !drawing_unit(q[i]) { return .None }
-            fl.push(q[i])
-        }
-        d.guide_floor = .Some(move fl)
-    }
-    .Some(move d)
+    if layout > 2 { c.non_pastel = q[9]; c.non_pastel_floor = q[10] }
+    if layout == 4 { c.optics = .Some(CellOptics { fixed: q[11], graphite: q[12], bound: [q[13], q[14], q[15]], under: [q[16], q[17], q[18]] }) }
+    if drawing_cell_ok(c) { .Some(c) } else { .None }
 }
 
 /// How much of the point meets the paper at pressure `p`.
@@ -747,16 +705,4 @@ test "pastel laid over fixed pastel comes off without a trace" {
     assert (cell.reflectance()[0] - was[0]).abs() > 0.1
     cell.loose = 0.0
     assert cell.reflectance() == was
-}
-test "a drawing survives its numbers" {
-    let c = Canvas.new(60, 1.0, [0.8; 3], .None, Switches {})
-    let _ = c.draw(Lead.graphite(4.0), hand_line([pt(100.0, 100.0), pt(900.0, 800.0)], [0.9], false, true, 0.0, 5), 0.0, 9)
-    c.fix_drawing(.None)?
-    let d = c.take_drawing()
-    let v = d.to_f32s()
-    let .Some(q) = Drawing.from_f32s(3600, 3600, d.layout(), v) else { fail PaintError { msg: "refused its own numbers" } }
-    assert q.to_f32s() == v && q.guide_floor.is_some()
-    v[0] = 1.5
-    assert Drawing.from_f32s(3600, 3600, 4, v).is_none()
-    assert Drawing.from_f32s(3600, 3601, 4, v).is_none()
 }

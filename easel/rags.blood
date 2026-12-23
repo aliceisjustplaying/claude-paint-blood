@@ -156,4 +156,3 @@ fn Studio.refuse_rag_field(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Task
     let name = if k is .Num(x) { rust_f64(x) } else { s.text(mut l, k)? }
     fail bad("a rag's $name can't be set: the cloth changes only as it is used; r:refold() turns a cleaner part outward, rag() takes a fresh one")
 }
-

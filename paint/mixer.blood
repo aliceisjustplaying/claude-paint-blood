@@ -301,7 +301,7 @@ pub fn mixer_over9(lat: [f32; 48], scatter: f32, under: [f32; 3], coats: f32) ->
 @derive(keep.Keep)
 pub struct BackingRow { pub pages: Vec<Vec<Backing>> }
 
-const BACKING_GROUP: u64 = 23
+pub const BACKING_GROUP: u64 = 23
 
 pub fn BackingRow.new(width: u64) -> BackingRow { BackingRow { pages: Vec.filled(div_ceil(width, BACKING_GROUP), []) } }
 pub fn BackingRow.get(r: BackingRow, x: u64) -> Backing {

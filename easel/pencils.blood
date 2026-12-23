@@ -625,4 +625,3 @@ priv fn dry_test_session(first: str) -> Session needs { std.tasks.Tasks, std.sys
     q
 }
 priv fn refusal(mut q: Session, src: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } { let r: Result<Ran, Trouble> = try q.run(src); if r is .Err(e) { e.msg.clone() } else { "" } }
-

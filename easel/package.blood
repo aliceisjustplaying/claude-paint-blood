@@ -1,4 +1,4 @@
-/// `ffi` is for `std.os.Libc`, which only os.blood calls.
+/// `ffi` is for the C library, which only os.blood calls.
 Package {
     name: "easel"
     version: "0.1.0"

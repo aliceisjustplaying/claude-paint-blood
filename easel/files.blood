@@ -63,6 +63,15 @@ pub fn write_new(path: str, data: [u8]) -> bool needs { std.sys.Fs } fails { Tro
     if r is .Err(e) { remove_quiet(path); fail path_trouble(path, e) }
     true
 }
+/// Writes a file beside `path` that `publish` puts in its place.
+pub fn staged(path: str, fill: std.sys.AtomicFile -> Result<(), std.sys.IoError>) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Trouble } {
+    ensure_parent(path)?
+    let f = std.sys.AtomicFile.create(path, 420) catch { e => fail path_trouble(path, e) }
+    if fill(f) is .Err(e) { std.sys.AtomicFile.abort(move f); fail path_trouble(path, e) }
+    f
+}
+/// A reader finds the old file or the whole new one, also after a crash.
+pub fn publish(move f: std.sys.AtomicFile, path: str) needs { std.sys.Fs } fails { Trouble } { std.sys.AtomicFile.commit_durable(move f, .Stable) catch { e => fail path_trouble(path, e) } }
 /// Replaces `path` whole: a reader sees the old file or the new one, also after a crash.
 pub fn write_atomic(path: str, data: [u8]) needs { std.sys.Fs } fails { Trouble } {
     ensure_parent(path)?

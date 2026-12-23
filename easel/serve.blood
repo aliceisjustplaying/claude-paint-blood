@@ -12,6 +12,8 @@ namespace easel
 const STARTING: str = "the easel is starting; retry in a moment"
 const REBUILDING: str = "the easel is rebuilding from the log; retry after it finishes"
 const MAX_REQUEST: u64 = 67108864
+/// A client that doesn't take its answer within this is given up: everyone else waits meanwhile.
+const REPLY_NS: u64 = 5_000_000_000
 
 // ---- the socket
 
@@ -31,22 +33,6 @@ pub fn sock_path(h: House, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
         if st is .Ok(q) { if q.kind is .Dir && (q.mode.to_u32() & 63) == 0 { return s } }
     }
     p
-}
-/// Reads what is there within `wait_ns`; 0 at the end. Fails if nothing came.
-fn read_within(fd: i32, mut into: std.bytes.Bytes, wait_ns: u64) -> u64 needs { std.sys.Fs, std.os.Libc } fails { Trouble } {
-    if !ready(fd, POLL_READ, wait_ns) { fail trouble("Resource temporarily unavailable (os error 35)") }
-    let own = std.os.from_raw(fd)
-    let n: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some_max(own, mut into, 65536)
-    let _ = std.os.into_raw(move own)
-    match n { .Ok(k) => k, .Err(e) => fail trouble(os_text(e)) }
-}
-/// Whether all of it went out. A client that takes nothing for `wait_ns` is given up.
-fn write_within(fd: i32, data: [u8], wait_ns: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
-    if !ready(fd, POLL_WRITE, wait_ns) { return false }
-    let own = std.os.from_raw(fd)
-    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(own, data)
-    let _ = std.os.into_raw(move own)
-    r.is_ok()
 }
 fn close_raw(fd: i32) needs { std.sys.Fs } { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
 
@@ -75,7 +61,7 @@ fn read_request(fd: i32, wait_ns: u64) -> Vec<u8> needs { std.sys.Fs, std.os.Lib
         if want > 0 && b.len() >= want { return b.view_of()[head + 1..want].to_vec() }
         let now = std.perf.now_ns()
         if now >= until { fail trouble("the client didn't send its ${if want == 0 { "" } else { "whole " }}request within $secs s (request deadline reached)") }
-        let got = read_within(fd, mut b, until - now) catch { Trouble { msg } => fail trouble("the client didn't send its ${if want == 0 { "" } else { "whole " }}request within $secs s ($msg)") }
+        let got = read_within(fd, mut b, until - now) catch { e => fail trouble("the client didn't send its ${if want == 0 { "" } else { "whole " }}request within $secs s (${os_text(e)})") }
         if got == 0 { fail trouble(if want == 0 { "the client closed before sending a request" } else { "the client didn't send its whole request within $secs s (failed to fill whole buffer)" }) }
     }
 }
@@ -155,7 +141,8 @@ fn send_worker(mut c: std.sys.IoChild, req: [u8]) {
     // A worker that is gone is noticed when it is listened to.
     let _: Result<(), std.sys.IoError> = try c.write_all(b)
 }
-fn reply_to(conn: i32, ok: bool, text: str) needs { std.sys.Fs, std.os.Libc } { let _ = write_within(conn, std.bytes.of_str("${if ok { "ok" } else { "err" }}\n$text\n"), 5_000_000_000) }
+fn reply_to(conn: i32, ok: bool, text: str) needs { std.sys.Stdio, std.os.Libc } { answer_client(conn, std.bytes.of_str("${if ok { "ok" } else { "err" }}\n$text\n")) }
+fn answer_client(conn: i32, reply: [u8]) needs { std.sys.Stdio, std.os.Libc } { write_within(conn, reply, REPLY_NS) catch { e => log_line("a client didn't take its answer: ${os_text(e)}") } }
 
 /// The first trap in the server's log from `from` on: what stopped the worker.
 fn last_words(path: str, from: u64) -> str needs { std.sys.Fs } {
@@ -223,7 +210,8 @@ fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, mut queue:
         // Wait for a client, or while the worker is busy for its answer: clients are then looked for every few milliseconds.
         let rest_in = if idle == 0 || resting { std.u64.MAX } else { (last_use + idle * 1_000_000_000).saturating_sub(std.perf.now_ns()) }
         let wait: u64 = if busy { 0 } else if check.is_some() { 5_000_000 } else { paint.umin(rest_in, 60_000_000_000) }
-        if ready(listener, POLL_READ, wait) { if take_client(listener) is .Some(conn) {
+        let asked = ready(listener, POLL_READ, wait) catch { e => return .Some("waiting for clients: ${os_text(e)}") }
+        if asked { if take_client(listener) is .Some(conn) {
             let r: Result<Vec<u8>, Trouble> = try read_request(conn, if refuse { 100_000_000 } else if busy { 10_000_000_000 } else { 60_000_000_000 })
             match r {
                 .Err(e) => { reply_to(conn, false, if busy { e.msg.clone() } else { "the easel couldn't read the request: ${e.msg}" }); if !busy { log_line("request dropped: ${e.msg}") }; close_raw(conn) }
@@ -277,7 +265,7 @@ fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, mut queue:
                         // The worker put down what to compare with; the check itself is a process of its own.
                         if check is .Some(old) { old.stop() }
                         check = CheckJob.start(h, name, q.conn)
-                    } else { let _ = write_within(q.conn, r, 60_000_000_000); close_raw(q.conn); log_line("$cmd ${secs_since(from)}s ${if ok { "ok" } else { "err" }}") }
+                    } else { answer_client(q.conn, r); close_raw(q.conn); log_line("$cmd ${secs_since(from)}s ${if ok { "ok" } else { "err" }}") }
                 }
             }
             running = .None
@@ -333,7 +321,7 @@ fn request_head(req: [u8]) -> Vec<str> {
 // ---- the worker's side
 
 /// `easel session <name>`: the process that paints. It reads requests on its standard input until that closes.
-pub fn work(h0: House, name: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Trouble } {
+pub fn work(h0: House, name: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys } fails { Trouble } {
     let h = h0.clone()
     h.serving = true
     let r: Result<Worker, Trouble> = try Worker.open(h, name, .None)
@@ -353,7 +341,7 @@ fn send_reply(ok: bool, text: str) needs { std.sys.Stdio } {
     b.push_str("R${word.len() + text.len()}\n$word$text")
     let _: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(b)
 }
-fn serve_requests(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+fn serve_requests(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys } {
     let buf = std.bytes.Bytes.new()
     loop {
         let nl: u64 = 0

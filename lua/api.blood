@@ -284,7 +284,7 @@ priv fn Lua.host_failed(mut l: Lua, at: u64, keep: Frame, frames: u64, depth: u3
     l.overflowing = false
     if !value_same(left.value, e.value) {
         let v = left.value
-        out.message = try { l.to_text(v, host)? } catch { LuaError { .. } => "" }
+        out.message = try { l.to_text(v, host)? } catch { LuaError { message, .. } => "(an error whose text failed: $message)" }
     }
     l.last = out.value
     out

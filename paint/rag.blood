@@ -184,7 +184,7 @@ priv fn rag_pad(pieces: [RagSeg], q: RagStep, x: f32, y: f32) -> RagExpo {
 pub struct RagPass { pub pressure: f32, pub angle: f32, pub passes: u32, pub refold: Option<f32>, pub seed: u64, pub graded: bool }
 
 /// Brings the pigment plane up, which stays empty until paint is laid.
-priv fn rag_ready(mut c: Canvas) {
+fn rag_ready(mut c: Canvas) {
     let n = c.f.w * c.f.h
     if c.wet.lat.len() != n { c.wet.lat = Vec.from_fn(n) { _ => Latent.empty() } }
 }

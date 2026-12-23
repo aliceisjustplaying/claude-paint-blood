@@ -39,6 +39,18 @@ priv fn put_each<E>(mut b: std.bytes.Bytes, n: u64, one: (mut std.bytes.Bytes, u
 }
 priv fn put_plane<E>(mut b: std.bytes.Bytes, v: [f32], put: [u8] -> () fails E) fails E { put_each<E>(mut b, v.len(), { b, i => b.push_u32_le(v[i].to_bits()) }, put)? }
 
+priv fn put_drawing<E>(mut b: std.bytes.Bytes, d: Drawing, put: [u8] -> () fails E) fails E {
+    let layout = d.layout()
+    b.push_u64_le(layout)
+    put_each<E>(mut b, d.cells.len(), { b, i => {
+        let q = d.cells[i].numbers()
+        if layout == 1 { put_f32s(mut b, [q[0], q[1], q[4], q[5], q[6]]) } else { put_f32s(mut b, q[0..drawing_numbers(layout)]) }
+    } }, put)?
+    put_plane<E>(mut b, d.guide, put)?
+    let floor: [f32] = if d.guide_floor is .Some(fl) { fl } else { [] }
+    put_f32s(mut b, [if floor.len() > 0 { 1.0 } else { 0.0 }])
+    put_plane<E>(mut b, floor, put)?
+}
 priv fn put_soak<E>(mut b: std.bytes.Bytes, s: Soak, put: [u8] -> () fails E) fails E {
     put_u64s(mut b, [SOAK_SECTION, 1, s.fabric.name.len()])
     b.push_str(s.fabric.name)
@@ -104,11 +116,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     put_each<E>(mut b, w.dry.len(), { b, i => put_f32s(mut b, w.dry[i].all()) }, put)?
     b.push_u32_le(c.ground_um.to_bits())
     put_plane<E>(mut b, w.cover, put)?
-    if c.drawing is .Some(d) {
-        b.push_u64_le(d.layout())
-        let v = d.to_f32s()
-        put_plane<E>(mut b, v, put)?
-    } else { b.push_u64_le(0) }
+    if c.drawing is .Some(d) { put_drawing<E>(mut b, d, put)? } else { b.push_u64_le(0) }
     if c.hand_slice is .Some(m) { b.push_u64_le(1); b.push_u32_le(m.to_bits()) } else { b.push_u64_le(0) }
     let t = c.tally
     put_u64s(mut b, [t.strokes, t.touches, t.remixes, t.wipes, t.lines, t.length_mm.to_bits(), t.reloads.to_bits(), t.secs.to_bits(), t.clocked.to_bits()])
@@ -186,6 +194,17 @@ priv fn Incoming.flag(mut r: Incoming, what: str, more: (mut Vec<u8>) -> ()) -> 
     v == 1
 }
 priv fn Incoming.expect(mut r: Incoming, v: [u64], what: str, more: (mut Vec<u8>) -> ()) fails { PaintError } { for x in v { if r.u64(more)? != x { fail damaged(what) } } }
+priv fn Incoming.f64(mut r: Incoming, what: str, more: (mut Vec<u8>) -> ()) -> f64 fails { PaintError } {
+    let v = f64.from_bits(r.u64(more)?)
+    if !v.is_finite() { fail damaged(what) }
+    v
+}
+/// A count or a number that may be `most` at most.
+priv fn Incoming.up_to(mut r: Incoming, most: u64, what: str, more: (mut Vec<u8>) -> ()) -> u64 fails { PaintError } {
+    let v = r.u64(more)?
+    if v > most { fail damaged(what) }
+    v
+}
 /// The next `n` numbers, all finite.
 priv fn Incoming.f32s(mut r: Incoming, n: u64, what: str, more: (mut Vec<u8>) -> ()) -> Vec<f32> fails { PaintError } {
     let out: Vec<f32> = []
@@ -223,22 +242,50 @@ priv fn Incoming.rect(mut r: Incoming, f: Frame, what: str, more: (mut Vec<u8>) 
     if q.x0 > q.x1 || q.x1 > f.w || q.y0 > q.y1 || q.y1 > f.h { fail damaged(what) }
     .Some(q)
 }
-priv fn Incoming.shares(mut r: Incoming, more: (mut Vec<u8>) -> ()) -> Shares fails { PaintError } {
+/// A list of tubes, each once; no box has more than 64. `seen` gets a bit for each.
+priv fn Incoming.shares(mut r: Incoming, mut seen: u64, more: (mut Vec<u8>) -> ()) -> Shares fails { PaintError } {
     let out: Vec<Share> = []
-    for _ in 0..r.u64(more)? {
-        let i = r.u64(more)?
-        let f = r.f32s(1, "list of tubes", more)?[0]
-        if f < 0.0 { fail damaged("list of tubes") }
-        for p in out { if p.i == i { fail damaged("list of tubes") } }
+    let has: u64 = 0
+    for _ in 0..r.up_to(64, "list of tubes", more)? {
+        let i = r.up_to(63, "list of tubes", more)?
+        let at = r.take(4, more)?
+        let f = f32.from_bits(std.bytes.load_u32_le(r.buf, at))
+        if !(f.is_finite() && f >= 0.0) || (has >> i) & 1 == 1 { fail damaged("list of tubes") }
+        has |= 1 << i
         out.push(Share { i, f })
     }
+    seen |= has
     Shares.from_vec(move out)
 }
 @inline priv fn color_at(v: [f32], at: u64) -> [f32; 48] { let c: [f32; 48] = [0.0; 48]; for k in 0..48 { c[k] = v[at + k] }; c }
 @inline priv fn rgb_at(v: [f32], i: u64) -> [f32; 3] { [v[3 * i], v[3 * i + 1], v[3 * i + 2]] }
 
-/// Reads what `write_state` wrote: the canvas and its header.
-pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { PaintError } {
+/// The widest canvas there is.
+pub const WIDTH_MAX: u64 = 9600
+
+/// Whether every plane is as large as the canvas, which is as large as one may be: for a state that comes from a file.
+pub fn Canvas.fits(c: Canvas) -> bool {
+    let f = c.f
+    if !frame_ok(f) { return false }
+    let n = f.w * f.h
+    let w: view Wet = c.wet
+    for v in [c.px.len(), c.height.len(), c.film.len(), c.gloss.len(), c.absorb.len(), w.vol.len(), w.hide.len(), w.stroke.len(), w.touched.len(), w.floor.len(), w.cover.len(), w.solv.len(), w.laid.len(), w.laid_id.len()] { if v != n { return false } }
+    for v in [w.lat.len(), w.dry.len(), c.skin.top.len()] { if v != 0 && v != n { return false } }
+    for row in c.backing { if row.pages.len() != div_ceil(f.w, BACKING_GROUP) { return false } }
+    if !(c.backing.is_empty() || c.backing.len() == f.h) || c.micro.len() != (if c.paper.is_some() { n } else { 0 }) { return false }
+    if c.drawing is .Some(d) { if d.cells.len() != n || d.guide.len() != f.full_w * f.full_h || (d.guide_floor ?? d.guide).len() != d.guide.len() { return false } }
+    if c.soak is .Some(s) { if s.weave.len() != n { return false } }
+    if c.sheet is .Some(s) { if s.over.len() != n || s.a.len() != n || s.r.len() != n { return false } }
+    true
+}
+/// A window of a canvas 16 to `WIDTH_MAX` wide and no longer than five times that, or lower than a fifth.
+priv fn frame_ok(f: Frame) -> bool {
+    f.full_w >= 16 && f.full_w <= WIDTH_MAX && f.full_h <= 5 * f.full_w + 1 && 5 * f.full_h + 5 >= f.full_w
+        && f.w > 0 && f.h > 0 && f.w <= f.full_w && f.x0 <= f.full_w - f.w && f.h <= f.full_h && f.y0 <= f.full_h - f.h && f.scale > 0.0
+}
+
+/// Reads what `write_state` wrote: the canvas, its header and a bit for each tube its paint is of.
+pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails { PaintError } {
     let r = Incoming.new()
     let at = r.take(8, more)?
     let kind = std.num.parse_u64(std.text.from_utf8_lossy(r.buf.view_of()[at..at + 8]).replace("PAINTC", "")) ?? 0
@@ -261,11 +308,11 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { Pai
     let size = r.f32s(2, "scale", more)?
     let f = Frame { w: q[0], h: q[1], scale: size[0], x0: q[2], y0: q[3], full_w: q[4], full_h: q[5] }
     let keep = Rect.of(q[6], q[7], q[8], q[9])
-    if f.full_w == 0 || f.full_h == 0 || f.full_w > 1 << 15 || f.full_h > 1 << 18 || f.w == 0 || f.h == 0 || f.w > f.full_w || f.x0 > f.full_w - f.w || f.h > f.full_h || f.y0 > f.full_h - f.h
-        || keep.is_empty() || keep.x1 > f.w || keep.y1 > f.h || !(f.scale > 0.0 && size[1] > 0.0) { fail damaged("frame") }
+    if !frame_ok(f) || keep.is_empty() || keep.x1 > f.w || keep.y1 > f.h || !(size[1] > 0.0) { fail damaged("frame") }
     let n = f.w * f.h
     // One pixel for now: every plane is replaced.
     let c = Canvas.new(1, 1.0, [0.0; 3], .None, Switches {})
+    let tubes: u64 = 0
     c.f = f
     c.keep = keep
     c.mm_per_unit = size[1]
@@ -274,17 +321,24 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { Pai
         c.linen = .Some(Linen { warp_per_cm: v[0], weft_per_cm: v[1], crown_um: v[2], slubs: v[3], seed: r.u64(more)? })
     }
     c.surf_gen = r.u64(more)?
-    c.wet.current = r.u64(more)?.to_u32()
+    c.wet.current = r.up_to(0xffff_ffff, "stroke count", more)?.to_u32()
     c.wet.dirty = r.rect(f, "wet rectangle", more)?
     let px = r.f32s(3 * n, "colour", more)?
     c.px = Vec.from_fn(n) { i => rgb_at(px, i) }
     c.height = r.f32s(n, "height", more)?
     c.film = r.f32s(n, "film", more)?
     c.wet.vol = r.f32s(n, "wet paint", more)?
-    c.wet.lat = Vec.with_capacity(n)
-    for _ in 0..f.h {
+    // No pigment anywhere is written as nothing but zeros, and kept as nothing.
+    c.wet.lat = []
+    for y in 0..f.h {
         let row = r.f32s(48 * f.w, "pigment", more)?
-        for x in 0..f.w { c.wet.lat.push(Latent.from_color(color_at(row, 48 * x))) }
+        if c.wet.lat.is_empty() {
+            let any: u32 = 0
+            for v in row { any |= v.to_bits() }
+            if any == 0 { continue }
+            rag_ready(mut c)
+        }
+        for x in 0..f.w { c.wet.lat[y * f.w + x] = Latent.from_color(color_at(row, 48 * x)) }
     }
     let hide = r.f32s(5 * n, "paint's hiding", more)?
     c.wet.hide = Vec.from_fn(n) { i => {
@@ -294,9 +348,8 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { Pai
     } }
     c.wet.stroke = r.u32s(n, more)?
     c.wet.touched = r.u32s(n, more)?
-    c.wet.now = f64.from_bits(r.u64(more)?)
-    if !c.wet.now.is_finite() { fail damaged("clock") }
-    c.wet.mark = r.u64(more)?.to_u32()
+    c.wet.now = r.f64("clock", more)?
+    c.wet.mark = r.up_to(0xffff_ffff, "stroke count", more)?.to_u32()
     c.wet.tacky = r.rect(f, "tacky rectangle", more)?
     c.wet.dry = []
     if r.flag("drying", more)? {
@@ -310,19 +363,25 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { Pai
     c.wet.laid_id = Vec.filled(n, 0)
     let layout = r.u64(more)?
     if layout > 0 {
-        let whole = f.full_w * f.full_h
-        if layout == 2 || layout > 4 { fail damaged("drawing") }
-        let v = r.f32s(n * (if layout == 4 { 19 } else if layout == 3 { 11 } else { 5 }) + whole + 1, "drawing", more)?
-        if v[v.len() - 1] == 1.0 { v.append_move(r.f32s(whole, "drawing", more)?) }
-        let .Some(d) = Drawing.from_f32s(n, whole, layout, v) else { fail damaged("drawing") }
+        if layout > 4 { fail damaged("drawing") }
+        let k = drawing_numbers(layout)
+        let d = Drawing { cells: Vec.with_capacity(n), guide: [], guide_floor: .None, sticks: layout >= 2, optics: layout == 4 }
+        for _ in 0..f.h {
+            let row = r.f32s(k * f.w, "drawing", more)?
+            for x in 0..f.w { let .Some(q) = DrawCell.from_numbers(layout, row[k * x..k * (x + 1)]) else { fail damaged("drawing") }; d.cells.push(q) }
+        }
+        d.guide = r.f32s(f.full_w * f.full_h, "drawing", more)?
+        let has_floor = r.f32s(1, "drawing", more)?[0]
+        if has_floor == 1.0 { d.guide_floor = .Some(r.f32s(f.full_w * f.full_h, "drawing", more)?) } else if has_floor != 0.0 { fail damaged("drawing") }
+        for v in d.guide { if !drawing_unit(v) { fail damaged("drawing") } }
+        if d.guide_floor is .Some(fl) { for v in fl { if !drawing_unit(v) { fail damaged("drawing") } } }
         c.drawing = .Some(move d)
     }
     c.hand_slice = if r.flag("hand time", more)? { Option.Some(r.f32s(1, "hand time", more)?[0]) } else { Option.None }
-    let t: [u64; 9] = [0; 9]
-    for i in 0..9 { t[i] = r.u64(more)? }
-    let spent = [f64.from_bits(t[5]), f64.from_bits(t[6]), f64.from_bits(t[7]), f64.from_bits(t[8])]
-    for v in spent { if !v.is_finite() { fail damaged("hand time") } }
-    c.tally = Tally { strokes: t[0], touches: t[1], remixes: t[2], wipes: t[3], lines: t[4], length_mm: spent[0], reloads: spent[1], secs: spent[2], clocked: spent[3] }
+    c.tally = Tally {
+        strokes: r.u64(more)?, touches: r.u64(more)?, remixes: r.u64(more)?, wipes: r.u64(more)?, lines: r.u64(more)?
+        length_mm: r.f64("hand time", more)?, reloads: r.f64("hand time", more)?, secs: r.f64("hand time", more)?, clocked: r.f64("hand time", more)?
+    }
     let word = r.u64(more)?
     if word.to_u32() != 9 { fail PaintError { msg: "the save is engine ${word.to_u32()}'s, and this easel paints with engine 9 only" } }
     let bit: [bool; 8] = [false; 8]
@@ -343,7 +402,8 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { Pai
         for i in 0..n { for k in 0..5 { c.wet.hide[i][5 + k] = v[5 * i + k] } }
     }
     let next: u64 = if raw || support >= 13 && support != 14 { r.u64(more)? } else { 0 }
-    if raw && next != SOAK_SECTION { fail damaged("cloth") }
+    // Under a sheet without drained paint, only the section itself says that there is cloth.
+    if raw != (next == SOAK_SECTION) && !(support == 15 && !raw) || next == SOAK_SECTION && (f.w != f.full_w || f.h != f.full_h) { fail damaged("cloth") }
     if next == SOAK_SECTION {
         r.expect([1], "cloth", more)?
         let len = r.u64(more)?
@@ -352,13 +412,14 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { Pai
         let name = std.bytes.to_str(r.buf.view_of()[at..at + len]) catch { _ => fail damaged("cloth") }
         let v = r.f32s(5, "cloth", more)?
         let cloth = Fabric { name, color: [v[0], v[1], v[2]], cap_um: v[3], warp_bias: v[4] }
-        let t0 = f64.from_bits(r.u64(more)?)
-        if !cloth.is_valid() || !t0.is_finite() { fail damaged("cloth") }
+        let t0 = r.f64("cloth", more)?
+        if !cloth.is_valid() { fail damaged("cloth") }
         let seed = r.u64(more)?
-        c.soak = .Some(Soak.new(move cloth, t0, seed, r.plane(n, "cloth", more)?))
+        let weave = r.f32s(n, "cloth", more)?
+        for v in weave { if v < 1.0 - WEAVE_AMP || v > 1.0 + WEAVE_AMP { fail damaged("cloth") } }
+        c.soak = .Some(Soak.new(move cloth, t0, seed, move weave))
         if support == 15 || support == 17 { next = r.u64(more)? }
-    }
-    if next == PAPER_SECTION {
+    } else if next == PAPER_SECTION {
         r.expect([1], "paper", more)?
         let v = r.f32s(12, "paper", more)?
         let p = Paper.drawing(r.u64(more)?)
@@ -378,22 +439,28 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { Pai
         r.expect([1], "sheet", more)?
         let v = r.f32s(5, "sheet", more)?
         let over = r.f32s(n, "sheet", more)?
+        for v in over { if v != 0.0 && v != 1.0 { fail damaged("sheet") } }
         let a = r.f32s(n, "sheet", more)?
         let rgb = r.f32s(3 * n, "sheet", more)?
         c.sheet = .Some(Sheet { over: Vec.from_fn(n) { i => over[i] > 0.5 }, caliper_um: v[0], micro_um: v[1], tone: [v[2], v[3], v[4]], a: move a, r: Vec.from_fn(n) { i => rgb_at(rgb, i) } })
     }
 
-    if pigments { for i in 0..n { c.wet.lat[i].parts = r.shares(more)? } }
+    if pigments { for i in 0..n {
+        let parts = r.shares(mut tubes, more)?
+        if !parts.is_empty() { rag_ready(mut c); c.wet.lat[i].parts = move parts }
+    } }
     if (if kind == 21 { r.flag("films", more)? } else { kind == 20 }) {
+        if !pigments { fail damaged("films") }
+        rag_ready(mut c)
         for i in 0..n {
             let share: f32 = 0.0
-            let count = r.u64(more)?
+            let count = r.up_to(1 << 20, "films", more)?
             for _ in 0..count {
                 let v = r.f32s(59, "films", more)?
                 let hide: [f32; 10] = [0.0; 10]
                 for k in 0..10 { hide[k] = v[49 + k] }
                 let lat = Latent.from_color(color_at(v, 1))
-                lat.parts = r.shares(more)?
+                lat.parts = r.shares(mut tubes, more)?
                 share += v[0]
                 if !(v[0] > 0.0) { fail damaged("films") }
                 c.wet.lat[i].layers.push(Layer { share: v[0], lat, hide })
@@ -420,19 +487,19 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { Pai
     if material {
         r.expect([SKIN_SECTION, 1, 1], "skin", more)?
         c.on.material = 1
-        c.skin.ticked = f64.from_bits(r.u64(more)?)
-        if !c.skin.ticked.is_finite() { fail damaged("skin") }
+        c.skin.ticked = r.f64("skin", more)?
         c.skin.top = Vec.filled(n, SKIN_NONE)
         for i in 0..n {
             let column: Vec<Packet> = []
-            for _ in 0..r.u64(more)? {
+            for _ in 0..r.up_to(1 << 16, "skin", more)? {
                 let v = r.f32s(10, "skin", more)?
                 column.push(Packet { h: v[0], s: v[1], x: v[2], n: v[3], w: v[4], born: v[5], v0: v[6], stiff: v[7], binder: v[8], slope: v[9], below: SKIN_NONE })
             }
+            if c.skin.pool.len() + column.len() >= SKIN_NONE.to_u64() { fail damaged("skin") }
             column.reverse()
             for p in column { c.skin.top[i] = c.skin.push(Packet { below: c.skin.top[i], ..p }) }
         }
     }
     r.finish(more)?
-    (c, header)
+    (c, header, tubes)
 }

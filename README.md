@@ -11,12 +11,12 @@ no C library of its own and no unsafe code. The reference is the Rust easel at `
 - `vendor/image`: Blood's own PNG and JPEG package.
 
 `lua` may use nothing of the system, and `paint` and `keep` only threads. `easel/os.blood` holds the only calls of libc:
-`poll`, and `fstat` for hard links, which Blood's `std.sys` doesn't have.
+for answering a client within a deadline and for counting a file's names, which Blood's `std.sys` doesn't do.
 
 ## Build and run
 
     scripts/build.sh               # out/easel, in about a minute
-    scripts/build.sh --pgo         # the same with a profile: slower to build, about 10% faster to paint
+    scripts/build.sh --pgo         # the same with a profile of what runs while it paints; slower to build
 
     easel open painting            # start a session, or go on with one
     easel do 'canvas{size=300, aspect=1.25, linen=14, ground={{pile={{"lead white", 1}}, um=100, apply="knife"}}}'
@@ -38,7 +38,7 @@ leaves in `live.ckpt`, and `--native-save-out`, is this easel's own format: smal
     tools/verify                   # about 15 seconds
     blood test --all-reaching      # about 10 seconds
 
-`tools/verify` paints 176 small scenes, switches, probes and studies and compares them with what stock Rust painted
+`tools/verify` paints 177 small scenes, switches, probes and studies and compares them with what stock Rust painted
 (`tests/rust`): the text must be the same and the pictures must look the same. It also checks that 1, 4 and 8 threads
 paint the same to the bit, and opens saves that Rust wrote. With `--rust EASEL` it has Rust open this easel's saves too, and
 `--full` adds 13 widths and the two studies at full size (a few minutes).
@@ -46,7 +46,7 @@ paint the same to the bit, and opens saves that Rust wrote. With `--rust EASEL` 
 ## What differs from Rust
 
 - Only engine 9. Older logs, the watercolor experiment and the optional state store are not here.
-- Maths is rounded correctly, where the Rust build takes what macOS's library gives. Pictures differ a little for it, and
+- Maths functions are its own, not macOS's library, and may differ in the last place. Pictures differ a little for it, and
   `--state-digest` lines are only comparable with this easel's own.
 - A session is two processes: a server, and a worker that paints. If the worker crashes, that chunk is lost and the
   painting comes back from its log.

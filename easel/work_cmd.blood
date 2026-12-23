@@ -41,7 +41,7 @@ fn Studio.passes(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks,
 // ---- what every pass does
 
 /// A pass's paint as the palette board has it at each dip: the brush leaves some of what it carries in the pile it goes to.
-struct BoardDips { on: bool, board: Board, tubes: paint.Palette, sources: Vec<Pile>, jitter: f32 }
+struct BoardDips { on: bool, full: bool, board: Board, tubes: paint.Palette, sources: Vec<Pile>, jitter: f32 }
 impl paint.Dipper for BoardDips {
     fn takes(me: BoardDips) -> bool { me.on }
     fn dip(mut me: BoardDips, held: paint.Held, sources: [paint.Share], seed: u64) -> paint.Paint {
@@ -52,8 +52,8 @@ impl paint.Dipper for BoardDips {
         let parts: Vec<paint.Share> = []
         let (medium, thinner, solvent, oil): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
         for q in sources {
-            // The pass's heaps were put back on the board before it began.
-            me.board.visit(me.sources[q.i].heap, full, carried) catch { Full {} => {} }
+            // `pass_pile` put the pass's heaps on the board, so there is room for them; `pass_end` fails if there wasn't.
+            me.board.visit(me.sources[q.i].heap, full, carried) catch { Full {} => me.full = true }
             let p = pile_on(me.tubes, me.sources[q.i], me.board)
             let th = p.thinner ?? 0.0
             if one { return thinned(me.tubes.remix(p.mix, me.jitter, mut rng).laid(p.medium), th) }
@@ -74,7 +74,7 @@ impl paint.Dipper for BoardDips {
 /// `sources` in the order the pass numbers them; none for a pass that takes no paint.
 fn Studio.board_dips(s: Studio, move sources: Vec<Pile>, jitter: f32) -> BoardDips {
     let on = s.tubes.carried_paint && s.p.board.dirty > 0.0 && !sources.is_empty()
-    BoardDips { on, board: if on { s.p.board.clone() } else { Board {} }, tubes: s.tubes.clone(), sources, jitter }
+    BoardDips { on, full: false, board: if on { s.p.board.clone() } else { Board {} }, tubes: s.tubes.clone(), sources, jitter }
 }
 /// The pile a pass dips into, back on the board if it was scraped off.
 fn Studio.pass_pile(mut s: Studio, v: lua.Value, what: str) -> Pile fails { lua.LuaError } {
@@ -101,6 +101,7 @@ fn Studio.pass_begin(mut s: Studio, l: lua.Lua, o: lua.Value, mask: paint.Mask, 
 }
 fn Studio.pass_end(mut s: Studio, note: PassNote, whole: paint.Mask, mask: paint.Mask, verb: str, dips: BoardDips) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     s.pass_feedback(whole, mask, note.clip, note.options, verb, s.canvas.tally.strokes + s.canvas.tally.touches - note.marks)
+    if dips.full { fail bad(s.p.board.full(s.tubes, "$verb: a pile was scraped off while the pass dipped into it")) }
     if dips.on { s.p.board = dips.board.clone() }
     s.verb_end(.Pass)?
 }
