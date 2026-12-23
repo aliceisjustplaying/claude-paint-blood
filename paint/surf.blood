@@ -42,7 +42,6 @@ pub struct Surf {
     pub film: Option<FilmPass>
     pub skim: f32
     pub below: Vec<Layer>
-    pub top: Vec<Layer>
     /// What a worker's tiles changed so far.
     pub dirty: Option<Rect>
 }
@@ -85,6 +84,7 @@ pub fn Surf.add(mut s: Surf, i: u64, v: f32, lat: Latent, hide: Props, cure: f32
 @inline
 pub fn Surf.add_prepared(mut s: Surf, i: u64, v: f32, lat: Latent, hide: Props, cure: f32) {
     if v <= 0.0 { return }
+    if s.lat[i].mask == FILMS_OPEN { films_close(mut s.vol[i], mut s.lat[i], mut s.hide[i]) }
     let t = s.vol[i] + v
     let a = v / t
     px_stir(mut s.lat[i], mut s.hide[i], lat, hide, a)
@@ -123,62 +123,55 @@ pub fn Surf.lay(mut s: Surf, i: u64, v: f32, lat: Latent, hide: [f32; 10], cure:
 /// Copies pixel `i`'s paint onto the films in `below`.
 @inline
 priv fn Surf.push_film(mut s: Surf, i: u64) {
-    let lat = Latent { color: s.lat[i].color, parts: Shares.empty(), layers: [], mask: s.lat[i].mask }
-    lat.parts.copy_from(s.lat[i].parts)
-    films_push(mut s.below, Layer { share: s.vol[i], lat: move lat, hide: s.hide[i] })
+    if s.below.len() == s.below.cap() { films_widen(mut s.below) }
+    s.below.push(Layer { share: s.vol[i], lat: Latent { color: s.lat[i].color, parts: s.lat[i].parts.clone(), layers: [], mask: s.lat[i].mask }, hide: s.hide[i] })
 }
 /// Moves pixel `i`'s films to `below`, each as thick as it lies.
 @inline
 priv fn Surf.lift_films(mut s: Surf, i: u64) {
-    s.below.clear()
-    if s.lat[i].layers.len() == 0 {
-        s.push_film(i)
+    if s.lat[i].layers.len() == 0 { s.push_film(i); return }
+    std.mem.swap(mut s.below, mut s.lat[i].layers)
+    if s.lat[i].mask != FILMS_OPEN { films_open(mut s.below, s.vol[i], s.hide[i][0]) }
+}
+/// Lays the films in `below` back on pixel `i`, `vol` coats in all, and leaves them open if there are several.
+priv fn Surf.lower_films(mut s: Surf, i: u64, vol: f32) {
+    let n = s.below.len()
+    if n > 1 {
+        s.vol[i] = vol
+        s.lat[i].mask = FILMS_OPEN
+        std.mem.swap(mut s.lat[i].layers, mut s.below)
         return
     }
-    std.mem.swap(mut s.below, mut s.lat[i].layers)
-    films_open(mut s.below, s.vol[i], s.hide[i][0])
-}
-/// Lays the films in `below` back on pixel `i`.
-priv fn Surf.lower_films(mut s: Surf, i: u64) {
-    s.below.retain { l => l.share > 0.0 }
-    let n = s.below.len()
-    if n == 0 {
+    if n == 1 { s.vol[i] = films_stir(s.below, mut s.lat[i], mut s.hide[i]) } else {
         s.vol[i] = 0.0
         s.lat[i] = Latent.empty()
         s.hide[i] = [0.0; 10]
-        return
     }
-    let vol = films_stir(s.below, mut s.lat[i], mut s.hide[i])
-    s.vol[i] = vol
-    if n > 1 {
-        for k in 0..n { s.below[k].share /= vol }
-        std.mem.swap(mut s.lat[i].layers, mut s.below)
+    // Most pixels have several films for a moment only, and room for two is more than all else a pixel has: the next may
+    // have it.
+    s.lat[i].layers = []
+    if s.below.cap() > 2 { s.below = [] } else { s.below.clear() }
+}
+/// Closes the films that a stroke or a tile left open within `r`, in whole-canvas pixels. After each tile, so that the next
+/// one finds the same whichever thread it runs on.
+pub fn Surf.settle(mut s: Surf, r: Option<Rect>) {
+    let .Some(q) = r else { return }
+    let .Some(b) = q.meet(s.rect()) else { return }
+    for y in b.y0..b.y1 {
+        let row = (y - s.oy) * s.w
+        for i in row + b.x0 - s.ox..row + b.x1 - s.ox { if s.lat[i].mask == FILMS_OPEN { films_close(mut s.vol[i], mut s.lat[i], mut s.hide[i]) } }
     }
-    s.below.clear()
 }
 @inline(never)
 priv fn surf_lay_layers(mut s: Surf, i: u64, v: f32, lat: Latent, hide: Props, cure: f32, skim: f32) {
     if v <= 0.0 { return }
+    let under = s.vol[i] - skim
     s.lift_films(i)
-    if film_skim(mut s.below, skim, s.drain, mut s.lat[i], mut s.hide[i]) {
-        s.vol[i] = skim
-    } else {
-        films_lift(mut s.below, skim, s.drain, mut s.top)
-        let b = layers_mix(mut s.top)
-        s.put(i, move b)
-    }
+    s.vol[i] = films_take(mut s.below, skim, s.drain, mut s.lat[i], mut s.hide[i])
     s.add_prepared(i, v, lat, hide, cure)
     s.push_film(i)
-    s.lower_films(i)
+    s.lower_films(i, under + s.vol[i])
 }
-@inline(always)
-priv fn Surf.put(mut s: Surf, i: u64, move b: Batch) {
-    let Batch { vol, lat, hide } = move b
-    s.vol[i] = vol
-    s.hide[i] = hide
-    s.lat[i] = move lat
-}
-
 /// Takes `v` coats off the top: their properties, and whether their pigment differs from the
 /// pixel's own. If it does, it is put in `lifted`.
 @inline(always)
@@ -195,13 +188,8 @@ priv fn surf_take_layers(mut s: Surf, i: u64, v0: f32, mut lifted: Latent) -> Pr
     s.lift_films(i)
     let hide: [f32; 10] = [0.0; 10]
     let v = fmin(v0, s.vol[i])
-    if v <= 0.0 || !film_skim(mut s.below, v, s.drain, mut lifted, mut hide) {
-        films_lift(mut s.below, v, s.drain, mut s.top)
-        let b = layers_mix(mut s.top)
-        hide = b.hide
-        lifted.copy_from(b.lat)
-    }
-    s.lower_films(i)
+    let _ = films_take(mut s.below, v, s.drain, mut lifted, mut hide)
+    s.lower_films(i, s.vol[i] - v)
     if s.dry.len() > 0 && s.vol[i] < 1e-5 { s.dry[i].cure = 0.0 }
     if s.drain { props_of(hide).fluid() } else { props_of(hide) }
 }
@@ -312,7 +300,7 @@ pub fn surface_oil(hd: [f32; 10]) -> f32 {
 pub fn Surf.window_of(like: Surf) -> Surf {
     Surf {
         w: 0, h: 0, ox: 0, oy: 0, fw: like.fw, fh: like.fh, scale: like.scale, frame: like.frame, vol: [], lat: [], hide: [], stroke: [], touched: [],
-        floor: [], cover: [], solv: [], laid: [], laid_id: [], dry: [], absorb: [], drain: like.drain, early: like.early, film: like.film, skim: like.skim, below: [], top: [], dirty: .None,
+        floor: [], cover: [], solv: [], laid: [], laid_id: [], dry: [], absorb: [], drain: like.drain, early: like.early, film: like.film, skim: like.skim, below: [], dirty: .None,
     }
 }
 /// Whether there is any pigment here to move.

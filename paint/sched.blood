@@ -113,7 +113,11 @@ pub fn Canvas.paint_pass<P: TilePainter + std.Shareable>(
         let dirty: Option<Rect> = .None
         let workers = if in_order { 1 } else { umin(std.tasks.Tasks.width(), tiles_apart(tiles)) }
         if workers < 2 {
-            for q in tiles { dirty = bounds_union(dirty, serial(mut sf, c.reads(), q.t, q.first, mut win)) }
+            for q in tiles {
+                let b = serial(mut sf, c.reads(), q.t, q.first, mut win)
+                sf.settle(b)
+                dirty = bounds_union(dirty, b)
+            }
         } else {
             let (back, changed) = tiles_run(tiles, workers, move sf, c.reads(), apart)
             sf = move back
@@ -188,6 +192,7 @@ priv fn tiles_run<P: TilePainter + std.Shareable>(tiles: [Tile], workers: u64, m
             mine[0].set_rect(q.r, dry, absorb)
             tile_check_out(canvas, mut mine[0], q.r)
             let b = painter.tile(mut mine[0], un, q.t, q.first, mut win)
+            mine[0].settle(b)
             tile_check_in(canvas, mut mine[0])
             mine[0].dirty = bounds_union(mine[0].dirty, b)
             tile_done(graph, k, queue)

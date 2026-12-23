@@ -186,7 +186,7 @@ pub fn Canvas.open_surf(mut c: Canvas) -> Surf needs { std.tasks.Tasks } {
         cover: std.mem.take(mut c.wet.cover), solv: std.mem.take(mut c.wet.solv), laid: std.mem.take(mut c.wet.laid),
         laid_id: std.mem.take(mut c.wet.laid_id), dry: std.mem.take(mut c.wet.dry),
         absorb: if c.absorb_any { std.mem.take(mut c.absorb) } else { [] },
-        drain: c.on.drain, early: c.on.early_brush, film: c.film_pass, skim: if c.on.brush_skim { BRUSH_SKIM_COATS } else { 0.0 }, below: [], top: [], dirty: .None,
+        drain: c.on.drain, early: c.on.early_brush, film: c.film_pass, skim: if c.on.brush_skim { BRUSH_SKIM_COATS } else { 0.0 }, below: [], dirty: .None,
     }
 }
 /// Puts the planes back, and marks what changed (in whole-canvas pixels) as wet.
@@ -229,6 +229,7 @@ pub fn Canvas.drag(mut c: Canvas, mut held: Held, g: Gesture, clip: Clip) needs 
     let win = std.mem.replace(mut c.win, Window.new())
     let changed = drag_on(mut sf, c.reads(), mut held, g, clip, id, mut win)
     c.win = move win
+    sf.settle(changed)
     c.close_surf(move sf, changed)
 }
 /// Presses a held brush once.
@@ -241,6 +242,7 @@ pub fn Canvas.press(mut c: Canvas, mut held: Held, t: Touch, clip: Clip) needs {
     let win = std.mem.replace(mut c.win, Window.new())
     let changed = touch_on(mut sf, c.reads(), mut held, t, clip, id, mut win)
     c.win = move win
+    sf.settle(changed)
     c.close_surf(move sf, changed)
 }
 

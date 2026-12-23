@@ -118,6 +118,7 @@ pub fn Canvas.knife(mut c: Canvas, mut k: Knife, pts: [Pt], pull: KnifePull) nee
     let id = c.next_stroke_ids(1)
     let sf = c.open_surf()
     let changed = knife_on(mut sf, c.height, mut k, pts, pull, id, c.px_mm(), c.on.knife_skim)
+    sf.settle(changed)
     c.close_surf(move sf, changed)
 }
 @overflow(wrap)

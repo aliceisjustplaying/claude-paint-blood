@@ -130,7 +130,7 @@ pub fn Latent.copy_from(mut l: Latent, other: Latent) {
 /// The same for the tubes. What is stirred has no films any more.
 @inline(always)
 pub fn Latent.blend_parts(mut l: Latent, other: Latent, weight: f32) {
-    if l.layers.len() > 0 { l.layers.clear() }
+    if l.layers.len() > 0 { l.layers = [] }
     l.parts.blend(other.parts, weight)
 }
 /// Scales how much pigment a volume holds, in every film.
@@ -209,18 +209,35 @@ pub fn films_open(mut films: Vec<Layer>, volume: f32, scatter: f32) {
         q.hide[0] *= scale
     }
 }
-/// Takes `amount` off the top film, if it is that thick, into `lat` and `hide`. Says whether it was.
+/// What a pixel's `mask` is while its films are open: each `share` is then the film's own thickness, and the pixel's pigment
+/// and properties mean nothing. A stroke changes a stack many times over, and only the last needs stirring.
+pub const FILMS_OPEN: u64 = 1 << 63
+/// Stirs a pixel's open films together and makes them shares of its paint again.
+@inline(never)
+pub fn films_close(mut vol: f32, mut l: Latent, mut hide: [f32; 10]) {
+    let films = std.mem.take(mut l.layers)
+    vol = films_stir(films, mut l, mut hide)
+    for q in mut films { q.share /= vol }
+    l.layers = move films
+}
+/// Takes `take` coats off the top of the films, stirred together into `lat` and `hide`. Returns how much there was.
 @inline
-pub fn film_skim(mut films: Vec<Layer>, amount: f32, drain: bool, mut lat: Latent, mut hide: [f32; 10]) -> bool {
-    let n = films.len()
-    if n == 0 { return false }
-    if !(films[n - 1].share >= amount) { return false }
-    lat.copy_from(films[n - 1].lat)
-    let share = films[n - 1].share
-    hide = if drain { take_from(mut films[n - 1].hide, share, amount) } else { films[n - 1].hide }
-    films[n - 1].share = share - amount
-    if !(amount < share) { films.truncate(n - 1) }
-    true
+pub fn films_take(mut films: Vec<Layer>, take: f32, drain: bool, mut lat: Latent, mut hide: [f32; 10]) -> f32 {
+    let got: f32 = 0.0
+    while got < take && films.len() > 0 {
+        let k = films.len() - 1
+        let share = films[k].share
+        let amount = fmin(take - got, share)
+        let h = if drain { take_from(mut films[k].hide, share, amount) } else { films[k].hide }
+        if got <= 0.0 {
+            lat.copy_from(films[k].lat)
+            hide = h
+            got = amount
+        } else { mix_into(mut got, mut lat, mut hide, amount, films[k].lat, h) }
+        if amount < share { films[k].share = share - amount; break }
+        films.truncate(k)
+    }
+    got
 }
 /// Takes `take` off the top of the films in `below` into `top`, the lowest first.
 pub fn films_lift(mut below: Vec<Layer>, take: f32, drain: bool, mut top: Vec<Layer>) {

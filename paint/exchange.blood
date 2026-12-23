@@ -596,6 +596,7 @@ priv fn plough_plain(
         vi -= mm
         let v = mm * keep
         if v > 0.0 {
+            if lat[j].mask == FILMS_OPEN { films_close(mut vol[j], mut lat[j], mut hide[j]) }
             let all = vol[j] + v
             let a = v / all
             px_stir(mut lat[j], mut hide[j], lent, h, a)

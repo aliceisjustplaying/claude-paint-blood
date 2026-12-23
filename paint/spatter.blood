@@ -35,6 +35,7 @@ pub fn Canvas.spatter(mut c: Canvas, mut held: Held, sp: Spatter, clip: Clip) ->
     let sf = c.open_surf()
     let changed: Option<Rect> = .None
     let n = spatter_on(mut sf, mut held, sp, clip, id, mm_per_px, mut changed)
+    sf.settle(changed)
     c.close_surf(move sf, changed)
     n
 }
