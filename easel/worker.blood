@@ -375,7 +375,8 @@ fn Worker.command(mut w: Worker, cmd: str, args: [str], payload: str) -> str nee
     }
     if cmd == "close" {
         w.save_log()?
-        if w.saved_done == 0 && !w.q.log.is_empty() { w.write_checkpoint(w.identity.of(w.q.program(w.name), w.q.s.width))? }
+        // So that opening it again has nothing to paint.
+        if w.saved_done != w.q.log.len() { w.write_checkpoint(w.identity.of(w.q.program(w.name), w.q.s.width))? }
         let live = w.save_live()?
         if w.q.s.frames.len() > 0 { if w.q.s.frames[0].err is .Some(_) {
             w.q.s.frames = [w.q.s.frames[0].mended()?]
