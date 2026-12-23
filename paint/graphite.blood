@@ -526,54 +526,87 @@ pub fn Canvas.take_drawing(mut c: Canvas) -> Drawing {
     Drawing.new(c.px.len(), c.f.full_w * c.f.full_h, c.on.drawing_optics)
 }
 
-/// Draws a line with a lead worn by `worn_mm`, and returns its length in mm.
-pub fn Canvas.draw(mut c: Canvas, lead: Lead, mark: GraphiteMark, worn_mm: f32, seed: u64) -> f32 {
+/// Lines traced at once, and in memory together.
+const DRAW_AT_ONCE: u64 = 64
+/// A line on its way to the paper: for each pixel under it the most lead that can lie there and how much of what is missing
+/// the line brings, which the ground decides and not what is drawn already.
+priv struct GraphiteTrace { hits: Vec<GraphiteHit>, guide: Vec<GraphiteHit> }
+priv fn Canvas.trace(c: Canvas, lead: Lead, mark: GraphiteMark, worn_mm: f32, seed: u64) -> GraphiteTrace {
     let n = mark.pts.len()
-    if n < 2 { return 0.0 }
+    if n < 2 { return GraphiteTrace { hits: [], guide: [] } }
     let f = c.f
     let mmu = c.mm_per_unit
     let s = arclen(mark.pts)
     let wid: Vec<f32> = Vec.with_capacity(n)
     for i in 0..n { wid.push(lead.width_mm(worn_mm + s[i] * mmu) * (0.8 + 0.4 * mark.pressure[i]) / mmu) }
     let hits = raster_segments(f, mark.pts, wid, mark.pressure, false)
-    let guide_hits = raster_segments(f.whole(), mark.pts, wid, mark.pressure, true)
+    let guide = raster_segments(f.whole(), mark.pts, wid, mark.pressure, true)
     let rt = fmax((0.35 / c.px_mm()).round(), 1.0).to_u64()
     let sub = fmin(0.15 / c.px_mm(), 1.0)
     let depth_k = exact_pow(sub, 0.6)
     let crumble = lead.crumble * sub.sqrt()
-    let lift = lead.lift()
-    let d = c.take_drawing()
-    for h in guide_hits {
-        let dep = fclamp(lead.rate * h.cov * graphite_touch(h.p), 0.0, 1.0)
-        d.guide[h.i] += fmax(lead.cap * (0.55 + 0.45 * h.p) - d.guide[h.i], 0.0) * dep
+    for h in mut guide {
+        h.cov = fclamp(lead.rate * h.cov * graphite_touch(h.p), 0.0, 1.0)
+        h.p = lead.cap * (0.55 + 0.45 * h.p)
     }
-    for h in hits {
+    for h in mut hits {
         let i = h.i
-        if c.wet.vol[i] > 1e-5 { continue }
-        let q = d.cells[i]
-        q.ensure_open(c.film[i], c.px[i])
         let depth = (graphite_top(c.height, f.w, f.h, i, rt) - c.height[i]) * depth_k
         let contact = exact_exp(-fmax(depth, 0.0) / (lead.bite_um * h.p.pow(1.2) + 3.0))
         let grain = 1.0 - crumble * hash2((i % f.w + f.x0).to_i64(), (i / f.w + f.y0).to_i64(), seed)
-        let da = fmax(lead.cap * (0.55 + 0.45 * h.p) - q.a, 0.0) * fclamp(lead.rate * contact * h.cov * grain * graphite_touch(h.p), 0.0, 1.0)
-        if da > 0.0 {
-            let a0 = q.a
-            let a1 = a0 + da
-            let r0 = q.reflectance()
-            if q.optics is .Some(o) {
-                let g = q.non_pastel - q.non_pastel_floor
-                o.graphite = (g * o.graphite + da * lead.flake) / (g + da)
-                q.optics = .Some(o)
-            } else { for k in 0..3 { q.r[k] = (a0 * q.r[k] + da * lead.flake) / a1 } }
-            q.lift = (a0 * q.lift + da * lift) / a1
-            q.a = a1
-            q.non_pastel = fmin(q.non_pastel + da, a1)
-            c.px[i] = q.repaint(c.px[i], a0, r0)
+        h.cov = fclamp(lead.rate * contact * h.cov * grain * graphite_touch(h.p), 0.0, 1.0)
+        h.p = lead.cap * (0.55 + 0.45 * h.p)
+    }
+    GraphiteTrace { hits: move hits, guide: move guide }
+}
+/// Draws lines one after another with a lead worn by `worn_mm`. Returns their length and the lead's wear after them, in mm.
+@overflow(wrap)
+pub fn Canvas.draw(mut c: Canvas, lead: Lead, marks: [GraphiteMark], worn_mm: f32, seed: u64) -> (f32, f32) needs { std.tasks.Tasks } {
+    let lift = lead.lift()
+    let drawn: f32 = 0.0
+    let worn = worn_mm
+    // Points alone draw nothing, and start no drawing.
+    let lines = false
+    for m in marks { lines = lines || m.pts.len() > 1 }
+    if !lines { return (0.0, worn_mm) }
+    let d = c.take_drawing()
+    for from in 0..div_ceil(marks.len(), DRAW_AT_ONCE) {
+        let part: Vec<(u64, f32)> = []
+        for k in from * DRAW_AT_ONCE..umin((from + 1) * DRAW_AT_ONCE, marks.len()) {
+            part.push((k, worn))
+            let mm = marks[k].length() * c.mm_per_unit
+            worn += mm
+            drawn += mm
         }
-        d.cells[i] = q
+        let traces = std.tasks.par_map_dynamic(part, 1) { q => c.trace(lead, marks[q.0], q.1, seed + q.0 * 0x9E37) }
+        for t in traces {
+            for h in t.guide { d.guide[h.i] += fmax(h.p - d.guide[h.i], 0.0) * h.cov }
+            for h in t.hits {
+                let i = h.i
+                if c.wet.vol[i] > 1e-5 { continue }
+                let q = d.cells[i]
+                q.ensure_open(c.film[i], c.px[i])
+                let da = fmax(h.p - q.a, 0.0) * h.cov
+                if da > 0.0 {
+                    let a0 = q.a
+                    let a1 = a0 + da
+                    let r0 = q.reflectance()
+                    if q.optics is .Some(o) {
+                        let g = q.non_pastel - q.non_pastel_floor
+                        o.graphite = (g * o.graphite + da * lead.flake) / (g + da)
+                        q.optics = .Some(o)
+                    } else { for k in 0..3 { q.r[k] = (a0 * q.r[k] + da * lead.flake) / a1 } }
+                    q.lift = (a0 * q.lift + da * lift) / a1
+                    q.a = a1
+                    q.non_pastel = fmin(q.non_pastel + da, a1)
+                    c.px[i] = q.repaint(c.px[i], a0, r0)
+                }
+                d.cells[i] = q
+            }
+        }
     }
     c.drawing = .Some(move d)
-    s[n - 1] * mmu
+    (drawn, worn)
 }
 
 /// Rubs out what isn't fixed or painted over. The mask may be of a window of the canvas.
@@ -679,7 +712,7 @@ test "erase leaves the guide where paint has sealed the drawing" {
         let c = Canvas.new(160, 1.5, [0.8; 3], .None, Switches {})
         c.set_size_mm(440.0)
         let lead = Lead.pencil("2B") ?? Lead.chalk()
-        assert (c.draw(lead, hand_line([pt(100.0, 100.0), pt(900.0, 100.0)], [0.6], false, true, 0.0, 5), 0.0, 9) - 352.0).abs() < 0.1
+        assert (c.draw(lead, [hand_line([pt(100.0, 100.0), pt(900.0, 100.0)], [0.6], false, true, 0.0, 5)], 0.0, 9).0 - 352.0).abs() < 0.1
         let f = c.f
         for i in 0..c.px.len() { if f.ux(i % f.w) < 500.0 { c.film[i] += 1.0 } }
         let before = c.drawing_guide()

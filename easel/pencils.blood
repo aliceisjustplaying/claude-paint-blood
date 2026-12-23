@@ -358,7 +358,6 @@ fn Studio.draw_marks(mut s: Studio, mut l: lua.Lua, n: u32) -> f32 needs { std.t
         }
     }
 }
-@overflow(wrap) fn mark_seed(seed: u64, k: u64) -> u64 { seed + k * 0x9E37 }
 fn Studio.emit_marks(mut s: Studio, mut l: lua.Lua, p: lua.Value, marks: [paint.GraphiteMark], seed: u64, stick: bool) -> f32 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     if stick {
         let v: f32 = 0.0
@@ -377,17 +376,12 @@ fn Studio.emit_marks(mut s: Studio, mut l: lua.Lua, p: lua.Value, marks: [paint.
     }
     let lead = lead_of(l, p)?
     let worn = opt_field_f32(l, p, "worn")? ?? 0.0
-    let drawn: f32 = 0.0
     s.verb_begin(.Pass)?
     s.edit()?
-    for k in 0..marks.len() {
-        let d = s.canvas.draw(lead, marks[k], worn, mark_seed(seed, k))
-        worn += d
-        drawn += d
-    }
+    let (drawn, now) = s.canvas.draw(lead, marks, worn, seed)
     s.canvas.tally.draw(marks.len(), drawn.to_f64())
     s.verb_end(.Pass)?
-    l.set_str(p, "worn", .Num(worn.to_f64()))
+    l.set_str(p, "worn", .Num(now.to_f64()))
     drawn
 }
 
