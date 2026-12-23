@@ -451,6 +451,15 @@ priv fn Canvas.work_run<D: Dipper>(
         p.g.release = run.ramps[1]
         tiles[t].push(move p)
     }
+    // The rest of a broken stroke is painted with the brush in hand. That is one of another size where the stroke's own
+    // first part lay off the canvas.
+    if hd.scale_at.is_some() { for t in 0..tiles.len() {
+        let held = run.tool
+        for p in tiles[t] {
+            if p.fresh { held = p.tool ?? run.tool; continue }
+            rects[t] = bounds_union(rects[t], if c.on.early_brush { footprint_conservative(held, p.g.pts, hd.shake, f.scale, f.full_w, f.full_h)? } else { footprint_planned(held, p.g.pts, hd.shake, hd.orient, f.scale, f.full_w, f.full_h)? })
+        }
+    } }
     let secs: Vec<f64> = Vec.with_capacity(tiles.len())
     let ids: Vec<u32> = Vec.with_capacity(tiles.len())
     for t in 0..tiles.len() {

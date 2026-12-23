@@ -5,10 +5,13 @@
 
 Pictures must look the same; printed text, errors and exit codes must be the same. A painting must come out the same to
 the bit from 1, 4 and 8 threads, and from its save. With --rust each program also opens the other's saves. --full, which
-needs --rust, adds 13 more widths and the two studies at their own. --record EASEL writes tests/rust with a stock Rust easel.
+needs --rust, adds 13 more widths and two studies at their own. --record EASEL writes tests/rust with a stock Rust easel.
 """
 import concurrent.futures as pool, gzip, json, math, os, re, shutil, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+import lua_vm
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
@@ -37,8 +40,10 @@ def cases(full):
             out[f"scenes/{f.stem}-{w}-old"] = (historical(f.read_text(), f.stem), w)
     for f in files("switches"): out[f"switches/{f.stem}"] = (f.read_text(), 96)
     for f in files("probes"): out[f"probes/{f.stem}"] = (f.read_text(), 64)
-    for name, own in ("sprig", 500), ("breakwater", 800):
-        for w in (240, *((own,) if full else ())): out[f"studies/{name}-{w}"] = ((TESTS / f"studies/{name}.lua").read_text(), w)
+    head = "".join((TESTS / "probes/lua-utf8.lua").read_text().partition("--@ chunk 2\n")[:2])
+    for k, v in lua_vm.probes().items(): out[f"probes/lua-{k}"] = (head + v.strip() + "\n", 64)
+    for name, width, own in ("sprig", 240, 500), ("breakwater", 240, 800), ("broken-edge", 244, 244):
+        for w in {width, own if full else width}: out[f"studies/{name}-{w}"] = ((TESTS / f"studies/{name}.lua").read_text(), w)
     return out
 
 
@@ -91,9 +96,9 @@ class Easel:
         p = subprocess.run([self.exe, *map(str, args)], cwd=self.d, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
         return p.returncode, p.stdout.decode(errors="replace"), (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1]
 
-    def run(self, source, width, stem):
-        (self.d / "log.lua").write_text(source)
-        r = self("run", "log.lua", "--width", width, "--gallery", "--out", stem + ".png", "--checkpoint-out", stem + ".ckpt", "--state-digest", stem + ".digest")
+    def run(self, source, width, stem, *more):
+        (self.d / (stem + ".lua")).write_text(source)
+        r = self("run", stem + ".lua", "--width", width, "--gallery", "--out", stem + ".png", *more)
         return {"exit": r[0], "said": r[1], "why": r[2] if r[0] else ""}
 
 
@@ -105,13 +110,15 @@ def check(exe, rust, name, source, width):
     bad = []
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
-        got, gold = Easel(exe, d).run(source, width, "a"), GOLD / (name + ".png")
+        probe, threads = name.startswith("probes/"), name.startswith("studies/") or name == "scenes/07_work-96"
+        got = Easel(exe, d).run(source, width, "a", *(() if probe else ("--checkpoint-out", "a.ckpt")), *(("--state-digest", "a.digest") if threads else ()))
+        gold = GOLD / (name + ".png")
         if gold.with_suffix(".json").exists(): want = json.loads(gold.with_suffix(".json").read_text())
         elif rust: want, gold = Easel(rust, d).run(source, width, "r"), d / "r.png"
         else: return ["there is no reference picture: --rust paints one"]
         for k in want:
             if want[k] != got[k]: bad.append(f"{k}: {got[k]!r}, not {want[k]!r}")
-        if bad or got["exit"] or name.startswith("probes/"): return bad
+        if bad or got["exit"] or probe: return bad
 
         def same(what, a, b):
             why = differ(a, b)
@@ -133,11 +140,11 @@ def check(exe, rust, name, source, width):
             for how in SHOW, FINISH:
                 a, b = opened(exe, how, "a.ckpt", "x.png"), opened(rust, how, "a.ckpt", "y.png")
                 if a and b: same(f"{how[0]} of its save by Rust", a, b)
-        if name.startswith("studies/") or name == "scenes/07_work-96":
-            def all_of(s): return picture(d / (s + ".png")), re.sub(r" secs=\S+", "", (d / (s + ".digest")).read_text())
-            for n in 4, 8:
-                Easel(exe, d, n).run(source, width, "t")
-                if all_of("a") != all_of("t"): bad.append(f"{n} threads paint something else than 1")
+        def all_of(s): return picture(d / (s + ".png")), re.sub(r" secs=\S+", "", (d / (s + ".digest")).read_text())
+        for n in (4, 8) if threads else ():
+            t = Easel(exe, d, n).run(source, width, f"t{n}", "--state-digest", f"t{n}.digest")
+            if t != got: bad.append(f"{n} threads: {t}, not {got}")
+            elif all_of("a") != all_of(f"t{n}"): bad.append(f"{n} threads paint something else than 1")
     return bad
 
 
@@ -146,14 +153,15 @@ def record(exe, name, source, width):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
-        got = Easel(exe, d).run(source, width, "a")
+        got = Easel(exe, d).run(source, width, "a", "--checkpoint-out", "a.ckpt")
         out.with_suffix(".json").write_text(json.dumps(got) + "\n")
         if got["exit"] or name.startswith("probes/"): return
         shutil.copy(d / "a.png", out)
         if name.removeprefix("scenes/") in SAVED:
             saves.mkdir(exist_ok=True)
             (saves / (name.split("/")[1] + ".ckpt.gz")).write_bytes(gzip.compress((d / "a.ckpt").read_bytes(), 9, mtime=0))
-            Easel(exe, d)(FINISH[0], "a.ckpt", saves / (name.split("/")[1] + ".png"), *FINISH[1:])
+            r = Easel(exe, d)(FINISH[0], "a.ckpt", saves / (name.split("/")[1] + ".png"), *FINISH[1:])
+            if r[0]: return [f"finish: {r[2]}"]
 
 
 def main():
@@ -164,6 +172,7 @@ def main():
         elif a in ("--exe", "--rust", "--record") and args: exes[a] = str(Path(args.pop(0)).resolve())
         else: sys.exit(__doc__)
     todo = {k: v for k, v in cases(full).items() if not args or any(a in k for a in args)}
+    if not todo: sys.exit(f"no case has any of {args} in its name")
     failed = 0
     with pool.ProcessPoolExecutor() as p:
         jobs = {}
