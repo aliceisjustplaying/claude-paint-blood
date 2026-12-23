@@ -171,7 +171,6 @@ pub fn run(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
     let from = std.perf.now_ns()
     for i in b.done..chunks.len() {
         if b.stopped() { break }
-        b.publish("running", i + 1)?
         let r = q.run(chunks[i]) catch { Trouble { msg } => fail trouble("chunk ${i + 1} failed:\n$msg") }
         say(r.out)
         log_line("  chunk ${right("${i + 1}", 3)}  ${right(fixed(r.secs, 2), 7)}s")
