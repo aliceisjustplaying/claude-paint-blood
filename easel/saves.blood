@@ -109,7 +109,11 @@ fn read_saved(path: str) -> Saved needs { std.sys.Fs } fails { Trouble } {
         if std.bytes.starts_with(s.start, b"PAINTC") {
             let (c, head, tubes) = paint.Canvas.read_state { b => s.more(file, mut b) } catch { paint.PaintError { msg } => fail trouble(msg) }
             Saved.Canvas { c, head, tubes }
-        } else { Saved.Own(unpack(file)?) }
+        } else if s.how == .Plain { Saved.Own(unpack(file)?) } else {
+            let all: Vec<u8> = []
+            while !s.ended { s.more(file, mut all) }
+            Saved.Own(unpack(all)?)
+        }
     }
     let _: Result<(), std.os.Errno> = try std.ReadMap.close(move map)
     if !s.damage.is_empty() { fail trouble("$path: the compressed file is damaged (${s.damage})") }

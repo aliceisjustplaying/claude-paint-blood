@@ -176,6 +176,8 @@ pub fn Lua.new_iter(mut l: Lua, move it: Iter, proto: u32) -> Value {
 }
 /// Runs an iterator that `pairs` or `gmatch` made.
 pub fn Lua.run_iter(mut l: Lua, c: Closure) -> u64 fails { LuaError } {
+    // Where it is outlasts the call.
+    if l.apart { fail l.rt("not in a call apart") }
     if c.proto == PROTO_GMATCH { return l.gmatch_next(c.up)? }
     let at = c.up
     if l.iters[at].a is .Table(t) {

@@ -89,8 +89,9 @@ pub fn Lua.load(mut l: Lua, source: [u8], name: str) -> Value fails { LuaError }
 }
 
 /// A copy for calling functions on another thread. What a call could leave for the next one to find fails in it: setting a
-/// variable of an outer function, a global or a field, making a table or a function (they are numbered), and any library
-/// function that does more than give a value. So calls that succeed give what they would have in `l`, in any order.
+/// variable of an outer function, a global or a field, making a table or a function (they are numbered), stepping an iterator
+/// of `pairs` or `gmatch`, and any library function that does more than give a value. Only a table made of extra arguments
+/// doesn't fail, but shows in `serial`. So calls that succeed give what they would have in `l`, in any order.
 pub fn Lua.apart(l: Lua) -> Lua {
     let k = l.clone()
     k.apart = true

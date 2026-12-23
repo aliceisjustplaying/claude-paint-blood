@@ -35,6 +35,8 @@ free = mask(function(x,y)
     if x > 700 then v = v * smoothstep(1000,700,x) elseif x < 90 then return 0 end
     return clamp(v * lerp(0.6, 1, w:at(x,y)), 0, 1)
 end)
+local function most(...) return math.max(...) end
+print("extra arguments", sum(mask(function(x,y) return most(0.2, n(x,y), w:at(x,y)) end)))
 print("free", sum(free), sum(free:map(function(v) return v > 0.4 and 1 - v or v end)), sum(mask(function(x,y) return free:at(y,x) // 0.1 / 10 end)))
 
 --@ chunk 2
@@ -53,6 +55,15 @@ local meta = setmetatable({}, {__index = function(t,k) count = count + 1; return
 print("in a metamethod", sum(mask(function(x,y) return meta.any end)), sum(mask(function(x,y) return meta + x end)), count)
 print("caught", sum(mask(function(x,y) local ok = pcall(function() count = count + 1 end); return ok and 1 or 0 end)), count)
 print("inserted", sum(mask(function(x,y) if x < 5 then table.insert(seen, y) end; return 0 end)), #seen)
+local keys = {}
+for i=1,480 do keys[i] = true end
+local key, letter = pairs(keys), string.gmatch(string.rep("a", 480), ".")
+local first480, both = mask(function(x,y) return key() and 1 or 0 end), nil
+both = first480:map(function(v) return letter() and v or 0 end)
+print("iterators from outside", string.format("%.1f %.1f", first480:area(), both:area()), key(), letter())
+local ready = false
+print("waits for the first call", sum(mask(function(x,y) if x + y < 5 then ready = true end; while not ready do end; return 0.5 end)))
+print("fails at the first call", pcall(mask, function(x,y) if x + y < 5 then error("first", 0) end; while true do end end))
 print("by chance", sum(mask(function(x,y) return rand() end)), string.format("%.6f", rand()))
 print("at the end", pcall(mask, function(x,y) if x > 995 and y > 660 then count = -1; error("last") end; return 0 end), count)
 print("no number", pcall(mask, function(x,y) if y > 600 then return "0.5" end; return 0 end), pcall(mask, function(x,y) if y > 600 then return {} end; return 0 end))

@@ -92,7 +92,7 @@ priv const OP_SETS_A: [bool; 85] = [true, true, true, true, true, true, true, tr
 /// Whether the instruction changes register A.
 pub fn op_sets_a(op: u32) -> bool { OP_SETS_A[op] }
 /// Whether what it does can outlast the call it is in.
-pub fn op_lasts(op: u32) -> bool { op == OP_SETUPVAL || (op >= OP_SETTABUP && op <= OP_NEWTABLE) || op == OP_CLOSURE || op == OP_VARARGPREP }
+pub fn op_lasts(op: u32) -> bool { op == OP_SETUPVAL || (op >= OP_SETTABUP && op <= OP_NEWTABLE) || op == OP_CLOSURE }
 /// Whether it is a test, always followed by a jump.
 pub fn op_tests(op: u32) -> bool { op >= OP_EQ && op <= OP_TESTSET }
 
