@@ -1,8 +1,6 @@
 /// Spectral reflectances, 380 to 750 nm in steps of 10 (after spectral.js 3.0; see the data file).
 namespace paint
 
-pub const SPECTRAL_N: u64 = 38
-
 /// K and S per wavelength.
 @derive(Copy)
 pub struct SpectralPigment { pub k: [f32; 38], pub s: [f32; 38] }

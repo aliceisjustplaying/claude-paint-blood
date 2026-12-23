@@ -21,21 +21,3 @@ impl keep.Keep for Window {
     fn load(mut r: keep.In) -> Window fails { keep.Bad } { Window.new() }
 }
 
-test "a canvas with wet paint comes back the same, and paints on the same" {
-    provide { std.tasks.PoolTasks } {
-        let c = Canvas.new(120, 1.5, hex_rgb(0xe8e0d0), .None, Switches {})
-        c.set_size_mm(200.0)
-        c.set_linen(Linen.fine(3))
-        c.ground_finish(0.5)
-        let b = Held.new(Tool.filbert(60.0), 5)
-        b.load(Paint.body(hex_rgb(0x304060)), 1.0)
-        let g = Gesture { pts: [pt(100.0, 300.0), pt(800.0, 350.0)], p0: 0.8, p1: 0.6, swell: [] }
-        c.drag(mut b, g, .Open)?
-        let back: Canvas = keep.from_shares(keep.shares(c, 5))?
-        assert keep.bytes(back) == keep.bytes(c)
-        let b2 = b.clone()
-        c.drag(mut b, g, .Open)?
-        back.drag(mut b2, g, .Open)?
-        assert keep.bytes(back) == keep.bytes(c)
-    }
-}

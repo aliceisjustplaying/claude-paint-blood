@@ -566,8 +566,6 @@ priv fn Canvas.receptive_now(c: Canvas, tool: Tool) -> Vec<f32> needs { std.task
     near
 }
 
-/// Mixes the paint of a stroke that starts from the piles at `at`.
-priv struct WorkPaint { paint: Paint, sources: Vec<Share>, want: [f32; 3], pickup: Option<[f32; 3]> }
 priv struct WorkMix { mix: Mixture, medium: f32, thinner: f32, sources: Vec<Share>, main: [f32; 3], next: Option<[f32; 3]> }
 
 /// The piles a graded pass mixes here by their weights, if any has weight.

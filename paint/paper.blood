@@ -47,7 +47,6 @@ priv fn Paper.wire(p: Paper, xm: f32, ym: f32) -> f32 {
     fmax(laid, fmax(1.0 - (xm - xc).abs() / 0.25, 0.0))
 }
 
-
 const PAPER_CELL_MM: f32 = 4.0
 const PAPER_BAND: u64 = 48
 

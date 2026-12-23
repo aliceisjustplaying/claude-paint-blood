@@ -25,8 +25,6 @@ pub fn support(m: paint.Mask, pad: f32) -> ([f32; 4], paint.Rect) {
     let s = f.scale
     ([paint.fmax(r.x0.to_f32() / s - pad, 0.0), paint.fmax(r.y0.to_f32() / s - pad, 0.0), paint.fmin(r.x1.to_f32() / s + pad, f.width()), paint.fmin(r.y1.to_f32() / s + pad, f.height())], r)
 }
-/// The same for no mask: everything.
-pub fn support_all(f: paint.Frame) -> ([f32; 4], paint.Rect) { ([0.0, 0.0, f.width(), f.height()], paint.Rect.of(0, 0, f.w, f.h)) }
 
 /// `f(x, y)` over a box. An angle is kept as its cosine and sine.
 fn Studio.sample(mut s: Studio, mut l: lua.Lua, f: lua.Value, b: [f32; 4], angle: bool, what: str) -> paint.FieldGrid needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {

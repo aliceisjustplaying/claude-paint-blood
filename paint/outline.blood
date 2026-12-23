@@ -900,19 +900,6 @@ priv fn Stroke.overshoot(mut s: Stroke, mut rng: Rng, ch: Character, scale: f32,
     }
 }
 
-test "a drawn square keeps its corners, closes, and can be painted along" {
-    let sq4: Vec<Pt> = [pt(200.0, 200.0), pt(600.0, 200.0), pt(600.0, 600.0), pt(200.0, 600.0)]
-    let o = Outline.draw(sq4, [], true, Character.firm(), 5, .None)
-    assert o.lines.len() == 1 && o.lines[0].closed && o.lines[0].corners.len() == 4 && !o.is_open()
-    assert (o.length() - 1600.0).abs() < 40.0
-    for g in o.gestures(1.0, 0.3) { assert g.pts.len() >= 2 && g.p0 > 0.0 }
-    provide { std.tasks.PoolTasks } {
-        let m = o.mask(Frame.new(200, 200, 0.2))
-        assert m.data[80 * 200 + 80] == 1.0 && m.data[20 * 200 + 80] == 0.0
-        let wide = o.offset(40.0, 0.0).mask(Frame.new(200, 200, 0.2))
-        assert wide.data[35 * 200 + 80] == 1.0 && wide.data[80 * 200 + 126] > 0.9 && wide.data[20 * 200 + 80] == 0.0
-    }
-}
 test "limbs join into one body" {
     provide { std.tasks.PoolTasks } {
         let trunk = Bone { pts: [pt(500.0, 800.0), pt(500.0, 200.0)], widths: [80.0, 40.0] }

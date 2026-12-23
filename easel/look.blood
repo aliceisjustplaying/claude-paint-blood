@@ -419,7 +419,7 @@ test "crops are cut where the reference cuts them, and edges tell hard from soft
     }
 }
 /// The strongest colour along a middle row over an edge.
-fn peak_edge(soft: bool) -> [u8; 3] needs { std.tasks.Tasks } fails { Trouble } {
+priv fn peak_edge(soft: bool) -> [u8; 3] needs { std.tasks.Tasks } fails { Trouble } {
     let px: Vec<[f32; 3]> = Vec.from_fn(12000) { i => { let x = i % 200; let v: f32 = if soft { 0.05 + 0.55 * paint.fclamp((x.to_f32() - 70.0) / 60.0, 0.0, 1.0) } else if x < 100 { 0.05 } else { 0.6 }; [v, v, v] } }
     let (p, _) = render_pixels(paint.Frame.new(200, 60, 1.0), View.parse(["--mode", "edges"])?, px)?
     let best: [u8; 3] = [0; 3]

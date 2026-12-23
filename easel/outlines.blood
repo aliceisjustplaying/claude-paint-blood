@@ -21,26 +21,6 @@ const OUTLINE_KEYS: [str; 11] = ["pts", "corners", "corner_angle", "closed", "op
 const BODY_KEYS: [str; 10] = ["spine", "widths", "limbs", "blend", "char", "seed", "size", "amount", "lobe", "edge"]
 
 pub fn Things.outline(t: Things, id: u32) -> view paint.Outline from { t } fails { lua.LuaError } { t.outlines.at[t.outlines.find(id)?].v }
-/// The first line of the outline a value holds, and whether it is closed; `None` if it holds none.
-pub fn Things.outline_path(t: Things, v: lua.Value) -> Option<(Vec<paint.Pt>, bool)> fails { lua.LuaError } {
-    if v is .User { kind, id } && kind == OUTLINE {
-        let o = t.outline(id)?
-        if o.lines.len() > 0 { return .Some((o.lines[0].pts.clone(), o.lines[0].closed)) }
-    }
-    .None
-}
-/// The corners of that line.
-pub fn Things.outline_corners(t: Things, v: lua.Value) -> Option<Vec<paint.Pt>> fails { lua.LuaError } {
-    if v is .User { kind, id } && kind == OUTLINE {
-        let o = t.outline(id)?
-        if o.lines.len() > 0 {
-            let out: Vec<paint.Pt> = []
-            for i in o.lines[0].corners { if i < o.lines[0].pts.len() { out.push(o.lines[0].pts[i]) } }
-            return .Some(move out)
-        }
-    }
-    .None
-}
 pub fn Things.outline_field(t: Things, mut l: lua.Lua, id: u32, key: str) -> lua.Value fails { lua.LuaError } {
     let o = t.outline(id)?
     if key == "scale" { .Num(o.scale.to_f64()) }

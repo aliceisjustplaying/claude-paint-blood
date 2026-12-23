@@ -1,10 +1,10 @@
 /// The commands of scripts: replaying a log to a picture, and working from a save.
 namespace easel
 
-const RUN_USAGE: str = "run <file.lua> [--out path.png] [--light az,el | --gallery] [--look] [--checkpoint-out path.ckpt] [--state-digest digests.txt] [--replay-checkpoint replay.ckpt [--require-replay-checkpoint] [--checkpoint-at N,M,...] [--until-chunk N] [--for-minutes M]] [--frames-every <s> --frames-dir <dir> [--frame-width 1000]] [--width <px>] (replays at the width it was painted at, 2400px or the width its head names, a sketch 600px, unless --width: a smaller preview for development, not the painting)"
+const RUN_USAGE: str = "run <file.lua> [--out path.png] [--light az,el | --gallery] [--look] [--checkpoint-out path.ckpt[.zst|.gz]] [--native-save-out path.save] [--state-digest digests.txt] [--replay-checkpoint replay.ckpt [--require-replay-checkpoint] [--checkpoint-at N,M,...] [--until-chunk N] [--for-minutes M]] [--frames-every <s> --frames-dir <dir> [--frame-width 1000]] [--width <px>] (replays at the width it was painted at, 2400px or the width its head names, a sketch 600px, unless --width: a smaller preview for development, not the painting)"
 const FINISH_USAGE: str = "finish <save file> <out.png> [--log painting.lua] [--coats C] [--no-varnish] [--no-cracks] [--relief]\n       finish --print-chunk [--coats C] [--no-varnish] [--no-cracks] [--relief]"
 const RENDER_USAGE: str = "render-checkpoint <save.ckpt[.zst]> <out.png> [--mode color|gallery|relief] [--look] [--log painting.lua]"
-const RUN_VALUES: [str; 14] = ["--out", "--dump-surface", "--dump-state", "--checkpoint-out", "--frames-every", "--frames-dir", "--frame-width", "--state-digest", "--width", "--light", "--replay-checkpoint", "--checkpoint-at", "--until-chunk", "--for-minutes"]
+const RUN_VALUES: [str; 15] = ["--out", "--dump-surface", "--dump-state", "--checkpoint-out", "--native-save-out", "--frames-every", "--frames-dir", "--frame-width", "--state-digest", "--width", "--light", "--replay-checkpoint", "--checkpoint-at", "--until-chunk", "--for-minutes"]
 
 /// Options with a value; the first of each counts.
 struct RunOptions { file: str, vals: Vec<(str, str)>, look: bool, gallery: bool, must_resume: bool }
@@ -29,7 +29,7 @@ fn preflight(o: RunOptions, out: str, chunks: u64) needs { std.sys.Fs, std.sys.E
     if o.must_resume && ckpt is .None { fail trouble("--require-replay-checkpoint requires --replay-checkpoint") }
     let outs: Vec<(str, str)> = [("source", o.file.clone()), ("--out", out.clone()), ("replay progress", with_ext(ckpt.clone() ?? out, "replay-progress.json"))]
     if o.look { outs.push(("--look", with_ext(out, "look.png"))) }
-    for k in ["--checkpoint-out", "--replay-checkpoint", "--state-digest", "--dump-surface"] { if o.get(k) is .Some(p) { outs.push((k.clone(), p.clone())) } }
+    for k in ["--checkpoint-out", "--native-save-out", "--replay-checkpoint", "--state-digest", "--dump-surface"] { if o.get(k) is .Some(p) { outs.push((k.clone(), p.clone())) } }
     let dirs: Vec<(str, str)> = []
     for k in ["--frames-dir", "--dump-state"] {
         let .Some(d) = o.get(k) else { continue }
@@ -188,8 +188,8 @@ pub fn run(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
     }
     if b.done < chunks.len() { return }
     let painted = elapsed(from)
-    if o.get("--dump-state") is .Some(d) { let _ = q.save_state(text, join(d, "final.ckpt"))? }
     if !q.s.has_canvas { fail trouble("the program never made a canvas") }
+    if o.get("--dump-state") is .Some(d) { q.save_canvas(text, join(d, "final.ckpt"))? }
     if frames {
         q.s.frames_finish()
         let rec = q.s.frames[0].clone()
@@ -211,9 +211,10 @@ pub fn run(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
         say("$path (${p.w}x${p.h})\n")
     }
     if o.get("--checkpoint-out") is .Some(p) {
-        let _ = q.save_state(text, p)?
+        q.save_canvas(text, p)?
         log_line("checkpoint → $p (finishable, not a resumable Lua session)")
     }
+    if o.get("--native-save-out") is .Some(p) { q.save_state(text, p)? }
 }
 fn right(s: str, n: u64) -> str { let t = s.clone(); while t.len() < n { t = " $t" }; t }
 /// One line that tells two replays of a chunk apart.
@@ -222,7 +223,7 @@ fn state_digest(q: Session, n: u64, secs: f64) -> str needs { std.tasks.Tasks } 
     let small = q.s.p.clone()
     small.tools = Studio.new(16, q.s.tubes.clone(), "").p.tools
     let h: u64 = if q.s.has_canvas { FNV } else { 0 }
-    if q.s.has_canvas { for part in keep.shares(q.s.canvas, SHARES) { h = fnv1a_from(h, part) } }
+    if q.s.has_canvas { q.s.canvas.write_state<Trouble>("") { b => { h = fnv1a_from(h, b) } } }
     let knives = if t.knives.at.is_empty() { "" } else { " knives=${hex_pad(fnv1a(keep.bytes(t.knives)), 16)} nknives=${t.knives.at.len()}" }
     let hands = fnv1a_from(fnv1a(keep.bytes(t.brushes)), keep.bytes(t.rags))
     "chunk $n secs=${fixed(secs, 3)} canvas=${hex_pad(h, 16)} brushes=${hex_pad(hands, 16)} nbrushes=${t.brushes.at.len()} studio=${hex_pad(fnv1a(keep.bytes(small)), 16)}$knives\n"

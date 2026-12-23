@@ -149,17 +149,6 @@ pub fn Lua.run_chunk(mut l: Lua, f: Value, host: (mut Lua, Ask) -> Result<(), Lu
     }
     l.check_metatables()?
 }
-/// Calls `f` and puts all its results in `out`, replacing what was there.
-pub fn Lua.call_into(mut l: Lua, f: Value, args: [Value], mut out: Vec<Value>, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
-    let at = l.top
-    l.host_call(at, f, args, -1, host)?
-    out.clear()
-    for i in at..l.top {
-        out.push(l.stack[i])
-        l.keep(l.stack[i])
-    }
-    l.top = at
-}
 
 // ---- inside a host call
 pub fn Lua.nargs(l: Lua) -> u64 { l.cur.extra.to_u64() }
@@ -167,8 +156,6 @@ pub fn Lua.nargs(l: Lua) -> u64 { l.cur.extra.to_u64() }
 pub fn Lua.arg(l: Lua, i: u64) -> Value { if i < l.cur.extra.to_u64() { l.stack[l.cur.base.to_u64() + i] } else { .Nil } }
 pub fn Lua.ret(mut l: Lua, v: Value) { l.push(v) }
 pub fn Lua.decline(mut l: Lua) { l.declined = true }
-/// The line now running in the function `level` calls up (1: the caller of the host function), 0 if none.
-pub fn Lua.line_at(l: Lua, level: u64) -> u64 { if l.frame_at(level) is .Some(f) { l.frame_line(f).to_u64() } else { 0 } }
 
 // ---- globals and tables (raw: no metamethods)
 pub fn Lua.globals(l: Lua) -> Value { .Table(l.globals) }

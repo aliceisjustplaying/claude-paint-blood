@@ -1,7 +1,6 @@
 /// The library functions by number, and which name each has in which table.
 namespace lua
 
-pub const N_USER_OP: u32 = 0x80000000
 pub const N_CALL_USER: u32 = 0x80000001
 pub const N_IPAIRS_NEXT: u32 = 0x80000002
 pub const N_CODES_STRICT: u32 = 0x80000003

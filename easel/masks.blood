@@ -76,7 +76,6 @@ fn MaskBox.pack(mut b: MaskBox) {
     }
     b.store = .Packed { blocks, pixels }
 }
-fn MaskBox.unpack(mut b: MaskBox) { if b.is_packed() { let m = b.pixels(); b.store = .Dense(move m.data) } }
 
 /// Gives a mask to Lua: `l.ret(s.give_mask(mut l, m))`.
 pub fn Studio.give_mask(mut s: Studio, mut l: lua.Lua, move m: paint.Mask) -> lua.Value {

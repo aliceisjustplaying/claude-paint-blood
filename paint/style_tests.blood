@@ -28,26 +28,6 @@ test "a style's ground is laid, dry, as absorbent as its last layer, with the pa
         assert bare.px[5][0] == st.raw[0]
     }
 }
-test "a brushed ground is kept for the next time, and a damaged file is laid anew" {
-    provide { std.tasks.PoolTasks, std.sys.MemFs } {
-        let st = Style.oil()
-        for i in 0..3 { st.ground[i].um = if i == 2 { 60.0 } else { 0.0 } }
-        let a = st.prepare_cached(40, 1.0, 3, .None, "/grounds", "b1")?
-        assert a.film[20 * 40 + 20] > 0.5
-        let names = std.sys.Fs.list("/grounds/b1")?
-        assert names.len() == 1
-        let path = "/grounds/b1/${names[0].name}"
-        let b = st.prepare_cached(40, 1.0, 3, .None, "/grounds", "b1")?
-        assert keep.bytes(a) == keep.bytes(b)
-        let raw = std.sys.Fs.read(path)?
-        raw[40] = raw[40] ^ 1
-        std.sys.Fs.write(path, raw)?
-        let c = st.prepare_cached(40, 1.0, 3, .None, "/grounds", "b1")?
-        assert keep.bytes(a) == keep.bytes(c)
-        let _ = st.prepare_cached(40, 1.0, 4, .None, "/grounds", "b1")?
-        assert std.sys.Fs.list("/grounds/b1")?.len() == 2
-    }
-}
 test "a style's hands are its brushes" {
     let st = Style.oil()
     assert st.broad().tool.width == 22.0

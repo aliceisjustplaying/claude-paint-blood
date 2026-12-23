@@ -125,9 +125,9 @@ pub fn House.box_for(h: House, log: Option<str>) -> paint.Palette needs { std.sy
         }
     }
     let engine = logged_engine(text)?
-    if engine != 9 { fail trouble("the log is engine $engine's${if head_has(text, ENGINE_MARK) { "" } else { " (its head names no engine, which means engine 1)" }}, and this easel paints with engine 9 only: replay it with the easel it was painted with; nothing ran") }
+    if engine != 9 { fail trouble("the log is engine $engine's${if head_value(text, ENGINE_MARK, "")? is .Some(_) { "" } else { " (its head names no engine, which means engine 1)" }}, and this easel paints with engine 9 only: replay it with the easel it was painted with; nothing ran") }
     if head_has(text, "--@ adaptive-sweep") { fail trouble("the log's adaptive sweep switch requires engine 5") }
-    if head_has(text, "--@ work-tiles") { fail trouble("the log asks for quarter work tiles (--@ work-tiles quarter), but only engine 5 paints with them") }
+    if head_value(text, "--@ work-tiles", "the log's head gives its work tiles twice")? is .Some(_) { fail trouble("the log asks for quarter work tiles (--@ work-tiles quarter), but only engine 5 paints with them") }
     let b = h.find_box(name)?
     b.material = logged_material(text)?
     b.drain = head_has(text, "--@ drain")
@@ -185,11 +185,8 @@ fn head_lines(text: str) -> Vec<str> {
     }
     out
 }
-/// Whether the head has this line, or one that starts with it and a space.
-pub fn head_has(text: str, mark: str) -> bool {
-    for l in head_lines(text) { if l == mark || l.starts_with("$mark ") { return true } }
-    false
-}
+/// Whether the head has this line: "--@ paper off" is not "--@ paper".
+pub fn head_has(text: str, mark: str) -> bool { head_lines(text).contains(mark) }
 /// What follows `mark`, which the head may give once.
 fn head_value(text: str, mark: str, dup: str) -> Option<(str, str)> fails { Trouble } {
     let found: Option<(str, str)> = .None

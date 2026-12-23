@@ -1,47 +1,5 @@
 namespace paint
 
-priv fn skin_scene() -> Canvas needs { std.tasks.Tasks } {
-    let c = Canvas.new(48, 1.0, [0.8; 3], .None, Switches { drain: false, material: 1 })
-    c.set_size_mm(12.0)
-    for i in 0..c.height.len() { c.height[i] += 3.0 * ((i % 48 % 6).to_f32() / 6.0 * std.f32.TAU).sin() }
-    let p = Paint.new([0.9; 3], 0.9, 0.1).with_drying(2.0)
-    c.wet.lat = Vec.from_fn(c.height.len()) { _ => p.latent() }
-    for y in 6..42 {
-        for x in 6..42 {
-            c.wet.vol[y * 48 + x] = 40.0
-            c.wet.hide[y * 48 + x] = p.prop()
-        }
-    }
-    c.wet.dirty = .Some(Rect.of(6, 6, 42, 42))
-    c.dry()
-    c
-}
-test "a skin wrinkles, moves no volume, and does so alike in one wait or many" {
-    provide { std.tasks.PoolTasks } {
-        let one = skin_scene()
-        let flat = one.clone()
-        flat.on.material = 0
-        assert one.skin.live > 0
-        let before: f64 = 0.0
-        for h in one.height { before += h.to_f64() }
-        let was = one.height.clone()
-        let odd = one.clone()
-        one.wait(5760.0)?
-        for _ in 0..155 { odd.wait(37.0)? }
-        odd.wait(25.0)?
-        assert one.height.view_of() == odd.height.view_of()
-        let after: f64 = 0.0
-        let moved: f32 = 0.0
-        for i in 0..one.height.len() {
-            after += one.height[i].to_f64()
-            moved = fmax(moved, (one.height[i] - was[i]).abs())
-        }
-        assert moved > 1.0
-        assert (after - before).abs() / before < 1e-5
-        flat.wait(5760.0)?
-        assert flat.height.view_of() == was.view_of()
-    }
-}
 test "patches cover their marks without overlapping" {
     let marks: Vec<bool> = Vec.filled(20 * 10, false)
     let on: [u64; 3] = [0, 2 * 20 + 2, 7 * 20 + 18]

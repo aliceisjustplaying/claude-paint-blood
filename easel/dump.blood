@@ -1,4 +1,4 @@
-/// `run --dump-state`: every value of the session after a chunk, as named fields that `scripts/state_compare` reads.
+/// `run --dump-state`: every value of the session after a chunk, as named fields.
 ///
 /// "CPSTATE1", the length of a JSON header, the header, then the fields' values, little end first.
 namespace easel

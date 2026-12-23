@@ -71,7 +71,6 @@ pub fn Canvas.raw_canvas(mut c: Canvas, move fabric: Fabric, seed: u64) needs { 
     c.soak_render(Rect.of(0, 0, c.f.w, c.f.h))
 }
 pub fn Canvas.is_raw(c: Canvas) -> bool { c.soak.is_some() }
-pub fn Canvas.fabric(c: Canvas) -> Option<Fabric> { if c.soak is .Some(s) { .Some(s.fabric.clone()) } else { .None } }
 /// What the cloth is like at a point, in words.
 pub fn Canvas.soaked_at(c: Canvas, x: f32, y: f32) -> Option<str> {
     if c.soak is .None { return .None }

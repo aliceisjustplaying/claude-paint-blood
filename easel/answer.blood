@@ -11,8 +11,6 @@ namespace easel
 
 pub struct Native { pub name: str, pub id: u32 }
 
-/// The first number of each area.
-pub const BASE: u32 = 0
 pub const MASKS: u32 = 256
 pub const PILES: u32 = 512
 pub const TOOLS: u32 = 768
@@ -31,12 +29,6 @@ pub fn Studio.call(mut s: Studio, mut l: lua.Lua, f: lua.Value, args: [lua.Value
 /// Runs a whole chunk of the painting.
 pub fn Studio.run_chunk(mut s: Studio, mut l: lua.Lua, f: lua.Value) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     l.run_chunk(f) { k, ask => s.reply(mut k, ask) }?
-}
-/// The same for a function of a place that gives a number, as masks and fields use. `what` names it in the error.
-pub fn Studio.call_num(mut s: Studio, mut l: lua.Lua, f: lua.Value, args: [lua.Value], what: str) -> f32 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
-    let v = s.call(mut l, f, args)?
-    let .Some(n) = l.to_num(v) else { fail bad("$what function returned ${v.kind_name()}, want a number") }
-    n.to_f32()
 }
 pub fn Studio.text(mut s: Studio, mut l: lua.Lua, v: lua.Value) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     l.to_text(v) { k, ask => s.reply(mut k, ask) }?
@@ -266,7 +258,6 @@ fn whole_of(l: lua.Lua, v: lua.Value, to: str) -> Option<u64> {
 }
 pub fn arg_whole(l: lua.Lua, i: u64, to: str) -> u64 fails { lua.LuaError } { whole_of(l, l.arg(i), to) ?? fail wrong_arg(l, i, to) }
 pub fn arg_u64(l: lua.Lua, i: u64) -> u64 fails { lua.LuaError } { arg_whole(l, i, "u64")? }
-pub fn opt_u64(l: lua.Lua, i: u64) -> Option<u64> fails { lua.LuaError } { if l.arg(i) is .Nil { .None } else { .Some(arg_u64(l, i)?) } }
 pub fn opt_arg_whole(l: lua.Lua, i: u64, to: str) -> Option<u64> fails { lua.LuaError } { if l.arg(i) is .Nil { .None } else { .Some(arg_whole(l, i, to)?) } }
 pub fn is_fn(v: lua.Value) -> bool { v is .Fn(_) | .Native(_) }
 pub fn arg_fn(l: lua.Lua, i: u64) -> lua.Value fails { lua.LuaError } { if is_fn(l.arg(i)) { l.arg(i) } else { fail wrong_arg(l, i, "function") } }

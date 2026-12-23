@@ -698,13 +698,6 @@ pub fn Canvas.fix_drawing(mut c: Canvas, m: Option<view Mask>) fails { PaintErro
     c.drawing = .Some(move d)
 }
 
-/// Where the drawing lies, full at half cover.
-pub fn Canvas.drawing_mask(c: Canvas) -> Mask {
-    let f = c.f.whole()
-    let data: Vec<f32> = Vec.filled(f.w * f.h, 0.0)
-    if c.drawing is .Some(d) { for i in 0..d.cells.len() { data[c.f.whole_index(i)] = fmin(d.cells[i].a / 0.5, 1.0) } }
-    Mask { f, data: move data }
-}
 /// Where the hand has drawn, whatever took, over the whole canvas.
 pub fn Canvas.drawing_guide(c: Canvas) -> Mask {
     let f = c.f.whole()

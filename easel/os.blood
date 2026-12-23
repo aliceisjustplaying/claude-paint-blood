@@ -1,0 +1,33 @@
+/// What Blood's `std.sys` has no call for: waiting on one socket, and how many names a file has. Nothing else here
+/// calls the C library.
+namespace easel
+
+const POLL_READ: i16 = 1
+const POLL_WRITE: i16 = 4
+
+/// The events of `events` that hold for `fd` within `wait_ns`, with those that always count (hung up, failed); 0 if none.
+priv fn poll_one(fd: i32, events: i16, wait_ns: u64) -> i16 needs { std.os.Libc } {
+    let set = std.os.poll_batch(fd, events)
+    let n: Result<i32, std.os.Errno> = try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), paint.div_ceil(paint.umin(wait_ns, 86_400_000_000_000), 1_000_000).to_i32())
+    if n == Result<i32, std.os.Errno>.Ok(1) { set.items[0].revents } else { 0 }
+}
+/// Waits until `fd` can be read or written, or has hung up.
+fn ready(fd: i32, events: i16, wait_ns: u64) -> bool needs { std.os.Libc } { poll_one(fd, events, wait_ns) != 0 }
+/// Whether whoever asked is gone and will not read the answer.
+fn client_gone(fd: i32) -> bool needs { std.os.Libc } {
+    let r = poll_one(fd, POLL_WRITE, 0)
+    // A client that only finished sending also shows as hung up, but can still be written to.
+    (r & 0x28) != 0 || ((r & 0x10) != 0 && (std.os.linux() || (r & POLL_WRITE) == 0))
+}
+/// How many names a file has.
+fn link_count(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlock)
+    match move r {
+        .Err(_) => 0
+        .Ok(fd) => {
+            let st: Result<std.sys.CStat, std.os.Errno> = try fd.fstat()
+            std.sys.Fs.close_quiet(move fd)
+            if st is .Ok(s) { (s.words[0].to_u64() >> 48) & 65535 } else { 0 }
+        }
+    }
+}

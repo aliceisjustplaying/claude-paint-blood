@@ -16,94 +16,174 @@ fn Pack.write(p: Pack, path: str) -> u64 needs { std.sys.Fs, std.sys.Process } f
     head.push_bytes(p.facts)
     head.push_u32_le(p.parts.len().to_u32())
     for part in p.parts { head.push_u32_le(part.len().to_u32()); for s in part { head.push_u64_le(s.len()) } }
-    // Written beside it, then moved over it: a reader finds the old file or the whole new one.
+    let sum = std.crypto.Sha256.new()
+    let total: u64 = head.len() + 32
+    sum.update(head)
+    written_whole(path) { fd => try {
+        put_out(fd, head)?
+        for part in p.parts { for s in part { sum.update(s); total += s.len(); put_out(fd, s)? } }
+        put_out(fd, sum.finish())?
+    } }?
+    total
+}
+/// Writes a file beside `path`, then moves it over that: a reader finds the old file or the whole new one.
+fn written_whole(path: str, fill: std.os.Fd -> Result<(), Trouble>) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
     ensure_parent(path)?
     let tmp = "$path.${std.sys.Process.pid()}.part"
     let fd = std.sys.Fs.open(tmp, .Truncate) catch { e => fail path_trouble(tmp, e) }
-    let h = std.crypto.Sha256.new()
-    let total: u64 = head.len()
-    h.update(head)
-    let r: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, head)?
-        for part in p.parts { for s in part { h.update(s); total += s.len(); std.sys.Fs.write_all(fd, s)? } }
-        std.sys.Fs.write_all(fd, h.finish())?
-        std.sys.Fs.sync(fd, .Stable)?
-    }
+    let r = fill(fd)
+    let kept: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, .Stable)
     std.sys.Fs.close_quiet(move fd)
-    if r is .Err(e) { remove_quiet(tmp); fail path_trouble(tmp, e) }
+    if r is .Err(e) { remove_quiet(tmp); fail trouble("$path: ${e.msg}") }
+    if kept is .Err(e) { remove_quiet(tmp); fail path_trouble(tmp, e) }
     std.sys.Fs.rename(tmp, path) catch { e => { remove_quiet(tmp); fail path_trouble(path, e) } }
     sync_folder(folder_of(path))?
-    total + 32
 }
-fn unpack(all: [u8]) -> Pack fails { Trouble } {
-    let cut = trouble("the file is cut short or damaged")
-    for i in 0..8 { if i >= all.len() || all[i] != PACK_MAGIC[i] { fail trouble("not a save or checkpoint this easel wrote (unsupported format)") } }
-    if all.len() < 52 { fail cut }
-    let body = all.len() - 32
-    let sum = std.crypto.sha256(all[..body])
-    for i in 0..32 { if all[body + i] != sum[i] { fail trouble("checksum mismatch") } }
-    let at: u64 = 16
-    let n = le(all, 8, 8)
-    if n > body - at { fail cut }
-    let p = Pack { facts: all[at..at + n].to_vec(), parts: [] }
-    at += n
+fn put_out(fd: std.os.Fd, b: [u8]) needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.write_all(fd, b) catch { e => fail trouble(os_text(e)) } }
+
+/// Bytes taken from a file, or unpacked, at once.
+const STEP: u64 = 1 << 20
+@derive(Copy, Eq) enum Packing { Plain, Zstd, Gzip }
+/// A save's bytes as they are asked for, unpacked on the way if its file is a zstd or a gzip one. What it unpacks to is
+/// limited by what the save itself says it holds.
+struct SaveBytes { how: Packing, zstd: std.compress.zstd.Decoder, gzip: std.compress.gzip.Decoder, at: u64, start: Vec<u8>, ended: bool, damaged: bool }
+fn SaveBytes.new(file: [u8]) -> SaveBytes {
+    let s = SaveBytes {
+        how: if std.bytes.starts_with(file, b"\x28\xB5\x2F\xFD") { .Zstd } else if std.bytes.starts_with(file, b"\x1F\x8B") { .Gzip } else { .Plain }
+        zstd: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 1 << 27 })
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }), at: 0, start: [], ended: false, damaged: false
+    }
+    let start: Vec<u8> = []
+    s.more(file, mut start)
+    s.start = move start
+    s
+}
+/// Adds the next bytes to `out`: none at the end, or where the file is damaged.
+fn SaveBytes.more(mut s: SaveBytes, file: [u8], mut out: Vec<u8>) {
+    if !s.start.is_empty() { out.append_move(std.mem.take(mut s.start)); return }
+    let had = out.len()
+    while out.len() == had && !s.ended {
+        let chunk = file[s.at..paint.umin(s.at + STEP, file.len())]
+        try {
+            s.at += match s.how {
+                .Plain => { out.push_bytes(chunk); chunk.len() }
+                .Zstd => s.zstd.push_bounded(chunk, STEP, mut out)?.0
+                .Gzip => s.gzip.push_bounded(chunk, STEP, mut out)?.0
+            }
+            if !chunk.is_empty() || out.len() > had { continue }
+            s.ended = true
+            match s.how { .Plain => {}, .Zstd => { let _ = s.zstd.finish_reuse(mut out)? }, .Gzip => { let _ = s.gzip.finish(mut out)? } }
+        } catch { _ => { s.ended = true; s.damaged = true } }
+    }
+}
+/// The next `n` bytes, counted into `sum`.
+fn summed(mut r: paint.Incoming, n: u64, mut sum: std.crypto.Sha256, more: (mut Vec<u8>) -> ()) -> Vec<u8> fails { paint.PaintError } {
+    let out: Vec<u8> = []
+    while out.len() < n {
+        let k = paint.umin(n - out.len(), STEP)
+        let at = r.take(k, more)?
+        out.push_bytes(r.buf.view_of()[at..at + k])
+    }
+    sum.update(out)
+    out
+}
+fn unpack(more: (mut Vec<u8>) -> ()) -> Pack fails { paint.PaintError } {
+    let r = paint.Incoming.new()
+    let sum = std.crypto.Sha256.new()
+    let magic = summed(mut r, 8, mut sum, more)?
+    if !std.slice.eq(magic, PACK_MAGIC) { fail paint.PaintError { msg: "not a save or checkpoint this easel wrote (unsupported format)" } }
+    let n = le(summed(mut r, 8, mut sum, more)?)
+    let p = Pack { facts: summed(mut r, n, mut sum, more)?, parts: [] }
     let sizes: Vec<Vec<u64>> = []
-    if at + 4 > body { fail cut }
-    let parts = le(all, at, 4)
-    at += 4
-    for _i in 0..parts {
-        if at + 4 > body { fail cut }
-        let shares = le(all, at, 4)
-        at += 4
+    for _ in 0..le(summed(mut r, 4, mut sum, more)?) {
         let row: Vec<u64> = []
-        for _k in 0..shares { if at + 8 > body { fail cut }; row.push(le(all, at, 8)); at += 8 }
+        for _ in 0..le(summed(mut r, 4, mut sum, more)?) { row.push(le(summed(mut r, 8, mut sum, more)?)) }
         sizes.push(move row)
     }
     for row in sizes {
         let part: Vec<Vec<u8>> = []
-        for s in row { if s > body - at { fail cut }; part.push(all[at..at + s].to_vec()); at += s }
+        for s in row { part.push(summed(mut r, s, mut sum, more)?) }
         p.parts.push(move part)
     }
-    if at != body { fail cut }
+    let at = r.take(32, more)?
+    if !std.slice.eq(sum.finish(), r.buf.view_of()[at..at + 32]) { fail paint.PaintError { msg: "checksum mismatch" } }
+    r.finish(more)?
     p
 }
-fn le(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { v |= b[at + i].to_u64() << (8 * i) }; v }
+fn le(b: [u8]) -> u64 { let v: u64 = 0; for i in 0..b.len() { v |= b[i].to_u64() << (8 * i) }; v }
+/// What a file holds: a pack of this easel's, or a canvas as the Rust easel saves it with its header.
+enum Saved { Own(Pack), Canvas { c: paint.Canvas, head: str } }
+fn read_saved(path: str) -> Saved needs { std.sys.Fs } fails { Trouble } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { e => fail path_trouble(path, e) }
+    let file = map.view_of()
+    let s = SaveBytes.new(file)
+    let r: Result<Saved, paint.PaintError> = try {
+        if std.bytes.starts_with(s.start, b"PAINTC") {
+            let (c, head) = paint.Canvas.read_state { b => s.more(file, mut b) }?
+            Saved.Canvas { c, head }
+        } else { Saved.Own(unpack({ b => s.more(file, mut b) })?) }
+    }
+    let _: Result<(), std.os.Errno> = try std.ReadMap.close(move map)
+    if s.damaged { fail trouble("$path: the compressed file is damaged") }
+    match move r { .Ok(v) => v, .Err(e) => fail trouble("$path: ${e.msg}") }
+}
+fn read_pack(path: str) -> Pack needs { std.sys.Fs } fails { Trouble } {
+    match move read_saved(path)? { .Own(p) => p, .Canvas { .. } => fail trouble("$path: a canvas save, not a checkpoint this easel wrote") }
+}
 fn part_of<T: keep.Keep>(mut p: Pack, i: u64) -> T fails { Trouble } {
     if i >= p.parts.len() { fail trouble("the file is missing a part") }
     let shares = std.mem.take(mut p.parts[i])
     keep.from_shares(move shares) catch { keep.Bad { .. } => fail trouble("the file holds a state this easel doesn't have") }
 }
-/// Changes when what a state is made of does.
-fn state_layout() -> u64 { fnv1a_from(fnv1a(keep.bytes(no_canvas_yet())), keep.bytes(Studio.new(16, paint.Palette.named_box("every") ?? paint.Palette.new("none", []), "").p)) }
+/// Which layout of the painting's state `SaveFacts` goes with: count it up when a kept type changes.
+const STATE_LAYOUT: u64 = 1
 
 // ---- the finishable save
 
 @derive(keep.Keep)
 struct SaveFacts { kind: str, layout: u64, head: str, log_fnv: u64, chunks: u64, width: u64 }
 
-/// Writes the painting's state, or removes an old one if there is no canvas. False then.
-pub fn Session.save_state(q: Session, program: str, path: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { Trouble } {
-    if !q.s.has_canvas { remove_quiet(path); return false }
-    let facts = SaveFacts { kind: "save", layout: state_layout(), head: log_head("save", q.s.tubes, q.s.width, q.s.paper), log_fnv: fnv1a(std.bytes.of_str(program)), chunks: q.log.len(), width: q.s.width }
+/// Writes the painting's state, or removes an old one if there is no canvas.
+pub fn Session.save_state(q: Session, program: str, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !q.s.has_canvas { remove_quiet(path); return }
+    let facts = SaveFacts { kind: "save", layout: STATE_LAYOUT, head: log_head("save", q.s.tubes, q.s.width, q.s.paper), log_fnv: fnv1a(std.bytes.of_str(program)), chunks: q.log.len(), width: q.s.width }
     let p = Pack { facts: keep.bytes(facts), parts: [keep.shares(q.s.p, 1), keep.shares(q.s.canvas, SHARES)] }
     let _ = p.write(path)?
-    true
+}
+/// Writes the canvas as the Rust easel does, which can open it: compressed if the path ends in .zst or .gz.
+pub fn Session.save_canvas(q: Session, program: str, path: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let ext = ext_of(path)
+    written_whole(path) { fd => try {
+        q.s.canvas.write_state<Trouble>(canvas_head(q, program)) { b => put_out(fd, if ext == "zst" { std.compress.zstd.compress(b) } else if ext == "gz" { std.compress.gzip.compress(b) } else { b.to_vec() })? }?
+    } }?
+}
+/// The switches a canvas save names in its own words, with their place in `FLAGS`. The rest are the canvas's.
+const HEAD_FLAGS: [(str, str, u64); 6] = [("carried_paint", "1", 1), ("limbs", "nearest", 2), ("masks", "blend-at", 6), ("reload", "finite", 3), ("pastel", "current-heap", 13), ("calls_agree", "1", 14)]
+/// How strongly an oil painting's relief is lit, and its gloss, as the reference writes them.
+const OIL_RELIEF: str = "3d75c28f,3bc49ba6"
+fn canvas_head(q: Session, program: str) -> str {
+    let p = q.s.p
+    let h = "easel save 1\nlog_fnv=${hex_pad(fnv1a(std.bytes.of_str(program)), 16)}\nchunks=${q.log.len()}\nbox=${q.s.tubes.name}\nengine=9\n"
+    for f in HEAD_FLAGS { if get_flag(q.s.tubes, f.2) { h.push("${f.0}=${f.1}\n") } }
+    if q.s.tubes.drain { h.push("drain=1\n") }
+    if q.s.paper { h.push("paper=1\n") }
+    h.push("width=${q.s.width}\nseed=${p.seed}\nchunk=${p.chunk}\ncalls=${p.calls}\nclock=${hex_pad(p.clock.to_bits(), 16)}\nclock0=${hex_pad(p.clock0.to_bits(), 16)}\n")
+    if p.setup is .Some(t) { h.push("setup=${t.replace("\n", " ")}\n") }
+    let piles: Vec<str> = []
+    for c in p.piles.piles { piles.push("${hex_pad(c[0].to_bits().to_u64(), 8)}${hex_pad(c[1].to_bits().to_u64(), 8)}${hex_pad(c[2].to_bits().to_u64(), 8)}") }
+    h.push("style=oil\nrelief=$OIL_RELIEF\npiles=${std.text.join(piles, ",")}\n")
+    h
 }
 pub struct Restored { pub q: Session, pub chunks: u64, pub log_fnv: u64 }
-/// Reads a save, plain, `.zst` or gzipped, into a session that can run a chunk more.
+/// Reads a save into a session that can run a chunk more.
 pub fn read_save(h: House, path: str) -> Restored needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { Trouble } {
-    try { restore_save(h, unzipped(read_file(path)?)?)? } catch { Trouble { msg } => fail trouble(if msg.starts_with(path) { msg } else { "$path: $msg" }) }
+    let saved = read_saved(path)?
+    try { match move saved { .Own(p) => restore_save(h, move p)?, .Canvas { c, head } => restore_canvas(h, move c, head)? } } catch { Trouble { msg } => fail trouble("$path: $msg") }
 }
-fn unzipped(b: [u8]) -> Vec<u8> fails { Trouble } {
-    if b.len() > 4 && b[0] == 0x28 && b[1] == 0xB5 && b[2] == 0x2F && b[3] == 0xFD { return std.compress.zstd.decompress(b, 1 << 36) catch { _ => fail trouble("the zstd file is damaged") } }
-    if b.len() > 4 && b[0] == 0x1F && b[1] == 0x8B { return std.compress.gzip.decompress(b, 1 << 36) catch { _ => fail trouble("the gzip file is damaged") } }
-    b.to_vec()
-}
-fn restore_save(h: House, all: [u8]) -> Restored needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { Trouble } {
-    let p = unpack(all)?
+fn restore_save(h: House, move p: Pack) -> Restored needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { Trouble } {
     let f: SaveFacts = keep.from_bytes(p.facts.clone()) catch { keep.Bad { .. } => fail trouble("not an easel save") }
     if f.kind != "save" { fail trouble("not an easel save (it is a ${f.kind})") }
-    if f.layout != state_layout() { fail trouble("the save was made by an easel that keeps its state differently: open it with that easel, or replay its log") }
+    if f.layout != STATE_LAYOUT { fail trouble("the save was made by an easel that keeps its state differently: open it with that easel, or replay its log") }
     let q = Session.new(f.width, h.box_for(.Some(f.head.clone()))?, logged_paper(f.head), "/nonexistent")?
     q.replay = true
     q.s.p = part_of(mut p, 0)?
@@ -114,6 +194,43 @@ fn restore_save(h: House, all: [u8]) -> Restored needs { std.tasks.Tasks, std.sy
     q.s.p.view = 0
     q.chunks_before = f.chunks
     Restored { q, chunks: f.chunks, log_fnv: f.log_fnv }
+}
+fn restore_canvas(h: House, move c: paint.Canvas, head: str) -> Restored needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    if !head.starts_with("easel save 1\n") { fail trouble("not an easel save (its header doesn't start \"easel save 1\")") }
+    let kv: Map<str, str> = Map.new()
+    for l in head.lines() { let at = l.find("=") ?? 0; if at > 0 { kv.insert(l[..at].clone(), l[at + 1..].clone()) } }
+    let on = c.on
+    let logged = "$BOX_MARK ${head_word(kv, "box")?}\n$ENGINE_MARK ${head_word(kv, "engine")?}\n"
+    for f in HEAD_FLAGS { if kv.lookup(f.0) == Option.Some(f.1.clone()) { logged.push("${FLAGS[f.2]}\n") } }
+    for f in [(on.knife_skim, 0u64), (on.blend_feather, 4), (on.brush_skim, 5), (on.glaze_film, 7), (on.liquid_film_levels, 8), (on.sealed_drawing_guide, 9), (on.drawing_optics, 10), (on.rag_lift, 11)] { if f.0 { logged.push("${FLAGS[f.1]}\n") } }
+    if on.material > 0 { logged.push("$MATERIAL_MARK ${on.material}\n") }
+    if kv.contains("drain") != on.drain { fail trouble("the save's header and its canvas disagree on the drain switch") }
+    if on.drain { logged.push("--@ drain\n") }
+    let q = Session.new(head_number(kv, "width", 10)?, h.box_for(.Some(move logged))?, kv.contains("paper"), "/nonexistent")?
+    q.replay = true
+    q.s.p.seed = head_number(kv, "seed", 10)?
+    q.s.p.chunk = head_number(kv, "chunk", 10)?
+    q.s.p.calls = head_number(kv, "calls", 10)?
+    q.s.p.clock = f64.from_bits(head_number(kv, "clock", 16)?)
+    q.s.p.clock0 = f64.from_bits(head_number(kv, "clock0", 16)?)
+    q.s.p.setup = kv.lookup("setup")
+    for t in head_word(kv, "piles")?.split(",") {
+        if t.is_empty() { continue }
+        let v: [f32; 3] = [0.0; 3]
+        if t.len() != 24 { fail trouble("the save's pile ${quoted(t)} isn't three hex floats") }
+        for k in 0..3 { v[k] = f32.from_bits((hex_value(t[8 * k..8 * k + 8]) ?? 0).to_u32()) }
+        q.s.p.piles.piles.push(v)
+    }
+    q.s.canvas = move c
+    q.s.has_canvas = true
+    let chunks = head_number(kv, "chunks", 10)?
+    q.chunks_before = chunks
+    Restored { q, chunks, log_fnv: head_number(kv, "log_fnv", 16)? }
+}
+fn head_word(kv: Map<str, str>, k: str) -> str fails { Trouble } { if kv.lookup(k) is .Some(v) { v } else { fail trouble("the save has no $k= in its header") } }
+fn head_number(kv: Map<str, str>, k: str, base: u8) -> u64 fails { Trouble } {
+    let v = head_word(kv, k)?
+    std.num.parse_u64_radix(v, base) catch { _ => fail trouble("the save's $k=${quoted(v)} doesn't parse") }
 }
 
 // ---- who may go on from a checkpoint
@@ -171,14 +288,13 @@ pub fn Session.write_checkpoint(q: Session, path: str, identity: Identity, diges
 pub struct Resumed { pub done: u64, pub elapsed: f64, pub identity: Identity, pub digests: Option<Vec<str>> }
 /// Puts a fresh session where the checkpoint was, if `accept` says it belongs to this painting.
 pub fn Session.resume_from(mut q: Session, path: str, chunks: [str], accept: (Identity, u64) -> bool) -> Resumed needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
-    try { q.resume_inner(read_file(path)?, chunks, accept)? } catch { Trouble { msg } => fail trouble(if msg.starts_with("replay checkpoint:") { msg } else { "replay checkpoint $path: ${if msg.starts_with("$path: ") { msg[path.len() + 2..].clone() } else { msg }}; refusing resume" }) }
+    try { q.resume_inner(read_pack(path)?, chunks, accept)? } catch { Trouble { msg } => fail trouble(if msg.starts_with("replay checkpoint:") { msg } else { "replay checkpoint $path: ${if msg.starts_with("$path: ") { msg[path.len() + 2..].clone() } else { msg }}; refusing resume" }) }
 }
-fn Session.resume_inner(mut q: Session, move all: Vec<u8>, chunks: [str], accept: (Identity, u64) -> bool) -> Resumed needs { std.tasks.Tasks } fails { Trouble } {
-    let p = unpack(all)?
-    all = []
+fn Session.resume_inner(mut q: Session, move p: Pack, chunks: [str], accept: (Identity, u64) -> bool) -> Resumed needs { std.tasks.Tasks } fails { Trouble } {
     let f: CheckpointFacts = keep.from_bytes(p.facts.clone()) catch { keep.Bad { .. } => fail trouble("not a resumable replay checkpoint (unsupported format)") }
     if f.kind != "replay checkpoint" { fail trouble("not a resumable replay checkpoint (it is a ${f.kind})") }
     if f.done == 0 || f.done > chunks.len() || !f.elapsed.is_finite() || f.elapsed < 0.0 { fail trouble("replay checkpoint: invalid chunk cursor or elapsed time") }
+    if f.effects.len() != f.done { fail trouble("replay checkpoint: its chunks and their effects don't match") }
     if !accept(f.identity, f.done) { fail trouble("replay checkpoint: source, executable, width or engine environment differs; refusing resume") }
     let lua_bytes: Vec<u8> = part_of(mut p, 0)?
     let .Some(l) = lua.Lua.from_bytes(lua_bytes) else { fail trouble("the Lua state doesn't read back") }

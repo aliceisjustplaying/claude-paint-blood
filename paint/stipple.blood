@@ -156,12 +156,6 @@ priv fn stipple_tile(mask: Mask, sp: Stipple, pts: [Pt], ti: u64, tw: u64, tile:
 
 priv fn count_up(n: u64) -> Vec<u64> { Vec.from_fn(n) { i => i } }
 
-/// Stipples `mask`.
-pub fn Canvas.stipple(mut c: Canvas, mask: Mask, sp: Stipple, seed: u64) needs { std.tasks.Tasks } fails { PaintError } {
-    let piles = Piles.new()
-    let dip = NoDip {}
-    c.stipple_with(mut piles, mask, sp, seed, mut dip, { _ => {} })?
-}
 /// The same, with what `work_with` takes besides.
 @overflow(wrap)
 pub fn Canvas.stipple_with<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mask, sp: Stipple, seed: u64, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {

@@ -18,13 +18,6 @@ pub fn footprint_planned(tool: Tool, pts: [Pt], shake: f32, orient: Orient, scal
     let .Some(c) = footprint_conservative(tool, pts, shake, scale, w, h)? else { return .None }
     r.meet(c)
 }
-/// This very stroke with this very brush.
-pub fn footprint_exact(held: Held, g: Gesture, id: u32, scale: f32, w: u64, h: u64) -> Option<Rect> fails { PaintError } {
-    let near = if held.tool.point > 0.0 { footprint_bound(held.tool, g.pts, g.shake, g.orient, .Some(g), scale, w, h) } else { footprint_hairs(held, g, id, scale, w, h) }
-    let .Some(r) = near else { return .None }
-    let .Some(c) = footprint_conservative(held.tool, g.pts, g.shake, scale, w, h)? else { return .None }
-    r.meet(c)
-}
 pub fn footprint_conservative(tool: Tool, pts: [Pt], shake: f32, scale: f32, w: u64, h: u64) -> Option<Rect> fails { PaintError } {
     let .Some(r) = stroke_footprint(tool, pts, shake, scale, w, h) else { fail PaintError { msg: "non-finite brush footprint (gesture or tool parameters)" } }
     r
@@ -112,51 +105,6 @@ priv fn footprint_reach(tool: Tool, b: Fbox, rk: f32, off: f32, w: u64, h: u64) 
     let pad = (if tool.push > 0.0 { fmax(rk + 1.0, rk + 0.707_106_77 + 0.875 * off + 0.5) } else { rk + 1.0 }) + 1.0
     if b.x0 > b.x1 || b.y0 > b.y1 { return .None }
     bristle_box(b.x0, b.y0, b.x1, b.y1, pad, w, h) ?? .None
-}
-
-priv fn footprint_hairs(held: Held, g: Gesture, id: u32, s: f32, w: u64, h: u64) -> Option<Rect> {
-    if g.pts.len() == 0 { return .None }
-    let tool = held.tool
-    let rb = footprint_rb(tool, s)
-    let step = fmax(rb, 1.25)
-    let nb = held.bristles.len()
-    let tip: u64 = 0
-    for i in 0..nb { if held.bristles[i].thresh < held.bristles[tip].thresh { tip = i } }
-    let rate = footprint_bend_rate(tool, step, s)
-    let lw = (tool.width * 2.5 + 6.0) * s
-    let hs = id.to_u64() * 7919
-    let bends: Vec<Pt> = Vec.filled(nb, pt(0.0, 0.0))
-    let b = FBOX_NONE
-    for q in footprint_walk(g.pts, s, step) {
-        let off = g.shake * (0.05 * tool.width + 0.12) * s * (wander(q.d / lw, hs + 1) + 0.5 * wander(q.d / (lw * 0.37), hs + 2))
-        let hx = q.at.x - q.dir.y * off
-        let hy = q.at.y + q.dir.x * off
-        let p = fclamp(g.pressure_at(if q.total > 0.0 { q.d / q.total } else { 0.5 }) * (1.0 + g.shake * 0.14 * wander(q.d / (lw * 0.8), hs + 3)), 0.0, 1.0)
-        let (st, ct) = exact_sin_cos(g.orient.angle(q.dir))
-        let half = tool.width * 0.5 * s * (0.45 + 0.55 * p) * (1.0 + tool.splay * (p - 0.5))
-        let spread = tool.splay * p * 0.3
-        // The last step's hairs don't trail.
-        let lag: f32 = if q.d >= q.total { 0.0 } else { FOOTPRINT_LAG }
-        for i in 0..nb {
-            let thresh = held.bristles[i].thresh
-            if (p - thresh) / fmax(1.0 - thresh, 1e-3) <= 0.0 && !(i == tip && p > 0.0) { continue }
-            let wv = wander(q.d / s / fmax(tool.width, 2.0) * 1.3, held.bristles[i].seed) * tool.ragged
-            let ox = (held.bristles[i].rx + wv * 0.12) * half
-            let oy = (held.bristles[i].ry + wv * 0.05) * half
-            let rx = ox * ct - oy * st
-            let ry = ox * st + oy * ct
-            let trail = tool.length * s * held.bristles[i].len * p
-            bends[i].x += (-q.dir.x * trail + rx * spread - bends[i].x) * rate
-            bends[i].y += (-q.dir.y * trail + ry * spread - bends[i].y) * rate
-            for k in 0..2 {
-                let l: f32 = if k == 0 { FOOTPRINT_LAG } else { lag }
-                let x = hx + rx + bends[i].x * l
-                let y = hy + ry + bends[i].y * l
-                b = Fbox { x0: fmin(b.x0, x), y0: fmin(b.y0, y), x1: fmax(b.x1, x), y1: fmax(b.y1, y) }
-            }
-        }
-    }
-    footprint_reach(tool, b, rb, fmax(2.0 * fmin(tool.hair_radius() * s, rb), 3.0), w, h)
 }
 
 /// The widest half-width between two pressures.

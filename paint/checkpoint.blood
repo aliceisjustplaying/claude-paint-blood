@@ -1,0 +1,438 @@
+/// A canvas as the Rust easel saves it: "PAINTC19" to "PAINTC22", for engine 9. Everything goes through in order, a piece
+/// at a time, so that a save of some gigabytes needs little memory: the writer hands its pieces to `put`, and the reader
+/// asks `more` to add some to what it has, which adds none when there are no more. What is read is made as large as the canvas's own size and
+/// counts say, and only as the bytes for it arrive.
+namespace paint
+
+/// Bytes in a piece.
+const PIECE: u64 = 1 << 20
+const PAPER_SECTION: u64 = 0x52504150
+const SHEET_SECTION: u64 = 0x54454853
+const SOAK_SECTION: u64 = 0x4b414f53
+const DRAIN_SECTION: u64 = 0x4e415244
+const SKIN_SECTION: u64 = 0x4e494b53
+/// The reference's mark for the measured pigments its latents are made of, without spectral films and with them.
+const MIXER_MARK: u64 = 7147162658311690579
+const MIXER_FILM_MARK: u64 = 5927624455346489264
+
+/// The switches as the format's bits, from bit 3 up.
+priv fn switch_bits(s: Switches) -> u64 {
+    let bits: u64 = 0
+    let all: [bool; 8] = [s.knife_skim, s.glaze_film, s.blend_feather, s.brush_skim, s.rag_lift, s.liquid_film_levels, s.sealed_drawing_guide, s.drawing_optics]
+    for i in 0..8 { if all[i] { bits |= 8 << i } }
+    bits
+}
+@inline priv fn put_f32s(mut b: std.bytes.Bytes, v: [f32]) { for x in v { b.push_u32_le(x.to_bits()) } }
+priv fn put_u64s(mut b: std.bytes.Bytes, v: [u64]) { for x in v { b.push_u64_le(x) } }
+priv fn put_rect(mut b: std.bytes.Bytes, r: Option<Rect>) { if r is .Some(q) { put_u64s(mut b, [1, q.x0, q.y0, q.x1, q.y1]) } else { b.push_u64_le(0) } }
+priv fn put_shares(mut b: std.bytes.Bytes, s: Shares) {
+    let v = s.to_vec()
+    b.push_u64_le(v.len())
+    for p in v { b.push_u64_le(p.i); b.push_u32_le(p.f.to_bits()) }
+}
+/// `one` for each of `n`, passed on whenever there is a piece of it.
+priv fn put_each<E>(mut b: std.bytes.Bytes, n: u64, one: (mut std.bytes.Bytes, u64) -> (), put: [u8] -> () fails E) fails E {
+    for i in 0..n {
+        one(mut b, i)
+        if b.len() >= PIECE { put(b)?; b.clear() }
+    }
+}
+priv fn put_plane<E>(mut b: std.bytes.Bytes, v: [f32], put: [u8] -> () fails E) fails E { put_each<E>(mut b, v.len(), { b, i => b.push_u32_le(v[i].to_bits()) }, put)? }
+
+priv fn put_soak<E>(mut b: std.bytes.Bytes, s: Soak, put: [u8] -> () fails E) fails E {
+    put_u64s(mut b, [SOAK_SECTION, 1, s.fabric.name.len()])
+    b.push_str(s.fabric.name)
+    put_f32s(mut b, [s.fabric.color[0], s.fabric.color[1], s.fabric.color[2], s.fabric.cap_um, s.fabric.warp_bias])
+    put_u64s(mut b, [s.t0.to_bits(), s.seed])
+    put_plane<E>(mut b, s.weave, put)?
+}
+priv fn put_paper<E>(mut b: std.bytes.Bytes, p: Paper, micro: [f32], put: [u8] -> () fails E) fails E {
+    put_u64s(mut b, [PAPER_SECTION, 1])
+    put_f32s(mut b, [p.grammage, p.fiber_mm, p.fiber_um, p.thick_um, p.coarseness, p.porosity, p.floc, p.floc_mm, p.press, p.calender, p.absorbent, p.z_mpa])
+    b.push_u64_le(p.seed)
+    if p.felt is .Some(q) { b.push_u64_le(1); put_f32s(mut b, [q.cell_mm, q.depth_um]) } else { b.push_u64_le(0) }
+    if p.laid is .Some(q) { b.push_u64_le(1); put_f32s(mut b, [q.per_cm, q.chain_mm, q.deficit]) } else { b.push_u64_le(0) }
+    put_plane<E>(mut b, micro, put)?
+}
+priv fn put_sheet<E>(mut b: std.bytes.Bytes, s: Sheet, put: [u8] -> () fails E) fails E {
+    put_u64s(mut b, [SHEET_SECTION, 1])
+    put_f32s(mut b, [s.caliper_um, s.micro_um, s.tone[0], s.tone[1], s.tone[2]])
+    put_each<E>(mut b, s.a.len(), { b, i => put_f32s(mut b, [if s.over[i] { 1.0 } else { 0.0 }]) }, put)?
+    put_plane<E>(mut b, s.a, put)?
+    put_each<E>(mut b, s.a.len(), { b, i => put_f32s(mut b, s.r[i]) }, put)?
+}
+
+/// Writes the canvas after `header`.
+pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fails E {
+    let b = std.bytes.Bytes.with_capacity(PIECE + 65536)
+    let f = c.f
+    let n = f.w * f.h
+    let w: view Wet = c.wet
+    let painted = w.lat.len() == n
+    let layers = false
+    let pigments = false
+    for l in w.lat { layers = layers || !l.layers.is_empty(); pigments = pigments || !l.parts.is_empty() }
+    pigments = pigments || layers
+    let backing = c.on.glaze_film && !c.backing.is_empty()
+    let kind: u64 = if backing { 21 } else if layers { 20 } else { 19 }
+    b.push_str("PAINTC${if c.on.material > 0 { 22 } else { kind }}")
+    b.push_u64_le(header.len())
+    b.push_str(header)
+    if c.on.material > 0 { b.push_u64_le(kind) }
+    let support: u64 = if c.sheet.is_some() { if c.on.drain { 17 } else { 15 } } else if c.paper.is_some() { if c.on.drain { 16 } else { 13 } } else if c.on.drain { 14 } else if c.soak.is_some() { 12 } else { 11 }
+    put_u64s(mut b, [if c.on.glaze_film { MIXER_FILM_MARK } else { MIXER_MARK }, support, if pigments { 1 } else { 0 }])
+    put_u64s(mut b, [f.w, f.h, f.x0, f.y0, f.full_w, f.full_h, c.keep.x0, c.keep.y0, c.keep.x1, c.keep.y1])
+    put_f32s(mut b, [f.scale, c.mm_per_unit])
+    if c.linen is .Some(l) {
+        b.push_u64_le(1)
+        put_f32s(mut b, [l.warp_per_cm, l.weft_per_cm, l.crown_um, l.slubs])
+        b.push_u64_le(l.seed)
+    } else { b.push_u64_le(0) }
+    put_u64s(mut b, [c.surf_gen, w.current.to_u64()])
+    put_rect(mut b, w.dirty)
+    put_each<E>(mut b, n, { b, i => put_f32s(mut b, c.px[i]) }, put)?
+    put_plane<E>(mut b, c.height, put)?
+    put_plane<E>(mut b, c.film, put)?
+    put_plane<E>(mut b, w.vol, put)?
+    put_each<E>(mut b, n, { b, i => for k in 0..48 { b.push_u32_le(if painted { w.lat[i].color[k].to_bits() } else { 0 }) } }, put)?
+    put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.hide[i][0..5]) }, put)?
+    put_each<E>(mut b, n, { b, i => b.push_u32_le(w.stroke[i]) }, put)?
+    put_each<E>(mut b, n, { b, i => b.push_u32_le(w.touched[i]) }, put)?
+    put_u64s(mut b, [w.now.to_bits(), w.mark.to_u64()])
+    put_rect(mut b, w.tacky)
+    b.push_u64_le(if w.dry.is_empty() { 0 } else { 1 })
+    put_each<E>(mut b, w.dry.len(), { b, i => put_f32s(mut b, w.dry[i].all()) }, put)?
+    b.push_u32_le(c.ground_um.to_bits())
+    put_plane<E>(mut b, w.cover, put)?
+    if c.drawing is .Some(d) {
+        b.push_u64_le(d.layout())
+        let v = d.to_f32s()
+        put_plane<E>(mut b, v, put)?
+    } else { b.push_u64_le(0) }
+    if c.hand_slice is .Some(m) { b.push_u64_le(1); b.push_u32_le(m.to_bits()) } else { b.push_u64_le(0) }
+    let t = c.tally
+    put_u64s(mut b, [t.strokes, t.touches, t.remixes, t.wipes, t.lines, t.length_mm.to_bits(), t.reloads.to_bits(), t.secs.to_bits(), t.clocked.to_bits()])
+    b.push_u64_le((switch_bits(c.on) << 32) | 9)
+    put_plane<E>(mut b, c.gloss, put)?
+    put_plane<E>(mut b, c.absorb, put)?
+    put_plane<E>(mut b, w.solv, put)?
+    if c.on.drain {
+        put_u64s(mut b, [DRAIN_SECTION, 1, if c.soak.is_some() { 1 } else { 0 }])
+        put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.hide[i][5..10]) }, put)?
+    }
+    if c.soak is .Some(s) { put_soak<E>(mut b, s, put)? }
+    if c.paper is .Some(p) { put_paper<E>(mut b, p, c.micro, put)? }
+    if c.sheet is .Some(s) { put_sheet<E>(mut b, s, put)? }
+    if pigments { put_each<E>(mut b, n, { b, i => put_shares(mut b, w.lat[i].parts) }, put)? }
+    if backing { b.push_u64_le(if layers { 1 } else { 0 }) }
+    if layers {
+        put_each<E>(mut b, n, { b, i => {
+            b.push_u64_le(w.lat[i].layers.len())
+            for l in w.lat[i].layers {
+                b.push_u32_le(l.share.to_bits())
+                put_f32s(mut b, l.lat.color)
+                put_f32s(mut b, l.hide)
+                put_shares(mut b, l.lat.parts)
+            }
+        } }, put)?
+    }
+    if backing {
+        put_each<E>(mut b, n, { b, i => {
+            let q = c.backing[i / f.w].get(i % f.w)
+            put_f32s(mut b, q.reflectance)
+            put_f32s(mut b, q.residual)
+            put_f32s(mut b, q.color)
+        } }, put)?
+    }
+    if c.on.material > 0 {
+        put_u64s(mut b, [SKIN_SECTION, 1, c.on.material.to_u64(), c.skin.ticked.to_bits()])
+        put_each<E>(mut b, n, { b, i => {
+            let column = c.skin.column(i)
+            b.push_u64_le(column.len())
+            for p in column { put_f32s(mut b, [p.h, p.s, p.x, p.n, p.w, p.born, p.v0, p.stiff, p.binder, p.slope]) }
+        } }, put)?
+    }
+    put(b)?
+}
+
+/// What has come in of something read a piece at a time: `at` is how far it is used.
+pub struct Incoming { pub buf: Vec<u8>, pub at: u64 }
+pub fn Incoming.new() -> Incoming { Incoming { buf: [], at: 0 } }
+priv fn damaged(what: str) -> PaintError { PaintError { msg: "the save's $what is not valid" } }
+/// Has the next `n` bytes in hand and steps past them: where they are.
+pub fn Incoming.take(mut r: Incoming, n: u64, more: (mut Vec<u8>) -> ()) -> u64 fails { PaintError } {
+    if r.buf.len() - r.at < n {
+        let rest = r.buf.view_of()[r.at..].to_vec()
+        r.buf = move rest
+        r.at = 0
+        while r.buf.len() < n {
+            let had = r.buf.len()
+            more(mut r.buf)
+            if r.buf.len() == had { fail PaintError { msg: "the save is cut short" } }
+        }
+    }
+    r.at += n
+    r.at - n
+}
+/// Fails unless that was all.
+pub fn Incoming.finish(mut r: Incoming, more: (mut Vec<u8>) -> ()) fails { PaintError } {
+    if r.at == r.buf.len() { more(mut r.buf) }
+    if r.at != r.buf.len() { fail PaintError { msg: "the save has more after its end" } }
+}
+priv fn Incoming.u64(mut r: Incoming, more: (mut Vec<u8>) -> ()) -> u64 fails { PaintError } { let at = r.take(8, more)?; std.bytes.load_u64_le(r.buf, at) }
+priv fn Incoming.flag(mut r: Incoming, what: str, more: (mut Vec<u8>) -> ()) -> bool fails { PaintError } {
+    let v = r.u64(more)?
+    if v > 1 { fail damaged(what) }
+    v == 1
+}
+priv fn Incoming.expect(mut r: Incoming, v: [u64], what: str, more: (mut Vec<u8>) -> ()) fails { PaintError } { for x in v { if r.u64(more)? != x { fail damaged(what) } } }
+/// The next `n` numbers, all finite.
+priv fn Incoming.f32s(mut r: Incoming, n: u64, what: str, more: (mut Vec<u8>) -> ()) -> Vec<f32> fails { PaintError } {
+    let out: Vec<f32> = []
+    while out.len() < n {
+        let k = umin(n - out.len(), PIECE / 4)
+        let at = r.take(4 * k, more)?
+        out.reserve(k)
+        for i in 0..k {
+            let v = f32.from_bits(std.bytes.load_u32_le(r.buf, at + 4 * i))
+            if !v.is_finite() { fail damaged(what) }
+            out.push(v)
+        }
+    }
+    out
+}
+priv fn Incoming.u32s(mut r: Incoming, n: u64, more: (mut Vec<u8>) -> ()) -> Vec<u32> fails { PaintError } {
+    let out: Vec<u32> = []
+    while out.len() < n {
+        let k = umin(n - out.len(), PIECE / 4)
+        let at = r.take(4 * k, more)?
+        out.reserve(k)
+        for i in 0..k { out.push(std.bytes.load_u32_le(r.buf, at + 4 * i)) }
+    }
+    out
+}
+/// A plane of numbers from 0 up.
+priv fn Incoming.plane(mut r: Incoming, n: u64, what: str, more: (mut Vec<u8>) -> ()) -> Vec<f32> fails { PaintError } {
+    let v = r.f32s(n, what, more)?
+    for x in v { if x < 0.0 { fail damaged(what) } }
+    v
+}
+priv fn Incoming.rect(mut r: Incoming, f: Frame, what: str, more: (mut Vec<u8>) -> ()) -> Option<Rect> fails { PaintError } {
+    if !r.flag(what, more)? { return .None }
+    let q = Rect { x0: r.u64(more)?, y0: r.u64(more)?, x1: r.u64(more)?, y1: r.u64(more)? }
+    if q.x0 > q.x1 || q.x1 > f.w || q.y0 > q.y1 || q.y1 > f.h { fail damaged(what) }
+    .Some(q)
+}
+priv fn Incoming.shares(mut r: Incoming, more: (mut Vec<u8>) -> ()) -> Shares fails { PaintError } {
+    let out: Vec<Share> = []
+    for _ in 0..r.u64(more)? {
+        let i = r.u64(more)?
+        let f = r.f32s(1, "list of tubes", more)?[0]
+        if f < 0.0 { fail damaged("list of tubes") }
+        for p in out { if p.i == i { fail damaged("list of tubes") } }
+        out.push(Share { i, f })
+    }
+    Shares.from_vec(move out)
+}
+@inline priv fn color_at(v: [f32], at: u64) -> [f32; 48] { let c: [f32; 48] = [0.0; 48]; for k in 0..48 { c[k] = v[at + k] }; c }
+@inline priv fn rgb_at(v: [f32], i: u64) -> [f32; 3] { [v[3 * i], v[3 * i + 1], v[3 * i + 2]] }
+
+/// Reads what `write_state` wrote: the canvas and its header.
+pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str) fails { PaintError } {
+    let r = Incoming.new()
+    let at = r.take(8, more)?
+    let kind = std.num.parse_u64(std.text.from_utf8_lossy(r.buf.view_of()[at..at + 8]).replace("PAINTC", "")) ?? 0
+    if kind < 19 || kind > 22 { fail PaintError { msg: "not an engine 9 canvas save (PAINTC19 to PAINTC22)" } }
+    let long = r.u64(more)?
+    if long > PIECE { fail damaged("header") }
+    let from = r.take(long, more)?
+    let header = std.bytes.to_str(r.buf.view_of()[from..from + long]) catch { _ => fail damaged("header") }
+    let material = kind == 22
+    if material { kind = r.u64(more)? }
+    if kind < 19 || kind > 21 { fail damaged("format") }
+    let mark = r.u64(more)?
+    if mark != MIXER_MARK && mark != MIXER_FILM_MARK { fail PaintError { msg: "the save's pigments were measured for another easel: replay its log" } }
+    let support = r.u64(more)?
+    if support < 11 || support > 17 { fail damaged("support") }
+    let pigments = r.flag("pigment flag", more)?
+
+    let q: [u64; 10] = [0; 10]
+    for i in 0..10 { q[i] = r.u64(more)? }
+    let size = r.f32s(2, "scale", more)?
+    let f = Frame { w: q[0], h: q[1], scale: size[0], x0: q[2], y0: q[3], full_w: q[4], full_h: q[5] }
+    let keep = Rect.of(q[6], q[7], q[8], q[9])
+    if f.full_w == 0 || f.full_h == 0 || f.full_w > 1 << 15 || f.full_h > 1 << 18 || f.w == 0 || f.h == 0 || f.w > f.full_w || f.x0 > f.full_w - f.w || f.h > f.full_h || f.y0 > f.full_h - f.h
+        || keep.is_empty() || keep.x1 > f.w || keep.y1 > f.h || !(f.scale > 0.0 && size[1] > 0.0) { fail damaged("frame") }
+    let n = f.w * f.h
+    // One pixel for now: every plane is replaced.
+    let c = Canvas.new(1, 1.0, [0.0; 3], .None, Switches {})
+    c.f = f
+    c.keep = keep
+    c.mm_per_unit = size[1]
+    if r.flag("linen", more)? {
+        let v = r.f32s(4, "linen", more)?
+        c.linen = .Some(Linen { warp_per_cm: v[0], weft_per_cm: v[1], crown_um: v[2], slubs: v[3], seed: r.u64(more)? })
+    }
+    c.surf_gen = r.u64(more)?
+    c.wet.current = r.u64(more)?.to_u32()
+    c.wet.dirty = r.rect(f, "wet rectangle", more)?
+    let px = r.f32s(3 * n, "colour", more)?
+    c.px = Vec.from_fn(n) { i => rgb_at(px, i) }
+    c.height = r.f32s(n, "height", more)?
+    c.film = r.f32s(n, "film", more)?
+    c.wet.vol = r.f32s(n, "wet paint", more)?
+    c.wet.lat = Vec.with_capacity(n)
+    for _ in 0..f.h {
+        let row = r.f32s(48 * f.w, "pigment", more)?
+        for x in 0..f.w { c.wet.lat.push(Latent.from_color(color_at(row, 48 * x))) }
+    }
+    let hide = r.f32s(5 * n, "paint's hiding", more)?
+    c.wet.hide = Vec.from_fn(n) { i => {
+        let h = HIDE_NONE
+        for k in 0..5 { h[k] = hide[5 * i + k] }
+        h
+    } }
+    c.wet.stroke = r.u32s(n, more)?
+    c.wet.touched = r.u32s(n, more)?
+    c.wet.now = f64.from_bits(r.u64(more)?)
+    if !c.wet.now.is_finite() { fail damaged("clock") }
+    c.wet.mark = r.u64(more)?.to_u32()
+    c.wet.tacky = r.rect(f, "tacky rectangle", more)?
+    c.wet.dry = []
+    if r.flag("drying", more)? {
+        let v = r.f32s(6 * n, "drying", more)?
+        c.wet.dry = Vec.from_fn(n) { i => DryPx { cure: v[6 * i], lev: v[6 * i + 1], seen: v[6 * i + 2], sub: v[6 * i + 3], srate: v[6 * i + 4], th: v[6 * i + 5] } }
+    }
+    c.ground_um = fmax(r.f32s(1, "ground", more)?[0], 0.0)
+    c.wet.cover = r.f32s(n, "cover", more)?
+    c.wet.floor = Vec.filled(n, 0.0)
+    c.wet.laid = Vec.filled(n, 0.0)
+    c.wet.laid_id = Vec.filled(n, 0)
+    let layout = r.u64(more)?
+    if layout > 0 {
+        let whole = f.full_w * f.full_h
+        if layout == 2 || layout > 4 { fail damaged("drawing") }
+        let v = r.f32s(n * (if layout == 4 { 19 } else if layout == 3 { 11 } else { 5 }) + whole + 1, "drawing", more)?
+        if v[v.len() - 1] == 1.0 { v.append_move(r.f32s(whole, "drawing", more)?) }
+        let .Some(d) = Drawing.from_f32s(n, whole, layout, v) else { fail damaged("drawing") }
+        c.drawing = .Some(move d)
+    }
+    c.hand_slice = if r.flag("hand time", more)? { Option.Some(r.f32s(1, "hand time", more)?[0]) } else { Option.None }
+    let t: [u64; 9] = [0; 9]
+    for i in 0..9 { t[i] = r.u64(more)? }
+    let spent = [f64.from_bits(t[5]), f64.from_bits(t[6]), f64.from_bits(t[7]), f64.from_bits(t[8])]
+    for v in spent { if !v.is_finite() { fail damaged("hand time") } }
+    c.tally = Tally { strokes: t[0], touches: t[1], remixes: t[2], wipes: t[3], lines: t[4], length_mm: spent[0], reloads: spent[1], secs: spent[2], clocked: spent[3] }
+    let word = r.u64(more)?
+    if word.to_u32() != 9 { fail PaintError { msg: "the save is engine ${word.to_u32()}'s, and this easel paints with engine 9 only" } }
+    let bit: [bool; 8] = [false; 8]
+    for i in 0..8 { bit[i] = (word >> (35 + i)) & 1 == 1 }
+    c.on = Switches { drain: support == 14 || support > 15, knife_skim: bit[0], glaze_film: bit[1], blend_feather: bit[2], brush_skim: bit[3], rag_lift: bit[4], liquid_film_levels: bit[5], sealed_drawing_guide: bit[6], drawing_optics: bit[7] }
+    if switch_bits(c.on) != word >> 32 || c.on.glaze_film != (mark == MIXER_FILM_MARK) { fail damaged("switches") }
+    if c.drawing is .Some(d) { if d.optics != c.on.drawing_optics { fail damaged("drawing") } }
+    c.gloss = r.plane(n, "gloss", more)?
+    c.absorb = r.plane(n, "absorbency", more)?
+    for v in c.absorb { c.absorb_any = c.absorb_any || v > 0.0 }
+    c.wet.solv = r.plane(n, "solvent", more)?
+
+    let raw = support == 12
+    if c.on.drain {
+        r.expect([DRAIN_SECTION, 1], "drained paint", more)?
+        raw = r.flag("drained paint", more)?
+        let v = r.f32s(5 * n, "drained paint", more)?
+        for i in 0..n { for k in 0..5 { c.wet.hide[i][5 + k] = v[5 * i + k] } }
+    }
+    let next: u64 = if raw || support >= 13 && support != 14 { r.u64(more)? } else { 0 }
+    if raw && next != SOAK_SECTION { fail damaged("cloth") }
+    if next == SOAK_SECTION {
+        r.expect([1], "cloth", more)?
+        let len = r.u64(more)?
+        if len > FABRIC_NAME_MAX { fail damaged("cloth") }
+        let at = r.take(len, more)?
+        let name = std.bytes.to_str(r.buf.view_of()[at..at + len]) catch { _ => fail damaged("cloth") }
+        let v = r.f32s(5, "cloth", more)?
+        let cloth = Fabric { name, color: [v[0], v[1], v[2]], cap_um: v[3], warp_bias: v[4] }
+        let t0 = f64.from_bits(r.u64(more)?)
+        if !cloth.is_valid() || !t0.is_finite() { fail damaged("cloth") }
+        let seed = r.u64(more)?
+        c.soak = .Some(Soak.new(move cloth, t0, seed, r.plane(n, "cloth", more)?))
+        if support == 15 || support == 17 { next = r.u64(more)? }
+    }
+    if next == PAPER_SECTION {
+        r.expect([1], "paper", more)?
+        let v = r.f32s(12, "paper", more)?
+        let p = Paper.drawing(r.u64(more)?)
+        p = Paper {
+            grammage: v[0], fiber_mm: v[1], fiber_um: v[2], thick_um: v[3], coarseness: v[4], porosity: v[5], floc: v[6], floc_mm: v[7], press: v[8], calender: v[9], absorbent: v[10], z_mpa: v[11],
+            felt: .None, laid: .None, ..p
+        }
+        if r.flag("paper", more)? { let q = r.f32s(2, "paper", more)?; p.felt = .Some(Felt { cell_mm: q[0], depth_um: q[1] }) }
+        if r.flag("paper", more)? { let q = r.f32s(3, "paper", more)?; p.laid = .Some(PaperLaid { per_cm: q[0], chain_mm: q[1], deficit: q[2] }) }
+        c.paper = .Some(p)
+        c.micro = r.plane(n, "paper", more)?
+        if support == 15 || support == 17 { next = r.u64(more)? }
+    }
+    if (support == 13 || support == 16) && c.paper.is_none() { fail damaged("paper") }
+    if support == 15 || support == 17 {
+        if next != SHEET_SECTION { fail damaged("sheet") }
+        r.expect([1], "sheet", more)?
+        let v = r.f32s(5, "sheet", more)?
+        let over = r.f32s(n, "sheet", more)?
+        let a = r.f32s(n, "sheet", more)?
+        let rgb = r.f32s(3 * n, "sheet", more)?
+        c.sheet = .Some(Sheet { over: Vec.from_fn(n) { i => over[i] > 0.5 }, caliper_um: v[0], micro_um: v[1], tone: [v[2], v[3], v[4]], a: move a, r: Vec.from_fn(n) { i => rgb_at(rgb, i) } })
+    }
+
+    if pigments { for i in 0..n { c.wet.lat[i].parts = r.shares(more)? } }
+    if (if kind == 21 { r.flag("films", more)? } else { kind == 20 }) {
+        for i in 0..n {
+            let share: f32 = 0.0
+            let count = r.u64(more)?
+            for _ in 0..count {
+                let v = r.f32s(59, "films", more)?
+                let hide: [f32; 10] = [0.0; 10]
+                for k in 0..10 { hide[k] = v[49 + k] }
+                let lat = Latent.from_color(color_at(v, 1))
+                lat.parts = r.shares(more)?
+                share += v[0]
+                if !(v[0] > 0.0) { fail damaged("films") }
+                c.wet.lat[i].layers.push(Layer { share: v[0], lat, hide })
+            }
+            if count > 0 && (share - 1.0).abs() > 1e-4 { fail damaged("films") }
+        }
+    }
+    if kind == 21 {
+        if !c.on.glaze_film { fail damaged("backing") }
+        for y in 0..f.h {
+            let row = BackingRow.new(f.w)
+            let v = r.f32s(44 * f.w, "backing", more)?
+            for x in 0..f.w {
+                let b = BACKING_NONE
+                let set = false
+                for k in 0..41 { set = set || v[44 * x + k].to_bits() != 0 }
+                for k in 0..38 { b.reflectance[k] = v[44 * x + k] }
+                for k in 0..3 { b.residual[k] = v[44 * x + 38 + k]; b.color[k] = v[44 * x + 41 + k]; set = set || b.color[k] != -1.0 }
+                if set { row.set(x, b) }
+            }
+            c.backing.push(move row)
+        }
+    }
+    if material {
+        r.expect([SKIN_SECTION, 1, 1], "skin", more)?
+        c.on.material = 1
+        c.skin.ticked = f64.from_bits(r.u64(more)?)
+        if !c.skin.ticked.is_finite() { fail damaged("skin") }
+        c.skin.top = Vec.filled(n, SKIN_NONE)
+        for i in 0..n {
+            let column: Vec<Packet> = []
+            for _ in 0..r.u64(more)? {
+                let v = r.f32s(10, "skin", more)?
+                column.push(Packet { h: v[0], s: v[1], x: v[2], n: v[3], w: v[4], born: v[5], v0: v[6], stiff: v[7], binder: v[8], slope: v[9], below: SKIN_NONE })
+            }
+            column.reverse()
+            for p in column { c.skin.top[i] = c.skin.push(Packet { below: c.skin.top[i], ..p }) }
+        }
+    }
+    r.finish(more)?
+    (c, header)
+}

@@ -424,10 +424,6 @@ priv fn Canvas.flow_store(mut c: Canvas, i: u64, cell: FlowNext, soaks: bool, ti
     c.wet.dry[i] = p
 }
 
-pub fn Canvas.cure_at(c: Canvas, x: f32, y: f32) -> f32 {
-    let i = c.f.index(x, y)
-    if c.wet.vol[i] < 1e-5 || c.wet.dry.len() == 0 { 0.0 } else { c.wet.dry[i].cure }
-}
 pub fn Canvas.wet_um(c: Canvas, x: f32, y: f32) -> f32 { c.wet.vol[c.f.index(x, y)] * COAT_UM }
 pub fn Canvas.solvent_um(c: Canvas, x: f32, y: f32) -> f32 { c.wet.solv[c.f.index(x, y)] }
 /// All the solvent, in coats times square units.

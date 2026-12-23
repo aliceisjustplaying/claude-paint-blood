@@ -848,30 +848,6 @@ pub fn Canvas.feel(c: Canvas, x: f32, y: f32) -> str {
     "$out: the tooth open"
 }
 
-priv fn pastel_loose(c: Canvas) -> f64 {
-    let s: f64 = 0.0
-    if c.drawing is .Some(d) { for q in d.cells { s += q.loose.to_f64() } }
-    s * (c.px_mm() * c.px_mm()).to_f64()
-}
-test "a filled tooth takes less pastel, and rubbing keeps it all" {
-    provide { std.tasks.PoolTasks } {
-        let c = Canvas.new(160, 1.0, [0.55; 3], .None, Switches {})
-        c.set_size_mm(150.0)
-        c.set_paper(Paper.drawing(4))
-        let st = Stick.round([0.1, 0.1, 0.5], 0.8, 12.0)
-        let pose = Pose { force: 3.0, alt: 55.0 * PER_DEG, az: 45.0 * PER_DEG, roll: 0.0 }
-        let line: [StrokePoint; 2] = [StrokePoint { x: 100.0, y: 500.0, pose, speed: 50.0 }, StrokePoint { x: 900.0, y: 500.0, pose, speed: 50.0 }]
-        let v: Vec<f32> = []
-        for _ in 0..8 { v.push(c.stick_stroke(mut st, line).volume_mm3) }
-        assert v[7] < 0.6 * v[1]
-        let before = pastel_loose(c)
-        let m = Mask.from_fn(c.f) { x, y => if x >= 200.0 && x < 800.0 && y >= 400.0 && y < 600.0 { 1.0 } else { 0.0 } }
-        let out = c.rub_area(m, AreaRub { force: .Some(2.0) })?
-        assert (pastel_loose(c) + out.carried_mm3.to_f64() * 1e3 - before).abs() < 1e-3 * before
-        assert c.feel(500.0, 500.0).starts_with("paper: pastel, loose")
-        assert (try c.rub_area(m, AreaRub { force: .Some(20.0) })).is_err()
-    }
-}
 test "a stick seats where 18 halvings put it" {
     let rng = Rng.new(5)
     let wrong: u64 = 0

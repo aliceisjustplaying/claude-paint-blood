@@ -2,8 +2,6 @@
 /// wrinkles and folds.
 namespace paint
 
-/// The newest material revision. 0 is paint without skins.
-pub const MATERIAL: u32 = 1
 /// Skin thick enough to slow the oxygen going through it by half, in um.
 pub const OXYGEN_UM: f32 = 80.0
 /// The share of a coat that has cured when it is touch-dry.
@@ -719,7 +717,6 @@ priv fn skin_down(v: [f32], pw: u64, sb: Rect, r: u64, cg: SkinGrid) -> Vec<f32>
 }
 
 pub fn Canvas.skins(c: Canvas) -> bool { c.on.material >= 1 }
-pub fn Canvas.set_material(mut c: Canvas, rev: u32) { c.on.material = if rev < MATERIAL { rev } else { MATERIAL } }
 
 /// Starts the skin of a film of `add_um` just set down at pixel `i`.
 pub fn Canvas.skin_bake(mut c: Canvas, i: u64, add_um: f32, cure: f32, end: f64) {

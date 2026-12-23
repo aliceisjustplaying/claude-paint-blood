@@ -181,8 +181,6 @@ pub struct Octaves { pub src: Vec<Perlin>, pub inv_period: f64, pub persistence:
 pub fn Octaves.new(seed: u32, octaves: u64, period: f32, fold: Fold) -> Octaves {
     Octaves { src: noise_tables(seed * 7919, 1013, umax(octaves, 1)), inv_period: 1.0 / period.to_f64(), fold }
 }
-pub fn Octaves.ridged(seed: u32, octaves: u64, period: f32) -> Octaves { Octaves.new(seed, octaves, period, .Ridged) }
-pub fn Octaves.billow(seed: u32, octaves: u64, period: f32) -> Octaves { Octaves.new(seed, octaves, period, .Billow) }
 
 /// How many octaves show at `footprint` units, and how much of the last one.
 priv fn Octaves.count(o: Octaves, footprint: f32) -> (u64, f32) {
@@ -215,9 +213,6 @@ priv fn Octaves.sum_lod(o: Octaves, footprint: f32, sample: (Perlin, f64) -> f64
 }
 pub fn Octaves.get(o: Octaves, x: f32, y: f32) -> f32 { o.get_lod(x, y, 0.0) }
 pub fn Octaves.get_lod(o: Octaves, x: f32, y: f32, footprint: f32) -> f32 { o.sum_lod(footprint, { p, f => p.get2(x.to_f64() * f, y.to_f64() * f) }) }
-pub fn Octaves.get3(o: Octaves, at: [f32; 3], footprint: f32) -> f32 {
-    o.sum_lod(footprint, { p, f => p.get3(at[0].to_f64() * f, at[1].to_f64() * f, at[2].to_f64() * f) })
-}
 
 /// Moves points by up to about `amount` units, so what is read there bends and swirls.
 @derive(keep.Keep)
@@ -233,10 +228,6 @@ pub fn Warp.at(w: Warp, x: f32, y: f32) -> (f32, f32) {
     }
     (x + w.amount * w.wx.get(u, v), y + w.amount * w.wy.get(u + 3.7, v - 9.1))
 }
-pub fn Warp.fbm(w: Warp, n: Fbm, x: f32, y: f32) -> f32 {
-    let (u, v) = w.at(x, y)
-    n.get(u, v)
-}
 
 /// Stretches what is read along an angle (radians).
 @derive(keep.Keep, Copy)
@@ -246,10 +237,6 @@ pub fn Aniso.new(angle: f32, stretch: f32) -> Aniso {
     Aniso { c, s, inv: 1.0 / fmax(stretch, 1e-3) }
 }
 @inline pub fn Aniso.at(a: Aniso, x: f32, y: f32) -> (f32, f32) { ((x * a.c + y * a.s) * a.inv, -x * a.s + y * a.c) }
-pub fn Aniso.fbm(a: Aniso, n: Fbm, x: f32, y: f32) -> f32 {
-    let (u, v) = a.at(x, y)
-    n.get(u, v)
-}
 
 /// Any noise a painter can make: a kind, read through a stretch and then a warp.
 @derive(keep.Keep)
@@ -377,11 +364,6 @@ pub fn uneven(n: u64, lo: f32, hi: f32, irregular: f32, clump: f32, seed: u32) -
     out
 }
 priv fn uneven_draw(i: u64, s: i32, seed: u32) -> f32 { noise_unit(noise_hash3(i.to_i32(), s, 17, seed)) }
-
-/// `v`, up to `amount` of itself more or less, by the number `i`.
-pub fn vary(v: f32, amount: f32, i: u64, seed: u32) -> f32 { v * (1.0 + amount * (2.0 * noise_unit(noise_hash3(i.to_i32(), 3, 5, seed)) - 1.0)) }
-/// A number for a pair of integers, 0 to 1.
-pub fn rand01(i: i32, j: i32, seed: u32) -> f32 { noise_unit(noise_hash3(i, j, 11, seed)) }
 
 test "a Worley cell finds its nearest feature" {
     let c = Worley.new(15, 1.0).get(-0.029999733, 0.7669997)

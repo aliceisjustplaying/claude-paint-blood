@@ -1,5 +1,6 @@
 Package {
     name: "paint"
     version: "0.1.0"
-    deps: [Dep { name: "keep", source: .Path { path: "../keep" } }]
+    caps: [.Scheduler]
+    deps: [Dep { name: "keep", source: .Path { path: "../keep" }, caps: [.Scheduler] }]
 }

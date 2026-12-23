@@ -566,13 +566,6 @@ priv fn World.add_to_form(w: World, mut fo: Form, b: u64, depth: Vec<f32>) -> u3
     }
     id
 }
-/// Some bodies alone, lit as they are in the world.
-pub fn World.form_of(w: World, f: Frame, bodies: Vec<u64>) -> Form needs { std.tasks.Tasks } {
-    let fo = Form.new(f)
-    for b in bodies { w.add_to_form(mut fo, b, []) }
-    fo.light_given(w.light(), { x, y, s => w.cast(w.bodies[bodies[s.part.to_u64() - 1]].spot.world([x, y, s.z]), to_world(s.n)) })
-    fo
-}
 
 /// What is seen at a canvas point.
 @derive(Copy, Eq)

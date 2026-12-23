@@ -131,47 +131,16 @@ priv fn ground_brush(mut c: Canvas, g: Ground, s: u64) needs { std.tasks.Tasks }
     }
     c.ground_um += g.um
 }
-/// `prepare`, keeping brushed grounds, which take a while, in `directory` for the next time.
-/// `build` names the program, since the file holds the canvas as this build writes it.
-pub fn Style.prepare_cached(st: Style, width_px: u64, aspect: f32, seed: u64, crop: Option<Crop>, directory: str, build: str) -> Canvas needs { std.tasks.Tasks, std.sys.Fs } fails { PaintError } {
+/// What a canvas prepared with these depends on, if that takes long enough to be worth keeping: some of its ground is
+/// brushed on.
+pub fn Style.ground_key(st: Style, width_px: u64, aspect: f32, seed: u64) -> Option<Vec<u8>> {
     let brushed = false
     for g in st.ground { brushed = brushed || (g.um > 0.0 && g.apply is .Brush) }
-    if !brushed { return st.prepare(width_px, aspect, seed, crop)? }
-    let (f, inside) = canvas_layout(width_px, aspect, crop)
-    let key = std.bytes.Bytes.new()
-    key.push_str("prepared ground 1 $build ${st.palette.name}\n")
-    key.push_bytes(keep.bytes(f))
-    key.push_bytes(keep.bytes(inside))
-    key.push_bytes(keep.bytes(Linen { seed, ..st.linen }))
-    key.push_bytes(keep.bytes(st.ground))
-    key.push_u32_le(st.width_mm.to_bits())
-    for v in st.raw { key.push_u32_le(v.to_bits()) }
-    let dir = std.path.join(directory, build)
-    let path = std.path.join(dir, "${std.text.to_hex(std.slice.to_vec(std.crypto.sha256(key)))}.ground")
-    let c = ground_read(path) catch { GroundUnread { .. } => {
-        let fresh = st.prepare(width_px, aspect, seed, crop)?
-        // A ground that can't be kept is only slower next time.
-        ground_write(dir, path, fresh) catch { std.sys.IoError { .. } => {} }
-        return fresh
-    } }
-    c.on = st.palette.switches()
-    c
-}
-struct GroundUnread {}
-priv fn ground_read(path: str) -> Canvas needs { std.sys.Fs } fails { GroundUnread } {
-    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail GroundUnread {} }
-    if raw.len() < 32 { fail GroundUnread {} }
-    let sum = std.crypto.sha256(raw.view_of()[32..])
-    if !std.slice.eq(sum, raw.view_of()[..32]) { fail GroundUnread {} }
-    keep.from_bytes(std.slice.to_vec(raw.view_of()[32..])) catch { keep.Bad { .. } => fail GroundUnread {} }
-}
-priv fn ground_write(dir: str, path: str, c: Canvas) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let body = keep.bytes(c)
-    let out = std.bytes.Bytes.with_capacity(body.len() + 32)
-    out.push_bytes(std.crypto.sha256(body))
-    out.push_bytes(body)
-    std.sys.Fs.make_dir_all(dir)?
-    std.sys.Fs.write_atomic(path, std.bytes.Bytes.into_vec(move out))?
+    if !brushed { return .None }
+    let (f, inside) = canvas_layout(width_px, aspect, .None)
+    let key = std.bytes.of_str("${st.palette.name}\n")
+    for part in [keep.bytes(f), keep.bytes(inside), keep.bytes(Linen { seed, ..st.linen }), keep.bytes(st.ground), keep.bytes(st.width_mm), keep.bytes(st.raw)] { key.push_bytes(part) }
+    .Some(move key)
 }
 
 pub fn Style.broad(st: Style) -> Handling from {} {

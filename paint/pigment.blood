@@ -69,21 +69,8 @@ pub fn Pigment.masstone(r: [f32; 3], scatter: f32) -> Pigment {
     let s = fmax(scatter, 1e-6)
     Pigment { k: [s * ks_of(r[0]), s * ks_of(r[1]), s * ks_of(r[2])], s: [s, s, s] }
 }
-pub fn Pigment.masstone_color(p: Pigment) -> [f32; 3] {
-    let out: [f32; 3] = [0.0; 3]
-    for i in 0..3 {
-        if p.s[i] >= 1e-9 {
-            let a = 1.0 + p.k[i] / p.s[i]
-            out[i] = a - fmax(a * a - 1.0, 0.0).sqrt()
-        }
-    }
-    out
-}
 pub fn Pigment.with_hiding(color: [f32; 3], hiding: f32) -> Pigment { Pigment.from_appearance(color, scale3(color, hiding)) }
-pub fn Pigment.transparent(color: [f32; 3]) -> Pigment { Pigment.with_hiding(color, 0.06) }
 pub fn Pigment.varnish(color: [f32; 3]) -> Pigment { Pigment.with_hiding(color, 0.004) }
-pub fn Pigment.semi(color: [f32; 3]) -> Pigment { Pigment.with_hiding(color, 0.45) }
-pub fn Pigment.opaque(color: [f32; 3]) -> Pigment { Pigment.with_hiding(color, 0.92) }
 /// This pigment `x` thick over `sub`.
 @inline
 pub fn Pigment.over(p: Pigment, sub: [f32; 3], x: f32) -> [f32; 3] {

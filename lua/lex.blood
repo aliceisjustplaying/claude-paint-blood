@@ -10,7 +10,6 @@ pub const TK_END: i32 = 261
 pub const TK_FALSE: i32 = 262
 pub const TK_FOR: i32 = 263
 pub const TK_FUNCTION: i32 = 264
-pub const TK_GLOBAL: i32 = 265
 pub const TK_GOTO: i32 = 266
 pub const TK_IF: i32 = 267
 pub const TK_IN: i32 = 268

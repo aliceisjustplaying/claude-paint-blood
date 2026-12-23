@@ -29,5 +29,10 @@ pub fn append_note(h: House, clock: f64, text: str) -> str needs { std.sys.Fs, s
     "noted in $p\n"
 }
 /// `lock-journal`: holds the journal's lock, which is this process's standard input, for the script that gave it.
-pub fn lock_journal(h: House) needs { std.os.Libc } fails { Trouble } { let _ = std.os.Libc.flock(0, 2) catch { std.os.Errno { code } => fail path_trouble("${h.root}/out/easel/journal.lock", std.sys.io_of(code, "")) } }
+pub fn lock_journal(h: House) needs { std.sys.Fs } fails { Trouble } {
+    let own = std.os.from_raw(0)
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.lock(own, .Exclusive)
+    let _ = std.os.into_raw(move own)
+    if r is .Err(e) { fail path_trouble("${h.root}/out/easel/journal.lock", e) }
+}
 test "a journal entry keeps its paragraphs" { assert journal_entry(65.0, "a \n\n b\n") == "- day 1, 10:05: a\n\n   b\n" }

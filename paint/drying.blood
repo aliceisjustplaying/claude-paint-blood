@@ -39,8 +39,6 @@ pub fn drying_stick(x: f32, y: f32, rb: f32, seed: u64, tack: f32) -> f32 {
 pub const TOUCH_DRY_MIN: f32 = 1440.0
 /// Minutes a coat takes to be touch-dry at a drying rate of 1.
 pub const TOUCH_DRY_MIN_3: f32 = 3600.0
-/// Coats a brushstroke lays.
-pub const STROKE: f32 = 1.5
 /// The share of its time to touch-dry that paint stays open.
 pub const OPEN_SHARE: f32 = 0.6
 const DRYING_THICK: f32 = 0.7
@@ -247,7 +245,6 @@ priv fn Canvas.film_thickness(c: Canvas, mut k: DryScratch, b: Rect) needs { std
 }
 
 pub fn Canvas.drying_at(c: Canvas, x: f32, y: f32) -> Stage { c.stage_at_index(c.f.index(x, y)) }
-pub fn Canvas.stages(c: Canvas) -> Vec<Stage> { Vec.from_fn(c.f.w * c.f.h) { i => c.stage_at_index(i) } }
 /// The shares of the kept part that are open, setting, tacky and dry.
 pub fn Canvas.stage_shares(c: Canvas) -> [f64; 4] {
     let n: [f64; 4] = [0.0; 4]

@@ -258,7 +258,7 @@ fn Worker.save_live(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, s
     if !w.q.s.has_canvas { remove_quiet(png); remove_quiet(ckpt); return "" }
     w.q.s.prepare(false)
     deliver_prepared(w.q.s.optics[0], png, .None)?
-    let _ = w.q.save_state(w.q.program(w.name), ckpt) catch { Trouble { msg } => { remove_quiet(ckpt); fail trouble("the save file couldn't be written: $msg") } }
+    w.q.save_state(w.q.program(w.name), ckpt) catch { Trouble { msg } => { remove_quiet(ckpt); fail trouble("the save file couldn't be written: $msg") } }
     let build = fnv1a(read_file(w.h.exe)?)
     std.sys.write_text(txt, "chunks ${w.q.log.len()}\nreplayed ${w.replayed}\nbuild ${hex_pad(build, 16)}\nplatform macos-aarch64\n") catch { e => fail path_trouble(txt, e) }
     "the live canvas is in $png\n"

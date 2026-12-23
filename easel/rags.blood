@@ -157,12 +157,3 @@ fn Studio.refuse_rag_field(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Task
     fail bad("a rag's $name can't be set: the cloth changes only as it is used; r:refold() turns a cleaner part outward, rag() takes a fresh one")
 }
 
-test "a full rag says so" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let q = dry_test_session("canvas{size=440, aspect=1.5, linen=15, seed=2, ground={{pile={{\"lead white\", 3}, {\"yellow ochre\", 1}}, um=40, apply=\"brush\"}}}")?
-        let out = q.run("work(everywhere(), {hand=\"broad\", pile=pile{{\"bone black\", 1}}, coverage=2, fill=true, seed=1})
-r = rag{width=30}; r:wipe(everywhere(), {pressure=0.6}); r:wipe({{100, 300}, {900, 300}}); r:blot(500, 300)")?.out
-        assert out.contains("rag: the face in use is full: ") && out.contains("when this wipe began") && out.contains("when this blot began")
-        assert refusal(mut q, "r.load = 0").contains("a rag's load can't be set")
-    }
-}

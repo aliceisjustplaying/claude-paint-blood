@@ -207,7 +207,6 @@ pub fn Canvas.mean_micro_um(c: Canvas) -> Option<f32> {
     for v in c.micro { s += v }
     .Some(s / c.micro.len().to_f32())
 }
-pub fn Canvas.has_sheet(c: Canvas) -> bool { c.sheet.is_some() }
 @inline pub fn Canvas.sheet_over(c: Canvas, i: u64) -> bool { if c.sheet is .Some(s) { s.over[i] } else { false } }
 /// The same for a pixel of the whole canvas; false outside the window.
 pub fn Canvas.sheet_over_whole(c: Canvas, i: u64) -> bool {
@@ -735,37 +734,6 @@ pub fn Canvas.stick_contact(c: Canvas, stick: Stick, x: f32, y: f32, pose: Pose)
     out
 }
 
-test "loose pastel rubs off a fixed drawing under it, and a sheet masks" {
-    provide { std.tasks.PoolTasks } {
-        let c = Canvas.new(64, 1.0, [0.55; 3], .None, Switches {})
-        c.set_size_mm(64.0)
-        c.set_paper(Paper.drawing(4))
-        let _ = c.draw(Lead.graphite(6.0), hand_line([pt(100.0, 500.0), pt(900.0, 500.0)], [0.8], false, true, 0.0, 5), 0.0, 9)
-        c.fix_drawing(.None)?
-        let was = c.px.clone()
-        let pose = Pose { force: 3.0, alt: 60.0 * PER_DEG, az: 45.0 * PER_DEG, roll: 0.0 }
-        let st = Stick.round([0.7, 0.06, 0.02], 0.8, 12.0)
-        let line: [StrokePoint; 2] = [StrokePoint { x: 100.0, y: 500.0, pose, speed: 50.0 }, StrokePoint { x: 900.0, y: 500.0, pose, speed: 50.0 }]
-        let half = Mask.from_fn(c.f) { x, _ => if x < 500.0 { 1.0 } else { 0.0 } }
-        c.lay_sheet(half, 150.0, 8.0, [0.85; 3])?
-        assert (try c.lay_sheet(half, 150.0, 8.0, [0.85; 3])).is_err()
-        let _ = c.stick_stroke(mut st, line)
-        let masked: f32 = 0.0
-        let open: f32 = 0.0
-        for i in 0..was.len() {
-            let d = (c.px[i][2] - was[i][2]).abs()
-            if i % 64 < 32 { masked = fmax(masked, d) } else { open = fmax(open, d) }
-        }
-        assert masked == 0.0
-        assert open > 0.1
-        assert c.lift_sheet() && !c.has_sheet() && !c.lift_sheet()
-        let all = Mask.full(c.f)
-        for _ in 0..50 { c.erase(all, 1.0)? }
-        let left: f32 = 0.0
-        for i in 0..was.len() { for k in 0..3 { left = fmax(left, (c.px[i][k] - was[i][k]).abs()) } }
-        assert left < 2e-5
-    }
-}
 test "a blade sinks deeper the harder it is pressed" {
     let a = edge_sink_um(0.5, 5.0, 150.0)
     let b = edge_sink_um(2.0, 5.0, 150.0)

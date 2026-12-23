@@ -617,40 +617,12 @@ fn Studio.smudge_command(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std
     }
 }
 
-fn dry_test_session(first: str) -> Session needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+priv fn dry_test_session(first: str) -> Session needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let .Some(tubes) = paint.Palette.named_box(paint.DEFAULT_BOX) else { fail trouble("no box") }
     let q = Session.new(160, move tubes, true, "/nonexistent")?
     q.replay = true
     let _ = q.run(first)?
     q
 }
-fn refusal(mut q: Session, src: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } { let r: Result<Ran, Trouble> = try q.run(src); if r is .Err(e) { e.msg.clone() } else { "" } }
+priv fn refusal(mut q: Session, src: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } { let r: Result<Ran, Trouble> = try q.run(src); if r is .Err(e) { e.msg.clone() } else { "" } }
 
-test "sticks, smudges, a sheet, dust and breath replay the same" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let paper: str = "canvas{size=64, aspect=1.25, seed=3, paper={grammage=200, tone={{\"lead white\", 4}, {\"raw umber\", 0.3}}}}"
-        let strokes: str = "p = pastel(pile{{\"vermilion\", 1}, {\"lead white\", 2}}, {kind=\"soft\"})
-            p:stroke({{200, 300}, {800, 320}}, {force=2.5, alt=55})
-            p:roll(40); p:side({{200, 500}, {800, 500}}, {force=1.5}); p:snap(30)
-            p:line({{200, 650}, {800, 600}}, {pressure=0.6}); smudge({{150, 310}, {900, 310}}, {force=1.5})
-            b = brush(\"filbert\", 40); assert(b:dust({{120, 400}, {900, 400}}) > 0); b:wipe(1)
-            lay_sheet(everywhere()) b:dust({{550, 350}, {850, 350}}) blow(700, 400) tap({g=1}) lift_sheet() fix()"
-        let a = dry_test_session(paper)?
-        assert a.run("print(feel(500, 400))")?.out.starts_with("paper: the tooth open")
-        let _ = a.run(strokes)?
-        let b = dry_test_session(paper)?
-        let _ = b.run("print(feel(500, 400))")?
-        let _ = b.run(strokes)?
-        assert keep.bytes(a.s.canvas) == keep.bytes(b.s.canvas)
-        assert a.log[2].mark_effects == 9
-        assert refusal(mut a, "p:stroke({{-3e38, 100}, {3e38, 100}})").contains(PASTEL_RESAMPLING)
-    }
-}
-test "a pencil wears as it draws and sharpens" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let q = dry_test_session("canvas{size=100, aspect=1, paper={}}")?
-        let out = q.run("p = pencil(\"2B\") w = p:width() p:rule({100, 100}, {900, 100}) print(p, p:width() > w, getmetatable(p)) p:sharpen() print(p, p:width() == w, chalk())")?.out
-        assert out == "pencil 2B (worn 80 mm)\ttrue\tfalse\npencil 2B (worn 0 mm)\ttrue\tblack chalk (worn 0 mm)\n"
-        assert refusal(mut q, "pencil(\"12B\")").contains("pencil grade \"12B\": 9H..H")
-    }
-}

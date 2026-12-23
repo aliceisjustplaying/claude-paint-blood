@@ -112,13 +112,6 @@ pub fn Tally.draw(mut t: Tally, lines: u64, mm: f64) {
     t.secs += lines.to_f64() * PACE_PENCIL_LINE + dmax(mm, 0.0) / PACE_PENCIL_MM_S
 }
 pub fn Tally.glaze(mut t: Tally, area_mm2: f64) { t.secs += dmax(area_mm2, 0.0) / PACE_GLAZE_MM2_S }
-/// What was done after `b`.
-pub fn Tally.since(t: Tally, b: Tally) -> Tally {
-    Tally {
-        strokes: t.strokes - b.strokes, touches: t.touches - b.touches, length_mm: t.length_mm - b.length_mm, reloads: t.reloads - b.reloads,
-        remixes: t.remixes - b.remixes, wipes: t.wipes - b.wipes, lines: t.lines - b.lines, secs: t.secs - b.secs, clocked: t.clocked - b.clocked,
-    }
-}
 pub fn Tally.minutes(t: Tally) -> f64 { t.secs / 60.0 }
 pub fn Tally.to_words(t: Tally) -> [u64; 9] {
     [t.strokes, t.touches, t.remixes, t.wipes, t.lines, t.length_mm.to_bits(), t.reloads.to_bits(), t.secs.to_bits(), t.clocked.to_bits()]

@@ -175,10 +175,6 @@ pub fn Held.new(tool: Tool, seed: u64) -> Held {
 
 /// What one fully loaded bristle holds.
 pub fn Held.full(h: Held) -> f32 { fmax(h.tool.lay, 0.3) * 2.0 * h.tool.hair_radius() * h.tool.run / (h.tool.hair * h.tool.hair) }
-pub fn Held.holds_solvent(h: Held) -> bool {
-    for b in h.bristles { if b.solvent > 0.0 { return true } }
-    false
-}
 pub fn Held.load(mut h: Held, paint: Paint, amount: f32) { h.load_part(paint, amount, PART_ALL) }
 pub fn Held.load_part(mut h: Held, paint: Paint, amount: f32, part: Part) {
     let lat = paint.latent()

@@ -51,7 +51,7 @@ fn CheckJob.finished(j: CheckJob, h: House) -> bool needs { std.sys.Fs, std.sys.
     let ended = reaped(j.pid)
     if !ended { return false }
     let said: Vec<u8> = std.sys.Fs.read(j.out) ?? []
-    if said.is_empty() { reply_to(j.conn, false, "the check stopped without an answer") } else { let _ = write_all_raw(j.conn, said, 5_000_000_000) }
+    if said.is_empty() { reply_to(j.conn, false, "the check stopped without an answer") } else { let _ = write_within(j.conn, said, 5_000_000_000) }
     close_raw(j.conn)
     remove_quiet(j.out)
     log_line("check ${secs_since(j.from)}s ${if said.len() > 1 && said[0] == 'o' { "ok" } else { "err" }}")
@@ -74,7 +74,7 @@ fn reaped(pid: u32) -> bool needs { std.sys.ProcSys } {
 /// `easel check-log <file>`: the process itself. Its answer goes to standard output.
 pub fn check_log(h: House, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Trouble } {
     let from = std.perf.now_ns()
-    let p = unpack(read_file(path)?)?
+    let p = read_pack(path)?
     let want: CheckInput = part_of(mut p, 0)?
     remove_quiet(path)
     let chunks = parse_program(want.log)
@@ -108,4 +108,4 @@ test "a check allows two levels of colour and a trace of relief" {
     assert canvases_match([grey(9)], [100.0], [grey(9)], [100.0009]) && !canvases_match([grey(9)], [100.0], [grey(9)], [100.002])
     assert !canvases_match([grey(9)], [std.f32.NAN], [grey(9)], [std.f32.NAN]) && !canvases_match([grey(9)], [0.0], [grey(9), grey(9)], [0.0, 0.0])
 }
-fn grey(n: u8) -> [f32; 3] { let v = paint.srgb_to_linear(n.to_f32() / 255.0); [v, v, v] }
+priv fn grey(n: u8) -> [f32; 3] { let v = paint.srgb_to_linear(n.to_f32() / 255.0); [v, v, v] }

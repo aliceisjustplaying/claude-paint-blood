@@ -128,15 +128,3 @@ test "normalized follows links and keeps what isn't there" {
 }
 
 pub fn has(list: [str], s: str) -> bool { for x in list { if x == s { return true } }; false }
-/// How many names a file has.
-pub fn link_count(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } {
-    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlock)
-    match move r {
-        .Err(_) => 0
-        .Ok(fd) => {
-            let st: Result<std.sys.CStat, std.os.Errno> = try fd.fstat()
-            std.sys.Fs.close_quiet(move fd)
-            if st is .Ok(s) { (s.words[0].to_u64() >> 48) & 65535 } else { 0 }
-        }
-    }
-}

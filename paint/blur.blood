@@ -129,13 +129,6 @@ pub fn BlurScratch.twice(mut b: BlurScratch, src: [f32], w: u64, h: u64, r: u64,
     b.box(src, w, h, r, mut mid)
     b.box(mid, w, h, r, mut out)
 }
-pub fn blur2(src: [f32], w: u64, h: u64, r: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let b = BlurScratch.new()
-    let mid: Vec<f32> = []
-    let out: Vec<f32> = []
-    b.twice(src, w, h, r, mut mid, mut out)
-    out
-}
 
 test "a blur keeps a flat plane and spreads a dot evenly" {
     provide { std.tasks.PoolTasks } {

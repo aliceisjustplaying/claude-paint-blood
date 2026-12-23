@@ -44,7 +44,7 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
             c
         } else {
             sty.ground = s.ground_of(l, g)?
-            if s.ground_cache is .Some(at) { sty.prepare_cached(s.width, aspect, seed, .None, at.0, at.1)? } else { sty.prepare(s.width, aspect, seed, .None)? }
+            s.prepare_ground(sty, aspect, seed)?
         }
     }
     let h = c.f.height()
@@ -65,6 +65,28 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
     l.set_global("W", .Int(1000))
     l.set_global("H", tall)
     l.ret(tall)
+}
+/// A primed linen canvas. A brushed ground takes a while, so it is kept for the next painting that asks for the same.
+fn Studio.prepare_ground(s: Studio, sty: paint.Style, aspect: f32, seed: u64) -> paint.Canvas needs { std.tasks.Tasks, std.sys.Fs } fails { paint.PaintError } {
+    let key = sty.ground_key(s.width, aspect, seed)
+    let path = ""
+    if s.ground_cache is .Some(at) { if key is .Some(k) { path = "${at.0}/${at.1}/${std.text.to_hex(sha(k))}.ground" } }
+    if path.is_empty() { return sty.prepare(s.width, aspect, seed, .None)? }
+    // The last 32 bytes are a sum of the rest. A file that can't be read or written only costs time.
+    let kept: Vec<u8> = std.sys.Fs.read(path) ?? []
+    if kept.len() > 32 {
+        let sum = kept.view_of()[kept.len() - 32..].to_vec()
+        kept.truncate(kept.len() - 32)
+        if sha(kept) == sum {
+            let c: Result<paint.Canvas, keep.Bad> = try keep.from_bytes(move kept)
+            match move c { .Ok(canvas) => { canvas.on = sty.palette.switches(); return canvas }, .Err(_) => {} }
+        }
+    }
+    let c = sty.prepare(s.width, aspect, seed, .None)?
+    let body = keep.bytes(c)
+    body.push_bytes(sha(body))
+    let _: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(folder_of(path))?; std.sys.Fs.write_atomic(path, body)? }
+    c
 }
 fn Studio.ground_of(s: Studio, l: lua.Lua, v: lua.Value) -> Vec<paint.Ground> fails { lua.LuaError } {
     if !(v is .Table(_)) { fail bad("canvas: ground= (the layers, bottom first)\n$CANVAS_HELP") }

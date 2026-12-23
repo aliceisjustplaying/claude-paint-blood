@@ -33,45 +33,25 @@ pub fn sock_path(h: House, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
     p
 }
 /// Reads what is there within `wait_ns`; 0 at the end. Fails if nothing came.
-fn read_within(fd: i32, mut into: std.bytes.Bytes, most: u64, wait_ns: u64) -> u64 needs { std.os.Libc } fails { Trouble } {
-    if !ready(fd, 1, wait_ns) { fail trouble("Resource temporarily unavailable (os error 35)") }
-    let buf: Vec<u8> = Vec.filled(paint.umin(most, 65536), 0)
-    let n = std.os.Libc.read(fd, mut buf) catch { std.os.Errno { code } => fail trouble(os_text(std.sys.io_of(code, ""))) }
-    into.push_bytes(buf.view_of()[0..n.to_u64()])
-    n.to_u64()
+fn read_within(fd: i32, mut into: std.bytes.Bytes, wait_ns: u64) -> u64 needs { std.sys.Fs, std.os.Libc } fails { Trouble } {
+    if !ready(fd, POLL_READ, wait_ns) { fail trouble("Resource temporarily unavailable (os error 35)") }
+    let own = std.os.from_raw(fd)
+    let n: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some_max(own, mut into, 65536)
+    let _ = std.os.into_raw(move own)
+    match n { .Ok(k) => k, .Err(e) => fail trouble(os_text(e)) }
 }
-/// Waits until `fd` is ready for `events` (1 to read, 4 to write) or has hung up.
-fn ready(fd: i32, events: i16, wait_ns: u64) -> bool needs { std.os.Libc } {
-    let set = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
-    set.items[0] = std.os.PollFd { fd, events, revents: 0 }
-    let n: Result<i32, std.os.Errno> = try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), ((wait_ns + 999_999) / 1_000_000).to_i32())
-    n == Result<i32, std.os.Errno>.Ok(1)
+/// Whether all of it went out. A client that takes nothing for `wait_ns` is given up.
+fn write_within(fd: i32, data: [u8], wait_ns: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !ready(fd, POLL_WRITE, wait_ns) { return false }
+    let own = std.os.from_raw(fd)
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(own, data)
+    let _ = std.os.into_raw(move own)
+    r.is_ok()
 }
-/// Whether whoever asked is gone and will not read the answer.
-fn client_gone(fd: i32) -> bool needs { std.os.Libc } {
-    let set = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
-    set.items[0] = std.os.PollFd { fd, events: 4, revents: 0 }
-    let n: Result<i32, std.os.Errno> = try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), 0)
-    if n.is_err() { return false }
-    let r = set.items[0].revents
-    // A client that only finished sending also shows as hung up, but can still be written to.
-    (r & 0x28) != 0 || ((r & 0x10) != 0 && (std.os.linux() || (r & 4) == 0))
-}
-fn write_all_raw(fd: i32, data: [u8], wait_ns: u64) -> bool needs { std.os.Libc } {
-    let at: u64 = 0
-    let until = std.perf.now_ns() + wait_ns
-    while at < data.len() {
-        let now = std.perf.now_ns()
-        if now > until || !ready(fd, 4, until - now) { return false }
-        let n: Result<i64, std.os.Errno> = try std.os.Libc.write(fd, data[at..])
-        if n is .Ok(k) { at += k.to_u64() } else { if n is .Err(e) { if e.code == std.os.EAGAIN || e.code == std.os.EINTR { continue } }; return false }
-    }
-    true
-}
-fn close_raw(fd: i32) needs { std.os.Libc } { let _: Result<(), std.os.Errno> = try std.os.close(std.os.from_raw(fd)) }
+fn close_raw(fd: i32) needs { std.sys.Fs } { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
 
 /// A whole request, or why there is none.
-fn read_request(fd: i32, wait_ns: u64) -> Vec<u8> needs { std.os.Libc } fails { Trouble } {
+fn read_request(fd: i32, wait_ns: u64) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { Trouble } {
     let until = std.perf.now_ns() + wait_ns
     let secs = wait_ns / 1_000_000_000
     let b = std.bytes.Bytes.new()
@@ -95,7 +75,7 @@ fn read_request(fd: i32, wait_ns: u64) -> Vec<u8> needs { std.os.Libc } fails { 
         if want > 0 && b.len() >= want { return b.view_of()[head + 1..want].to_vec() }
         let now = std.perf.now_ns()
         if now >= until { fail trouble("the client didn't send its ${if want == 0 { "" } else { "whole " }}request within $secs s (request deadline reached)") }
-        let got = read_within(fd, mut b, 65536, until - now) catch { Trouble { msg } => fail trouble("the client didn't send its ${if want == 0 { "" } else { "whole " }}request within $secs s ($msg)") }
+        let got = read_within(fd, mut b, until - now) catch { Trouble { msg } => fail trouble("the client didn't send its ${if want == 0 { "" } else { "whole " }}request within $secs s ($msg)") }
         if got == 0 { fail trouble(if want == 0 { "the client closed before sending a request" } else { "the client didn't send its whole request within $secs s (failed to fill whole buffer)" }) }
     }
 }
@@ -124,7 +104,13 @@ fn serve_lock(h: House, name: str) -> i32 needs { std.sys.Fs, std.sys.Env, std.s
     let _: Result<(), std.sys.IoError> = try { std.sys.Fs.truncate(fd, 0)?; let _ = std.sys.Fs.write_at(fd, 0, std.bytes.of_str("${std.sys.Process.pid()}\n"))? }
     std.os.into_raw(move fd)
 }
-fn flock(fd: i32) -> bool needs { std.os.Libc } { let r: Result<i32, std.os.Errno> = try std.os.Libc.flock(fd, 6); r.is_ok() }
+/// Takes a file's lock if nobody has it.
+fn flock(fd: i32) -> bool needs { std.sys.Fs } {
+    let own = std.os.from_raw(fd)
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.lock(own, .ExclusiveNonBlocking)
+    let _ = std.os.into_raw(move own)
+    r.is_ok()
+}
 
 // ---- the supervisor
 
@@ -169,7 +155,7 @@ fn send_worker(mut c: std.sys.IoChild, req: [u8]) {
     // A worker that is gone is noticed when it is listened to.
     let _: Result<(), std.sys.IoError> = try c.write_all(b)
 }
-fn reply_to(conn: i32, ok: bool, text: str) needs { std.os.Libc } { let _ = write_all_raw(conn, std.bytes.of_str("${if ok { "ok" } else { "err" }}\n$text\n"), 5_000_000_000) }
+fn reply_to(conn: i32, ok: bool, text: str) needs { std.sys.Fs, std.os.Libc } { let _ = write_within(conn, std.bytes.of_str("${if ok { "ok" } else { "err" }}\n$text\n"), 5_000_000_000) }
 
 /// The first trap in the server's log from `from` on: what stopped the worker.
 fn last_words(path: str, from: u64) -> str needs { std.sys.Fs } {
@@ -237,7 +223,7 @@ fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, mut queue:
         // Wait for a client, or while the worker is busy for its answer: clients are then looked for every few milliseconds.
         let rest_in = if idle == 0 || resting { std.u64.MAX } else { (last_use + idle * 1_000_000_000).saturating_sub(std.perf.now_ns()) }
         let wait: u64 = if busy { 0 } else if check.is_some() { 5_000_000 } else { paint.umin(rest_in, 60_000_000_000) }
-        if ready(listener, 1, wait) { if take_client(listener) is .Some(conn) {
+        if ready(listener, POLL_READ, wait) { if take_client(listener) is .Some(conn) {
             let r: Result<Vec<u8>, Trouble> = try read_request(conn, if refuse { 100_000_000 } else if busy { 10_000_000_000 } else { 60_000_000_000 })
             match r {
                 .Err(e) => { reply_to(conn, false, if busy { e.msg.clone() } else { "the easel couldn't read the request: ${e.msg}" }); if !busy { log_line("request dropped: ${e.msg}") }; close_raw(conn) }
@@ -291,7 +277,7 @@ fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, mut queue:
                         // The worker put down what to compare with; the check itself is a process of its own.
                         if check is .Some(old) { old.stop() }
                         check = CheckJob.start(h, name, q.conn)
-                    } else { let _ = write_all_raw(q.conn, r, 60_000_000_000); close_raw(q.conn); log_line("$cmd ${secs_since(from)}s ${if ok { "ok" } else { "err" }}") }
+                    } else { let _ = write_within(q.conn, r, 60_000_000_000); close_raw(q.conn); log_line("$cmd ${secs_since(from)}s ${if ok { "ok" } else { "err" }}") }
                 }
             }
             running = .None

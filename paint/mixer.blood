@@ -3,8 +3,6 @@
 /// A latent is 48 numbers: 18 mixer pigments, 3 of RGB residual, 27 researched tubes.
 namespace paint
 
-pub const LAT: u64 = 48
-pub const LAT_PIGMENTS: u64 = 18
 pub const LAT_EXTRA: u64 = 21
 
 const MIXER_NAMES: [str; 18] = [
@@ -43,13 +41,6 @@ priv fn mixer_researched_index(name: str) -> Option<u64> {
     .None
 }
 
-/// A measured pigment's latent, by the measurement's name.
-pub fn mixer_measured(name: str) -> Option<[f32; 48]> {
-    let .Some(i) = mixer_measured_index(name) else { return .None }
-    let lat: [f32; 48] = [0.0; 48]
-    lat[i] = 1.0
-    .Some(lat)
-}
 /// The latent of a named tube with its own K/S.
 pub fn mixer_tube9(name: str) -> Option<[f32; 48]> {
     let lat: [f32; 48] = [0.0; 48]
@@ -64,10 +55,6 @@ pub fn mixer_tube9(name: str) -> Option<[f32; 48]> {
 pub fn mixer_tube_strength9(name: str) -> Option<f32> {
     if mixer_tube_index(name) is .Some(i) { return .Some(CALIBRATED_STRENGTH[i]) }
     if mixer_researched_index(name) is .Some(_) { .Some(1.0) } else { .None }
-}
-pub fn mixer_measured_density9(name: str) -> Option<f32> {
-    let .Some(i) = mixer_measured_index(name) else { return .None }
-    .Some(CALIBRATED_DENSITY[i])
 }
 
 @inline priv fn mixer_outside(r: f32) -> f32 { (1.0 - 0.04) * (1.0 - 0.49) * r / (1.0 - 0.49 * r) }

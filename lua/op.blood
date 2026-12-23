@@ -99,7 +99,6 @@ pub const MAX_ARG_C: i32 = 255
 pub const MAX_ARG_VC: i32 = 1023
 pub const MAX_ARG_BX: i32 = 131071
 pub const OFFSET_SBX: i32 = 65535
-pub const MAX_ARG_AX: i32 = 33554431
 pub const OFFSET_SJ: i32 = 16777215
 pub const OFFSET_SC: i32 = 127
 pub const NO_REG: i32 = 255
