@@ -12,7 +12,7 @@ pub fn palette_look(board: Board, tubes: paint.Palette) -> Picture needs { std.t
     let tall = rows.to_f32() * CELL_H
     let c = paint.Canvas.new(1600, 1000.0 / tall, paint.hex_rgb(0xd6d1c7), .None, tubes.switches())
     c.set_size_mm(420.0)
-    let dark = paint.Paint.body(paint.hex_rgb(0x0d0c0c))
+    let dark = paint.Paint.body(paint.hex_rgb(0x0d0c0c)).with_model(tubes.model)
     for i in 0..n {
         let cx = (i % PALETTE_COLS).to_f32() * CELL_W
         let y = (i / PALETTE_COLS).to_f32() * CELL_H + 140.0
