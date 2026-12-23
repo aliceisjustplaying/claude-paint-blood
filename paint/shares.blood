@@ -106,6 +106,12 @@ priv fn shares_blend_apart(mut s: Shares, o: Shares, w: f32) {
 @inline(never)
 @overflow(wrap)
 priv fn shares_merge(mut s: Shares, o: Shares, w: f32) {
+    // Most often there was nothing: what a hair ploughs aside is gathered from nothing each time.
+    if s.is_empty() && o.more.len() == 0 {
+        s.copy_from(o)
+        s.scale(w)
+        return
+    }
     let fresh = o.has & ~s.has
     let n = s.has.popcount()
     if s.more.len() + o.more.len() > 0 || n + fresh.popcount() > 16 {
