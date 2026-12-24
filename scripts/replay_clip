@@ -15,7 +15,7 @@
 #                    faster, so the long fine-detail stretch at the end doesn't
 #                    drag; 1 plays hand time evenly throughout
 #   --pace dynamic   screen time follows how much the picture visibly changes
-#                    (scripts/replay_pace.py, needs uv): each frame is held
+#                    (scripts/replay_pace -> atelier replay-pace): each frame is held
 #                    for (1 - floor) of its change^gamma share plus floor of
 #                    its hand_time^0.6 share; frames under 2 video frames are
 #                    skipped, so nothing flickers
@@ -93,30 +93,30 @@ case $light in
 esac
 command -v ffmpeg >/dev/null || { echo "replay_clip: needs ffmpeg" >&2; exit 1; }
 dir=${dir:-$out.frames}
-uv run --no-project python - "$log" "$dir" "$out" "$sheet" <<'PY'
-import os
-from pathlib import Path
-import sys
-
-source, frames, output, sheet = sys.argv[1:]
-checkpoint = Path(f"{frames}.replay.ckpt")
-paths = [source, frames, output, f"{frames}.log",
-         checkpoint, checkpoint.with_suffix(".replay-progress.json")]
-if sheet:
-    paths.append(sheet)
-try:
-    for index, name in enumerate(paths):
-        path = Path(name)
-        variants = (path.absolute(), path.resolve())
-        for other_name in paths[:index]:
-            other = Path(other_name)
-            overlap = any(a == b or a in b.parents or b in a.parents
-                          for a in variants for b in (other.absolute(), other.resolve()))
-            if overlap or (path.exists() and other.exists() and os.path.samefile(path, other)):
-                sys.exit(f"replay_clip: paths overlap: {name} and {other_name}")
-except (OSError, RuntimeError) as error:
-    sys.exit(f"replay_clip: {error}")
-PY
+check_no_overlap() {
+  local norm=() p resolved i j a b
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    if command -v realpath >/dev/null 2>&1; then
+      resolved=$(realpath -m -- "$p" 2>/dev/null || printf '%s' "$p")
+    else
+      case "$p" in /*) resolved=$p ;; *) resolved="$PWD/$p" ;; esac
+    fi
+    norm+=("$resolved")
+  done
+  for ((i = 0; i < ${#norm[@]}; i++)); do
+    a=${norm[i]%/}
+    for ((j = 0; j < i; j++)); do
+      b=${norm[j]%/}
+      if [ "$a" = "$b" ] || [ "${a#"$b"/}" != "$a" ] || [ "${b#"$a"/}" != "$b" ]; then
+        echo "replay_clip: paths overlap: $a and $b" >&2
+        exit 1
+      fi
+    done
+  done
+}
+ckpt="${dir}.replay.ckpt"
+check_no_overlap "$log" "$dir" "$out" "${dir}.log" "$ckpt" "${ckpt%.ckpt}.replay-progress.json" "$sheet"
 
 work=$(mktemp -d)
 receipt=""
@@ -150,8 +150,7 @@ list=$work/concat.txt
 # the time the painting is paced into: --length less the opening on the finished painting
 plength=$(awk -v l="$length" -v f="$finalfirst" 'BEGIN { printf "%.5f", l - f }')
 if [ "$pace" = dynamic ]; then
-  command -v uv >/dev/null || { echo "replay_clip: --pace dynamic needs uv" >&2; exit 1; }
-  uv run -q --script "$(dirname "$0")/replay_pace.py" "$dir" --length "$plength" --max-hold "$maxhold" --hold "$hold" \
+  "$(dirname "$0")/replay_pace" "$dir" --length "$plength" --max-hold "$maxhold" --hold "$hold" \
     --fps "$fps" --floor "$floor" --gamma "$gamma" --ramp "$ramp" --ramp-span "$rampspan" --open-hold "$openhold" \
     --before "$finalfirst" "${painted[@]}" --out "$list" --eval
 else
@@ -220,7 +219,8 @@ awk -v g="$got" -v l="$length" -v fps="$fps" 'BEGIN { d = g - l; exit !(d * d <=
   || { echo "replay_clip: $out runs $got s, not the $length s asked for" >&2; exit 1; }
 receipt=$(mktemp "$dir/.concat.XXXXXX")
 cp "$list" "$receipt"
-uv run --no-project python -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$receipt" "$dir/concat.txt"
+mv -f "$receipt" "$dir/concat.txt"
+receipt=""
 
 if [ -n "$sheet" ]; then
   dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$out")

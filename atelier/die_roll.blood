@@ -1,0 +1,474 @@
+/// Stage-0 concept parser, CSPRNG die roller, and fail-closed `die_roll.json` verifier.
+/// Replaces `harness/painter/die_roll.py` and `scripts/agy_die_roll`.
+namespace atelier
+
+@derive(Eq, Show, std.Json)
+pub struct Concept {
+    pub number: u64,
+    pub text: str,
+    pub estimate: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DieRollRecord {
+    pub concepts: Vec<Concept>,
+    pub dropped: Vec<u64>,
+    pub pick: Concept,
+}
+
+pub const SITTING_ZERO_MSG: str = "Your brief is in BRIEF.md. This sitting is only for writing notes/concepts.md as described under Choosing the picture. notes/concepts.md does not exist yet; use write_concepts to create it at once. Write each estimate on its own line after the picture as Estimate: N/100, where N is a whole number from 0 to 100. Use plain text and put nothing else in the file. Each save replaces it."
+
+pub fn die_roll_retry_msg(count: u64) -> str {
+    "Your brief is in BRIEF.md. notes/concepts.md is missing or didn't parse. Replace it with $count entries as described under Choosing the picture, numbered 1 to $count, each with a picture in a sentence or two followed by its own line Estimate: N/100, where N is a whole number from 0 to 100. Use plain text and put nothing else in the file. Use write_concepts to save the whole file at once. Each save replaces it."
+}
+
+@derive(Copy)
+priv struct DrEntryHeader {
+    line_start: u64,
+    body_start: u64,
+    number: u64,
+    valid_num: bool,
+}
+
+priv fn dr_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn dr_is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn dr_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn dr_to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn dr_starts_with_ci(s: str, at: u64, pat_lower: str) -> bool {
+    if at + pat_lower.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < pat_lower.len() {
+        if dr_to_lower_ascii(s.byte(at + i)) != pat_lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Scans `text` for line-leading `^[ \t]*([1-9][0-9]*)[.)][ \t]+` headers.
+priv fn dr_find_entries(text: str) -> Vec<DrEntryHeader> {
+    let entries: Vec<DrEntryHeader> = []
+    let pos: u64 = 0
+    let n = text.len()
+    loop {
+        let p = pos
+        while p < n && dr_is_hspace(text.byte(p)) { p += 1 }
+        if p < n && text.byte(p) >= '1' && text.byte(p) <= '9' {
+            let d_start = p
+            while p < n && dr_is_digit(text.byte(p)) { p += 1 }
+            let d_end = p
+            if p < n && (text.byte(p) == '.' || text.byte(p) == ')') {
+                p += 1
+                let sp_start = p
+                while p < n && dr_is_hspace(text.byte(p)) { p += 1 }
+                if p > sp_start {
+                    let ok = true
+                    let num = std.num.parse_u64(text[d_start..d_end]) catch {
+                        std.Malformed { .. } | std.Overflow { .. } => { ok = false; 0u64 }
+                    }
+                    entries.push(DrEntryHeader {
+                        line_start: pos,
+                        body_start: p,
+                        number: num,
+                        valid_num: ok,
+                    })
+                }
+            }
+        }
+        let nl: Result<u64, std.NotFound> = try text.find_from("\n", pos)
+        if nl is .Ok(at) {
+            pos = at + 1
+            if pos > n { break }
+        } else {
+            break
+        }
+    }
+    entries
+}
+
+/// Matches `^[ \t]*Estimate: ([0-9]{1,3})/100[ \t]*$` with value in `0..=100`.
+priv fn dr_parse_estimate_line(line: str) -> Option<u64> {
+    let n = line.len()
+    let p: u64 = 0
+    while p < n && dr_is_hspace(line.byte(p)) { p += 1 }
+    if !line[p..].starts_with("Estimate: ") { return .None }
+    p += 10
+    let d_start = p
+    while p < n && dr_is_digit(line.byte(p)) { p += 1 }
+    let d_len = p - d_start
+    if d_len < 1 || d_len > 3 { return .None }
+    if !line[p..].starts_with("/100") { return .None }
+    p += 4
+    while p < n && dr_is_hspace(line.byte(p)) { p += 1 }
+    if p != n { return .None }
+    let val = std.num.parse_u64(line[d_start..d_start + d_len]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if val > 100 { return .None }
+    .Some(val)
+}
+
+/// Returns true if any line of `picture` matches `(?mi)^\s*(?:Estimate:|\d+[.)]\s)`.
+priv fn dr_has_nested_item(picture: str) -> bool {
+    let pos: u64 = 0
+    let n = picture.len()
+    loop {
+        let p = pos
+        while p < n && (picture.byte(p) == ' ' || picture.byte(p) == '\t' || picture.byte(p) == '\r') {
+            p += 1
+        }
+        if dr_starts_with_ci(picture, p, "estimate:") {
+            return true
+        }
+        if p < n && dr_is_digit(picture.byte(p)) {
+            let q = p
+            while q < n && dr_is_digit(picture.byte(q)) { q += 1 }
+            if q < n && (picture.byte(q) == '.' || picture.byte(q) == ')') {
+                q += 1
+                if q < n && dr_is_ws(picture.byte(q)) {
+                    return true
+                }
+            }
+        }
+        let nl: Result<u64, std.NotFound> = try picture.find_from("\n", pos)
+        if nl is .Ok(at) {
+            pos = at + 1
+            if pos >= n { break }
+        } else {
+            break
+        }
+    }
+    false
+}
+
+priv fn dr_last_newline(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+/// Parses `notes/concepts.md` with exact parity to `harness/painter/die_roll.py:parse_concepts`.
+pub fn parse_concepts(text: str, count: u64) -> Vec<Concept> fails { AtelierError } {
+    let entries = dr_find_entries(text)
+    if count < 1 || entries.len() != count {
+        fail err("expected exactly $count entries numbered 1 to $count")
+    }
+    let idx: u64 = 0
+    while idx < count {
+        if !entries[idx].valid_num || entries[idx].number != idx + 1 {
+            fail err("expected exactly $count entries numbered 1 to $count")
+        }
+        idx += 1
+    }
+    if !text[..entries[0].line_start].trim().is_empty() {
+        fail err("expected exactly $count entries numbered 1 to $count")
+    }
+
+    let concepts: Vec<Concept> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let slice_end = if i + 1 < count { entries[i + 1].line_start } else { text.len() }
+        let body = text[entries[i].body_start..slice_end].trim()
+        let last_nl = dr_last_newline(body)
+        let est_start = if last_nl is .Some(p) { p + 1 } else { 0 }
+        let est_line = body[est_start..body.len()]
+        let est_opt = dr_parse_estimate_line(est_line)
+        let .Some(estimate) = est_opt else {
+            fail err("concept ${i + 1}: expected a final Estimate: N/100 line, from 0 to 100")
+        }
+        let raw_picture = if last_nl is .Some(p) { body[..p] } else { "" }
+        let picture = raw_picture.trim()
+        if picture.is_empty() || dr_has_nested_item(picture) {
+            fail err("concept ${i + 1}: expected one picture and one estimate")
+        }
+        concepts.push(Concept {
+            number: i + 1,
+            text: picture.clone(),
+            estimate,
+        })
+        i += 1
+    }
+    concepts
+}
+
+/// Returns the `cut` concept numbers dropped first, sorted by `(-estimate, number)`.
+priv fn dr_compute_dropped(concepts: Vec<Concept>, cut: u64) -> Vec<u64> {
+    let ordered: Vec<Concept> = concepts.clone()
+    ordered.sort_by { (a: Concept, b: Concept) -> Ordering =>
+        if a.estimate > b.estimate { return .Less }
+        if a.estimate < b.estimate { return .Greater }
+        if a.number < b.number { return .Less }
+        if a.number > b.number { return .Greater }
+        .Equal
+    }
+    let dropped: Vec<u64> = Vec.with_capacity(cut)
+    let i: u64 = 0
+    while i < cut && i < ordered.len() {
+        dropped.push(ordered[i].number)
+        i += 1
+    }
+    dropped
+}
+
+priv fn dr_contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Drops the `cut` highest-estimate concepts (tie-break: lower `number` dropped first)
+/// and picks uniformly from the remaining pool via `/dev/urandom` (`random_u64_below`).
+pub fn roll_concepts(concepts: Vec<Concept>, cut: u64) -> DieRollRecord needs { std.sys.Fs } fails { AtelierError } {
+    if concepts.is_empty() || cut >= concepts.len() {
+        fail err("the cut must leave at least one candidate")
+    }
+    let dropped = dr_compute_dropped(concepts, cut)
+    let remaining: Vec<Concept> = []
+    for c in concepts {
+        if !dr_contains_u64(dropped, c.number) {
+            remaining.push(c.clone())
+        }
+    }
+    if remaining.is_empty() {
+        fail err("the cut must leave at least one candidate")
+    }
+    let pick_idx = random_u64_below(remaining.len())?
+    DieRollRecord {
+        concepts: concepts.clone(),
+        dropped,
+        pick: remaining[pick_idx].clone(),
+    }
+}
+
+/// Fail-closed validation of a saved `DieRollRecord` (matches `die_roll.py:choose()`).
+pub fn validate_die_roll_record(rec: DieRollRecord, count: u64, cut: u64) fails { AtelierError } {
+    if count < 1 || cut >= count {
+        fail err("invalid saved die roll: count=$count and cut=$cut must leave at least one candidate")
+    }
+    let rem_count = count - cut
+    let bad_msg = "invalid saved die roll: it needs $count concepts, $cut dropped numbers and a pick from the remaining $rem_count; no die was rolled again"
+    if rec.concepts.len() != count {
+        fail err(bad_msg)
+    }
+    let parts: Vec<str> = Vec.with_capacity(count)
+    for c in rec.concepts {
+        parts.push("${c.number}. ${c.text}\nEstimate: ${c.estimate}/100")
+    }
+    let rendered = std.text.join(parts, "\n\n")
+    let reparsed = parse_concepts(rendered, count) catch { _ => fail err(bad_msg) }
+    if reparsed != rec.concepts {
+        fail err(bad_msg)
+    }
+    let expected_dropped = dr_compute_dropped(rec.concepts, cut)
+    if rec.dropped != expected_dropped {
+        fail err(bad_msg)
+    }
+    let in_remaining = for c in rec.concepts {
+        if !dr_contains_u64(expected_dropped, c.number) && c == rec.pick {
+            break true
+        }
+    } else {
+        false
+    }
+    if !in_remaining {
+        fail err(bad_msg)
+    }
+}
+
+pub fn format_die_roll_opening(rec: DieRollRecord) -> str {
+    "Your picture from the die roll (choosing is done and the studio has archived notes/concepts.md): ${rec.pick.text}"
+}
+
+pub fn load_validated_die_roll(path: str, count: u64, cut: u64) -> DieRollRecord needs { std.sys.Fs } fails { AtelierError } {
+    if count < 1 || cut >= count {
+        fail err("invalid die roll parameters: count=$count, cut=$cut")
+    }
+    let raw = read_text_or_fail(path)?
+    let rec = std.json.decode<DieRollRecord>(raw) catch {
+        _ => fail err("invalid saved die roll in $path: it needs $count concepts, $cut dropped numbers and a pick from the remaining ${count - cut}; no die was rolled again")
+    }
+    validate_die_roll_record(rec, count, cut) catch {
+        _ => fail err("invalid saved die roll in $path: it needs $count concepts, $cut dropped numbers and a pick from the remaining ${count - cut}; no die was rolled again")
+    }
+    rec
+}
+
+priv fn dr_join(dir: str, name: str) -> str {
+    if name.starts_with("/") { name.clone() }
+    else if dir.ends_with("/") { "$dir$name" }
+    else if dir.is_empty() { name.clone() }
+    else { "$dir/$name" }
+}
+
+priv fn dr_lexists(path: str) -> bool needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    st.is_ok()
+}
+
+priv fn dr_has_painted_chunks(studio: str) -> bool needs { std.sys.Fs } fails { AtelierError } {
+    for rel in ["paintings/lua/painting.lua", "out/easel/painting/committed.lua"] {
+        let p = dr_join(studio, rel)
+        let exists = std.sys.Fs.exists(p) ?? false
+        if exists {
+            let txt = read_text_or_fail(p)?
+            if count_lua_chunks(txt) > 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn dr_pretty_json(raw: str) -> str {
+    let formatted = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw.clone() }
+    "$formatted\n"
+}
+
+/// Atomically rolls `notes/concepts.md` in `studio` under an exclusive lock in `run_dir`,
+/// writes `run_dir/die_roll.json`, and archives `notes/concepts.md` to `run_dir/concepts.md`.
+/// Refuses existing `die_roll.json` or any painted chunks.
+pub fn roll_studio_concepts_file(studio: str, run_dir: str, count: u64, cut: u64) -> DieRollRecord needs { std.sys.Fs } fails { AtelierError } {
+    if count < 1 || cut >= count {
+        fail err("the cut must leave at least one candidate (count=$count, cut=$cut)")
+    }
+    std.sys.Fs.make_dir_all(run_dir) catch { e => fail io_err("mkdir $run_dir", e) }
+    let lock_path = dr_join(run_dir, ".die_roll.lock")
+    let lock_fd = std.sys.Fs.open(lock_path, .ReadWriteCreate) catch { e => fail io_err("open $lock_path", e) }
+    std.sys.Fs.lock(lock_fd, .Exclusive) catch { e => { std.sys.Fs.close_quiet(move lock_fd); fail io_err("lock $lock_path", e) } }
+
+    let res: Result<DieRollRecord, AtelierError> = try {
+        let record_path = dr_join(run_dir, "die_roll.json")
+        if dr_lexists(record_path) {
+            fail err("$record_path already exists; no die was rolled again")
+        }
+        if dr_has_painted_chunks(studio)? {
+            fail err("sitting 0 requires a pristine painting; no die was rolled")
+        }
+        let concepts_path = dr_join(studio, "notes/concepts.md")
+        let concepts_text = read_text_or_fail(concepts_path)?
+        let concepts = parse_concepts(concepts_text, count)?
+        let rec = roll_concepts(concepts, cut)?
+        validate_die_roll_record(rec, count, cut)?
+        let json_text = dr_pretty_json(std.json.encode(rec))
+        write_text_atomic(record_path, json_text)?
+        let archived = dr_join(run_dir, "concepts.md")
+        let mv: Result<(), std.sys.IoError> = try std.sys.Fs.rename(concepts_path, archived)
+        if mv is .Err(_) {
+            // Cross-filesystem fallback: atomic write then unlink original.
+            write_text_atomic(archived, concepts_text)?
+            std.sys.Fs.remove(concepts_path) catch { e => fail io_err("remove $concepts_path", e) }
+        }
+        rec
+    }
+    std.sys.Fs.close_quiet(move lock_fd)
+    res?
+}
+
+priv fn dr_parse_u64_flag(flag: str, val: str) -> u64 fails { AtelierError } {
+    std.num.parse_u64(val) catch { _ => fail err("invalid integer for $flag: '$val'") }
+}
+
+/// CLI entrypoint for `atelier die-roll`:
+///   die-roll message
+///   die-roll retry [--count 10]
+///   die-roll roll <studio> --run-dir <dir> [--count 10 --cut 4]
+///   die-roll verify <die_roll.json> [--count 10 --cut 4]
+pub fn cmd_die_roll(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { AtelierError } {
+    if args.is_empty() {
+        fail err("usage: atelier die-roll <message|retry|roll|verify> ...")
+    }
+    let sub = args[0]
+    if sub == "message" {
+        if args.len() != 1 { fail err("usage: atelier die-roll message") }
+        say("$SITTING_ZERO_MSG\n")
+        return
+    }
+    if sub == "retry" {
+        let count: u64 = 10
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--count" && i + 1 < args.len() {
+                count = dr_parse_u64_flag("--count", args[i + 1])?
+                i += 2
+            } else {
+                fail err("unknown argument for die-roll retry: '${args[i]}'")
+            }
+        }
+        say("${die_roll_retry_msg(count)}\n")
+        return
+    }
+    if sub == "roll" {
+        let studio = ""
+        let run_dir = ""
+        let count: u64 = 10
+        let cut: u64 = 4
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--run-dir" && i + 1 < args.len() {
+                run_dir = args[i + 1].clone()
+                i += 2
+            } else if a == "--count" && i + 1 < args.len() {
+                count = dr_parse_u64_flag("--count", args[i + 1])?
+                i += 2
+            } else if a == "--cut" && i + 1 < args.len() {
+                cut = dr_parse_u64_flag("--cut", args[i + 1])?
+                i += 2
+            } else if !a.starts_with("-") && studio.is_empty() {
+                studio = a.clone()
+                i += 1
+            } else {
+                fail err("unexpected argument for die-roll roll: '$a'")
+            }
+        }
+        if studio.is_empty() || run_dir.is_empty() {
+            fail err("usage: atelier die-roll roll <studio> --run-dir <dir> [--count 10 --cut 4]")
+        }
+        let rec = roll_studio_concepts_file(studio, run_dir, count, cut)?
+        say("${format_die_roll_opening(rec)}\n")
+        return
+    }
+    if sub == "verify" {
+        let path = ""
+        let count: u64 = 10
+        let cut: u64 = 4
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--count" && i + 1 < args.len() {
+                count = dr_parse_u64_flag("--count", args[i + 1])?
+                i += 2
+            } else if a == "--cut" && i + 1 < args.len() {
+                cut = dr_parse_u64_flag("--cut", args[i + 1])?
+                i += 2
+            } else if !a.starts_with("-") && path.is_empty() {
+                path = a.clone()
+                i += 1
+            } else {
+                fail err("unexpected argument for die-roll verify: '$a'")
+            }
+        }
+        if path.is_empty() {
+            fail err("usage: atelier die-roll verify <die_roll.json> [--count 10 --cut 4]")
+        }
+        let rec = load_validated_die_roll(path, count, cut)?
+        say("${format_die_roll_opening(rec)}\n")
+        return
+    }
+    fail err("unknown die-roll subcommand '$sub' (expected message, retry, roll, or verify)")
+}

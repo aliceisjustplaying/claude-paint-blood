@@ -1,0 +1,563 @@
+/// The run's direct inbox and delivery log, committed together under an exclusive lock
+/// via durable atomic replacement, plus `tell-painter` studio pointer resolution.
+namespace atelier
+
+pub const INBOX_FILENAME: str = "painter-inbox.json"
+
+priv const ib_LOCK_FILENAME: str = "painter-inbox.lock"
+priv const ib_FRAMING: str = "A message from the person who runs this studio:"
+
+priv fn ib_format_utc(ts: std.time.Timestamp) -> str {
+    let s = std.time.format_rfc3339(ts)
+    if s.ends_with("Z") { "${s[..s.len() - 1]}+00:00" } else { s }
+}
+
+priv fn ib_timestamp() -> str needs { std.sys.Clock } {
+    ib_format_utc(std.sys.Clock.wall())
+}
+
+priv fn ib_timestamp_from_ms(val: std.json.Value, fallback: str) -> str {
+    if val.as_i64() is .Some(ms) {
+        if ms >= -9_000_000_000_000 && ms <= 9_000_000_000_000 {
+            return ib_format_utc(std.time.Timestamp { ns: ms * 1_000_000 })
+        }
+    }
+    if val.as_f64() is .Some(ms_f) {
+        if ms_f.is_finite() && ms_f >= -9.0e12 && ms_f <= 9.0e12 {
+            return ib_format_utc(std.time.Timestamp { ns: (ms_f * 1_000_000.0).round().to_i64() })
+        }
+    }
+    fallback.clone()
+}
+
+priv fn ib_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+priv fn ib_take_chars(s: str, max_chars: u64) -> str {
+    let byte_end: u64 = 0
+    let seen: u64 = 0
+    while byte_end < s.len() && seen < max_chars {
+        let d = std.text.decode_char(s, byte_end)
+        byte_end += d.len
+        seen += 1
+    }
+    s[..byte_end].clone()
+}
+
+/// Process start timestamp via `ps -o lstart= -p <pid>` under `LC_ALL=C TZ=UTC`.
+priv fn ib_process_start(pid: u64) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("env")
+    cmd.args = ["LC_ALL=C", "TZ=UTC", "ps", "-o", "lstart=", "-p", "$pid"]
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    out.stdout.trim()
+}
+
+// ---- JSON object helpers ----
+
+priv fn ib_obj_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r: Result<std.json.Value, std.NotFound> = try obj.get(key)
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn ib_obj_has(obj: std.json.Value, key: str) -> bool {
+    obj.get_view(key).is_some()
+}
+
+priv fn ib_obj_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+priv fn ib_obj_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+}
+
+priv fn ib_obj_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = obj else { return obj.clone() }
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    let replaced = false
+    let i: u64 = 0
+    while i < keys.len() && i < values.len() {
+        let k = keys.get(i).clone()
+        if k == key {
+            ks.push(k)
+            vs.push(val.clone())
+            replaced = true
+        } else {
+            ks.push(k)
+            vs.push(values.get(i).clone())
+        }
+        i += 1
+    }
+    if !replaced {
+        ks.push(key.clone())
+        vs.push(val.clone())
+    }
+    std.json.Value.Object { keys: ks.items, values: vs.items }
+}
+
+priv fn ib_obj_remove(obj: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = obj else { return obj.clone() }
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < keys.len() && i < values.len() {
+        let k = keys.get(i).clone()
+        if k != key {
+            ks.push(k)
+            vs.push(values.get(i).clone())
+        }
+        i += 1
+    }
+    std.json.Value.Object { keys: ks.items, values: vs.items }
+}
+
+priv fn ib_framed(messages: [std.json.Value]) -> str {
+    let parts: Vec<str> = []
+    for m in messages {
+        let txt = ib_obj_str(m, "text") ?? ""
+        parts.push("$ib_FRAMING\n\n$txt\n\nEnd of message.")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn ib_encode_log(messages: [std.json.Value]) -> str {
+    let items: Vec<std.json.Value> = []
+    for m in messages { items.push(m.clone()) }
+    let arr = std.json.Value.List { items: items.items }
+    let pretty = std.json.encode_pretty_with(arr, std.json.PrettyOptions { indent: 2 })
+    "$pretty\n"
+}
+
+priv fn ib_encode_summary(messages: [std.json.Value]) -> str {
+    let items: Vec<std.json.Value> = []
+    for m in messages {
+        let id = ib_obj_str(m, "id") ?? ""
+        let text = ib_obj_str(m, "text") ?? ""
+        let ks: Vec<str> = ["id", "text"]
+        let vs: Vec<std.json.Value> = [.Str { value: id }, .Str { value: text }]
+        items.push(.Object { keys: ks.items, values: vs.items })
+    }
+    (std.json.Value.List { items: items.items }).encode()
+}
+
+/// Write inbox JSON durably using `std.sys.AtomicFile` (temp + write + fsync + rename + dir fsync).
+priv fn ib_commit_atomic(path: str, text: str) needs { std.sys.Fs } fails { AtelierError } {
+    let bytes = std.bytes.of_str(text)
+    let af = std.sys.AtomicFile.create(path, 0o644) catch { e => fail io_err("create atomic $path", e) }
+    std.sys.AtomicFile.write_all(af, bytes.view_of()) catch { e => {
+        std.sys.AtomicFile.abort(move af)
+        fail io_err("write atomic $path", e)
+    } }
+    std.sys.AtomicFile.commit_durable(move af, .Stable) catch { e => fail io_err("commit atomic $path", e) }
+}
+
+priv fn ib_read_from_offset(fd: std.os.Fd, offset: u64) -> Vec<u8> needs { std.sys.Fs } fails { AtelierError } {
+    let buf = std.bytes.Bytes.new()
+    let pos = offset
+    loop {
+        let got = std.sys.Fs.read_at(fd, pos, 65536, mut buf) catch { e => fail io_err("read session log", e) }
+        if got == 0 { break }
+        pos += got
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn ib_split_bytes_lines(data: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && data[i] != '\n' && data[i] != '\r' { i += 1 }
+        out.push(data[start..i].to_vec())
+        if i < n {
+            if data[i] == '\r' && i + 1 < n && data[i + 1] == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+/// Check the session JSONL from `delivery.offset` for a persisted receipt of `message`.
+priv fn ib_witnessed(message: std.json.Value) -> Option<str> needs { std.sys.Fs } fails { AtelierError } {
+    let .Some(delivery) = ib_obj_get(message, "delivery") else { return .None }
+    let .Some(session_path) = ib_obj_str(delivery, "session") else { return .None }
+    let offset = ib_obj_u64(delivery, "offset") ?? 0
+    let attached_at = ib_obj_str(delivery, "attached_at") ?? ""
+    let msg_id = ib_obj_str(message, "id") ?? ""
+
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(session_path, .Read)
+    let fd = match move opened {
+        .Ok(f) => f
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail io_err("open $session_path", e)
+        }
+    }
+    let raw_res: Result<Vec<u8>, AtelierError> = try ib_read_from_offset(fd, offset)
+    let raw = match raw_res {
+        .Ok(b) => b
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+
+    let tool_call = ib_obj_get(delivery, "tool_call")
+    let is_null_tool_call = match tool_call {
+        .None => true
+        .Some(v) => v.is_null()
+    }
+    let tool_call_id = match tool_call {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let opening_chars = ib_obj_u64(delivery, "opening_chars") ?? 0
+    let opening_hash = ib_obj_str(delivery, "opening_hash") ?? ""
+
+    let lines = ib_split_bytes_lines(raw.view_of())
+    for line in lines {
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(line.view_of())
+        let .Ok(entry) = parsed else { continue }
+        let .Some(m) = ib_obj_get(entry, "message") else { continue }
+        if !m.is_object() { continue }
+        let role = ib_obj_str(m, "role") ?? ""
+
+        if is_null_tool_call {
+            let text = match ib_obj_get(m, "content") {
+                .Some(cv) => match cv {
+                    .Str { value } => value
+                    .List { items } => {
+                        let parts: Vec<str> = []
+                        let bi: u64 = 0
+                        while bi < items.len() {
+                            let blk = items.get(bi).clone()
+                            if ib_obj_str(blk, "type") == .Some("text") {
+                                parts.push(ib_obj_str(blk, "text") ?? "")
+                            }
+                            bi += 1
+                        }
+                        std.text.join(parts, "\n")
+                    }
+                    _ => "",
+                }
+                .None => "",
+            }
+            if role == "user" && sha256_str(ib_take_chars(text, opening_chars)) == opening_hash {
+                let _: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, .Stable)
+                std.sys.Fs.close_quiet(move fd)
+                let ts = match ib_obj_get(m, "timestamp") {
+                    .Some(tv) => ib_timestamp_from_ms(tv, attached_at)
+                    .None => attached_at
+                }
+                return .Some(ts)
+            }
+        } else if role == "toolResult" && ib_obj_str(m, "toolCallId") == .Some(tool_call_id.clone()) {
+            let found_id = false
+            if ib_obj_get(m, "details") is .Some(det) {
+                if ib_obj_get(det, "painterInbox") is .Some(pi_val) {
+                    if pi_val is .List { items } {
+                        let ii: u64 = 0
+                        while ii < items.len() {
+                            if items.get(ii).as_str() == .Some(msg_id.clone()) {
+                                found_id = true
+                                break
+                            }
+                            ii += 1
+                        }
+                    }
+                }
+            }
+            if found_id {
+                let _: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, .Stable)
+                std.sys.Fs.close_quiet(move fd)
+                let ts = match ib_obj_get(m, "timestamp") {
+                    .Some(tv) => ib_timestamp_from_ms(tv, attached_at)
+                    .None => attached_at
+                }
+                return .Some(ts)
+            }
+        }
+    }
+
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
+/// Reconcile in-flight attachments: commit witnessed receipts and release dead (or own) unpersisted ones.
+priv fn ib_reconcile(mut messages: Vec<std.json.Value>, receiver_pid: Option<u64>) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Process } fails { AtelierError } {
+    let released: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < messages.len() {
+        let msg = messages[i].clone()
+        let .Some(delivery) = ib_obj_get(msg, "delivery") else {
+            i += 1
+            continue
+        }
+        if ib_obj_str(delivery, "state") == .Some("delivered") {
+            i += 1
+            continue
+        }
+        // Check liveness BEFORE witnessing so a receipt written right before death is never lost.
+        let del_pid = ib_obj_u64(delivery, "pid") ?? 0
+        let del_start = ib_obj_str(delivery, "process_start") ?? ""
+        let alive = !del_start.is_empty() && ib_process_start(del_pid) == del_start
+        let delivered_at = ib_witnessed(msg)?
+        if delivered_at is .Some(ts) {
+            let d = ib_obj_set(delivery, "state", .Str { value: "delivered" })
+            d = ib_obj_set(d, "time", .Str { value: ts })
+            d = ib_obj_remove(d, "pid")
+            d = ib_obj_remove(d, "process_start")
+            d = ib_obj_remove(d, "offset")
+            d = ib_obj_remove(d, "opening_hash")
+            d = ib_obj_remove(d, "opening_chars")
+            messages[i] = ib_obj_set(msg, "delivery", d)
+            i += 1
+            continue
+        }
+        let same_receiver = match receiver_pid {
+            .Some(rpid) => del_pid == rpid
+            .None => false
+        }
+        if !alive || same_receiver {
+            let cleared = ib_obj_remove(msg, "delivery")
+            messages[i] = cleared.clone()
+            released.push(cleared)
+        }
+        i += 1
+    }
+    released
+}
+
+priv fn ib_open_lock(run_dir: str) -> std.os.Fd needs { std.sys.Fs } fails { AtelierError } {
+    let lock_path = std.path.join(run_dir, ib_LOCK_FILENAME)
+    let fd = std.sys.Fs.open(lock_path, .ReadWriteCreate) catch { e => fail io_err("open lock $lock_path", e) }
+    std.sys.Fs.lock(fd, .Exclusive) catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        fail io_err("lock $lock_path", e)
+    } }
+    fd
+}
+
+priv fn ib_load_messages(path: str) -> (Vec<std.json.Value>, bool) needs { std.sys.Fs } fails { AtelierError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err("exists $path", e) }
+    if !exists { return ([], false) }
+    let text = read_text_or_fail(path)?
+    let val = std.json.Value.parse(text) catch { e => fail err("invalid inbox JSON in $path: ${e.format()}") }
+    let .List { items } = val else { fail err("inbox JSON in $path must be an array") }
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items.get(i).clone())
+        i += 1
+    }
+    (out, true)
+}
+
+/// Append a message to `run_dir/painter-inbox.json` and return its JSON object string.
+pub fn inbox_send(run_dir: str, text: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AtelierError } {
+    if text.trim().is_empty() {
+        fail err("message is empty")
+    }
+    let id = random_uuid_v4()?
+    let ts = ib_timestamp()
+    let ks: Vec<str> = ["id", "timestamp", "text"]
+    let vs: Vec<std.json.Value> = [
+        .Str { value: id },
+        .Str { value: ts },
+        .Str { value: text.clone() },
+    ]
+    let message = std.json.Value.Object { keys: ks.items, values: vs.items }
+
+    let path = std.path.join(run_dir, INBOX_FILENAME)
+    let lock_fd = ib_open_lock(run_dir)?
+    let res: Result<str, AtelierError> = try {
+        let (messages, existed) = ib_load_messages(path)?
+        let before = ib_encode_log(messages.view_of())
+        let _ = ib_reconcile(mut messages, .None)?
+        messages.push(message.clone())
+        let after = ib_encode_log(messages.view_of())
+        if after != before || !existed {
+            ib_commit_atomic(path, after)?
+        }
+        message.encode()
+    }
+    std.sys.Fs.close_quiet(move lock_fd)
+    res?
+}
+
+/// Reconcile the inbox and (when `target_json` is `.Some`) attach pending messages to that receiver.
+/// Returns a JSON array string `[{"id": ..., "text": ...}, ...]`.
+pub fn inbox_receive(run_dir: str, target_json: Option<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AtelierError } {
+    let path = std.path.join(run_dir, INBOX_FILENAME)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return "[]"
+    }
+    let target: Option<std.json.Value> = match target_json {
+        .Some(raw) => {
+            let v = std.json.Value.parse(raw) catch { e => fail err("invalid target JSON: ${e.format()}") }
+            if !v.is_object() { fail err("target JSON must be an object") }
+            .Some(v)
+        }
+        .None => .None,
+    }
+
+    let lock_fd = ib_open_lock(run_dir)?
+    let res: Result<str, AtelierError> = try {
+        let (messages, existed) = ib_load_messages(path)?
+        let before = ib_encode_log(messages.view_of())
+        let _ = ib_reconcile(mut messages, .None)?
+        let pending: Vec<std.json.Value> = []
+        let pending_idx: Vec<u64> = []
+        if target is .Some(t) {
+            let i: u64 = 0
+            while i < messages.len() {
+                if !ib_obj_has(messages[i], "delivery") {
+                    pending.push(messages[i].clone())
+                    pending_idx.push(i)
+                }
+                i += 1
+            }
+            if !pending.is_empty() {
+                let .Some(session_path) = ib_obj_str(t, "session") else { fail err("target missing 'session'") }
+                let .Some(pid) = ib_obj_u64(t, "pid") else { fail err("target missing 'pid'") }
+                let pstart = ib_process_start(pid)
+                if pstart.is_empty() {
+                    fail err("inbox receiver is no longer running")
+                }
+                let offset: u64 = match (try std.sys.Fs.stat(session_path)) {
+                    .Ok(st) => st.len
+                    .Err(_) => 0
+                }
+                let del = ib_obj_set(t, "attached_at", .Str { value: ib_timestamp() })
+                del = ib_obj_set(del, "state", .Str { value: "attaching" })
+                del = ib_obj_set(del, "offset", std.json.Value.from_u64(offset))
+                del = ib_obj_set(del, "process_start", .Str { value: pstart })
+
+                let is_null_tc = match ib_obj_get(t, "tool_call") {
+                    .None => true
+                    .Some(v) => v.is_null()
+                }
+                if is_null_tc {
+                    let opening = ib_framed(pending.view_of())
+                    del = ib_obj_set(del, "opening_hash", .Str { value: sha256_str(opening) })
+                    del = ib_obj_set(del, "opening_chars", std.json.Value.from_u64(ib_char_count(opening)))
+                }
+                for idx in pending_idx {
+                    messages[idx] = ib_obj_set(messages[idx].clone(), "delivery", del.clone())
+                }
+            }
+        }
+        let after = ib_encode_log(messages.view_of())
+        if after != before || !existed {
+            ib_commit_atomic(path, after)?
+        }
+        ib_encode_summary(pending.view_of())
+    }
+    std.sys.Fs.close_quiet(move lock_fd)
+    res?
+}
+
+/// Settle attachments for `receiver_json` (`{"pid": ...}`), committing witnessed ones and releasing own unpersisted ones.
+/// Returns a JSON array string `[{"id": ..., "text": ...}, ...]` of released messages.
+pub fn inbox_settle(run_dir: str, receiver_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AtelierError } {
+    let path = std.path.join(run_dir, INBOX_FILENAME)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return "[]"
+    }
+    let rec = std.json.Value.parse(receiver_json) catch { e => fail err("invalid receiver JSON: ${e.format()}") }
+    let .Some(pid) = ib_obj_u64(rec, "pid") else { fail err("receiver JSON missing integer 'pid'") }
+
+    let lock_fd = ib_open_lock(run_dir)?
+    let res: Result<str, AtelierError> = try {
+        let (messages, existed) = ib_load_messages(path)?
+        let before = ib_encode_log(messages.view_of())
+        let released = ib_reconcile(mut messages, .Some(pid))?
+        let after = ib_encode_log(messages.view_of())
+        if after != before || !existed {
+            ib_commit_atomic(path, after)?
+        }
+        ib_encode_summary(released.view_of())
+    }
+    std.sys.Fs.close_quiet(move lock_fd)
+    res?
+}
+
+priv fn ib_resolve_strict(path: str) -> str needs { std.sys.Fs } fails { AtelierError } {
+    let resolved = std.sys.Fs.resolve(path) catch { e => fail io_err("resolve $path", e) }
+    let _ = std.sys.Fs.stat(resolved) catch { e => fail io_err("stat $resolved", e) }
+    resolved
+}
+
+/// CLI entrypoint: `inbox <send|receive|reconcile|settle> <run_dir> [<value>]`.
+pub fn cmd_inbox(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { AtelierError } {
+    if args.len() < 2 || args.len() > 3 {
+        fail err("usage: inbox <send|receive|reconcile|settle> <run_dir> [<value>]")
+    }
+    let op = args[0]
+    let run = ib_resolve_strict(args[1])?
+    let opt_val: Option<str> = if args.len() == 3 { .Some(args[2].clone()) } else { .None }
+
+    if op == "send" {
+        let out = inbox_send(run, opt_val ?? "")?
+        say("$out\n")
+    } else if op == "receive" || op == "reconcile" {
+        let out = inbox_receive(run, opt_val)?
+        say("$out\n")
+    } else if op == "settle" {
+        let .Some(rec) = opt_val else { fail err("inbox settle requires receiver JSON") }
+        let out = inbox_settle(run, rec)?
+        say("$out\n")
+    } else {
+        fail err("unknown inbox operation: $op (expected send, receive, reconcile, or settle)")
+    }
+}
+
+/// CLI entrypoint: `tell-painter <run_or_studio> <text>`.
+/// Resolves `.painter-run` pointer when given a studio directory, then queues the message via `inbox_send`.
+pub fn cmd_tell_painter(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    if args.len() != 2 {
+        fail err("usage: tell-painter <run_or_studio> <text>")
+    }
+    let raw_path = args[0]
+    let expanded = if raw_path == "~" {
+        std.sys.Env.var("HOME") ?? raw_path.clone()
+    } else if raw_path.starts_with("~/") {
+        match std.sys.Env.var("HOME") {
+            .Some(home) => "$home${raw_path[1..]}"
+            .None => raw_path.clone()
+        }
+    } else {
+        raw_path.clone()
+    }
+    let run = ib_resolve_strict(expanded)?
+    let pointer = std.path.join(run, ".painter-run")
+    if std.sys.Fs.exists(pointer) ?? false {
+        let target = read_text_or_fail(pointer)?.trim()
+        if target.is_empty() {
+            fail err("empty .painter-run pointer: $pointer")
+        }
+        run = ib_resolve_strict(target)?
+    }
+    let msg_json = inbox_send(run, args[1])?
+    let parsed = std.json.Value.parse(msg_json) catch { e => fail err("invalid message JSON: ${e.format()}") }
+    let id = ib_obj_str(parsed, "id") ?? ""
+    let ts = ib_obj_str(parsed, "timestamp") ?? ""
+    say("$id queued at $ts in ${std.path.join(run, INBOX_FILENAME)}\n")
+}

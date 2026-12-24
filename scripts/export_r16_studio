@@ -113,6 +113,7 @@ if [ ! -x "$built" ]; then
     rm -rf "$src"
     mkdir -p "$src"
     git -C "$repo" archive --format=tar "$branch" -- workspace.blood easel paint lua keep vendor scripts/build.sh | tar -x -C "$src"
+    sed -i.bak 's/, *"atelier"//' "$src/workspace.blood" && rm -f "$src/workspace.blood.bak"
     touch "$src/.extracted"
   fi
   unlock

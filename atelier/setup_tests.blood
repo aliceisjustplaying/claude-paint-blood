@@ -1,0 +1,545 @@
+/// Comprehensive tests for `profiles.blood`, `die_roll.blood`, and `setup.blood`.
+namespace atelier
+
+priv fn st_t_good_concepts(n: u64) -> str {
+    let parts: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 1
+    while i <= n {
+        parts.push("$i. Picture $i.\nEstimate: $i/100")
+        i += 1
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn st_t_join(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+priv const ST_T_MOCK_TUBE_TABLE: str = "| tube | pigment | hiding | stiffness | tinting strength | drying |\n|---|---|---|---|---|---|\n| lead white | PW1 | 0.82 | 0.50 | 0.40 | fast |\n| raw umber | PBr7 | 0.70 | 0.45 | 0.55 | fast |"
+
+priv fn st_t_mock_guide(table: str) -> str {
+    "# The easel\n\n| tool | what it does |\n|---|---|\n| `paint` | runs lua |\n| `finish_painting` | finishes |\n\n## Tubes\n\n$table\n\nDone.\n"
+}
+
+priv fn st_t_make_clean_studio(root: str, prof: StudioProfile, with_critic: bool, die_roll: bool) -> RunConfig needs { std.sys.Fs } fails { AtelierError } {
+    let studio = st_t_join(root, "paint-studio-a1b2c3")
+    let run_dir = st_t_join(root, "run")
+    std.sys.Fs.make_dir_all(st_t_join(studio, "bin")) catch { e => fail io_err("mkdir bin", e) }
+    std.sys.Fs.make_dir_all(st_t_join(studio, "notes/research")) catch { e => fail io_err("mkdir notes", e) }
+    std.sys.Fs.make_dir_all(st_t_join(studio, "paintings/lua")) catch { e => fail io_err("mkdir lua", e) }
+    std.sys.Fs.make_dir_all(run_dir) catch { e => fail io_err("mkdir run", e) }
+
+    let script = "#!/bin/sh\nif [ \"$$1\" = \"tubes\" ] && [ \"$$2\" = \"--markdown\" ]; then\n  cat <<'EOF'\n$ST_T_MOCK_TUBE_TABLE\nEOF\n  exit 0\nfi\nexit 1\n"
+    let sb = std.bytes.of_str(script)
+    write_atomic(st_t_join(studio, "bin/easel"), sb.view_of(), 0o755)?
+
+    let spec = profile_spec(prof)
+    if spec.expected_box is .Some(b) {
+        write_text_atomic(st_t_join(studio, "bin/box"), "$b\n")?
+    }
+    write_text_atomic(st_t_join(studio, "notes/easel_guide.md"), st_t_mock_guide(ST_T_MOCK_TUBE_TABLE))?
+    write_text_atomic(st_t_join(studio, "notes/journal.md"), "")?
+    write_text_atomic(st_t_join(studio, "notes/reference-library.json"), "{\"entries\":[]}\n")?
+
+    let dr_opt: Option<(u64, u64)> = if die_roll { .Some((10, 4)) } else { .None }
+    let brief = render_brief(BRIEF_TEMPLATE_V6A, spec, studio, with_critic, dr_opt)?
+    write_text_atomic(st_t_join(studio, "BRIEF.md"), brief)?
+
+    let council: Vec<str> = []
+    if with_critic {
+        for m in DEFAULT_COUNCIL { council.push(m.clone()) }
+    }
+    RunConfig {
+        studio,
+        source: root.clone(),
+        source_revision: "deadbeef",
+        run: run_dir,
+        profile: spec.name.clone(),
+        expected_box: spec.expected_box.clone(),
+        lane: "OPUS",
+        blood_threads: 4,
+        critic: with_critic,
+        die_roll,
+        die_roll_count: 10,
+        die_roll_cut: 4,
+        painter: "anthropic/claude-opus-5-6:xhigh",
+        critic_model: .None,
+        council,
+        tools: if with_critic { CANONICAL_TOOLS } else { CANONICAL_TOOLS_NO_CRITIC },
+    }
+}
+
+test "setup_profiles_and_render_brief_all_six" {
+    assert parse_profile("friedrich")? == .Friedrich
+    assert parse_profile("hopper")? == .Hopper
+    assert parse_profile("seurat")? == .Seurat
+    assert parse_profile("giverny")? == .Giverny
+    assert parse_profile("wet-on-wet")? == .WetOnWet
+    assert parse_profile("wet_on_wet")? == .WetOnWet
+    assert parse_profile("blank")? == .Blank
+    let bad: Result<StudioProfile, AtelierError> = try parse_profile("unknown")
+    assert bad.is_err()
+
+    assert CANONICAL_TOOLS == "$CANONICAL_TOOLS_NO_CRITIC,ask_critic"
+    for m in DEFAULT_COUNCIL {
+        let _ = parse_model_spec(m)?
+    }
+    assert PAINTER_MSG_V6A.starts_with("Your brief is in BRIEF.md in this folder.")
+    assert SITTING_MSG_V6A.contains("whether two campaigns or five")
+    assert FINISHING_MSG_V6A.contains("The critic looked at the painting")
+    assert FINISHING_MSG_COUNCIL_V6A.contains("The critics looked at the painting")
+    assert FINISHING_MSG_SELF_V6A.contains("Your last sitting ended without open passages")
+
+    let all: [StudioProfile; 6] = [.Friedrich, .Hopper, .Seurat, .Giverny, .WetOnWet, .Blank]
+    for p in all {
+        let spec = profile_spec(p)
+        assert spec.name == profile_name(p)
+        let brief = render_brief(BRIEF_TEMPLATE_V6A, spec, "/studios/paint-studio-001", true, .Some((10, 4)))?
+        assert !brief.contains("{OPENING}") && !brief.contains("{STUDIO}") && !brief.contains("{READING}")
+        assert brief.contains(spec.opening)
+        assert brief.contains("/studios/paint-studio-001")
+        assert brief.contains(REF_PARA)
+        assert brief.contains(CRITIC_PARA_3)
+        assert brief.contains("## Choosing the picture\nBefore you paint, write ten different pictures")
+        assert brief.contains("sets aside the four with the highest estimates, rolls a die among the other six")
+        let choose_at = brief.find("## Choosing the picture")?
+        let working_at = brief.find("## Working\n")?
+        assert choose_at < working_at
+
+        if p == .WetOnWet {
+            assert spec.wet_clock
+            assert spec.expected_box.is_none()
+            assert brief.contains("without calling `wait(minutes)` to dry layers")
+            assert !brief.contains("`wait(minutes)` lets it rest")
+            assert brief.contains("one open canvas day")
+        } else {
+            assert !spec.wet_clock
+            assert brief.contains("`wait(minutes)` lets it rest")
+        }
+        if p == .Blank {
+            assert spec.expected_box.is_none()
+        }
+
+        let brief_no_critic = render_brief(BRIEF_TEMPLATE_V6A, spec, "/studios/s2", false, .None)?
+        assert !brief_no_critic.contains(CRITIC_PARA_3)
+        assert !brief_no_critic.contains("## Choosing the picture")
+    }
+
+    // Exact byte-for-byte parity for 16-cut-10-d6 with `prepare_friedrich_studio`'s DIE_ROLL_SECTION.
+    let sec16 = render_choose_section(16, 10)
+    assert sec16 == "## Choosing the picture\nBefore you paint, write sixteen different pictures you could make from this brief in notes/concepts.md, numbered 1 to 16, each in a sentence or two. After each one, write your estimate of how many painters out of a hundred given this brief would make that picture. The studio sets aside the ten with the highest estimates, rolls a die among the other six, archives notes/concepts.md and tells you which picture is yours when painting starts. You make every decision from there, and the picture can develop wherever the painting takes it.\n\n"
+
+    // Bad template rejections.
+    let bad_tpl: Result<str, AtelierError> = try render_brief("no placeholders", profile_spec(.Friedrich), "/s", false, .None)
+    assert bad_tpl.is_err()
+    let bad_cut: Result<str, AtelierError> = try render_brief(BRIEF_TEMPLATE_V6A, profile_spec(.Friedrich), "/s", false, .Some((6, 6)))
+    assert bad_cut.is_err()
+}
+
+test "setup_parse_concepts_valid_and_invalid" {
+    // Valid 16 entries with `.` numbering and multiline picture text.
+    let good16 = st_t_good_concepts(16)
+    let multiline = good16.replace("Picture 1.", "A cowboy.\nA zombie.")
+    let parsed16 = parse_concepts(multiline, 16)?
+    assert parsed16.len() == 16
+    assert parsed16[0] == Concept { number: 1, text: "A cowboy.\nA zombie.", estimate: 1 }
+    assert parsed16[15] == Concept { number: 16, text: "Picture 16.", estimate: 16 }
+
+    // Valid 10 entries with `)` numbering, indentation, and boundary estimates 0 and 100.
+    let parts10: Vec<str> = []
+    let i: u64 = 1
+    while i <= 10 {
+        let est = if i == 1 { 0u64 } else if i == 10 { 100u64 } else { i * 5 }
+        let sep = if i % 2 == 0 { ")" } else { "." }
+        parts10.push("  $i$sep\tA quiet study $i.\n  Estimate: $est/100  ")
+        i += 1
+    }
+    let parsed10 = parse_concepts(std.text.join(parts10, "\n\n"), 10)?
+    assert parsed10.len() == 10
+    assert parsed10[0].estimate == 0 && parsed10[9].estimate == 100
+
+    // Invalid cases: every single one must fail.
+    let bad_cases: Vec<str> = [
+        good16.replace("Estimate: 4/100", ""),
+        good16.replace("4/100", "101/100"),
+        good16.replace("4/100", "4.5/100"),
+        good16.replace("4/100", "-1/100"),
+        good16.replace("4.", "3."),
+        "$good16\n\n17. Extra.\nEstimate: 1/100",
+        "Intro text before list.\n\n$good16",
+        good16.replace("Picture 4.", "Picture 4.\nEstimate: 3/100"),
+        good16.replace("Picture 4.", "Picture 4.\nestimate: 3/100"),
+        good16.replace("Picture 4.", "Picture 4.\n0. Sub item"),
+        good16.replace("Picture 4.", "Picture 4.\n2) Sub item"),
+        good16.replace("Picture 4.\nEstimate: 4/100", "Estimate: 4/100"),
+    ]
+    for tc in bad_cases {
+        let r: Result<Vec<Concept>, AtelierError> = try parse_concepts(tc, 16)
+        assert r.is_err()
+    }
+    // Wrong count (15 entries when 16 expected).
+    let fifteen = st_t_good_concepts(15)
+    let r15: Result<Vec<Concept>, AtelierError> = try parse_concepts(fifteen, 16)
+    assert r15.is_err()
+    let r0: Result<Vec<Concept>, AtelierError> = try parse_concepts(fifteen, 0)
+    assert r0.is_err()
+}
+
+test "setup_roll_concepts_tie_break_and_validation" {
+    provide { std.sys.Host } {
+        let concepts16 = parse_concepts(st_t_good_concepts(16), 16)?
+        let rec16 = roll_concepts(concepts16, 10)?
+        assert rec16.dropped == [16u64, 15, 14, 13, 12, 11, 10, 9, 8, 7]
+        assert rec16.pick.number >= 1 && rec16.pick.number <= 6
+        validate_die_roll_record(rec16, 16, 10)?
+
+        // Exact opening format check.
+        let open_msg = format_die_roll_opening(rec16)
+        assert open_msg == "Your picture from the die roll (choosing is done and the studio has archived notes/concepts.md): ${rec16.pick.text}"
+
+        // 10-cut-4-d6 check.
+        let concepts10 = parse_concepts(st_t_good_concepts(10), 10)?
+        let rec10 = roll_concepts(concepts10, 4)?
+        assert rec10.dropped == [10u64, 9, 8, 7]
+        assert rec10.pick.number >= 1 && rec10.pick.number <= 6
+        validate_die_roll_record(rec10, 10, 4)?
+
+        // Ties: lower number dropped first (-estimate, number).
+        let tied: Vec<Concept> = []
+        let i: u64 = 1
+        while i <= 16 {
+            tied.push(Concept { number: i, text: "Picture $i.", estimate: 10 })
+            i += 1
+        }
+        let rec_tied = roll_concepts(tied, 10)?
+        assert rec_tied.dropped == [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert rec_tied.pick.number >= 11 && rec_tied.pick.number <= 16
+        validate_die_roll_record(rec_tied, 16, 10)?
+
+        // cut = 0 allowed.
+        let rec_zero = roll_concepts(concepts10, 0)?
+        assert rec_zero.dropped.is_empty()
+        validate_die_roll_record(rec_zero, 10, 0)?
+
+        // cut >= len rejected.
+        let bad_roll: Result<DieRollRecord, AtelierError> = try roll_concepts(concepts10, 10)
+        assert bad_roll.is_err()
+
+        // Tampered records rejected by validate_die_roll_record.
+        let bad_dropped = DieRollRecord { concepts: rec16.concepts.clone(), dropped: [], pick: rec16.pick.clone() }
+        let r_bd: Result<(), AtelierError> = try validate_die_roll_record(bad_dropped, 16, 10)
+        assert r_bd.is_err()
+
+        let out_of_pool = DieRollRecord { concepts: rec16.concepts.clone(), dropped: rec16.dropped.clone(), pick: concepts16[15].clone() }
+        let r_oop: Result<(), AtelierError> = try validate_die_roll_record(out_of_pool, 16, 10)
+        assert r_oop.is_err()
+
+        let edited_pick = DieRollRecord {
+            concepts: rec16.concepts.clone(),
+            dropped: rec16.dropped.clone(),
+            pick: Concept { number: rec16.pick.number, text: "Tampered text.", estimate: rec16.pick.estimate },
+        }
+        let r_ep: Result<(), AtelierError> = try validate_die_roll_record(edited_pick, 16, 10)
+        assert r_ep.is_err()
+
+        let bad_est_concepts = rec16.concepts.clone()
+        bad_est_concepts[0] = Concept { number: 1, text: "Picture 1.", estimate: 101 }
+        let bad_est = DieRollRecord { concepts: bad_est_concepts, dropped: rec16.dropped.clone(), pick: rec16.pick.clone() }
+        let r_be: Result<(), AtelierError> = try validate_die_roll_record(bad_est, 16, 10)
+        assert r_be.is_err()
+    }
+}
+
+test "setup_roll_studio_concepts_file_lifecycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-dr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let studio = st_t_join(root, "studio")
+        let run_dir = st_t_join(root, "run")
+        let raw = st_t_good_concepts(10)
+        write_text_atomic(st_t_join(studio, "notes/concepts.md"), raw)?
+
+        let rec = roll_studio_concepts_file(studio, run_dir, 10, 4)?
+        assert rec.dropped == [10u64, 9, 8, 7]
+        assert rec.pick.number >= 1 && rec.pick.number <= 6
+        assert !(std.sys.Fs.exists(st_t_join(studio, "notes/concepts.md")) ?? false)
+        assert read_text_or_fail(st_t_join(run_dir, "concepts.md"))? == raw
+
+        let loaded = load_validated_die_roll(st_t_join(run_dir, "die_roll.json"), 10, 4)?
+        assert loaded == rec
+
+        // Second roll refuses existing die_roll.json.
+        write_text_atomic(st_t_join(studio, "notes/concepts.md"), raw)?
+        let again: Result<DieRollRecord, AtelierError> = try roll_studio_concepts_file(studio, run_dir, 10, 4)
+        assert again.is_err()
+
+        // Invalid JSON in die_roll.json fails closed.
+        let bad_json_path = st_t_join(root, "bad_die_roll.json")
+        write_text_atomic(bad_json_path, "not JSON")?
+        let r_bad: Result<DieRollRecord, AtelierError> = try load_validated_die_roll(bad_json_path, 10, 4)
+        assert r_bad.is_err()
+
+        // Painted chunk refuses sitting 0 roll.
+        let studio2 = st_t_join(root, "studio2")
+        let run2 = st_t_join(root, "run2")
+        write_text_atomic(st_t_join(studio2, "notes/concepts.md"), raw)?
+        write_text_atomic(st_t_join(studio2, "paintings/lua/painting.lua"), "--@ chunk 1\nmark\n")?
+        let painted: Result<DieRollRecord, AtelierError> = try roll_studio_concepts_file(studio2, run2, 10, 4)
+        assert painted.is_err()
+    }
+}
+
+test "setup_parse_model_spec_and_insert_critic_guide" {
+    let (p1, m1, t1) = parse_model_spec("anthropic/claude-opus-5-6:xhigh")?
+    assert p1 == "anthropic" && m1 == "claude-opus-5-6" && t1 == "xhigh"
+
+    let (p2, m2, t2) = parse_model_spec("together/deepseek-ai/DeepSeek-V4.1-Flash-1017:high")?
+    assert p2 == "together" && m2 == "deepseek-ai/DeepSeek-V4.1-Flash-1017" && t2 == "high"
+
+    for bad in ["", "noslash:high", "provider/nocolon", "/model:high", "provider/:high", "provider/model:", "a/b c:high"] {
+        let r: Result<(str, str, str), AtelierError> = try parse_model_spec(bad)
+        assert r.is_err()
+    }
+
+    let g = st_t_mock_guide(ST_T_MOCK_TUBE_TABLE)
+    let updated = insert_ask_critic_in_guide(g, "Ask the critic now.")?
+    assert updated.contains("| `finish_painting` | finishes |\n| `ask_critic` | Ask the critic now. |\n\n## Tubes")
+    // Idempotent second call.
+    assert insert_ask_critic_in_guide(updated, "Ask the critic now.")? == updated
+    let bad_g: Result<str, AtelierError> = try insert_ask_critic_in_guide("# No table here\n", "desc")
+    assert bad_g.is_err()
+}
+
+test "setup_check_studio_ready_hardened" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-check")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = st_t_make_clean_studio(tmp.path(), .Friedrich, true, true)?
+
+        // Clean studio passes and emits structured JSON summary.
+        let report_json = check_studio_ready(cfg)?
+        let summary = std.json.decode<StudioCheckSummary>(report_json) catch { _ => fail err("decode summary") }
+        assert summary.ok && summary.profile == "friedrich" && summary.tube_count == 2 && summary.journal_empty && !summary.die_roll_verified
+
+        // Missing tool in cfg.tools fails.
+        let bad_tools = RunConfig { tools: "paint,look,note", ..cfg.clone() }
+        let r_tools: Result<str, AtelierError> = try check_studio_ready(bad_tools)
+        assert r_tools.is_err()
+
+        // Critic=false with ask_critic in tools fails.
+        let bad_no_critic = RunConfig { critic: false, council: [], tools: CANONICAL_TOOLS, ..cfg.clone() }
+        let r_nc: Result<str, AtelierError> = try check_studio_ready(bad_no_critic)
+        assert r_nc.is_err()
+
+        // Leftover notes/concepts.md fails.
+        let concepts_p = st_t_join(cfg.studio, "notes/concepts.md")
+        write_text_atomic(concepts_p, st_t_good_concepts(10))?
+        let r_concepts: Result<str, AtelierError> = try check_studio_ready(cfg)
+        assert r_concepts.is_err()
+        std.sys.Fs.remove(concepts_p)?
+
+        // Non-empty notes/journal.md fails require_pristine=true, passes require_pristine=false.
+        let journal_p = st_t_join(cfg.studio, "notes/journal.md")
+        write_text_atomic(journal_p, "- day 1, 09:00: started\n")?
+        let r_dirty: Result<str, AtelierError> = try check_studio_ready(cfg)
+        assert r_dirty.is_err()
+        let allowed_dirty = check_studio_ready_with(cfg, false)?
+        let s_dirty = std.json.decode<StudioCheckSummary>(allowed_dirty) catch { _ => fail err("decode dirty summary") }
+        assert s_dirty.ok && !s_dirty.journal_empty
+        write_text_atomic(journal_p, "")?
+
+        // Tube table mismatch fails.
+        let guide_p = st_t_join(cfg.studio, "notes/easel_guide.md")
+        let orig_guide = read_text_or_fail(guide_p)?
+        write_text_atomic(guide_p, st_t_mock_guide("| tube | pigment | hiding | stiffness | tinting strength | drying |\n|---|---|---|---|---|---|\n| wrong tube | PW1 | 0.82 | 0.50 | 0.40 | fast |"))?
+        let r_tubes: Result<str, AtelierError> = try check_studio_ready(cfg)
+        assert r_tubes.is_err()
+        write_text_atomic(guide_p, orig_guide)?
+
+        // Corrupted die_roll.json fails; valid die_roll.json passes with die_roll_verified=true.
+        let dr_p = st_t_join(cfg.run, "die_roll.json")
+        write_text_atomic(dr_p, "{\"broken\":true}")?
+        let r_bad_dr: Result<str, AtelierError> = try check_studio_ready(cfg)
+        assert r_bad_dr.is_err()
+        let valid_rec = roll_concepts(parse_concepts(st_t_good_concepts(10), 10)?, 4)?
+        write_text_atomic(dr_p, "${std.json.encode(valid_rec)}\n")?
+        let ok_dr = check_studio_ready(cfg)?
+        let s_dr = std.json.decode<StudioCheckSummary>(ok_dr) catch { _ => fail err("decode dr summary") }
+        assert s_dr.ok && s_dr.die_roll_verified && s_dr.die_roll_pick == .Some(valid_rec.pick.number)
+
+        // Blank profile refuses bin/box if present.
+        let tmp2 = std.r#test.TempDir.with_prefix("atelier-blank")?
+        defer std.r#test.TempDir.close_quiet(move tmp2)
+        let blank_cfg = st_t_make_clean_studio(tmp2.path(), .Blank, false, false)?
+        let _ = check_studio_ready(blank_cfg)?
+        write_text_atomic(st_t_join(blank_cfg.studio, "bin/box"), "friedrich\n")?
+        let r_box: Result<str, AtelierError> = try check_studio_ready(blank_cfg)
+        assert r_box.is_err()
+    }
+}
+
+test "setup_launchd_plist_and_mcp_registration" {
+    // Launchd XML escaping + env omission vs inclusion + KeepAlive.
+    let plist_no_env = render_launchd_plist(
+        "art.stillwet.<test>&\"1\"",
+        ["/usr/bin/env", "a&b", "<c>"],
+        "/tmp/dir's & work",
+        [],
+        "/tmp/out&1.log",
+        "/tmp/err<2>.log",
+        true,
+    )
+    assert plist_no_env.contains("<string>art.stillwet.&lt;test&gt;&amp;&quot;1&quot;</string>")
+    assert plist_no_env.contains("<string>a&amp;b</string>")
+    assert plist_no_env.contains("<string>&lt;c&gt;</string>")
+    assert plist_no_env.contains("<string>/tmp/dir&apos;s &amp; work</string>")
+    assert !plist_no_env.contains("EnvironmentVariables")
+    assert plist_no_env.contains("<key>KeepAlive</key>\n  <true/>")
+    assert plist_no_env.contains("<key>ThrottleInterval</key>\n  <integer>15</integer>")
+
+    let plist_with_env = render_launchd_plist(
+        "art.stillwet.painter",
+        ["/bin/atelier", "run"],
+        "/tmp/work",
+        [("BLOOD_THREADS", "4"), ("TAG", "a<b&c")],
+        "/tmp/out.log",
+        "/tmp/err.log",
+        false,
+    )
+    assert plist_with_env.contains("<key>EnvironmentVariables</key>")
+    assert plist_with_env.contains("<key>BLOOD_THREADS</key>\n    <string>4</string>")
+    assert plist_with_env.contains("<key>TAG</key>\n    <string>a&lt;b&amp;c</string>")
+    assert plist_with_env.contains("<key>KeepAlive</key>\n  <false/>")
+    assert !plist_with_env.contains("ThrottleInterval")
+
+    // Systemd unit quoting.
+    let unit = render_systemd_unit("art.stillwet.http", [r#"/path to/uv $literal%h"#, r#"$HOME"#, "100% \"q\""], "/tmp/w%d", "/tmp/o%d.log", "/tmp/e.log", true)
+    assert unit.contains(r#"ExecStart="/path to/uv $literal%%h" "$$HOME" "100%% \"q\"""#)
+    assert unit.contains("WorkingDirectory=/tmp/w%%d")
+    assert unit.contains("Restart=always\nRestartSec=15")
+
+    // MCP registration: latest URL extraction and bad secret-name rejection.
+    let log = "2026-12-24 INF | https://old-url-1.trycloudflare.com |\n2026-12-24 INF | https://new-url-2.trycloudflare.com |\n"
+    let reg = render_mcp_registration(log, "EASEL_MCP_AUTHORIZATION")?
+    assert reg.contains("\"url\": \"https://new-url-2.trycloudflare.com/mcp\"")
+    assert !reg.contains("old-url-1")
+    assert reg.contains("\"credential_header:Authorization\"")
+    assert reg.contains("\"project_env\": \"EASEL_MCP_AUTHORIZATION\"")
+    assert reg.contains("\"server_key\": \"easel-remote\"")
+
+    // Missing URL, broken boundary, multi-label subdomain, and bad secret names all fail.
+    let r_none: Result<str, AtelierError> = try render_mcp_registration("no tunnel url here", "EASEL_MCP_AUTHORIZATION")
+    assert r_none.is_err()
+    let r_word: Result<str, AtelierError> = try render_mcp_registration("https://bad-host.trycloudflare.comx", "EASEL_MCP_AUTHORIZATION")
+    assert r_word.is_err()
+    let r_sub: Result<str, AtelierError> = try render_mcp_registration("https://a.b.trycloudflare.com", "EASEL_MCP_AUTHORIZATION")
+    assert r_sub.is_err()
+    for bad_sec in ["", "1LEADING", "BAD-DASH", "HAS SPACE", r#"BAD$NAME"#] {
+        let r_sec: Result<str, AtelierError> = try render_mcp_registration(log, bad_sec)
+        assert r_sec.is_err()
+    }
+}
+
+test "setup_prepare_studio_end_to_end_and_refusals" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-prep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let studio = st_t_join(root, "paint-studio-cafe01")
+        let runner = st_t_join(root, "runner")
+        let run_dir = st_t_join(runner, "run")
+        std.sys.Fs.make_dir_all(st_t_join(studio, "bin"))?
+        std.sys.Fs.make_dir_all(st_t_join(studio, "notes/research"))?
+        std.sys.Fs.make_dir_all(st_t_join(studio, "paintings/lua"))?
+
+        let script = "#!/bin/sh\nif [ \"$$1\" = \"tubes\" ] && [ \"$$2\" = \"--markdown\" ]; then\n  cat <<'EOF'\n$ST_T_MOCK_TUBE_TABLE\nEOF\n  exit 0\nfi\nexit 1\n"
+        let sb = std.bytes.of_str(script)
+        write_atomic(st_t_join(studio, "bin/easel"), sb.view_of(), 0o755)?
+        write_text_atomic(st_t_join(studio, "bin/box"), "seurat\n")?
+        write_text_atomic(st_t_join(studio, "notes/easel_guide.md"), st_t_mock_guide(ST_T_MOCK_TUBE_TABLE))?
+        write_text_atomic(st_t_join(studio, "notes/journal.md"), "")?
+        write_text_atomic(st_t_join(studio, "notes/reference-library.json"), "{\"entries\":[]}\n")?
+
+        let council: Vec<str> = []
+        for m in DEFAULT_COUNCIL { council.push(m.clone()) }
+        let cfg = RunConfig {
+            studio: studio.clone(),
+            source: root.clone(),
+            source_revision: "abc123",
+            run: run_dir.clone(),
+            profile: "seurat",
+            expected_box: .Some("seurat"),
+            lane: "OPUS",
+            blood_threads: 4,
+            critic: true,
+            die_roll: true,
+            die_roll_count: 10,
+            die_roll_cut: 4,
+            painter: "anthropic/claude-opus-5-6:xhigh",
+            critic_model: .None,
+            council,
+            tools: CANONICAL_TOOLS,
+        }
+
+        // Retired reading blocks preparation before writing BRIEF.md.
+        let retired = st_t_join(studio, "notes/research/trees.md")
+        write_text_atomic(retired, "retired\n")?
+        let r_ret: Result<RunConfig, AtelierError> = try prepare_studio(cfg, runner, .Some("notes\n"), .None, .None)
+        assert r_ret.is_err()
+        assert !(std.sys.Fs.exists(st_t_join(studio, "BRIEF.md")) ?? false)
+        std.sys.Fs.remove(retired)?
+
+        // Clean preparation succeeds, strips sources from studio_notes.md, writes BRIEF.md, ask_critic in guide, and run-config.json.
+        let out_cfg = prepare_studio(cfg, runner, .Some("Studio notes body [BAS].\n\n## Sources\n- [BAS] Ref\n"), .None, .None)?
+        assert out_cfg == cfg
+        let brief = read_text_or_fail(st_t_join(studio, "BRIEF.md"))?
+        assert brief.contains("Georges Seurat")
+        assert brief.contains("## Choosing the picture")
+        assert brief.contains(CRITIC_PARA_3)
+        assert read_text_or_fail(st_t_join(studio, "notes/studio_notes.md"))? == "Studio notes body.\n"
+        assert read_text_or_fail(st_t_join(studio, "notes/easel_guide.md"))?.contains("| `ask_critic` |")
+        let saved_cfg = std.json.decode<RunConfig>(read_text_or_fail(st_t_join(runner, "run-config.json"))?) catch { _ => fail err("decode run-config") }
+        assert saved_cfg == cfg
+
+        // Second preparation refuses because BRIEF.md already exists.
+        let r_dup: Result<RunConfig, AtelierError> = try prepare_studio(cfg, runner, .None, .None, .None)
+        assert r_dup.is_err()
+    }
+}
+
+test "setup_die_roll_json_type_safety_and_crlf" {
+    provide { std.sys.Host } {
+        // CRLF input and leading-zero estimate (01/100) match Python parse_concepts; 4-digit (0001/100) rejected.
+        let crlf_parts: Vec<str> = []
+        let i: u64 = 1
+        while i <= 10 {
+            let est_s = if i == 1 { "01" } else { "$i" }
+            crlf_parts.push("$i. Picture $i.\r\nEstimate: $est_s/100")
+            i += 1
+        }
+        let parsed = parse_concepts(std.text.join(crlf_parts, "\r\n\r\n"), 10)?
+        assert parsed.len() == 10 && parsed[0].estimate == 1
+        let bad_four_digits = st_t_good_concepts(10).replace("Estimate: 1/100", "Estimate: 0001/100")
+        let r4: Result<Vec<Concept>, AtelierError> = try parse_concepts(bad_four_digits, 10)
+        assert r4.is_err()
+
+        // JSON payloads with boolean/null/array types all rejected by load_validated_die_roll.
+        let tmp = std.r#test.TempDir.with_prefix("atelier-dr-types")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bad_payloads = [
+            "[]",
+            "null",
+            "{\"concepts\":[],\"dropped\":null,\"pick\":{\"number\":1,\"text\":\"x\",\"estimate\":1}}",
+            "{\"concepts\":[{\"number\":true,\"text\":\"x\",\"estimate\":1}],\"dropped\":[],\"pick\":{\"number\":1,\"text\":\"x\",\"estimate\":1}}",
+        ]
+        let k: u64 = 0
+        for p in bad_payloads {
+            let fp = st_t_join(tmp.path(), "bad_$k.json")
+            write_text_atomic(fp, p)?
+            let r: Result<DieRollRecord, AtelierError> = try load_validated_die_roll(fp, 10, 4)
+            assert r.is_err()
+            k += 1
+        }
+    }
+}

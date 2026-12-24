@@ -1,0 +1,575 @@
+/// Verification runner (`atelier verify`) replacing `tools/verify` in pure Blood.
+namespace atelier
+
+@derive(Eq, Show)
+pub struct VerifySummary {
+    pub total: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub failures: Vec<str>,
+}
+
+const vf_OFF: u8 = 16
+const vf_SHARE_OFF: f64 = 0.02
+const vf_PSNR: f64 = 34.0
+
+priv struct vf_Case {
+    name: str,
+    source: str,
+    width: u64,
+    is_probe: bool,
+    check_threads: bool,
+}
+
+priv struct vf_RunResult {
+    exit: i64,
+    said: str,
+    why: str,
+}
+
+// ── Path & FS helpers ───────────────────────────────────────────────────────
+
+priv fn vf_join(dir: str, child: str) -> str {
+    if child.starts_with("/") { return child.clone() }
+    if dir.is_empty() { return child.clone() }
+    if dir.ends_with("/") { return "$dir$child" }
+    "$dir/$child"
+}
+
+priv fn vf_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .File } else { false }
+}
+
+priv fn vf_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .Dir } else { false }
+}
+
+priv fn vf_stem(filename: str) -> str {
+    if filename.ends_with(".lua") { filename[..filename.len() - 4].clone() } else { filename.clone() }
+}
+
+priv fn vf_list_lua_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !vf_is_dir(dir) { return out }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.name.ends_with(".lua") {
+            out.push(e.name.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn vf_collect_cases_recursive(base: str, prefix: str, mut out: Vec<vf_Case>) needs { std.sys.Fs } fails { AtelierError } {
+    if !vf_is_dir(base) { return }
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let full = vf_join(base, name)
+        if vf_is_dir(full) {
+            let sub = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+            vf_collect_cases_recursive(full, sub, mut out)?
+        } else if name.ends_with(".lua") {
+            let st = vf_stem(name)
+            let case_name = if prefix.is_empty() { "cases/$st" } else { "cases/$prefix/$st" }
+            let src = read_text_or_fail(full)?
+            out.push(vf_Case {
+                name: case_name,
+                source: src,
+                width: 96,
+                is_probe: false,
+                check_threads: true,
+            })
+        }
+    }
+}
+
+priv fn vf_historical(text: str, stem: str) -> str {
+    let marker = "--@ chunk 1\n"
+    let split_idx = text.find(marker) catch { std.NotFound { .. } => return text.clone() }
+    let head = text[..split_idx].clone()
+    let body = text[split_idx..].clone()
+    let keep_paper = stem.starts_with("13") || stem.starts_with("14")
+    let kept = ""
+    for line in head.lines() {
+        let keep = !line.starts_with("--@ ")
+            || line.starts_with("--@ engine ")
+            || line.starts_with("--@ box ")
+            || line.starts_with("--@ material ")
+            || (keep_paper && line.starts_with("--@ paper"))
+        if keep {
+            kept.push(line)
+            kept.push("\n")
+        }
+    }
+    "$kept$body"
+}
+
+priv fn vf_discover_cases(root: str, full: bool, include_cases: bool, include_tests: bool) -> Vec<vf_Case> needs { std.sys.Fs } fails { AtelierError } {
+    let out: Vec<vf_Case> = []
+    let tests_dir = vf_join(root, "tests")
+    let extra_widths: [u64; 13] = [16, 23, 32, 73, 113, 120, 127, 173, 192, 211, 240, 384, 512]
+
+    if include_tests && vf_is_dir(tests_dir) {
+        // Scenes
+        let scenes_dir = vf_join(tests_dir, "scenes")
+        for fname in vf_list_lua_sorted(scenes_dir) {
+            let st = vf_stem(fname)
+            let raw = read_text_or_fail(vf_join(scenes_dir, fname))?
+            let widths: Vec<u64> = [96]
+            if full {
+                for w in extra_widths { widths.push(w) }
+            }
+            for engine in [9u64, 10u64] {
+                for w in widths {
+                    if w < 32 && st == "32_measured" { continue }
+                    let src = raw.replace("--@ engine 9\n", "--@ engine $engine\n")
+                    let suffix = if engine == 10 { "-10" } else { "" }
+                    let cname = "scenes/$st-$w$suffix"
+                    let det = cname == "scenes/07_work-96" || cname == "scenes/32_measured-96-10"
+                    out.push(vf_Case { name: cname.clone(), source: src.clone(), width: w, is_probe: false, check_threads: det })
+                    out.push(vf_Case { name: "$cname-old", source: vf_historical(src, st), width: w, is_probe: false, check_threads: false })
+                }
+            }
+        }
+        // Switches
+        let switches_dir = vf_join(tests_dir, "switches")
+        for fname in vf_list_lua_sorted(switches_dir) {
+            let st = vf_stem(fname)
+            let src = read_text_or_fail(vf_join(switches_dir, fname))?
+            out.push(vf_Case { name: "switches/$st", source: src, width: 96, is_probe: false, check_threads: false })
+        }
+        // Probes
+        let probes_dir = vf_join(tests_dir, "probes")
+        for fname in vf_list_lua_sorted(probes_dir) {
+            let st = vf_stem(fname)
+            let src = read_text_or_fail(vf_join(probes_dir, fname))?
+            out.push(vf_Case { name: "probes/$st", source: src, width: 64, is_probe: true, check_threads: false })
+        }
+        // Studies
+        let studies_dir = vf_join(tests_dir, "studies")
+        let study_specs: [(str, u64, u64); 4] = [
+            ("sprig", 240, 500),
+            ("breakwater", 240, 800),
+            ("broken-edge", 244, 244),
+            ("callbacks", 240, 240),
+        ]
+        for spec in study_specs {
+            let p = vf_join(studies_dir, "${spec.0}.lua")
+            if !vf_is_file(p) { continue }
+            let src = read_text_or_fail(p)?
+            out.push(vf_Case { name: "studies/${spec.0}-${spec.1}", source: src.clone(), width: spec.1, is_probe: false, check_threads: true })
+            if full && spec.2 != spec.1 {
+                out.push(vf_Case { name: "studies/${spec.0}-${spec.2}", source: src, width: spec.2, is_probe: false, check_threads: true })
+            }
+        }
+    }
+
+    if include_cases {
+        let cases_dir = vf_join(root, "easel/cases")
+        vf_collect_cases_recursive(cases_dir, "", mut out)?
+    }
+    out
+}
+
+// ── Pure Blood RGB8 PNG decoding & perceptual parity check ──────────────────
+
+priv fn vf_be_u32(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+priv fn vf_paeth(a: i64, b: i64, c: i64) -> u8 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a.to_u8() } else if pb <= pc { b.to_u8() } else { c.to_u8() }
+}
+
+priv fn vf_decode_png_rgb8(bytes: [u8]) -> (u64, u64, Vec<u8>) fails { AtelierError } {
+    if bytes.len() < 33 { fail err("PNG too short") }
+    let at: u64 = 8
+    let w: u64 = 0
+    let h: u64 = 0
+    let depth: u8 = 0
+    let color: u8 = 0
+    let idat: Vec<u8> = []
+    while at + 12 <= bytes.len() {
+        let len = vf_be_u32(bytes, at)
+        if at + 12 + len > bytes.len() { fail err("truncated PNG chunk") }
+        let k0 = bytes[at + 4]
+        let k1 = bytes[at + 5]
+        let k2 = bytes[at + 6]
+        let k3 = bytes[at + 7]
+        if k0 == 'I' && k1 == 'H' && k2 == 'D' && k3 == 'R' && len >= 13 {
+            w = vf_be_u32(bytes, at + 8)
+            h = vf_be_u32(bytes, at + 12)
+            depth = bytes[at + 16]
+            color = bytes[at + 17]
+        } else if k0 == 'I' && k1 == 'D' && k2 == 'A' && k3 == 'T' {
+            for i in 0..len { idat.push(bytes[at + 8 + i]) }
+        }
+        at += 12 + len
+    }
+    if depth != 8 || color != 2 || w == 0 || h == 0 {
+        fail err("not an RGB8 PNG")
+    }
+    let stride = w * 3
+    let need = h * (stride + 1)
+    let opts = std.compress.deflate.Options { max_out: need + 64, size_hint: need }
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), opts) catch { _ => fail err("PNG zlib inflate failed") }
+    if raw.len() < need { fail err("PNG inflated data too short") }
+    let prev = Vec.with_capacity<u8>(stride)
+    for _i in 0..stride { prev.push(0u8) }
+    let cur = Vec.with_capacity<u8>(stride)
+    for _i in 0..stride { cur.push(0u8) }
+    let pixels = Vec.with_capacity<u8>(w * h * 3)
+    for y in 0..h {
+        let row_off = y * (stride + 1)
+        let filt = raw[row_off]
+        for x in 0..stride {
+            let v = raw[row_off + 1 + x].to_i64()
+            let left: i64 = if x >= 3 { cur[x - 3].to_i64() } else { 0 }
+            let up: i64 = prev[x].to_i64()
+            let upleft: i64 = if x >= 3 { prev[x - 3].to_i64() } else { 0 }
+            let recon: u8 = if filt == 0 {
+                v.to_u8()
+            } else if filt == 1 {
+                ((v + left) & 255).to_u8()
+            } else if filt == 2 {
+                ((v + up) & 255).to_u8()
+            } else if filt == 3 {
+                ((v + ((left + up) / 2)) & 255).to_u8()
+            } else if filt == 4 {
+                ((v + vf_paeth(left, up, upleft).to_i64()) & 255).to_u8()
+            } else {
+                v.to_u8()
+            }
+            cur[x] = recon
+            pixels.push(recon)
+        }
+        for x in 0..stride { prev[x] = cur[x] }
+    }
+    (w, h, pixels)
+}
+
+/// Compares two RGB8 PNG byte buffers using `tools/verify`'s pixel threshold (`OFF=16`, `SHARE_OFF=2%`, `PSNR>=34 dB`).
+/// Returns `.None` when pictures match, or `.Some(reason)` when they differ.
+pub fn verify_compare_png(a_bytes: [u8], b_bytes: [u8]) -> Option<str> fails { AtelierError } {
+    let (wa, ha, pa) = vf_decode_png_rgb8(a_bytes)?
+    let (wb, hb, pb) = vf_decode_png_rgb8(b_bytes)?
+    if wa != wb || ha != hb {
+        return .Some("(${wa}x${ha}), not (${wb}x${hb})")
+    }
+    let pixel_count = wa * ha
+    if pixel_count == 0 { return .None }
+    let off_pixels: u64 = 0
+    let sq_sum: u64 = 0
+    for i in 0..pixel_count {
+        let base = i * 3
+        let dr = if pa[base] >= pb[base] { pa[base] - pb[base] } else { pb[base] - pa[base] }
+        let dg = if pa[base + 1] >= pb[base + 1] { pa[base + 1] - pb[base + 1] } else { pb[base + 1] - pa[base + 1] }
+        let db = if pa[base + 2] >= pb[base + 2] { pa[base + 2] - pb[base + 2] } else { pb[base + 2] - pa[base + 2] }
+        let m = if dr >= dg && dr >= db { dr } else if dg >= db { dg } else { db }
+        if m > vf_OFF { off_pixels += 1 }
+        sq_sum += dr.to_u64() * dr.to_u64() + dg.to_u64() * dg.to_u64() + db.to_u64() * db.to_u64()
+    }
+    let share = off_pixels.to_f64() / pixel_count.to_f64()
+    let mean = sq_sum.to_f64() / (pixel_count * 3).to_f64()
+    let psnr = if mean > 0.0 { 10.0 * (65025.0 / mean).log10() } else { std.f64.INFINITY }
+    if share > vf_SHARE_OFF || psnr < vf_PSNR {
+        let pct = share * 100.0
+        return .Some("$pct% of the pixels are off, $psnr dB")
+    }
+    .None
+}
+
+priv fn vf_compare_png_files(a_path: str, b_path: str) -> Option<str> needs { std.sys.Fs } fails { AtelierError } {
+    let ab = std.sys.Fs.read(a_path) catch { e => fail io_err("read $a_path", e) }
+    let bb = std.sys.Fs.read(b_path) catch { e => fail io_err("read $b_path", e) }
+    verify_compare_png(ab.view_of(), bb.view_of())?
+}
+
+priv fn vf_same_png_pixels(a_path: str, b_path: str) -> bool needs { std.sys.Fs } fails { AtelierError } {
+    let ab = std.sys.Fs.read(a_path) catch { e => fail io_err("read $a_path", e) }
+    let bb = std.sys.Fs.read(b_path) catch { e => fail io_err("read $b_path", e) }
+    let (wa, ha, pa) = vf_decode_png_rgb8(ab.view_of())?
+    let (wb, hb, pb) = vf_decode_png_rgb8(bb.view_of())?
+    wa == wb && ha == hb && pa == pb
+}
+
+// ── Easel subprocess execution ──────────────────────────────────────────────
+
+priv fn vf_clean_env(work_dir: str, threads: u64) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let k = pair.0
+        if k.starts_with("EASEL_") || k.starts_with("PAINT_") || k == "RAYON_NUM_THREADS" || k == "BLOOD_THREADS" || k == "XDG_CACHE_HOME" {
+            continue
+        }
+        out.push("$k=${pair.1}")
+    }
+    out.push("EASEL_ROOT=$work_dir")
+    out.push("EASEL_GROUND_CACHE=off")
+    out.push("RAYON_NUM_THREADS=$threads")
+    out.push("BLOOD_THREADS=$threads")
+    out.push("XDG_CACHE_HOME=$work_dir")
+    out
+}
+
+priv fn vf_last_line(s: str) -> str {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return "" }
+    let lines = trimmed.lines()
+    if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }
+}
+
+priv fn vf_exit_i64(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+priv fn vf_exec_easel(exe: str, work_dir: str, threads: u64, move args: Vec<str>) -> vf_RunResult needs { std.sys.Env, std.sys.Process } fails { AtelierError } {
+    let cmd = std.sys.Command {
+        program: exe.clone(),
+        args,
+        cwd: work_dir.clone(),
+        env: .Some(vf_clean_env(work_dir, threads)),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 900_000_000_000,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail io_err("run $exe", e) }
+    let code = vf_exit_i64(out.status)
+    vf_RunResult {
+        exit: code,
+        said: out.stdout,
+        why: if code != 0 { vf_last_line(out.stderr) } else { "" },
+    }
+}
+
+priv fn vf_run_lua_case(exe: str, work_dir: str, threads: u64, source: str, width: u64, stem: str, extra: [str]) -> vf_RunResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { AtelierError } {
+    let lua_file = "$stem.lua"
+    write_text_atomic(vf_join(work_dir, lua_file), source)?
+    let args: Vec<str> = ["run", lua_file, "--width", "$width", "--gallery", "--out", "$stem.png"]
+    for a in extra { args.push(a.clone()) }
+    vf_exec_easel(exe, work_dir, threads, move args)?
+}
+
+priv fn vf_strip_digest_secs(digest: str) -> str {
+    let out_lines: Vec<str> = []
+    for line in digest.lines() {
+        let cur = line.clone()
+        loop {
+            let pos = cur.find(" secs=") catch { std.NotFound { .. } => break }
+            let end = pos + 6
+            while end < cur.len() && cur.byte(end) != ' ' && cur.byte(end) != '\t' {
+                end += 1
+            }
+            cur = "${cur[..pos]}${cur[end..]}"
+        }
+        out_lines.push(cur)
+    }
+    std.text.join(out_lines, "\n")
+}
+
+priv fn vf_load_gold_json(path: str) -> vf_RunResult needs { std.sys.Fs } fails { AtelierError } {
+    let v = std.json.Value.parse(read_text_or_fail(path)?) catch { _ => fail err("invalid gold JSON $path") }
+    let exit_v = if (try v.get("exit")) is .Ok(x) { x.as_i64() ?? 0 } else { 0 }
+    let said_v = if (try v.get("said")) is .Ok(x) { x.as_str() ?? "" } else { "" }
+    let why_v = if (try v.get("why")) is .Ok(x) { x.as_str() ?? "" } else { "" }
+    vf_RunResult { exit: exit_v, said: said_v, why: why_v }
+}
+
+priv fn vf_check_one(exe: str, root: str, rust_exe: Option<str>, c: vf_Case) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { AtelierError } {
+    let bad: Vec<str> = []
+    let tmp = std.r#test.TempDir.with_prefix("atelier-verify-") catch { e => fail io_err("tempdir", e) }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let d = tmp.path()
+
+    let extra: Vec<str> = []
+    if !c.is_probe {
+        extra.push("--checkpoint-out")
+        extra.push("a.ckpt")
+    }
+    if c.check_threads {
+        extra.push("--state-digest")
+        extra.push("a.digest")
+    }
+    let got = vf_run_lua_case(exe, d, 1, c.source, c.width, "a", extra.view_of())?
+
+    let gold_dir = vf_join(root, "tests/rust")
+    let gold_png = vf_join(gold_dir, "${c.name}.png")
+    let gold_json = vf_join(gold_dir, "${c.name}.json")
+    let has_gold = vf_is_file(gold_json)
+
+    if has_gold {
+        let want = vf_load_gold_json(gold_json)?
+        if want.exit != got.exit { bad.push("exit: ${got.exit}, not ${want.exit}") }
+        if want.said != got.said { bad.push("said mismatch") }
+        if want.why != got.why { bad.push("why: '${got.why}', not '${want.why}'") }
+        if !bad.is_empty() || got.exit != 0 || c.is_probe { return bad }
+    } else if rust_exe is .Some(rexe) {
+        let want = vf_run_lua_case(rexe, d, 1, c.source, c.width, "r", [])?
+        gold_png = vf_join(d, "r.png")
+        if want.exit != got.exit { bad.push("exit: ${got.exit}, not ${want.exit}") }
+        if want.said != got.said { bad.push("said mismatch") }
+        if want.why != got.why { bad.push("why: '${got.why}', not '${want.why}'") }
+        if !bad.is_empty() || got.exit != 0 || c.is_probe { return bad }
+    } else {
+        // Standalone easel/cases/ smoke check
+        if got.exit != 0 {
+            bad.push("exit ${got.exit}: ${got.why}")
+            return bad
+        }
+    }
+
+    let a_png = vf_join(d, "a.png")
+    if !c.is_probe && vf_is_file(gold_png) {
+        if vf_compare_png_files(a_png, gold_png)? is .Some(why) {
+            bad.push("picture: $why")
+        }
+    }
+
+    // Checkpoint round-trip parity
+    if !c.is_probe && vf_is_file(vf_join(d, "a.ckpt")) {
+        let ckpt_args: Vec<str> = ["render-checkpoint", "a.ckpt", "b.png", "--mode", "gallery"]
+        let r_ckpt = vf_exec_easel(exe, d, 1, move ckpt_args)?
+        if r_ckpt.exit != 0 {
+            bad.push("render-checkpoint a.ckpt: ${r_ckpt.why}")
+        } else if !vf_same_png_pixels(vf_join(d, "b.png"), a_png)? {
+            bad.push("its save shows another picture")
+        }
+    }
+
+    // Rust save compatibility (if present in tests/rust/saves/)
+    if has_gold && c.name.starts_with("scenes/") {
+        let short = c.name[7..].clone()
+        let save_gz = vf_join(gold_dir, "saves/$short.ckpt.gz")
+        if vf_is_file(save_gz) {
+            let r1_args: Vec<str> = ["render-checkpoint", save_gz.clone(), "c.png", "--mode", "gallery"]
+            let r1 = vf_exec_easel(exe, d, 1, move r1_args)?
+            if r1.exit != 0 {
+                bad.push("render-checkpoint of Rust's save: ${r1.why}")
+            } else if vf_is_file(gold_png) {
+                if vf_compare_png_files(vf_join(d, "c.png"), gold_png)? is .Some(why) {
+                    bad.push("render-checkpoint of Rust's save: $why")
+                }
+            }
+            let fin_gold = vf_join(gold_dir, "saves/$short.png")
+            if vf_is_file(fin_gold) {
+                let r2_args: Vec<str> = ["finish", save_gz, "f.png", "--coats", "0.4"]
+                let r2 = vf_exec_easel(exe, d, 1, move r2_args)?
+                if r2.exit != 0 {
+                    bad.push("finish of Rust's save: ${r2.why}")
+                } else if vf_compare_png_files(vf_join(d, "f.png"), fin_gold)? is .Some(why) {
+                    bad.push("finish of Rust's save: $why")
+                }
+            }
+        }
+    }
+
+    // Multi-thread bit-determinism (`BLOOD_THREADS=1` vs `BLOOD_THREADS=4`)
+    if c.check_threads && !c.is_probe && got.exit == 0 {
+        let d1 = if vf_is_file(vf_join(d, "a.digest")) { vf_strip_digest_secs(read_text_or_fail(vf_join(d, "a.digest"))?) } else { "" }
+        let t4 = vf_run_lua_case(exe, d, 4, c.source, c.width, "t4", ["--state-digest", "t4.digest"])?
+        if t4.exit != got.exit || t4.said != got.said || t4.why != got.why {
+            bad.push("4 threads output differs from 1 thread")
+        } else {
+            let d4 = if vf_is_file(vf_join(d, "t4.digest")) { vf_strip_digest_secs(read_text_or_fail(vf_join(d, "t4.digest"))?) } else { "" }
+            if d1 != d4 || !vf_same_png_pixels(a_png, vf_join(d, "t4.png"))? {
+                bad.push("4 threads paint something else than 1")
+            }
+        }
+    }
+
+    bad
+}
+
+priv fn vf_matches_filters(name: str, filters: [str]) -> bool {
+    if filters.len() == 0 { return true }
+    for f in filters {
+        if name.contains(f) { return true }
+    }
+    false
+}
+
+pub fn verify_run(easel_exe: str, root: str, rust_exe: Option<str>, filters: [str], full: bool) -> VerifySummary needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let all = vf_discover_cases(root, full, true, true)?
+    let todo: Vec<vf_Case> = []
+    for c in move all {
+        if vf_matches_filters(c.name, filters) {
+            todo.push(move c)
+        }
+    }
+    if todo.is_empty() {
+        fail err("no matching verify cases found")
+    }
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let failures: Vec<str> = []
+    for c in todo {
+        let bad = vf_check_one(easel_exe, root, rust_exe, c)?
+        if bad.is_empty() {
+            passed += 1
+        } else {
+            failed += 1
+            let msg = "${c.name}: ${std.text.join(bad, "; ")}"
+            say("$msg\n")
+            failures.push(msg)
+        }
+    }
+    let total = passed + failed
+    say("$passed of $total cases passed\n")
+    VerifySummary { total, passed, failed, failures }
+}
+
+pub fn cmd_verify(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let root = std.sys.Env.var("ATELIER_REPO") ?? "."
+    let easel_arg: Option<str> = .None
+    let rust_arg: Option<str> = .None
+    let full = false
+    let filters: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--easel" || a == "--exe") && i + 1 < args.len() {
+            easel_arg = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--rust" && i + 1 < args.len() {
+            rust_arg = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--root" && i + 1 < args.len() {
+            root = args[i + 1].clone()
+            i += 2
+        } else if a == "--full" {
+            full = true
+            i += 1
+        } else if a.starts_with("-") {
+            fail err("atelier verify: unknown option $a")
+        } else {
+            filters.push(a.clone())
+            i += 1
+        }
+    }
+
+    let exe_raw = easel_arg ?? vf_join(root, "out/easel")
+    let exe = std.sys.Fs.resolve(exe_raw) catch { e => fail io_err("resolve easel $exe_raw", e) }
+    let rust_resolved: Option<str> = if rust_arg is .Some(r) {
+        .Some(std.sys.Fs.resolve(r) catch { e => fail io_err("resolve rust easel $r", e) })
+    } else { .None }
+
+    let summary = verify_run(exe, root, rust_resolved, filters.view_of(), full)?
+    if summary.failed > 0 {
+        fail err("verify failed: ${summary.failed} of ${summary.total} cases failed")
+    }
+}

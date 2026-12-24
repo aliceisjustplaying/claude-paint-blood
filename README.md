@@ -10,11 +10,12 @@ painted as before.
 - `paint`: the engine: canvas, wet and dry paint, pigments, brushes, knives, pencils, pastel, rag, cracks, masks, forms.
 - `lua`: the interpreter that painters' scripts run in, translated from Lua 5.5.1.
 - `easel`: the program: Lua commands, sessions, logs, saves, looks, frames, replay and finishing.
+- `atelier`: the zero-Python Blood CLI for studio preparation, reference libraries, die rolls, multi-sitting runners, inbox delivery, stdio MCP server, Agy transcript conversion, replay pacing, and verification.
 - `keep`: writes any state to bytes and reads it back.
 - `vendor/image`: Blood's own PNG and JPEG package.
-- `harness`: painter and critic harnesses for Pi (`harness/painter`), Antigravity (`harness/agy`), and MCP / Claude Code / Capy (`harness/easel_mcp`).
-- `scripts`: Blood build (`scripts/build.sh`), studio export (`scripts/export_r16_studio`), Claude Code / Agy / Friedrich launchers, inbox messaging, and finishing.
-- `notes`: easel guide, techniques, materials research, reference library manifest, and the house Pi runner (`notes/round29/runner`).
+- `harness`: painter and critic harnesses for Pi (`harness/painter`), Antigravity (`harness/agy`), and MCP / Claude Code / Capy assets (`harness/easel_mcp`).
+- `scripts`: Blood builds (`scripts/build.sh`, `scripts/build_atelier.sh`), studio export (`scripts/export_r16_studio`), and zero-Python shims over `out/atelier`.
+- `notes`: easel guide, techniques, materials research, reference library manifest, and historical runner notes (`notes/round29/runner`).
 
 `lua` may use nothing of the system, and `paint` and `keep` only threads. `easel/os.blood` holds the only calls of libc:
 for answering a client within a deadline and for counting a file's names, which Blood's `std.sys` doesn't do.
@@ -25,13 +26,13 @@ The repo carries the full painter and critic harness stack so studios built from
 **Antigravity (`agy`)**, **Claude Code**, or **Capy / MCP** without a separate checkout:
 
 - **Export a studio:** `scripts/export_r16_studio <profile> /path/to/paint-studio-<hex>` builds Blood's `easel` from
-  committed source and packages `bin/easel`, `bin/studio`, `bin/box`, and stripped `notes/`.
-- **Pi:** `harness/painter/` (`painter.ts`, `compaction.ts`, `limits.ts`, `inbox.ts`, `die_roll.py`) with the house
-  multi-sitting runner in `notes/round29/runner/` and `scripts/prepare_friedrich_studio`.
-- **Antigravity (`agy`):** `harness/agy/` (`painter.md`, `LAUNCH.md`, `convert.py`, `watch.py`) with
-  `scripts/prepare_agy_studio` and `scripts/agy_die_roll`.
-- **Claude Code:** `scripts/claude_easel` over `harness/easel_mcp/` with Stage-0 concept die roll, sitting handoffs,
-  resumption, and a dual-critic council (Pi + Claude Code).
+  committed source and packages `bin/easel`, `bin/studio`, `bin/box`, and stripped `notes/` (via `atelier`).
+- **Pi:** `harness/painter/` (`painter.ts`, `compaction.ts`, `limits.ts`, `inbox.ts`) with Blood's `atelier prepare-studio`,
+  `atelier stage0`, and `atelier run` (also accessible via `scripts/prepare_friedrich_studio` and `scripts/tell-painter`).
+- **Antigravity (`agy`):** `harness/agy/` (`painter.md`, `LAUNCH.md`) with `atelier prepare-agy`, `atelier die-roll`,
+  `atelier agy-convert`, and `atelier agy-watch` (via `scripts/prepare_agy_studio` and `scripts/agy_die_roll`).
+- **Claude Code:** `scripts/claude_easel` (`atelier claude-easel`) over Blood's `atelier mcp` with Stage-0 concept die roll,
+  sitting handoffs, resumption, and a dual-critic council (Pi + Claude Code).
 - **Critics & councils:** `harness/painter/critic.ts`, `visit.ts`, and `visit-cli.ts` support single critics and
   shuffled anonymous councils (2–26 critics across Pi and Claude Code), waiting out subscription usage limits until
   their reset window rather than dropping critics from a visit.
@@ -44,6 +45,7 @@ See [`harness/README.md`](harness/README.md) for quick-start commands and tests,
 
     scripts/build.sh               # out/easel, in about a minute
     scripts/build.sh --pgo         # the same with a profile of what runs while it paints; slower to build
+    scripts/build_atelier.sh       # out/atelier (or: scripts/build.sh --atelier)
 
     easel open painting            # start a session, or go on with one
     easel do 'canvas{size=300, aspect=1.25, linen=14, ground={{pile={{"lead white", 1}}, um=100, apply="knife"}}}'

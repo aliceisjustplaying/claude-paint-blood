@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const FRAMING = "A message from the person who runs this studio:";
@@ -23,10 +23,18 @@ export function registerInbox(pi: ExtensionAPI) {
 	delete process.env.PAINTER_INBOX_SITTING;
 	if (!run) return;
 	if (!sitting) throw new Error("PAINTER_INBOX_SITTING is required with PAINTER_INBOX_DIR");
-	const helper = join(import.meta.dirname, "inbox.py");
+	const repoRoot = resolve(import.meta.dirname, "../..");
+	const resolveAtelier = (): string => {
+		if (process.env.ATELIER_BIN) return process.env.ATELIER_BIN;
+		const bin = join(repoRoot, "out/atelier");
+		if (!existsSync(bin)) {
+			execFileSync(join(repoRoot, "scripts/build_atelier.sh"), [bin], { stdio: ["ignore", "ignore", "inherit"] });
+		}
+		return bin;
+	};
 	const call = (operation: string, target?: object): Message[] => {
 		if (!existsSync(join(run, "painter-inbox.json"))) return [];
-		return JSON.parse(execFileSync("uv", ["run", "--no-project", "python", helper, operation, run,
+		return JSON.parse(execFileSync(resolveAtelier(), ["inbox", operation, run,
 			...(target ? [JSON.stringify(target)] : [])], { encoding: "utf8", maxBuffer: Number.POSITIVE_INFINITY }));
 	};
 	const receive = (session: string | undefined, channel: "opening" | "steer") => {

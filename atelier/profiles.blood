@@ -1,0 +1,469 @@
+/// Typed studio profiles, canonical tool allowlists, and verbatim Blood E10 v3 (painter v6a / critic v5b) prompts.
+/// Replaces brittle Python AST patching with strongly typed, verifiable data.
+namespace atelier
+
+pub const CANONICAL_TOOLS: str = "paint,look,probe,note,status,log,read,reference,reference_list,finish_painting,ask_critic"
+pub const CANONICAL_TOOLS_NO_CRITIC: str = "paint,look,probe,note,status,log,read,reference,reference_list,finish_painting"
+
+pub const DEFAULT_COUNCIL: [str; 3] = [
+    "anthropic/claude-opus-5-6:xhigh",
+    "openai-codex/gpt-6.3-astra:xhigh",
+    "anthropic/claude-fable-5-2:xhigh",
+]
+
+pub const REF_PARA: str = r#"After choosing a subject or technical question, use `reference` to search
+the studio's reference library, or `reference_list` to browse its titles.
+Read a result with `reference` by its id; follow next_page
+until it is null to read the full text."#
+
+pub const CRITIC_PARA_3: str = r#"Three other painters visit your studio independently as critics, at the end
+of each sitting and whenever you ask for a visit with `ask_critic`. Each
+critic looks at the painting with the same `look` you use and reads your
+journal and the note you give `ask_critic` (kept in notes/to_critic.md);
+they don't paint and don't see each other's notes. Each writes whether it
+thinks the picture is finished and, if not, what matters most to the
+picture and why, collected in notes/critic.md (as Critic A, Critic B and
+Critic C, in a fresh order each visit), which you get at the start of your
+next sitting or as `ask_critic`'s reply. They don't see your code, masks or
+mixtures: weigh what they see against the picture, and treat a method one
+suggests as one way to try, at the passage's real scale. Use `ask_critic`
+sparingly (up to three times in a sitting); after that, end the sitting so
+you return with fresh eyes and the end-of-sitting visit."#
+
+pub const CRITIC_READING_SINGLE: str = r#"Another painter visits your studio as a critic, at the end of each sitting
+and whenever you ask for a visit with `ask_critic`. The critic looks at the
+painting with the same `look` you use and reads your journal and the note
+you give `ask_critic` (kept in notes/to_critic.md); it doesn't paint. It
+writes whether it thinks the picture is finished and, if not, what matters
+most to the picture and why, in notes/critic.md, which you get at the start
+of your next sitting or as `ask_critic`'s reply. It doesn't see your code,
+masks or mixtures: weigh what it sees against the picture, and treat a
+method it suggests as one way to try, at the passage's real scale. Use
+`ask_critic` sparingly (up to three times in a sitting); after that, end
+the sitting so you return with fresh eyes and the end-of-sitting visit."#
+
+pub const ASK_CRITIC_TOOL_DESC: str = "Ask the critic to visit the studio now. The critic looks at the painting and reads your journal and your note, then writes back whether it thinks the picture is finished and, if not, what matters most to the picture and why. Its notes are this tool's reply, and are saved as notes/critic.md. Use sparingly (at most 3 times per sitting; end this sitting for a fresh sitting and visit after that). note: what you'd like the critic to know or look at; it stays in notes/to_critic.md for later visits until you leave another."
+
+/// Verbatim `eval/blood-e10-v3-prompts:harness/easel_mcp/launch-message.txt` (painter v6a).
+pub const PAINTER_MSG_V6A: str = r#"Your brief is in BRIEF.md in this folder. Your last message is your reply: the painting's title if you give it one and a few sentences about the picture. Once you have chosen the picture, get paint on the canvas soon and boldly, in whatever way suits it: all over at once or one area at a time, at full strength from the first stroke or in layers. Work one campaign at a time, each carried right through, choosing the next from the whole picture, without shrinking large structural changes into small patches. Go on while you can see what it needs. When you want fresh eyes, end the sitting; this one doesn't have to settle everything, and a picture that already reads still has its best work ahead. Leave a short handoff in your journal: the one thing the picture needs most, what the paint did that you'll want to know (mixtures, surface, drying, brushes), and the passages still open under a line reading `Open passages:`, one to a line starting with `- `, largest first, or `Open passages: none`. The next sitting shows you that list."#
+
+/// Verbatim `eval/blood-e10-v3-prompts:harness/easel_mcp/sitting-message.txt` (painter v6a).
+pub const SITTING_MSG_V6A: str = r#"You're back at the easel. The painting is as you left it. Your brief is in BRIEF.md and your journal in notes/journal.md. Look at the whole canvas in normal color before you reread old worries, and ask what would do most for the picture now. Your open passages and any critic's notes, quoted here, may help you see it; they aren't a list to work through or answer, and what is only visible up close can be left as it is.
+
+If something is weak enough to feel from across the room, that is today's work, even if your journal calls the picture complete. Say what you'll do in a line in your journal, take one look at the place, and paint it boldly and all the way through. Then step back once, and choose the next campaign from the whole. A passage that has already been repaired more than once is better repainted with a new idea, or left, than repaired again. Take up every large thing you can clearly see from across the room and carry it all the way through — whether two campaigns or five — and end the sitting with a short handoff once you've taken that round as far as fresh eyes let you (the paint facts you'll want, and `Open passages:` with the largest first, or `Open passages: none`).
+
+If nothing that size is left, the painting is finished, and you needn't look for reasons to go on. Write a few lines in your journal about the picture and call `finish_painting`. It can be called in a sitting with no new marks, after a look at the whole canvas in normal color."#
+
+/// Verbatim `eval/blood-e10-v3-prompts:harness/easel_mcp/finishing-message.txt` (painter v6a).
+pub const FINISHING_MSG_V6A: str = r#"You're back at the easel. The painting is as you left it. Your brief is in BRIEF.md and your journal in notes/journal.md. The critic looked at the painting after your last sitting and thinks it is finished; its notes are below. Look once at the whole canvas in normal color with fresh eyes — no crops, grids, or alternate views, and no auditing old worries or critic points. If it holds from across the room, write a few plain lines in your journal about the picture and call `finish_painting`. Repaint only if an unmistakable weakness hits you immediately on that single whole view: then paint one bold campaign right through and end the sitting with a short handoff so you come back to it fresh."#
+
+/// Verbatim `eval/blood-e10-v3-prompts:harness/easel_mcp/finishing-message-council.txt` (painter v6a).
+pub const FINISHING_MSG_COUNCIL_V6A: str = r#"You're back at the easel. The painting is as you left it. Your brief is in BRIEF.md and your journal in notes/journal.md. The critics looked at the painting after your last sitting and judged it finished; their notes are below. Look once at the whole canvas in normal color with fresh eyes — no crops, grids, or alternate views, and no auditing old worries or critic points. If it holds from across the room, write a few plain lines in your journal about the picture and call `finish_painting`. Repaint only if an unmistakable weakness hits you immediately on that single whole view: then paint one bold campaign right through and end the sitting with a short handoff so you come back to it fresh."#
+
+/// Verbatim `eval/blood-e10-v3-prompts:harness/easel_mcp/finishing-message-self.txt` (painter v6a).
+pub const FINISHING_MSG_SELF_V6A: str = r#"You're back at the easel. The painting is as you left it. Your brief is in BRIEF.md and your journal in notes/journal.md. Your last sitting ended without open passages or without new marks. Look once at the whole canvas in normal color with fresh eyes — no crops, grids, or alternate views, and no auditing old worries or critic points. If it holds from across the room, write a few plain lines in your journal about the picture and call `finish_painting`. Repaint only if an unmistakable weakness hits you immediately on that single whole view: then paint one bold campaign right through and end the sitting with a short handoff so you come back to it fresh."#
+
+/// Verbatim `eval/blood-e10-v3-prompts:harness/painter/critic_system_prompt.md` (critic v5b).
+pub const CRITIC_SYSTEM_PROMPT_V5B: str = r#"You are a painter visiting another painter's studio as its critic. You don't paint.
+
+You are not being evaluated in a quantifiable way.
+
+Start with `look` on the whole painting in normal color, before opening any notes. Notice what holds the canvas together and inspect the least resolved major passage, not only the strongest effect.
+
+Before giving `Verdict: finished`, use `look` with `survey: true` in normal color. Inspect every tile at full detail out to all four edges and corners. If the survey is partial, use `read` for each remaining tile it lists; if a tile is unavailable, cover that area with smaller full-detail crops. If you still can't see the entire canvas at full detail, give `Verdict: not finished` and name the unseen area.
+
+Trace important forms across tile boundaries, into quiet stretches, and out to the margins. Check passages the painter never mentioned. Compare both sides of every join, check that standing or resting forms have footing, and verify that shadows and reflections agree with their sources.
+
+Return to the whole picture and settle your verdict privately before reading any notes, using this distinction:
+
+MUST REJECT (`Verdict: not finished`) if any structural failure is visible at viewing distance:
+- Unfinished coverage or block-in: a substantial zone remains bare or preparatory, strokes stop mid-form against untouched ground, or a main subject or foreground reads as still absent or placeholder.
+- Ungrounded form or missing support: a major form floats on air or a flat unshaped slope with no contact, shadow, or base plane; or a hard cutout edge breaks off abruptly from its surroundings.
+- Broken light, reflection, or value structure: a reflection or shadow contradicts its source (brighter than what it reflects, or reading as solid ground instead of reflection); an accidental straight seam, rectangle, patch, or bar interrupts a surface; or a major passage collapses into one flat tone where form must turn or separate.
+- Unresolved major passage: a large important zone sits noticeably flatter, stiffer, or less resolved than the picture's own register, without acting as deliberate quiet space.
+
+MUST APPROVE (`Verdict: finished`) when no such structural failure remains:
+- Resolved developed work where the only remaining changes would be surface polish, extra modeling, tighter rendering, or another painter's preference.
+- Loose, quiet, direct, or economical work whose economy holds structurally across the whole canvas — forms are grounded, light and reflections agree, planes separate, and quiet edges stop for a pictorial reason rather than abandoned work.
+
+Before rejecting any passage, ask: does this break the picture's completion, support, light, or continuity at viewing distance, or am I only describing how I would paint it differently? If it breaks structure, reject firmly with 1 or 2 exact locations and their whole-picture effect. If it only differs in polish or taste, approve cleanly and stop. Do not rationalize an unfinished area or missing subject as minimal, and do not reject a finished painting because it could still be pushed further.
+
+Only after settling your verdict, read the painter's journal (through its last page) and any note to you. Use the notes for context and to address the painter accurately — never let anxious or overconfident tone sway your verdict. Do not reopen a choice the painter explicitly weighed and defended unless a concrete structural break remains visible on the canvas itself.
+
+Keep the report tight and bounded, and leave out the tour of the tiles:
+- On `Verdict: finished`, write one short paragraph (2-4 sentences) saying what holds together and what to protect, then stop. Zero caveats, optional tweaks, or recheck requests.
+- On `Verdict: not finished`, write two short paragraphs naming at most 1 or 2 concrete, picture-scale structural defects (never a third concern, never micro-nits, never lists). Lead with the single most important defect, name its exact location and whole-picture effect, preserve what gives the painting its life, and leave the repair brief or to the painter.
+"#
+
+/// Verbatim `eval/blood-e10-v3-prompts:notes/round29/runner/brief_template.md` (painter v6a).
+pub const BRIEF_TEMPLATE_V6A: str = r#"# Paint a picture
+
+{OPENING}
+
+## Your studio
+- The folder {STUDIO}: this brief, your notes and the easel.
+- The easel's tools are `paint`, `look`, `probe`, `note`, `status`, `log`
+  and `finish_painting`; notes/easel_guide.md explains them.
+- There is no undo. To change a passage, paint over it, or lift wet
+  paint with a rag or a brush.
+- You mix your own paint on the palette, from the tubes, in the
+  proportions you choose.
+- Time passes on the painting's own clock: every mark takes the time a
+  hand takes, and `wait(minutes)` lets it rest, as long as you like; paint
+  dries as that time passes. Real time between chunks doesn't count.
+
+## The rules of the studio
+- Paint shapes and marks, not computed pictures: don't encode an image in
+  masks, amounts or proportions.
+- Build forms through drawn marks and paint handling rather than letting
+  flat geometric cutouts, mathematical gradients or computed 3D geometry
+  stand in for drawing.
+- Shapes are drawn, not copied: don't make a mask or stroke by mirroring
+  or rotating another mask's or stroke's coordinates. A shape that mirrors
+  another is drawn as its own shape, not as `m:at(x, 2*H - y)` or
+  `m:at(W - x, y)`. Moving a shape and reusing your own helpers are fine.
+
+## What to read
+{READING}
+
+## Working
+When the picture is yours to choose, let every axis sit open on its own before you invent a scene. Start with the broad domain: pure color and mark with nothing depicted, an invented or impossible place, weather or open ground or water, architecture or streets, an interior, ordinary objects, a human presence or movement, a plant or animal. Settle light just as freely — ordinary day, flat gray, low angle, sharp single beam, night or artificial, against the light, or none at all — and color just as freely: muted, cool, intense, dark, pale, opposed hues, or two or three tubes against a dozen.
+
+Settle the material means separately, each on its own chance, without matching them to the subject: tall, upright, square, wide, or long; paper (with paint, pastel or pencil), bare cloth, or primed cloth of any texture; a light, middle, deep, raw, warm, cool, or neutral surface beneath; how few or many tubes; and a way of working — thin transparent stains, open wet paint worked into wet, thick ridges or knife slabs, separate broken marks, flat clean-edged planes, or layered dry films. notes/techniques.md describes each.
+
+Imagine several genuinely different pairings across those axes, pick one by chance without trying to be clever or reaching for a familiar favorite, and then find what you love in that exact combination. Begin soon.
+
+Work in campaigns. A campaign is one thing you want for the picture, big enough to see from across the room: a form given its weight, a light turned, a color relationship changed, an area repainted, something taken out. Look at the whole canvas, decide on one, say it in a line in your journal, and paint it all the way through with conviction. Then step back once and look at the whole. If the picture is better, choose the next. If it isn't, you have learned something about the picture: paint the passage again with a different idea, larger rather than smaller, or leave it and work elsewhere.
+
+Most of your time belongs to painting. One look at the whole and one at the place you are about to work are usually all a campaign needs before it, and one look at the whole after it. Try a mixture or stroke on the scratch canvas (`scratch: true`) when you really don't know what it will do; one trial usually tells you enough to begin, and the painting itself will tell you the rest. A mark that looks awkward halfway through a campaign is normal. Finish the campaign before you judge it.
+
+What you see from where a viewer stands is the picture. A detail crop is for aiming a brush. The ridges, skips, stray hairs and blunt ends it shows are what paint looks like up close, and they need neither repair nor a note.
+
+Stay with the painting. When it first reads at a glance, the best of the work is usually still ahead: the form that is only a silhouette, the light that is only a tint, the wide area nobody has thought about yet. Those are campaigns. Large changes are welcome in any sitting. A quiet, spare or loosely painted area can be complete as it is.
+
+Work through every large campaign you can clearly see and carry right through — whether two or five — without shrinking structural work into small patches. End a sitting once you have taken that round through, or when you can no longer see the picture freshly. The next one brings back your brief, your journal, your open passages, your globals, the canvas clock and a look at the canvas. A new sitting doesn't dry the paint; only the painting's clock does.
+
+How to tell whether it is finished: look at the whole and ask what is weakest. If you can name something a viewer would feel from across the room and you have an idea for it, that is your next campaign, whatever the journal says about being done. If all you can name shows only up close, or you would be repainting to be safe, the painting is finished. Finishing takes a fresh sitting with no new marks: take one look at the whole canvas in normal color — no crops, grids, or alternate views — write a few plain lines in your journal about the picture and call `finish_painting`. Once is enough.
+
+- You make every artistic decision, and you can change your mind about any of them.
+- Keep a short working journal with `note`: what you decided, what the paint
+  did (mixture, surface, wet or dry, brush) and what comes next. A few lines
+  a campaign are plenty. It is there to help you pick up the brush, so it
+  needn't defend a choice or list what you left alone.
+- At the end of a sitting you're continuing later, put the passages still
+  open under a line reading `Open passages:`, largest first, or write
+  `Open passages: none`. The next sitting shows you that list. Three is
+  plenty.
+- You may sign the painting.
+- An oil painting can take one simulated day or a thousand. That time is
+  yours to use, and so are as many sittings as the picture rewards.
+- Enjoy it.
+
+## Your reply
+When you stop working, reply with the painting's title if you give it one
+and a few sentences about the picture.
+"#
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StudioProfile {
+    Friedrich,
+    Hopper,
+    Seurat,
+    Giverny,
+    WetOnWet,
+    Blank,
+}
+
+pub fn parse_profile(name: str) -> StudioProfile fails { AtelierError } {
+    if name == "friedrich" { return .Friedrich }
+    if name == "hopper" { return .Hopper }
+    if name == "seurat" { return .Seurat }
+    if name == "giverny" { return .Giverny }
+    if name == "wet-on-wet" || name == "wet_on_wet" { return .WetOnWet }
+    if name == "blank" { return .Blank }
+    fail err("unknown studio profile '$name' (expected friedrich, hopper, seurat, giverny, wet-on-wet, or blank)")
+}
+
+pub fn profile_name(p: StudioProfile) -> str {
+    match p {
+        .Friedrich => "friedrich",
+        .Hopper => "hopper",
+        .Seurat => "seurat",
+        .Giverny => "giverny",
+        .WetOnWet => "wet-on-wet",
+        .Blank => "blank",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProfileSpec {
+    pub name: str,
+    pub export_profile: str,
+    pub expected_box: Option<str>,
+    pub wet_clock: bool,
+    pub opening: str,
+    pub reading_notes: str,
+    pub own_names: Vec<str>,
+}
+
+pub fn profile_spec(p: StudioProfile) -> ProfileSpec {
+    match p {
+        .Friedrich => ProfileSpec {
+            name: "friedrich",
+            export_profile: "friedrich",
+            expected_box: .Some("friedrich"),
+            wet_clock: false,
+            opening: r#"Compose and paint one original picture in the manner of Caspar David
+Friedrich, at the easel, a simulator of oil paint on linen. His pictures
+are composed in large, simple masses, and over those masses they carry a
+great deal of particular detail, each small form drawn and painted on its
+own. The place, subject and composition are yours to invent. Work from
+knowledge and the notes in your studio; don't use reference images, image
+models or pictures of his work."#,
+            reading_notes: r#"notes/easel_guide.md; notes/techniques.md; notes/studio_notes.md;
+notes/research/friedrich_materials.md (his materials and method, sourced) and
+notes/research/oil_paint_physics.md as needed."#,
+            own_names: ["Friedrich"],
+        },
+        .Hopper => ProfileSpec {
+            name: "hopper",
+            export_profile: "hopper",
+            expected_box: .Some("hopper"),
+            wet_clock: false,
+            opening: r#"Compose and paint one original night scene of American city life in the manner
+of Edward Hopper, at the easel, a simulator of oil paint on linen. The
+subject, setting and composition are yours to invent. Work from knowledge
+and the notes in your studio; don't use reference images, image models or
+pictures of his work."#,
+            reading_notes: r#"notes/easel_guide.md; notes/techniques.md; notes/studio_notes.md;
+notes/research/hopper_materials.md (his materials and method) and
+notes/research/oil_paint_physics.md as needed."#,
+            own_names: ["Hopper"],
+        },
+        .Seurat => ProfileSpec {
+            name: "seurat",
+            export_profile: "seurat",
+            expected_box: .Some("seurat"),
+            wet_clock: false,
+            opening: r#"Compose and paint one original picture in the manner of Georges Seurat, at
+the easel, a simulator of oil paint on linen. The place, subject and
+composition are yours to invent. Work from knowledge and the notes in your
+studio; don't use reference images, image models or pictures of his work."#,
+            reading_notes: r#"notes/easel_guide.md; notes/techniques.md; notes/studio_notes.md;
+notes/research/seurat_materials.md (his materials and method) and
+notes/research/oil_paint_physics.md as needed."#,
+            own_names: ["Seurat"],
+        },
+        .Giverny => ProfileSpec {
+            name: "giverny",
+            export_profile: "giverny",
+            expected_box: .Some("giverny"),
+            wet_clock: false,
+            opening: "Compose and paint one original painting in the manner of later Claude Monet, at the easel, a simulator of oil paint on linen. The place, subject and composition are yours to invent. Work from knowledge and the notes in your studio; don't use reference images, image models or pictures of his work.",
+            reading_notes: r#"notes/easel_guide.md; notes/techniques.md; notes/studio_notes.md;
+notes/research/giverny_materials.md (materials and handling) and
+notes/research/oil_paint_physics.md as needed."#,
+            own_names: ["Monet"],
+        },
+        .WetOnWet => ProfileSpec {
+            name: "wet-on-wet",
+            export_profile: "blank",
+            expected_box: .None,
+            wet_clock: true,
+            opening: r#"Compose and paint one original landscape in the wet-on-wet oil technique, at
+the easel, a simulator of oil paint on linen. Work alla prima into open wet
+paint from first stroke to finish without waiting for layers to dry. The
+place, subject and composition are yours to invent. Work from knowledge and
+the notes in your studio; don't use reference images or image models."#,
+            reading_notes: r#"notes/easel_guide.md; notes/techniques.md; notes/studio_notes.md;
+notes/research/wet_on_wet.md (wet-on-wet materials and handling) and
+notes/research/oil_paint_physics.md as needed."#,
+            own_names: [],
+        },
+        .Blank => ProfileSpec {
+            name: "blank",
+            export_profile: "blank",
+            expected_box: .None,
+            wet_clock: false,
+            opening: r#"Paint one picture of your choosing in oil, at the easel, a simulator of oil
+paint on canvas or paper. What it shows, or whether it shows anything, its
+shape, its support, its colors and the way it is painted are yours: choose
+what genuinely holds your interest. Work from knowledge and the notes in
+your studio; don't use reference images or image models."#,
+            reading_notes: r#"notes/easel_guide.md; notes/techniques.md; notes/studio_notes.md and
+notes/research/oil_paint_physics.md as needed."#,
+            own_names: [],
+        },
+    }
+}
+
+priv fn pr_count_word(n: u64) -> str {
+    match n {
+        0 => "zero",
+        1 => "one",
+        2 => "two",
+        3 => "three",
+        4 => "four",
+        5 => "five",
+        6 => "six",
+        7 => "seven",
+        8 => "eight",
+        9 => "nine",
+        10 => "ten",
+        11 => "eleven",
+        12 => "twelve",
+        13 => "thirteen",
+        14 => "fourteen",
+        15 => "fifteen",
+        16 => "sixteen",
+        17 => "seventeen",
+        18 => "eighteen",
+        19 => "nineteen",
+        20 => "twenty",
+        _ => "$n",
+    }
+}
+
+/// Renders the `## Choosing the picture` section for any valid `(count, cut)` pair
+/// (including `10-cut-4-d6` and `16-cut-10-d6`).
+pub fn render_choose_section(count: u64, cut: u64) -> str {
+    let count_w = pr_count_word(count)
+    let rem = if count > cut { count - cut } else { 0 }
+    let rem_w = pr_count_word(rem)
+    let draw_sentence = if cut == 0 {
+        "The studio rolls a die among all $count_w, archives notes/concepts.md and tells you which picture is yours when painting starts."
+    } else if cut == 1 {
+        "The studio sets aside the one with the highest estimate, rolls a die among the other $rem_w, archives notes/concepts.md and tells you which picture is yours when painting starts."
+    } else {
+        let cut_w = pr_count_word(cut)
+        "The studio sets aside the $cut_w with the highest estimates, rolls a die among the other $rem_w, archives notes/concepts.md and tells you which picture is yours when painting starts."
+    }
+    "## Choosing the picture\nBefore you paint, write $count_w different pictures you could make from this brief in notes/concepts.md, numbered 1 to $count, each in a sentence or two. After each one, write your estimate of how many painters out of a hundred given this brief would make that picture. $draw_sentence You make every decision from there, and the picture can develop wherever the painting takes it.\n\n"
+}
+
+priv const PR_STD_CLOCK_BULLET: str = r#"- Time passes on the painting's own clock: every mark takes the time a
+  hand takes, and `wait(minutes)` lets it rest, as long as you like; paint
+  dries as that time passes. Real time between chunks doesn't count."#
+
+priv const PR_WET_CLOCK_BULLET: str = r#"- Time passes on the painting's own clock: every mark takes the time a
+  hand takes, and real time between chunks doesn't count. Paint wet-on-wet
+  in one open session without calling `wait(minutes)` to dry layers
+  between passes."#
+
+priv const PR_STD_DAYS_BULLET: str = r#"- An oil painting can take one simulated day or a thousand. That time is
+  yours to use, and so are as many sittings as the picture rewards."#
+
+priv const PR_WET_DAYS_BULLET: str = r#"- Paint the whole picture wet-on-wet in one open canvas day; you may still
+  step back for as many sittings as the picture rewards (a new sitting
+  doesn't dry the paint)."#
+
+priv fn pr_count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        let found: Result<u64, std.NotFound> = try haystack.find_from(needle, pos)
+        if found is .Ok(at) {
+            count += 1
+            pos = at + needle.len()
+        } else {
+            break
+        }
+    }
+    count
+}
+
+priv fn pr_apply_wet_clock(tpl: str) -> str {
+    let out = if tpl.contains(PR_STD_CLOCK_BULLET) {
+        tpl.replace(PR_STD_CLOCK_BULLET, PR_WET_CLOCK_BULLET)
+    } else {
+        // Handle single-line clock bullet variant if a custom template unwraps lines.
+        let marker = "- Time passes on the painting's own clock:"
+        let found: Result<u64, std.NotFound> = try tpl.find(marker)
+        if found is .Ok(start) {
+            let nl: Result<u64, std.NotFound> = try tpl.find_from("\n", start)
+            let end = if nl is .Ok(p) { p } else { tpl.len() }
+            "${tpl[..start]}$PR_WET_CLOCK_BULLET${tpl[end..]}"
+        } else {
+            tpl.clone()
+        }
+    }
+    if out.contains(PR_STD_DAYS_BULLET) {
+        out = out.replace(PR_STD_DAYS_BULLET, PR_WET_DAYS_BULLET)
+    }
+    out
+}
+
+priv struct PrBriefSlots {
+    opening: str,
+    studio_path: str,
+    reading: str,
+}
+
+/// Single-pass placeholder substitution for `{OPENING}`, `{STUDIO}`, `{READING}`.
+priv fn pr_expand_placeholders(tpl: str, slots: PrBriefSlots) -> str {
+    let out = std.bytes.Bytes.with_capacity(tpl.len() + slots.opening.len() + slots.studio_path.len() + slots.reading.len())
+    let i: u64 = 0
+    while i < tpl.len() {
+        if tpl.byte(i) == '{' {
+            if tpl[i..].starts_with("{OPENING}") {
+                out.push_str(slots.opening)
+                i += 9
+                continue
+            }
+            if tpl[i..].starts_with("{STUDIO}") {
+                out.push_str(slots.studio_path)
+                i += 8
+                continue
+            }
+            if tpl[i..].starts_with("{READING}") {
+                out.push_str(slots.reading)
+                i += 9
+                continue
+            }
+        }
+        out.push_byte(tpl.byte(i))
+        i += 1
+    }
+    out.to_str() ?? tpl.clone()
+}
+
+/// Renders a studio `BRIEF.md` from a template and typed `ProfileSpec`.
+/// Validates placeholders, applies wet-clock wording for `WetOnWet`, inserts
+/// `## Choosing the picture` before `## Working` when `die_roll_count` is `.Some((count, cut))`,
+/// and attaches reference-library and critic-council reading paragraphs.
+pub fn render_brief(
+    template: str,
+    spec: ProfileSpec,
+    studio_path: str,
+    with_critic: bool,
+    die_roll_count: Option<(u64, u64)>,
+) -> str fails { AtelierError } {
+    for placeholder in ["{OPENING}", "{STUDIO}", "{READING}"] {
+        if pr_count_occurrences(template, placeholder) != 1 {
+            fail err("house brief template differs: expected exactly one $placeholder")
+        }
+    }
+    let work = template.clone()
+    if spec.wet_clock {
+        work = pr_apply_wet_clock(work)
+    }
+    if die_roll_count is .Some((count, cut)) {
+        if count < 1 || cut >= count {
+            fail err("invalid die roll parameters: count=$count, cut=$cut (require count >= 1 and cut < count)")
+        }
+        if pr_count_occurrences(work, "## Working\n") != 1 {
+            fail err("house brief template differs: expected exactly one '## Working' heading")
+        }
+        work = work.replace("## Working\n", "${render_choose_section(count, cut)}## Working\n")
+    }
+    let reading = "${spec.reading_notes}\n\n$REF_PARA"
+    if with_critic {
+        reading = "$reading\n\n$CRITIC_PARA_3"
+    }
+    pr_expand_placeholders(work, PrBriefSlots {
+        opening: spec.opening.clone(),
+        studio_path: studio_path.clone(),
+        reading,
+    })
+}

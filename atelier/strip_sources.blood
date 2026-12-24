@@ -1,0 +1,766 @@
+/// Strip citation keys, HTML research comments, source boilerplate, empty table columns,
+/// and the `## Sources` section from research notes for the painter's studio copy.
+namespace atelier
+
+priv fn ss_is_horiz_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn ss_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn ss_is_upper_ascii(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn ss_is_digit_ascii(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ss_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ss_to_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ss_lower_ascii(s.byte(i)))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn ss_starts_with_upper(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b0 = s.byte(0)
+    if b0 < 0x80u8 { return ss_is_upper_ascii(b0) }
+    let d = std.text.decode_char(s, 0)
+    let c = d.c
+    // Latin-1 Supplement uppercase (À-Ö, Ø-Þ) & common Latin Extended-A even uppercase
+    (c >= 0xC0u32 && c <= 0xD6u32)
+        || (c >= 0xD8u32 && c <= 0xDEu32)
+        || (c >= 0x100u32 && c <= 0x136u32 && (c & 1u32) == 0u32)
+}
+
+priv fn ss_rstrip_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0 && ss_is_ws(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[..end].clone()
+}
+
+priv fn ss_strip_ws(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && ss_is_ws(s.byte(start)) { start += 1 }
+    while end > start && ss_is_ws(s.byte(end - 1)) { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn ss_strip_pipes(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '|' { start += 1 }
+    while end > start && s.byte(end - 1) == '|' { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn ss_rstrip_dots(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '.' { end -= 1 }
+    s[..end].clone()
+}
+
+priv fn ss_slice_at_eq(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < lit.len() {
+        if s.byte(at + i) != lit.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ss_slice_at_eq_ci(s: str, at: u64, lit_lower: str) -> bool {
+    if at + lit_lower.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < lit_lower.len() {
+        if ss_lower_ascii(s.byte(at + i)) != lit_lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ss_skip_horiz_ws(s: str, pos: u64) -> u64 {
+    let p = pos
+    while p < s.len() && ss_is_horiz_ws(s.byte(p)) { p += 1 }
+    p
+}
+
+priv fn ss_skip_ws(s: str, pos: u64) -> u64 {
+    let p = pos
+    while p < s.len() && ss_is_ws(s.byte(p)) { p += 1 }
+    p
+}
+
+priv fn ss_skip_ws_req(s: str, pos: u64) -> Option<u64> {
+    let p = ss_skip_ws(s, pos)
+    if p > pos { .Some(p) } else { .None }
+}
+
+priv fn ss_match_word_ci(s: str, pos: u64, word_lower: str) -> Option<u64> {
+    if ss_slice_at_eq_ci(s, pos, word_lower) {
+        .Some(pos + word_lower.len())
+    } else {
+        .None
+    }
+}
+
+priv fn ss_skip_to_dot_no_star(s: str, pos: u64) -> Option<u64> {
+    let p = pos
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == '*' { return .None }
+        if b == '.' { return .Some(p + 1) }
+        p += 1
+    }
+    .None
+}
+
+priv fn ss_skip_trail_ws_opt_nl(s: str, pos: u64) -> u64 {
+    let p = ss_skip_horiz_ws(s, pos)
+    if p < s.len() && s.byte(p) == '\n' { p + 1 } else { p }
+}
+
+/// Step 1: `re.split(r"(?m)^## Sources\s*$", text)[0].rstrip() + "\n"`
+priv fn ss_cut_sources_section(text: str) -> str {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let at_line_start = i == 0 || text.byte(i - 1) == '\n'
+        if at_line_start && ss_slice_at_eq(text, i, "## Sources") {
+            let p = i + 10
+            while p < n && text.byte(p) != '\n' && ss_is_ws(text.byte(p)) {
+                p += 1
+            }
+            if p == n || text.byte(p) == '\n' {
+                return "${ss_rstrip_ws(text[..i].clone())}\n"
+            }
+        }
+        i += 1
+    }
+    "${ss_rstrip_ws(text)}\n"
+}
+
+/// Step 2: `re.sub(r"(?m)^[ \t]*<!--.*?-->[ \t]*\n", "", text, flags=re.S)`
+priv fn ss_strip_line_comments(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let at_line_start = i == 0 || text.byte(i - 1) == '\n'
+        if at_line_start {
+            let p = ss_skip_horiz_ws(text, i)
+            if ss_slice_at_eq(text, p, "<!--") {
+                // Non-greedy .*? with re.S backtracks to the first --> followed by [ \t]*\n.
+                let search = p + 4
+                let matched_end: Option<u64> = .None
+                while search + 3 <= n {
+                    if ss_slice_at_eq(text, search, "-->") {
+                        let after = ss_skip_horiz_ws(text, search + 3)
+                        if after < n && text.byte(after) == '\n' {
+                            matched_end = .Some(after + 1)
+                            break
+                        }
+                    }
+                    search += 1
+                }
+                if matched_end is .Some(end) {
+                    i = end
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Step 3: `re.sub(r"[ \t]*<!--.*?-->", "", text, flags=re.S)`
+priv fn ss_strip_inline_comments(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let p = ss_skip_horiz_ws(text, i)
+        if ss_slice_at_eq(text, p, "<!--") {
+            let search = p + 4
+            let found: Option<u64> = .None
+            while search + 3 <= n {
+                if ss_slice_at_eq(text, search, "-->") {
+                    found = .Some(search + 3)
+                    break
+                }
+                search += 1
+            }
+            if found is .Some(end) {
+                i = end
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Match one of the 6 INTRO_REGEXES (id 0..5) starting at `at`.
+priv fn ss_match_intro_regex(text: str, at: u64, id: u64) -> Option<u64> {
+    let p = ss_skip_horiz_ws(text, at)
+    if id == 0 {
+        // [ \t]*Every\s+claim\s+(?:cites|carries)\s+a\s+source\s+key[^.*]*?\.[ \t]*\n?
+        let .Some(p1) = ss_match_word_ci(text, p, "every") else { return .None }
+        let .Some(p2) = ss_skip_ws_req(text, p1) else { return .None }
+        let .Some(p3) = ss_match_word_ci(text, p2, "claim") else { return .None }
+        let .Some(p4) = ss_skip_ws_req(text, p3) else { return .None }
+        let p5 = match ss_match_word_ci(text, p4, "cites") {
+            .Some(q) => q
+            .None => match ss_match_word_ci(text, p4, "carries") {
+                .Some(q) => q
+                .None => return .None
+            }
+        }
+        let .Some(p6) = ss_skip_ws_req(text, p5) else { return .None }
+        let .Some(p7) = ss_match_word_ci(text, p6, "a") else { return .None }
+        let .Some(p8) = ss_skip_ws_req(text, p7) else { return .None }
+        let .Some(p9) = ss_match_word_ci(text, p8, "source") else { return .None }
+        let .Some(p10) = ss_skip_ws_req(text, p9) else { return .None }
+        let .Some(p11) = ss_match_word_ci(text, p10, "key") else { return .None }
+        let .Some(p12) = ss_skip_to_dot_no_star(text, p11) else { return .None }
+        return .Some(ss_skip_trail_ws_opt_nl(text, p12))
+    }
+    if id == 1 {
+        // [ \t]*Source\s+keys?\s+(?:are|below)[^.*]*?\.[ \t]*\n?
+        let .Some(p1) = ss_match_word_ci(text, p, "source") else { return .None }
+        let .Some(p2) = ss_skip_ws_req(text, p1) else { return .None }
+        let .Some(p3) = ss_match_word_ci(text, p2, "key") else { return .None }
+        let p4 = if p3 < text.len() && ss_lower_ascii(text.byte(p3)) == 's' { p3 + 1 } else { p3 }
+        let .Some(p5) = ss_skip_ws_req(text, p4) else { return .None }
+        let p6 = match ss_match_word_ci(text, p5, "are") {
+            .Some(q) => q
+            .None => match ss_match_word_ci(text, p5, "below") {
+                .Some(q) => q
+                .None => return .None
+            }
+        }
+        let .Some(p7) = ss_skip_to_dot_no_star(text, p6) else { return .None }
+        return .Some(ss_skip_trail_ws_opt_nl(text, p7))
+    }
+    if id == 2 {
+        // [ \t]*Keys\s+shared\s+with\s+the\s+materials\s+note\s+mean\s+the\s+same\s+source\.[ \t]*\n?
+        let words: [str; 10] = ["keys", "shared", "with", "the", "materials", "note", "mean", "the", "same", "source"]
+        let q = p
+        let wi: u64 = 0
+        while wi < 10 {
+            if wi > 0 {
+                let .Some(q2) = ss_skip_ws_req(text, q) else { return .None }
+                q = q2
+            }
+            let .Some(q3) = ss_match_word_ci(text, q, words[wi]) else { return .None }
+            q = q3
+            wi += 1
+        }
+        if q >= text.len() || text.byte(q) != '.' { return .None }
+        return .Some(ss_skip_trail_ws_opt_nl(text, q + 1))
+    }
+    if id == 3 {
+        // [ \t]*Sources\s+are\s+listed\s+at\s+the\s+end[^.*]*?\.[ \t]*\n?
+        let words: [str; 6] = ["sources", "are", "listed", "at", "the", "end"]
+        let q = p
+        let wi: u64 = 0
+        while wi < 6 {
+            if wi > 0 {
+                let .Some(q2) = ss_skip_ws_req(text, q) else { return .None }
+                q = q2
+            }
+            let .Some(q3) = ss_match_word_ci(text, q, words[wi]) else { return .None }
+            q = q3
+            wi += 1
+        }
+        let .Some(q4) = ss_skip_to_dot_no_star(text, q) else { return .None }
+        return .Some(ss_skip_trail_ws_opt_nl(text, q4))
+    }
+    // id == 4 or id == 5: common prefix:
+    // [ \t]*No\s+artwork\s+images?\s+(?:is|are)\s+stored\s+in\s+(?:this\s+|the\s+)?repository\s+or\s+(?:in\s+|the\s+)?Drive
+    let .Some(p1) = ss_match_word_ci(text, p, "no") else { return .None }
+    let .Some(p2) = ss_skip_ws_req(text, p1) else { return .None }
+    let .Some(p3) = ss_match_word_ci(text, p2, "artwork") else { return .None }
+    let .Some(p4) = ss_skip_ws_req(text, p3) else { return .None }
+    let .Some(p5) = ss_match_word_ci(text, p4, "image") else { return .None }
+    let p6 = if p5 < text.len() && ss_lower_ascii(text.byte(p5)) == 's' { p5 + 1 } else { p5 }
+    let .Some(p7) = ss_skip_ws_req(text, p6) else { return .None }
+    let p8 = match ss_match_word_ci(text, p7, "is") {
+        .Some(q) => q
+        .None => match ss_match_word_ci(text, p7, "are") {
+            .Some(q) => q
+            .None => return .None
+        }
+    }
+    let .Some(p9) = ss_skip_ws_req(text, p8) else { return .None }
+    let .Some(p10) = ss_match_word_ci(text, p9, "stored") else { return .None }
+    let .Some(p11) = ss_skip_ws_req(text, p10) else { return .None }
+    let .Some(p12) = ss_match_word_ci(text, p11, "in") else { return .None }
+    let .Some(p13) = ss_skip_ws_req(text, p12) else { return .None }
+    // Optional (?:this\s+|the\s+)?
+    let p14 = p13
+    if ss_match_word_ci(text, p13, "this") is .Some(q) {
+        if ss_skip_ws_req(text, q) is .Some(q2) { p14 = q2 }
+    } else if ss_match_word_ci(text, p13, "the") is .Some(q) {
+        if ss_skip_ws_req(text, q) is .Some(q2) { p14 = q2 }
+    }
+    let .Some(p15) = ss_match_word_ci(text, p14, "repository") else { return .None }
+    let .Some(p16) = ss_skip_ws_req(text, p15) else { return .None }
+    let .Some(p17) = ss_match_word_ci(text, p16, "or") else { return .None }
+    let .Some(p18) = ss_skip_ws_req(text, p17) else { return .None }
+    // Optional (?:in\s+|the\s+)?
+    let p19 = p18
+    if ss_match_word_ci(text, p18, "in") is .Some(q) {
+        if ss_skip_ws_req(text, q) is .Some(q2) { p19 = q2 }
+    } else if ss_match_word_ci(text, p18, "the") is .Some(q) {
+        if ss_skip_ws_req(text, q) is .Some(q2) { p19 = q2 }
+    }
+    let .Some(p20) = ss_match_word_ci(text, p19, "drive") else { return .None }
+    if id == 4 {
+        // ;\s*works\s+seen\s+online\s+are\s+described\s+in\s+words\.[ \t]*
+        if p20 >= text.len() || text.byte(p20) != ';' { return .None }
+        let q = ss_skip_ws(text, p20 + 1)
+        let tail: [str; 7] = ["works", "seen", "online", "are", "described", "in", "words"]
+        let wi: u64 = 0
+        while wi < 7 {
+            if wi > 0 {
+                let .Some(q2) = ss_skip_ws_req(text, q) else { return .None }
+                q = q2
+            }
+            let .Some(q3) = ss_match_word_ci(text, q, tail[wi]) else { return .None }
+            q = q3
+            wi += 1
+        }
+        if q >= text.len() || text.byte(q) != '.' { return .None }
+        return .Some(ss_skip_horiz_ws(text, q + 1))
+    }
+    // id == 5: \.[ \t]*\n?
+    if p20 >= text.len() || text.byte(p20) != '.' { return .None }
+    .Some(ss_skip_trail_ws_opt_nl(text, p20 + 1))
+}
+
+priv fn ss_apply_intro_regex(text: str, id: u64, repl: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if ss_match_intro_regex(text, i, id) is .Some(end) {
+            out.push_str(repl)
+            i = end
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Match single citation key `K = \[(?:[A-Z]{2}|\d)[^\]\[]{0,200}?\](?!\()` at `pos`.
+priv fn ss_match_single_key(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    if pos >= n || text.byte(pos) != '[' { return .None }
+    let p: u64 = 0
+    if pos + 2 < n && ss_is_upper_ascii(text.byte(pos + 1)) && ss_is_upper_ascii(text.byte(pos + 2)) {
+        p = pos + 3
+    } else if pos + 1 < n && ss_is_digit_ascii(text.byte(pos + 1)) {
+        p = pos + 2
+    } else {
+        return .None
+    }
+    let chars: u64 = 0
+    while p < n {
+        let b = text.byte(p)
+        if b == ']' {
+            if p + 1 < n && text.byte(p + 1) == '(' { return .None }
+            return .Some(p + 1)
+        }
+        if b == '[' { return .None }
+        if (b & 0xC0u8) != 0x80u8 {
+            if chars >= 200 { return .None }
+            chars += 1
+        }
+        p += 1
+    }
+    .None
+}
+
+/// Match `KEY = [ \t]*\n?[ \t]*{K}(?:[ \t]*[;,][ \t]*{K})*` at `pos`.
+priv fn ss_match_key_run(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    let p = ss_skip_horiz_ws(text, pos)
+    let first_end: Option<u64> = if p < n && text.byte(p) == '[' {
+        ss_match_single_key(text, p)
+    } else if p < n && text.byte(p) == '\n' {
+        let p2 = ss_skip_horiz_ws(text, p + 1)
+        ss_match_single_key(text, p2)
+    } else {
+        .None
+    }
+    let .Some(end) = first_end else { return .None }
+    let cur = end
+    loop {
+        let q = ss_skip_horiz_ws(text, cur)
+        if q >= n || (text.byte(q) != ';' && text.byte(q) != ',') { break }
+        let q2 = ss_skip_horiz_ws(text, q + 1)
+        if ss_match_single_key(text, q2) is .Some(next_end) {
+            cur = next_end
+        } else {
+            break
+        }
+    }
+    .Some(cur)
+}
+
+priv fn ss_strip_keys(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if ss_match_key_run(text, i) is .Some(end) {
+            i = end
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn ss_cleanup_post_keys(text0: str) -> str {
+    // 1. re.sub(r"[ \t]+([.,;:)])", r"\1", text)
+    let text = ss_clean_space_before_punct(text0)
+    // 2. re.sub(r"\([ \t]*\)", "", text)
+    text = ss_clean_empty_parens(text)
+    // 3. re.sub(r"\|[ \t]*[;,][ \t]*", "| ", text)
+    text = ss_clean_pipe_punct(text)
+    // 4. re.sub(r"[ \t]+\*(?=\s|$)", "*", text)
+    text = ss_clean_space_before_star(text)
+    // 5. re.sub(r"[ \t]+\n", "\n", text)
+    ss_clean_trail_spaces(text)
+}
+
+priv fn ss_clean_space_before_punct(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if ss_is_horiz_ws(text.byte(i)) {
+            let p = ss_skip_horiz_ws(text, i)
+            if p < n {
+                let c = text.byte(p)
+                if c == '.' || c == ',' || c == ';' || c == ':' || c == ')' {
+                    out.push_byte(c)
+                    i = p + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn ss_clean_empty_parens(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '(' {
+            let p = ss_skip_horiz_ws(text, i + 1)
+            if p < n && text.byte(p) == ')' {
+                i = p + 1
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn ss_clean_pipe_punct(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '|' {
+            let p = ss_skip_horiz_ws(text, i + 1)
+            if p < n && (text.byte(p) == ';' || text.byte(p) == ',') {
+                let p2 = ss_skip_horiz_ws(text, p + 1)
+                out.push_str("| ")
+                i = p2
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn ss_clean_space_before_star(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if ss_is_horiz_ws(text.byte(i)) {
+            let p = ss_skip_horiz_ws(text, i)
+            if p < n && text.byte(p) == '*' {
+                if p + 1 == n || ss_is_ws(text.byte(p + 1)) {
+                    out.push_byte('*')
+                    i = p + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn ss_clean_trail_spaces(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if ss_is_horiz_ws(text.byte(i)) {
+            let p = ss_skip_horiz_ws(text, i)
+            if p < n && text.byte(p) == '\n' {
+                out.push_byte('\n')
+                i = p + 1
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn ss_is_table_sep(line: str) -> bool {
+    if !line.starts_with("|") { return false }
+    let end = line.len()
+    while end > 0 && ss_is_ws(line.byte(end - 1)) { end -= 1 }
+    if end < 3 || line.byte(end - 1) != '|' { return false }
+    let i: u64 = 1
+    while i < end - 1 {
+        let b = line.byte(i)
+        if b != ' ' && b != ':' && b != '|' && b != '-' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ss_drop_empty_columns(lines: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].starts_with("|") && i + 1 < lines.len() && ss_is_table_sep(lines[i + 1]) {
+            let j = i
+            while j < lines.len() && lines[j].starts_with("|") { j += 1 }
+            let rows: Vec<Vec<str>> = []
+            let ri = i
+            while ri < j {
+                let inner = ss_strip_pipes(ss_strip_ws(lines[ri]))
+                let raw_cells = inner.split("|")
+                let cells: Vec<str> = []
+                for c in raw_cells { cells.push(ss_strip_ws(c)) }
+                rows.push(move cells)
+                ri += 1
+            }
+            let ncols = rows[0].len()
+            let keep: Vec<u64> = []
+            if j - i > 2 {
+                let k: u64 = 0
+                while k < ncols {
+                    let any_nonempty = false
+                    let br: u64 = 2
+                    while br < rows.len() {
+                        if k < rows[br].len() && !rows[br][k].is_empty() {
+                            any_nonempty = true
+                            break
+                        }
+                        br += 1
+                    }
+                    if any_nonempty { keep.push(k) }
+                    k += 1
+                }
+            } else {
+                let k: u64 = 0
+                while k < ncols { keep.push(k); k += 1 }
+            }
+            let proj: Vec<Vec<str>> = []
+            for r in rows {
+                let pr: Vec<str> = []
+                for k in keep {
+                    if k < r.len() { pr.push(r[k].clone()) } else { pr.push("") }
+                }
+                proj.push(move pr)
+            }
+            // Merge a column left with holes into the column to its right ("Evidence" + "Notes").
+            let cur_cols = keep.len()
+            if cur_cols >= 3 && proj.len() > 2 {
+                let k = cur_cols - 2
+                loop {
+                    if k == 0 { break }
+                    let has_hole = false
+                    let br: u64 = 2
+                    while br < proj.len() {
+                        if proj[br][k].is_empty() { has_hole = true; break }
+                        br += 1
+                    }
+                    if has_hole {
+                        proj[0][k] = "${proj[0][k]} and ${ss_to_lower_str(proj[0][k + 1])}"
+                        let br2: u64 = 2
+                        while br2 < proj.len() {
+                            let a = proj[br2][k].clone()
+                            let b = proj[br2][k + 1].clone()
+                            let merged = if !a.is_empty() && !b.is_empty() {
+                                let sep = if ss_starts_with_upper(b) { ". " } else { "; " }
+                                "${ss_rstrip_dots(a)}$sep$b"
+                            } else if !a.is_empty() {
+                                a
+                            } else {
+                                b
+                            }
+                            proj[br2][k] = merged
+                            br2 += 1
+                        }
+                        // Delete column k + 1 from every row.
+                        let ridx: u64 = 0
+                        while ridx < proj.len() {
+                            let new_row: Vec<str> = []
+                            let ci: u64 = 0
+                            while ci < proj[ridx].len() {
+                                if ci != k + 1 { new_row.push(proj[ridx][ci].clone()) }
+                                ci += 1
+                            }
+                            proj[ridx] = move new_row
+                            ridx += 1
+                        }
+                    }
+                    k -= 1
+                }
+            }
+            for r in proj {
+                out.push("| ${std.text.join(r, " | ")} |")
+            }
+            i = j
+        } else {
+            out.push(lines[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+/// Fail-closed check: no citation key, no unclosed citation key at EOL, and no `## Sources`.
+priv fn ss_has_leftover(out: str) -> bool {
+    if out.contains("## Sources") { return true }
+    let n = out.len()
+    let i: u64 = 0
+    while i < n {
+        if out.byte(i) == '[' {
+            if ss_match_single_key(out, i).is_some() { return true }
+            // Check r"\[(?:[A-Z]{2}|\d)[^\]\[]*$" (per line, re.M)
+            let p: u64 = 0
+            let starts_key = false
+            if i + 2 < n && ss_is_upper_ascii(out.byte(i + 1)) && ss_is_upper_ascii(out.byte(i + 2)) {
+                p = i + 3
+                starts_key = true
+            } else if i + 1 < n && ss_is_digit_ascii(out.byte(i + 1)) {
+                p = i + 2
+                starts_key = true
+            }
+            if starts_key {
+                let unclosed_at_eol = true
+                while p < n && out.byte(p) != '\n' {
+                    let b = out.byte(p)
+                    if b == '[' || b == ']' {
+                        unclosed_at_eol = false
+                        break
+                    }
+                    p += 1
+                }
+                if unclosed_at_eol { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Strip sources, citation keys, HTML comments, boilerplate, and empty table columns from `input`.
+/// Fails closed with `AtelierError` if any citation key or `## Sources` remains in the output.
+pub fn strip_sources_text(input: str) -> str fails { AtelierError } {
+    let text = ss_cut_sources_section(input)
+    text = ss_strip_line_comments(text)
+    text = ss_strip_inline_comments(text)
+
+    // Literal intro replacements (exact order from scripts/strip_sources)
+    text = text.replace(
+        "A sourced technical report. Every claim cites a source key; the sources\nare listed at the end. ",
+        "A technical report from documented sources. ",
+    )
+    text = text.replace(
+        "A sourced technical report. Source keys identify findings tied to a source;\nthe sources are listed at the end. ",
+        "A technical report from documented sources. ",
+    )
+    text = text.replace(" Source numbers in brackets point to the list at the end.", "")
+    text = text.replace(
+        "A sourced note on how trees grow, branch and taper. Every claim carries a source key in brackets; the sources are listed at the end. ",
+        "A note on how trees grow, branch and taper, from documented sources. ",
+    )
+
+    // Case-insensitive intro regexes
+    text = ss_apply_intro_regex(text, 0, " ")
+    text = ss_apply_intro_regex(text, 1, " ")
+    text = ss_apply_intro_regex(text, 2, " ")
+    text = ss_apply_intro_regex(text, 3, " ")
+    text = ss_apply_intro_regex(text, 4, " Works seen online are described in words.")
+    text = ss_apply_intro_regex(text, 5, " ")
+
+    text = ss_strip_keys(text)
+    text = ss_cleanup_post_keys(text)
+
+    let lines = text.split("\n")
+    let out = std.text.join(ss_drop_empty_columns(lines.view_of()), "\n")
+    if ss_has_leftover(out) {
+        fail err("strip_sources: keys or a Sources section left in output")
+    }
+    out
+}
+
+/// CLI entrypoint: `strip-sources <note.md> [<out.md>]` (in place without `<out.md>`).
+pub fn cmd_strip_sources(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { AtelierError } {
+    if args.is_empty() || args.len() > 2 {
+        fail err("usage: strip-sources <note.md> [<out.md>]")
+    }
+    let src = args[0]
+    let dst = if args.len() == 2 { args[1] } else { args[0] }
+    let text = read_text_or_fail(src)?
+    let out = strip_sources_text(text) catch {
+        AtelierError { msg: _ } => fail err("strip_sources: keys or a Sources section left in $src")
+    }
+    write_text_atomic(dst, out)?
+}

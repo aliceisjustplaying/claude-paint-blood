@@ -1,0 +1,545 @@
+/// Unit tests for strip_sources, ref_library, chunks, and inbox (all prefixed `core_`).
+namespace atelier
+
+test "core_strip_sources_preserves_tags_and_links" {
+    let input = std.text.join([
+        "# Note",
+        "<!-- research: internal remark -->",
+        "A sourced technical report. Every claim cites a source key; the sources",
+        "are listed at the end. No artwork images are stored in this repository or in Drive; works seen online are described in words.",
+        "Yield stress is **10-20 Pa** [1][V] and viscosity varies [2][S] with estimate [E] and [E, unverified].",
+        "Claim with inline comment <!-- hidden --> and keys [BAS], [MMX p.128]; [BAS; MET20] .",
+        "Line break key",
+        "[KOR p.284; CATS",
+        "p.127].",
+        "Empty parens ([NG p.56]) and *italic [HH] * here.",
+        "Keep [markdown link](https://example.com) and [US](https://example.org) intact.",
+        "",
+        "## Sources",
+        "1. Some URL https://example.com",
+        "",
+    ], "\n")
+    let out = strip_sources_text(input)?
+    assert out.contains("A technical report from documented sources.")
+    assert out.contains("Works seen online are described in words.")
+    assert !out.contains("internal remark")
+    assert !out.contains("hidden")
+    assert !out.contains("## Sources")
+    assert !out.contains("[BAS]")
+    assert !out.contains("[MMX")
+    assert !out.contains("[KOR")
+    assert !out.contains("[1]")
+    assert !out.contains("[2]")
+    assert out.contains("[V]")
+    assert out.contains("[S]")
+    assert out.contains("[E]")
+    assert out.contains("[E, unverified]")
+    assert out.contains("[markdown link](https://example.com)")
+    assert out.contains("[US](https://example.org)")
+    assert !out.contains("()")
+    assert out.contains("*italic* here.")
+    assert out.contains("and keys.")
+}
+
+test "core_strip_sources_table_column_collapse_and_merge" {
+    let input = std.text.join([
+        "| Green | Availability | Source |",
+        "|---|---|---|",
+        "| Terre verte | Ancient | [AP1 p.143] |",
+        "| Viridian | Made c.1838 | [AP3 p.274] |",
+        "",
+        "| Pigment | Evidence | Notes |",
+        "|---|---|---|",
+        "| Lead white | [CATS p.127] | The main white |",
+        "| Prussian blue | \"Possibly\" [NG p.56] | Inferred from Fe |",
+        "| Green | \"a few\" [CATS p.127] | see note |",
+        "",
+    ], "\n")
+    let out = strip_sources_text(input)?
+    assert out.contains("| Green | Availability |")
+    assert !out.contains("Source")
+    assert out.contains("| Pigment | Evidence and notes |")
+    assert out.contains("| Lead white | The main white |")
+    assert out.contains("| Prussian blue | \"Possibly\". Inferred from Fe |")
+    assert out.contains("| Green | \"a few\"; see note |")
+}
+
+test "core_strip_sources_fails_closed_on_leftover" {
+    let r1: Result<str, AtelierError> = try strip_sources_text("Unclosed key [BAS at end of line\n")
+    assert r1.is_err()
+
+    let r2: Result<str, AtelierError> = try strip_sources_text("Text\n## Sources and more\nStuff\n")
+    assert r2.is_err()
+}
+
+priv fn ct_find_repo_root() -> str needs { std.sys.Fs } fails { AtelierError } {
+    if std.sys.Fs.exists("notes/research/friedrich_materials.md") ?? false {
+        return "."
+    }
+    if std.sys.Fs.exists("../notes/research/friedrich_materials.md") ?? false {
+        return ".."
+    }
+    fail err("could not locate repo root with notes/research/friedrich_materials.md")
+}
+
+test "core_strip_sources_real_research_notes" {
+    provide { std.sys.Host } {
+        let root = ct_find_repo_root()?
+        let fm = read_text_or_fail(std.path.join(root, "notes/research/friedrich_materials.md"))?
+        let fm_out = strip_sources_text(fm)?
+        assert !fm_out.contains("## Sources")
+        assert !fm_out.contains("<!--")
+        assert !fm_out.contains("[CATS")
+        assert !fm_out.contains("[EASEL]")
+        assert fm_out.contains("| Pigment | Evidence and notes |")
+        assert fm_out.contains("| Green | Date and availability |")
+
+        let op = read_text_or_fail(std.path.join(root, "notes/research/oil_paint_physics.md"))?
+        let op_out = strip_sources_text(op)?
+        assert !op_out.contains("## Sources")
+        assert !op_out.contains("<!--")
+        assert !op_out.contains("[1]")
+        assert !op_out.contains("Source numbers in brackets")
+        assert op_out.contains("[V]")
+        assert op_out.contains("[S]")
+        assert op_out.contains("[E]")
+        assert op_out.contains("[E, unverified]")
+    }
+}
+
+test "core_ref_library_from_repo_and_cli" {
+    provide { std.sys.Host } {
+        let root = ct_find_repo_root()?
+        let all = build_reference_library_from_repo(root, "HEAD", false)?
+        let no_subj = build_reference_library_from_repo(root, "HEAD", true)?
+        assert all.len() == 21
+        assert no_subj.len() == 13
+        assert all[0].id == "tree-structure"
+        assert !all[0].text.contains("## Sources")
+        assert !all[0].text.contains("[BC")
+        // Verify JSON round-trip on RefEntry
+        let encoded = std.json.encode(all[0])
+        let decoded = std.json.decode<RefEntry>(encoded) catch { e => fail err(e.format()) }
+        assert decoded == all[0]
+
+        let tmp = std.r#test.TempDir.with_prefix("atelier-reflib")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dest = std.path.join(tmp.path(), "out/reference-library.json")
+        cmd_build_reference_library([dest.clone(), "--ref", "HEAD", "--without-subjects", "--repo", root])?
+        let written = read_text_or_fail(dest)?
+        assert written.ends_with("\n")
+        assert written.contains("  {")
+        let roundtrip = std.json.decode<Vec<RefEntry>>(written) catch { e => fail err(e.format()) }
+        assert roundtrip.len() == 13
+    }
+}
+
+test "core_ref_library_validation_errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-reflib-err")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+
+        let init = std.sys.command("git")
+        init.args = ["-C", repo.clone(), "init", "-q"]
+        let _ = std.sys.Process.run_status(init)?
+
+        let cfg1 = std.sys.command("git")
+        cfg1.args = ["-C", repo.clone(), "config", "user.email", "test@example.com"]
+        let _ = std.sys.Process.run_status(cfg1)?
+        let cfg2 = std.sys.command("git")
+        cfg2.args = ["-C", repo.clone(), "config", "user.name", "Test"]
+        let _ = std.sys.Process.run_status(cfg2)?
+
+        let note = "Line one [AB].\nLine two.\nLine three.\n"
+        let note_sha = sha256_str(note)
+        write_text_atomic(std.path.join(repo, "note.md"), note)?
+
+        // Case 1: duplicate id
+        let dup_manifest = std.text.join([
+            "[",
+            "  {\"id\":\"a\",\"title\":\"A\",\"source\":\"note.md\",\"sha256\":\"$note_sha\",\"lines\":[[1,2]],\"keywords\":[\"k\"]},",
+            "  {\"id\":\"a\",\"title\":\"B\",\"source\":\"note.md\",\"sha256\":\"$note_sha\",\"lines\":[[2,3]],\"keywords\":[\"k\"]}",
+            "]",
+            "",
+        ], "\n")
+        write_text_atomic(std.path.join(repo, "notes/reference-library/manifest.json"), dup_manifest)?
+        let add1 = std.sys.command("git")
+        add1.args = ["-C", repo.clone(), "add", "."]
+        let _ = std.sys.Process.run_status(add1)?
+        let com1 = std.sys.command("git")
+        com1.args = ["-C", repo.clone(), "commit", "-q", "-m", "dup"]
+        let _ = std.sys.Process.run_status(com1)?
+
+        let r_dup: Result<Vec<RefEntry>, AtelierError> = try build_reference_library_from_repo(repo, "HEAD", false)
+        assert r_dup.is_err()
+
+        // Case 2: sha256 mismatch
+        let bad_sha = "[{\"id\":\"a\",\"title\":\"A\",\"source\":\"note.md\",\"sha256\":\"0000\",\"lines\":[[1,2]],\"keywords\":[\"k\"]}]\n"
+        write_text_atomic(std.path.join(repo, "notes/reference-library/manifest.json"), bad_sha)?
+        let com2 = std.sys.command("git")
+        com2.args = ["-C", repo.clone(), "commit", "-q", "-am", "badsha"]
+        let _ = std.sys.Process.run_status(com2)?
+
+        let r_sha: Result<Vec<RefEntry>, AtelierError> = try build_reference_library_from_repo(repo, "HEAD", false)
+        assert r_sha.is_err()
+
+        // Case 3: valid multi-range passage joining with "\n\n"
+        let good = "[{\"id\":\"a\",\"title\":\"A\",\"source\":\"note.md\",\"sha256\":\"$note_sha\",\"lines\":[[1,1],[3,3]],\"keywords\":[\"k\"]}]\n"
+        write_text_atomic(std.path.join(repo, "notes/reference-library/manifest.json"), good)?
+        let com3 = std.sys.command("git")
+        com3.args = ["-C", repo.clone(), "commit", "-q", "-am", "good"]
+        let _ = std.sys.Process.run_status(com3)?
+
+        let entries = build_reference_library_from_repo(repo, "HEAD", false)?
+        assert entries.len() == 1
+        assert entries[0].text == "Line one.\n\n\nLine three.\n"
+    }
+}
+
+test "core_chunks_classify_and_strip_lua" {
+    let src = std.text.join([
+        "--@ chunk 1",
+        "-- work() inside comment",
+        "--[[ canvas{} inside long comment ]]",
+        "--[==[ b:stroke() inside level-2 long comment ]==]",
+        "local s = \"b:touch(1,2) work()\"",
+        "local s2 = [[erase()]]",
+        "local opts = { blend = 0.8, work = 1 }",
+        "print(opts.work)",
+        "b = brush('round', 4)",
+        "--@ chunk 2",
+        "function dab(x, y) b:touch(x, y) end",
+        "--@ chunk 3",
+        "dab(100, 200)",
+        "--@ chunk 4",
+        "local sfn = b.stroke",
+        "--@ chunk 5",
+        "sfn({{1, 2}, {3, 4}})",
+        "--@ chunk 6",
+        "print(wait(60))",
+        "--@ chunk 7",
+        "p:side({{100, 400}, {900, 400}})",
+        "--@ chunk 8",
+        "smudge({{100, 400}, {900, 400}})",
+        "--@ chunk 9",
+        "b:wash({{0, 0}, {10, 10}})",
+        "",
+    ], "\n")
+
+    assert count_lua_chunks(src) == 9
+    let cls = classify_lua_chunks(src)
+    assert cls.len() == 9
+    assert cls[0] == ChunkClassification { number: 1, paints: false }
+    assert cls[1] == ChunkClassification { number: 2, paints: true }
+    assert cls[2] == ChunkClassification { number: 3, paints: true }
+    assert cls[3] == ChunkClassification { number: 4, paints: false }
+    assert cls[4] == ChunkClassification { number: 5, paints: true }
+    assert cls[5] == ChunkClassification { number: 6, paints: false }
+    assert cls[6] == ChunkClassification { number: 7, paints: true }
+    assert cls[7] == ChunkClassification { number: 8, paints: true }
+    assert cls[8] == ChunkClassification { number: 9, paints: false }
+    assert count_painting_chunks(src) == 5
+
+    // Watercolor recognizes wash/lift/paper/drop
+    assert count_painting_chunks_watercolor(src) == 6
+}
+
+test "core_chunks_copied_shapes_and_defaults" {
+    let lua = std.text.join([
+        "--@ chunk 1",
+        "v1 = m:at(x + 40, y)",
+        "v2 = m:at(x, 2*H - y)",
+        "v3 = m:at(y, x)",
+        "pts = {{100, 804 - y}}",
+        "work{ hand = 'broad', tool = b }",
+        "work{ area = m }",
+        "outline{ char = 'broken' }",
+        "body_of{}",
+        "blend{}",
+        "",
+    ], "\n")
+    let flags = find_copied_shapes(lua)
+    assert flags.len() == 3
+    assert flags[0].kind == "mirrored"
+    assert flags[1].kind == "rotated"
+    assert flags[2].kind == "mirrored point"
+
+    let dj = defaults_used_json(lua)
+    let dv = std.json.Value.parse(dj) catch { e => fail err(e.format()) }
+    assert dv.get("work_with_own_tool")?.as_u64() == .Some(1)
+    assert dv.get("blend")?.as_u64() == .Some(1)
+    assert dv.get("work")?.get("broad")?.as_u64() == .Some(1)
+    assert dv.get("work")?.get("body (default)")?.as_u64() == .Some(1)
+    assert dv.get("outline")?.get("broken")?.as_u64() == .Some(1)
+    assert dv.get("body_of")?.get("soft (default)")?.as_u64() == .Some(1)
+}
+
+test "core_chunks_count_painting_effects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-effects")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let studio = tmp.path()
+
+        // Missing painting.lua -> Some(0)
+        assert count_painting_effects(studio) == .Some(0)
+
+        let lua = "--@ chunk 1\ncanvas{}\n--@ chunk 2\njobs[1]()\n"
+        let sha = sha256_str(lua)
+        let lua_path = std.path.join(studio, "paintings/lua/painting.lua")
+        let ev_path = std.path.join(studio, "out/easel/painting/painting-effects.json")
+        write_text_atomic(lua_path, lua)?
+
+        // Missing evidence -> None
+        assert count_painting_effects(studio) == .None
+
+        // Valid evidence -> Some(3)
+        write_text_atomic(ev_path, "{\"source_sha256\":\"$sha\",\"mark_effects\":[1,2]}")?
+        assert count_painting_effects(studio) == .Some(3)
+
+        // Stale sha256 -> None
+        write_text_atomic(ev_path, "{\"source_sha256\":\"0000\",\"mark_effects\":[1,2]}")?
+        assert count_painting_effects(studio) == .None
+
+        // Broken JSON -> None
+        write_text_atomic(ev_path, "{")?
+        assert count_painting_effects(studio) == .None
+
+        // Negative effect -> None
+        write_text_atomic(ev_path, "{\"source_sha256\":\"$sha\",\"mark_effects\":[1,-1]}")?
+        assert count_painting_effects(studio) == .None
+
+        // Bool effect -> None
+        write_text_atomic(ev_path, "{\"source_sha256\":\"$sha\",\"mark_effects\":[1,true]}")?
+        assert count_painting_effects(studio) == .None
+
+        // Float effect -> None
+        write_text_atomic(ev_path, "{\"source_sha256\":\"$sha\",\"mark_effects\":[1,1.0]}")?
+        assert count_painting_effects(studio) == .None
+
+        // Length mismatch -> None
+        write_text_atomic(ev_path, "{\"source_sha256\":\"$sha\",\"mark_effects\":[1]}")?
+        assert count_painting_effects(studio) == .None
+    }
+}
+
+test "core_inbox_roundtrip_tool_call_and_settle" {
+    assert INBOX_FILENAME == "painter-inbox.json"
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-inbox")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let run = tmp.path()
+        let session = std.path.join(run, "session.jsonl")
+        let my_pid = std.sys.Process.pid().to_u64()
+
+        // Empty inbox changes nothing
+        let empty_recv = inbox_receive(run, .Some("{\"session\":\"$session\",\"sitting\":\"1\",\"tool_call\":\"call-1\",\"tool\":\"status\",\"pid\":$my_pid}"))?
+        assert empty_recv == "[]"
+        assert !(std.sys.Fs.exists(std.path.join(run, INBOX_FILENAME)) ?? false)
+
+        // Reject empty message
+        let r_empty: Result<str, AtelierError> = try inbox_send(run, "   \n ")
+        assert r_empty.is_err()
+
+        // Send a message
+        let sent_json = inbox_send(run, "Keep the blue.")?
+        let sent = std.json.Value.parse(sent_json) catch { e => fail err(e.format()) }
+        let msg_id = sent.get("id")?.as_str() ?? ""
+        assert msg_id.len() == 36
+        assert sent.get("text")?.as_str() == .Some("Keep the blue.")
+
+        // Receive attaches it; concurrent receiver does not steal it
+        let target1 = "{\"session\":\"$session\",\"sitting\":\"1\",\"tool_call\":\"call-1\",\"tool\":\"status\",\"pid\":$my_pid}"
+        let target2 = "{\"session\":\"$session\",\"sitting\":\"1\",\"tool_call\":\"call-2\",\"tool\":\"status\",\"pid\":$my_pid}"
+        let got1 = inbox_receive(run, .Some(target1))?
+        assert got1.contains(msg_id)
+        assert inbox_receive(run, .Some(target2.clone()))? == "[]"
+
+        // Settle by another pid does not release; settle by own pid releases unpersisted attachment
+        assert inbox_settle(run, "{\"pid\":1}")? == "[]"
+        let released = inbox_settle(run, "{\"pid\":$my_pid}")?
+        assert released.contains(msg_id)
+
+        // Re-receive, persist receipt in session JSONL, then settle commits as delivered
+        let got2 = inbox_receive(run, .Some(target2))?
+        assert got2.contains(msg_id)
+        let receipt = "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"call-2\",\"timestamp\":1700000000000,\"details\":{\"painterInbox\":[\"$msg_id\"]}}}\n"
+        write_text_atomic(session, receipt)?
+
+        assert inbox_settle(run, "{\"pid\":$my_pid}")? == "[]"
+        let log_raw = read_text_or_fail(std.path.join(run, INBOX_FILENAME))?
+        let log_val = std.json.Value.parse(log_raw) catch { e => fail err(e.format()) }
+        let del = log_val.at(0)?.get("delivery")?
+        assert del.get("state")?.as_str() == .Some("delivered")
+        assert del.get("time")?.as_str() == .Some("2023-11-14T22:13:20+00:00")
+        assert del.get_view("pid").is_none()
+        assert del.get_view("offset").is_none()
+    }
+}
+
+test "core_inbox_opening_witness_and_tell_painter" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-inbox-open")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let run = std.path.join(tmp.path(), "run")
+        let studio = std.path.join(tmp.path(), "studio")
+        std.sys.Fs.make_dir_all(run)?
+        std.sys.Fs.make_dir_all(studio)?
+        let session = std.path.join(run, "session.jsonl")
+        let my_pid = std.sys.Process.pid().to_u64()
+
+        // Pre-existing identical opening before offset must NOT witness a later message
+        let msg_text = "Again — warm ochre."
+        let framed_msg = "A message from the person who runs this studio:\n\n$msg_text\n\nEnd of message."
+        let older_line = "{\"message\":{\"role\":\"user\",\"content\":${std.json.encode(framed_msg)}}}\n"
+        write_text_atomic(session, older_line)?
+
+        // Queue via tell-painter with .painter-run pointer
+        write_text_atomic(std.path.join(studio, ".painter-run"), "$run\n")?
+        cmd_tell_painter([studio.clone(), msg_text.clone()])?
+
+        let target = "{\"session\":\"$session\",\"sitting\":\"1\",\"tool_call\":null,\"tool\":null,\"channel\":\"steer\",\"pid\":$my_pid}"
+        let rec = inbox_receive(run, .Some(target))?
+        assert rec.contains(msg_text)
+
+        // Reconcile alone: older line before offset does NOT mark delivered
+        assert inbox_receive(run, .None)? == "[]"
+        let log1_raw = read_text_or_fail(std.path.join(run, INBOX_FILENAME))?
+        let log1 = std.json.Value.parse(log1_raw) catch { e => fail err(e.format()) }
+        assert log1.at(0)?.get("delivery")?.get("state")?.as_str() == .Some("attaching")
+
+        // Append new user message block after offset -> witnessed and committed as delivered
+        let new_line = "{\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(framed_msg)}}]}}\n"
+        write_text_atomic(session, "$older_line$new_line")?
+        assert inbox_settle(run, "{\"pid\":$my_pid}")? == "[]"
+        let log2_raw = read_text_or_fail(std.path.join(run, INBOX_FILENAME))?
+        let log2 = std.json.Value.parse(log2_raw) catch { e => fail err(e.format()) }
+        let del2 = log2.at(0)?.get("delivery")?
+        assert del2.get("state")?.as_str() == .Some("delivered")
+        assert del2.get("channel")?.as_str() == .Some("steer")
+
+        // Empty .painter-run pointer must fail without creating inbox
+        let bad_studio = std.path.join(tmp.path(), "bad-studio")
+        std.sys.Fs.make_dir_all(bad_studio)?
+        write_text_atomic(std.path.join(bad_studio, ".painter-run"), "  \n\t")?
+        let r_bad: Result<(), AtelierError> = try cmd_tell_painter([bad_studio.clone(), "Hello."])
+        assert r_bad.is_err()
+        assert !(std.sys.Fs.exists(std.path.join(bad_studio, INBOX_FILENAME)) ?? false)
+    }
+}
+
+test "core_strip_sources_cli_in_place_and_copy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-strip-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src = std.path.join(tmp.path(), "note.md")
+        let dst = std.path.join(tmp.path(), "out.md")
+        write_text_atomic(src, "Fact [BAS].\n\n## Sources\n- [BAS] Ref\n")?
+
+        cmd_strip_sources([src.clone(), dst.clone()])?
+        assert read_text_or_fail(dst)? == "Fact.\n"
+        assert read_text_or_fail(src)?.contains("## Sources")
+
+        cmd_strip_sources([src.clone()])?
+        assert read_text_or_fail(src)? == "Fact.\n"
+    }
+}
+
+test "core_chunks_copy_session_log" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-logcopy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let studio = std.path.join(tmp.path(), "studio")
+        let img = std.path.join(studio, "out/view.png")
+        write_text_atomic(img, "fakepng")?
+
+        let src_log = std.path.join(tmp.path(), "raw.jsonl")
+        let line1 = "{\"type\":\"message\",\"id\":\"e1\",\"message\":{\"role\":\"assistant\",\"usage\":{\"tokens\":99},\"content\":[{\"type\":\"toolCall\",\"id\":\"tc1\",\"name\":\"read\",\"arguments\":{\"path\":\"out/view.png\"}}]}}\n"
+        let line2 = "{\"type\":\"message\",\"id\":\"e2\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"tc1\",\"extra\":123,\"content\":[{\"type\":\"text\",\"text\":\"ok\"},{\"type\":\"image\",\"data\":\"AAAA\"}]}}\n"
+        write_text_atomic(src_log, "$line1$line2")?
+
+        let dst_dir = std.path.join(tmp.path(), "copies")
+        let (copies, images) = copy_session_logs([src_log], studio, dst_dir)?
+        assert copies.len() == 1
+        assert images.len() == 1
+        assert images[0] == img
+        let copied = read_text_or_fail(copies[0])?
+        assert copied.contains("[image: $img]")
+        assert !copied.contains("AAAA")
+        assert !copied.contains("\"usage\"")
+        assert !copied.contains("\"extra\"")
+    }
+}
+
+test "core_inbox_dead_process_recovery_and_cli" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-inbox-dead")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let run = tmp.path()
+        let session = std.path.join(run, "session.jsonl")
+        let my_pid = std.sys.Process.pid().to_u64()
+
+        // Seed an inbox with two dead-process attachments: one unwitnessed, one witnessed in session.jsonl
+        let dead_log = std.text.join([
+            "[",
+            "  {",
+            "    \"id\": \"id-unwitnessed\",",
+            "    \"timestamp\": \"2026-01-01T00:00:00Z\",",
+            "    \"text\": \"Recover me.\",",
+            "    \"delivery\": {",
+            "      \"session\": ${std.json.encode(session)},",
+            "      \"sitting\": \"1\",",
+            "      \"tool_call\": \"call-dead-1\",",
+            "      \"tool\": \"status\",",
+            "      \"pid\": 99999999,",
+            "      \"process_start\": \"Thu Jan  1 00:00:00 1970\",",
+            "      \"attached_at\": \"2026-01-01T00:00:01Z\",",
+            "      \"state\": \"attaching\",",
+            "      \"offset\": 0",
+            "    }",
+            "  },",
+            "  {",
+            "    \"id\": \"id-witnessed\",",
+            "    \"timestamp\": \"2026-01-01T00:00:00Z\",",
+            "    \"text\": \"Already saved.\",",
+            "    \"delivery\": {",
+            "      \"session\": ${std.json.encode(session)},",
+            "      \"sitting\": \"1\",",
+            "      \"tool_call\": \"call-dead-2\",",
+            "      \"tool\": \"status\",",
+            "      \"pid\": 99999999,",
+            "      \"process_start\": \"Thu Jan  1 00:00:00 1970\",",
+            "      \"attached_at\": \"2026-01-01T00:00:02Z\",",
+            "      \"state\": \"attaching\",",
+            "      \"offset\": 0",
+            "    }",
+            "  }",
+            "]",
+            "",
+        ], "\n")
+        write_text_atomic(std.path.join(run, INBOX_FILENAME), dead_log)?
+        write_text_atomic(session, "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"call-dead-2\",\"details\":{\"painterInbox\":[\"id-witnessed\"]}}}\n")?
+
+        // Receive from a live process: unwitnessed dead attachment is recovered, witnessed one becomes delivered
+        let target = "{\"session\":\"$session\",\"sitting\":\"2\",\"tool_call\":\"call-live\",\"tool\":\"status\",\"pid\":$my_pid}"
+        let got = inbox_receive(run, .Some(target))?
+        assert got.contains("id-unwitnessed")
+        assert !got.contains("id-witnessed")
+
+        let after_raw = read_text_or_fail(std.path.join(run, INBOX_FILENAME))?
+        let after = std.json.Value.parse(after_raw) catch { e => fail err(e.format()) }
+        assert after.at(0)?.get("delivery")?.get("state")?.as_str() == .Some("attaching")
+        assert after.at(1)?.get("delivery")?.get("state")?.as_str() == .Some("delivered")
+        assert after.at(1)?.get("delivery")?.get("time")?.as_str() == .Some("2026-01-01T00:00:02Z")
+
+        // Dead receiver PID in inbox_receive fails closed when pending messages exist
+        cmd_inbox(["send", run.clone(), "Queued via CLI."])?
+        let bad_target = "{\"session\":\"$session\",\"sitting\":\"2\",\"tool_call\":\"call-bad\",\"tool\":\"status\",\"pid\":99999999}"
+        let r_dead: Result<str, AtelierError> = try inbox_receive(run, .Some(bad_target))
+        assert r_dead.is_err()
+
+        // cmd_inbox reconcile and settle smoke test
+        cmd_inbox(["reconcile", run.clone()])?
+        cmd_inbox(["settle", run.clone(), "{\"pid\":$my_pid}"])?
+    }
+}

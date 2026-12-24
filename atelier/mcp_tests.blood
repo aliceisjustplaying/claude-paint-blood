@@ -1,0 +1,592 @@
+/// Comprehensive unit tests for MCP server, Agy tools, replay pacing, and verify tool.
+namespace atelier
+
+priv fn mct_cfg(studio: str, concepts_only: bool, sittings: bool, agy: bool) -> McpConfig {
+    McpConfig {
+        studio: studio.clone(),
+        concepts_only,
+        sittings,
+        agy,
+        break_seconds: 0,
+        sitting_seconds: .None,
+        sessions_root: .None,
+    }
+}
+
+priv fn mct_tool_names(resp_json: str) -> Vec<str> fails { AtelierError } {
+    let v = std.json.Value.parse(resp_json) catch { _ => fail err("bad json") }
+    let res = v.get("result") catch { _ => fail err("missing result") }
+    let tools = res.get("tools") catch { _ => fail err("missing tools") }
+    let names: Vec<str> = []
+    for i in 0..tools.len() {
+        let t = tools.at(i) catch { _ => fail err("bad tool") }
+        let n = (t.get("name") catch { _ => fail err("missing name") }).as_str() ?? ""
+        names.push(n)
+    }
+    names
+}
+
+priv fn mct_call_tool(cfg: McpConfig, name: str, args_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { AtelierError } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args_json}}"
+    let .Some(resp) = mcp_handle_request(cfg, req)? else { fail err("expected response") }
+    let v = std.json.Value.parse(resp) catch { _ => fail err("bad resp json") }
+    let res = v.get("result") catch { _ => fail err("missing result in $resp") }
+    let is_err = if (try res.get("isError")) is .Ok(ev) { ev.as_bool() ?? false } else { false }
+    let content = res.get("content") catch { _ => fail err("missing content") }
+    let first = content.at(0) catch { _ => fail err("empty content") }
+    let txt = if (try first.get("text")) is .Ok(tv) { tv.as_str() ?? "" } else { "" }
+    (is_err, txt)
+}
+
+priv fn mct_make_png_rgb8(w: u64, h: u64, rgb: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // PNG signature
+    out.push_bytes([137u8, 80, 78, 71, 13, 10, 26, 10])
+    // IHDR chunk (13 bytes)
+    out.push_u32_be(13)
+    out.push_bytes(b"IHDR")
+    out.push_u32_be(w.to_u32())
+    out.push_u32_be(h.to_u32())
+    out.push_byte(8) // bit depth
+    out.push_byte(2) // color type RGB
+    out.push_byte(0) // compression
+    out.push_byte(0) // filter
+    out.push_byte(0) // interlace
+    out.push_u32_be(0) // CRC placeholder (decoder validates zlib/dimensions)
+
+    // Raw filtered scanlines (filter byte 0 per row)
+    let raw = std.bytes.Bytes.with_capacity(h * (w * 3 + 1))
+    for y in 0..h {
+        raw.push_byte(0)
+        let row_start = y * w * 3
+        raw.push_bytes(rgb[row_start..row_start + w * 3])
+    }
+    let zdata = std.compress.deflate.deflate_zlib(raw.view_of())
+    out.push_u32_be(zdata.len().to_u32())
+    out.push_bytes(b"IDAT")
+    out.push_bytes(zdata.view_of())
+    out.push_u32_be(0)
+
+    // IEND
+    out.push_u32_be(0)
+    out.push_bytes(b"IEND")
+    out.push_u32_be(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "mcp_base64_encode_rfc4648" {
+    // RFC 4648 Section 10 test vectors
+    assert base64_encode(b"") == ""
+    assert base64_encode(b"f") == "Zg=="
+    assert base64_encode(b"fo") == "Zm8="
+    assert base64_encode(b"foo") == "Zm9v"
+    assert base64_encode(b"foob") == "Zm9vYg=="
+    assert base64_encode(b"fooba") == "Zm9vYmE="
+    assert base64_encode(b"foobar") == "Zm9vYmFy"
+    assert base64_encode([0u8, 255u8, 128u8]) == "AP+A"
+}
+
+test "mcp_initialize_and_tools_list_concepts_only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp-concepts-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let studio = t.path()
+        let patch = std.sys.EnvPatch.new().set("PAINTER_CRITIC", "configured")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let cfg = mct_cfg(studio, true, false, true)
+            // initialize
+            let .Some(init_resp) = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")? else {
+                assert false
+                return
+            }
+            let iv = std.json.Value.parse(init_resp)?
+            assert iv.get("jsonrpc")?.as_str() == .Some("2.0")
+            assert iv.get("result")?.get("protocolVersion")?.as_str() == .Some("2024-11-05")
+            assert iv.get("result")?.get("serverInfo")?.get("name")?.as_str() == .Some("easel")
+
+            // notifications/initialized returns None
+            let notif = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+            assert notif.is_none()
+
+            // ping returns empty object
+            let .Some(ping_resp) = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")? else {
+                assert false
+                return
+            }
+            let pv = std.json.Value.parse(ping_resp)?
+            assert pv.get("result")?.is_object()
+
+            // tools/list in --concepts-only exposes ONLY read and write_concepts (even with PAINTER_CRITIC set!)
+            let .Some(list_resp) = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")? else {
+                assert false
+                return
+            }
+            let names = mct_tool_names(list_resp)?
+            assert names.len() == 2
+            assert names.contains("read")
+            assert names.contains("write_concepts")
+            assert !names.contains("paint")
+            assert !names.contains("ask_critic")
+            assert !names.contains("end_sitting")
+
+            // AGY mode attaches _meta.antigravity/alwaysLoad
+            let lv = std.json.Value.parse(list_resp)?
+            let t0 = lv.get("result")?.get("tools")?.at(0)?
+            assert t0.get("_meta")?.get("antigravity/alwaysLoad")?.as_bool() == .Some(true)
+
+            // Calling non-concepts tools returns isError: true
+            let (err_paint, _) = mct_call_tool(cfg, "paint", "{\"lua\":\"print(1)\"}")?
+            let (err_critic, _) = mct_call_tool(cfg, "ask_critic", "{}")?
+            let (err_end, _) = mct_call_tool(cfg, "end_sitting", "{}")?
+            assert err_paint && err_critic && err_end
+            // concepts-only must never create sittings.json
+            assert !(std.sys.Fs.exists("$studio/out/easel/sittings.json") ?? false)
+        }
+    }
+}
+
+test "mcp_tools_list_sittings_and_critic" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp-sittings-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let studio = t.path()
+
+        // Without PAINTER_CRITIC
+        let patch_off = std.sys.EnvPatch.new().unset("PAINTER_CRITIC")
+        provide { std.sys.Env.Overlay(move patch_off) } {
+            let cfg = mct_cfg(studio, false, true, false)
+            let .Some(resp) = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")? else {
+                assert false
+                return
+            }
+            let names = mct_tool_names(resp)?
+            for want in ["read", "paint", "look", "probe", "note", "status", "log", "reference", "reference_list", "finish_painting", "end_sitting"] {
+                assert names.contains(want)
+            }
+            assert !names.contains("write_concepts")
+            assert !names.contains("ask_critic")
+        }
+
+        // With PAINTER_CRITIC set
+        let patch_on = std.sys.EnvPatch.new().set("PAINTER_CRITIC", "enabled")?
+        provide { std.sys.Env.Overlay(move patch_on) } {
+            let cfg = mct_cfg(studio, false, true, false)
+            let .Some(resp) = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")? else {
+                assert false
+                return
+            }
+            let names = mct_tool_names(resp)?
+            assert names.contains("ask_critic")
+            assert names.contains("end_sitting")
+            assert !names.contains("write_concepts")
+        }
+    }
+}
+
+test "mcp_read_path_confinement_and_write_concepts_atomic" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp-sec-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let studio = "$root/studio"
+        std.sys.Fs.make_dir_all("$studio/notes")?
+        std.sys.Fs.make_dir_all("$studio/bin")?
+        std.sys.Fs.make_dir_all("$studio/out/easel/mcp")?
+        write_text_atomic("$root/secret.txt", "TOP SECRET\n")?
+        write_text_atomic("$studio/BRIEF.md", "Paint the sea.\n")?
+        write_text_atomic("$studio/bin/easel", "#!/bin/sh\n")?
+        write_text_atomic("$studio/out/easel/mcp/session.jsonl", "{}\n")?
+        std.sys.Fs.symlink("$root/secret.txt", "$studio/escape_link.txt")?
+
+        let cfg = mct_cfg(studio, true, false, false)
+
+        // Valid file read inside studio
+        let (ok_err, brief_txt) = mct_call_tool(cfg, "read", "{\"path\":\"BRIEF.md\"}")?
+        assert !ok_err
+        assert brief_txt == "Paint the sea.\n"
+
+        // Valid directory listing
+        let (dir_err, dir_txt) = mct_call_tool(cfg, "read", "{\"path\":\".\"}")?
+        assert !dir_err
+        assert dir_txt.contains("BRIEF.md")
+        assert dir_txt.contains("notes/")
+
+        // Reject path traversal, absolute escape, symlink escape, bin/easel, and private recorder
+        let (e1, _) = mct_call_tool(cfg, "read", "{\"path\":\"../secret.txt\"}")?
+        let (e2, _) = mct_call_tool(cfg, "read", "{\"path\":\"../../etc/passwd\"}")?
+        let (e3, _) = mct_call_tool(cfg, "read", "{\"path\":\"/etc/passwd\"}")?
+        let (e4, _) = mct_call_tool(cfg, "read", "{\"path\":\"escape_link.txt\"}")?
+        let (e5, _) = mct_call_tool(cfg, "read", "{\"path\":\"bin/easel\"}")?
+        let (e6, _) = mct_call_tool(cfg, "read", "{\"path\":\"out/easel/mcp/session.jsonl\"}")?
+        assert e1 && e2 && e3 && e4 && e5 && e6
+
+        // PNG file read returns base64 image block
+        let png_bytes = mct_make_png_rgb8(1, 1, [255u8, 0u8, 0u8])
+        write_atomic("$studio/dot.png", png_bytes.view_of(), 0o644)?
+        let .Some(png_resp) = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"dot.png\"}}}")? else {
+            assert false
+            return
+        }
+        let pv = std.json.Value.parse(png_resp)?
+        let img = pv.get("result")?.get("content")?.at(0)?
+        assert img.get("type")?.as_str() == .Some("image")
+        assert img.get("mimeType")?.as_str() == .Some("image/png")
+        assert img.get("data")?.as_str() == .Some(base64_encode(png_bytes.view_of()))
+
+        // write_concepts writes notes/concepts.md atomically and refuses other paths/extra params
+        let (w_err1, w_msg1) = mct_call_tool(cfg, "write_concepts", "{\"text\":\"1. Sea storm.\\n\"}")?
+        assert !w_err1
+        assert w_msg1 == "Saved notes/concepts.md."
+        assert read_text_or_fail("$studio/notes/concepts.md")? == "1. Sea storm.\n"
+
+        let (w_err2, _) = mct_call_tool(cfg, "write_concepts", "{\"text\":\"1. Quiet harbor.\\n\"}")?
+        assert !w_err2
+        assert read_text_or_fail("$studio/notes/concepts.md")? == "1. Quiet harbor.\n"
+
+        let (w_bad, _) = mct_call_tool(cfg, "write_concepts", "{\"text\":\"x\",\"path\":\"../evil.md\"}")?
+        assert w_bad
+        assert !(std.sys.Fs.exists("$root/evil.md") ?? false)
+    }
+}
+
+test "mcp_reference_list_and_reference_search_and_pagination" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp-refs-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let studio = t.path()
+        // Build a >4000-byte entry whose boundary hits multibyte UTF-8 characters
+        let long_a = ""
+        for _i in 0..3999 { long_a.push("a") }
+        let long_text = "${long_a}😀é"
+        let lib_json = "[{\"id\":\"tree\",\"title\":\"Tree structure\",\"keywords\":[\"Branches\",\"edges\"],\"text\":\"Oak limbs overlap.\\nKeep the gaps open.\\n\"},{\"id\":\"water\",\"title\":\"Water study\",\"keywords\":[\"Surface\",\"edges\"],\"text\":\"Reflections follow ripples, not tree limbs.\\n\"},{\"id\":\"long\",\"title\":\"Long note\",\"keywords\":[\"paging\"],\"text\":\"$long_text\"}]"
+        write_text_atomic("$studio/notes/reference-library.json", lib_json)?
+
+        let cfg = mct_cfg(studio, false, true, false)
+
+        // reference_list returns catalog only
+        let (l_err, l_txt) = mct_call_tool(cfg, "reference_list", "{}")?
+        assert !l_err
+        let lv = std.json.Value.parse(l_txt)?
+        assert lv.get("references")?.len() == 3
+        assert lv.get("references")?.at(0)?.get("id")?.as_str() == .Some("tree")
+        assert lv.get("references")?.at(1)?.get("title")?.as_str() == .Some("Water study")
+
+        // reference_list rejects unexpected arguments
+        let (l_bad, _) = mct_call_tool(cfg, "reference_list", "{\"query\":\"tree\"}")?
+        assert l_bad
+
+        // reference query search (multi-word, case-insensitive, index order)
+        let (q_err, q_txt) = mct_call_tool(cfg, "reference", "{\"query\":\"  TREE\\t EDGES\\n\"}")?
+        assert !q_err
+        let qv = std.json.Value.parse(q_txt)?
+        assert qv.get("matches")?.len() == 2
+        assert qv.get("matches")?.at(0)?.get("id")?.as_str() == .Some("tree")
+        assert qv.get("matches")?.at(1)?.get("id")?.as_str() == .Some("water")
+
+        // no match returns empty matches + message
+        let (nm_err, nm_txt) = mct_call_tool(cfg, "reference", "{\"query\":\"oak ripples\"}")?
+        assert !nm_err
+        let nmv = std.json.Value.parse(nm_txt)?
+        assert nmv.get("matches")?.len() == 0
+        assert nmv.get("message")?.as_str() == .Some("No matching references.")
+
+        // paginated id lookup preserves UTF-8 codepoint boundaries and sets next_page
+        let (p1_err, p1_txt) = mct_call_tool(cfg, "reference", "{\"id\":\"long\"}")?
+        assert !p1_err
+        let p1v = std.json.Value.parse(p1_txt)?
+        assert p1v.get("page")?.as_u64() == .Some(1)
+        assert p1v.get("pages")?.as_u64() == .Some(2)
+        assert p1v.get("next_page")?.as_u64() == .Some(2)
+        assert p1v.get("text")?.as_str() == .Some(long_a)
+
+        let (p2_err, p2_txt) = mct_call_tool(cfg, "reference", "{\"id\":\"long\",\"page\":2}")?
+        assert !p2_err
+        let p2v = std.json.Value.parse(p2_txt)?
+        assert p2v.get("page")?.as_u64() == .Some(2)
+        assert p2v.get("pages")?.as_u64() == .Some(2)
+        assert p2v.get("next_page")?.is_null()
+        assert p2v.get("text")?.as_str() == .Some("😀é")
+        assert p2_txt.contains("😀é")
+
+        // out-of-range page and invalid param combinations fail cleanly
+        let (p3_err, _) = mct_call_tool(cfg, "reference", "{\"id\":\"long\",\"page\":3}")?
+        let (bad_both, _) = mct_call_tool(cfg, "reference", "{\"query\":\"tree\",\"id\":\"tree\"}")?
+        let (bad_qpage, _) = mct_call_tool(cfg, "reference", "{\"query\":\"tree\",\"page\":1}")?
+        let (bad_id, _) = mct_call_tool(cfg, "reference", "{\"id\":\"missing\"}")?
+        assert p3_err && bad_both && bad_qpage && bad_id
+    }
+}
+
+test "mcp_sittings_state_and_finish_painting" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp-sitstate-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let studio = t.path()
+        write_text_atomic("$studio/notes/journal.md", "- day 1, 08:00: Initial wash.\nOpen passages: none\n")?
+
+        let cfg = mct_cfg(studio, false, true, false)
+
+        // Cannot finish before taking a whole-canvas look
+        let (f1_err, f1_msg) = mct_call_tool(cfg, "finish_painting", "{}")?
+        assert f1_err
+        assert f1_msg.contains("whole-canvas look")
+
+        // Simulate state after a whole-canvas look with no new painting marks
+        write_text_atomic("$studio/out/easel/sittings.json", "{\"sitting\":2,\"started\":1000.0,\"painting_before\":0,\"whole\":true,\"detail\":false,\"due\":null,\"complete\":false}\n")?
+        let (f2_err, f2_msg) = mct_call_tool(cfg, "finish_painting", "{}")?
+        assert !f2_err
+        assert f2_msg.contains("The painting is finished.")
+        assert f2_msg.contains("Initial wash.")
+        assert std.sys.Fs.exists("$studio/out/easel/finished.json") ?? false
+
+        // note with `replaces` updates journal.md atomically and logs revision
+        let (n_err, _) = mct_call_tool(cfg, "note", "{\"replaces\":\"Initial wash.\",\"text\":\"Final glaze.\"}")?
+        assert !n_err
+        assert read_text_or_fail("$studio/notes/journal.md")?.contains("Final glaze.")
+        assert std.sys.Fs.exists("$studio/out/easel/journal-revisions.jsonl") ?? false
+    }
+}
+
+test "mcp_extract_replay_pace_chunks_and_waits" {
+    let lua = "--@ engine 9\n--@ chunk 1\ncanvas{size=400, aspect=1.25}\n-- wait(999) inside comment must be ignored\nlocal note = \"wait(888) work()\"\nb = brush('filbert', 20)\nb:stroke({{10, 10}, {90, 90}})\nwait(60)\n--@ chunk 2\nprint(wait(24 * 60))\n--@ chunk 3\nwork(m, {pile=p})\nk:lay({{20, 20}, {80, 20}})\nwait(0.5)\n"
+    let summary_json = extract_replay_pace(lua)?
+    let v = std.json.Value.parse(summary_json)?
+    assert v.get("chunk_count")?.as_u64() == .Some(3)
+    assert v.get("painting_chunks")?.as_u64() == .Some(2)
+    assert v.get("total_marks")?.as_u64() == .Some(4)
+    assert v.get("wait_calls")?.as_u64() == .Some(3)
+    let total_wait = v.get("total_wait")?.as_f64() ?? -1.0
+    assert (total_wait - 1500.5).abs() < 1e-6
+
+    let chunks = v.get("chunks")?
+    assert chunks.len() == 3
+    assert chunks.at(0)?.get("chunk")?.as_u64() == .Some(1)
+    assert chunks.at(0)?.get("marks")?.as_u64() == .Some(2)
+    assert chunks.at(0)?.get("paints")?.as_bool() == .Some(true)
+    assert chunks.at(1)?.get("chunk")?.as_u64() == .Some(2)
+    assert chunks.at(1)?.get("marks")?.as_u64() == .Some(0)
+    assert chunks.at(1)?.get("paints")?.as_bool() == .Some(false)
+    let c1_wait = chunks.at(1)?.get("wait")?.as_f64() ?? -1.0
+    assert (c1_wait - 1440.0).abs() < 1e-6
+    assert chunks.at(2)?.get("marks")?.as_u64() == .Some(2)
+}
+
+test "mcp_agy_convert_transcript_interactive_and_stream" {
+    let interactive = "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-10-14T21:06:11Z\",\"content\":\"Paint a harbor.\"}\n{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-14T21:06:12Z\",\"thinking\":\"Read the guide first.\",\"tool_calls\":[{\"name\":\"mcp_easel_read\",\"args\":{\"path\":\"BRIEF.md\",\"toolSummary\":\"Read brief\"}}]}\n{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-10-14T21:06:13Z\",\"content\":\"Harbor brief text\"}\n{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-14T21:06:14Z\",\"content\":\"Starting the lay-in.\"}\n"
+    let out = agy_convert_transcript(interactive, "/tmp/studio")?
+    let lines = out.trim().lines()
+    assert lines.len() == 5
+    let l0 = std.json.Value.parse(lines[0])?
+    assert l0.get("type")?.as_str() == .Some("session")
+    assert l0.get("cwd")?.as_str() == .Some("/tmp/studio")
+    let l1 = std.json.Value.parse(lines[1])?
+    assert l1.get("message")?.get("role")?.as_str() == .Some("user")
+    assert l1.get("timestamp")?.as_str() == .Some("2026-10-14T21:06:11Z")
+    let l2 = std.json.Value.parse(lines[2])?
+    assert l2.get("message")?.get("role")?.as_str() == .Some("assistant")
+    assert l2.get("message")?.get("content")?.at(0)?.get("type")?.as_str() == .Some("thinking")
+    assert l2.get("message")?.get("content")?.at(1)?.get("type")?.as_str() == .Some("toolCall")
+    assert l2.get("message")?.get("content")?.at(1)?.get("name")?.as_str() == .Some("read")
+    let call_id = l2.get("message")?.get("content")?.at(1)?.get("id")?.as_str() ?? ""
+    let l3 = std.json.Value.parse(lines[3])?
+    assert l3.get("message")?.get("role")?.as_str() == .Some("toolResult")
+    assert l3.get("message")?.get("toolCallId")?.as_str() == .Some(call_id)
+    let l4 = std.json.Value.parse(lines[4])?
+    assert l4.get("message")?.get("content")?.at(0)?.get("text")?.as_str() == .Some("Starting the lay-in.")
+
+    // Stream-json coalescing test
+    let stream = "{\"event\":\"init\",\"timestamp\":\"2026-10-13T12:00:00Z\",\"init\":{\"model\":\"gemini-test\"}}\n{\"event\":\"step_update\",\"timestamp\":\"2026-10-13T12:00:01Z\",\"step_update\":{\"conversation_id\":\"c1\",\"step_index\":1,\"step_type\":\"agent_response\",\"thinking_delta\":\"Plan \",\"text_delta\":\"Hello \"}}\n{\"event\":\"step_update\",\"timestamp\":\"2026-10-13T12:00:01Z\",\"step_update\":{\"conversation_id\":\"c1\",\"step_index\":1,\"step_type\":\"agent_response\",\"thinking_delta\":\"more.\",\"text_delta\":\"world.\"}}\n"
+    let sout = agy_convert_transcript(stream, "/tmp/studio")?
+    assert sout.contains("\"type\":\"model_change\"")
+    assert sout.contains("\"modelId\":\"gemini-test\"")
+    assert sout.contains("\"thinking\":\"Plan more.\"")
+    assert sout.contains("\"text\":\"Hello world.\"")
+}
+
+test "mcp_verify_png_parity_and_summary" {
+    let img_a = mct_make_png_rgb8(2, 2, [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
+    let img_same = mct_make_png_rgb8(2, 2, [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
+    let img_diff = mct_make_png_rgb8(2, 2, [250u8, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250])
+    let img_size = mct_make_png_rgb8(1, 1, [10u8, 20, 30])
+
+    assert verify_compare_png(img_a.view_of(), img_same.view_of())?.is_none()
+    assert verify_compare_png(img_a.view_of(), img_diff.view_of())?.is_some()
+    let dim_err = verify_compare_png(img_a.view_of(), img_size.view_of())?
+    assert dim_err.is_some()
+    let summary = VerifySummary { total: 2, passed: 2, failed: 0, failures: [] }
+    assert summary.total == 2 && summary.failed == 0
+}
+
+test "mcp_stdio_framing_jsonl_and_content_length" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp-stdio-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let studio = t.path()
+
+        // 1. Line-delimited JSON-RPC framing (initialize + notification + ping)
+        provide { std.sys.Stdio.Capture } {
+            let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+            std.sys.Stdio.Capture.feed_text(input)
+            cmd_mcp(["--studio", studio.clone(), "--concepts-only"])?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines = out.trim().lines()
+            assert lines.len() == 2
+            let r1 = std.json.Value.parse(lines[0])?
+            assert r1.get("id")?.as_u64() == .Some(1)
+            assert r1.get("result")?.get("serverInfo")?.get("name")?.as_str() == .Some("easel")
+            let r2 = std.json.Value.parse(lines[1])?
+            assert r2.get("id")?.as_u64() == .Some(2)
+            assert r2.get("result")?.is_object()
+        }
+
+        // 2. Content-Length framing
+        provide { std.sys.Stdio.Capture } {
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}"
+            let frame = "Content-Length: ${body.len()}\r\n\r\n$body"
+            std.sys.Stdio.Capture.feed_text(frame)
+            cmd_mcp(["--studio", studio.clone(), "--concepts-only"])?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.starts_with("Content-Length: ")
+            let sep = out.find("\r\n\r\n")?
+            let resp_body = out[sep + 4..].clone()
+            let rv = std.json.Value.parse(resp_body)?
+            assert rv.get("id")?.as_u64() == .Some(9)
+            assert rv.get("result")?.get("tools")?.len() == 2
+        }
+    }
+}
+
+test "mcp_reference_duplicate_id_and_symlink_escapes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp-refsec-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let studio = "$root/studio"
+        std.sys.Fs.make_dir_all("$studio/notes")?
+        let cfg = mct_cfg(studio, false, true, false)
+
+        // Duplicate id rejected
+        let dup_json = "[{\"id\":\"a\",\"title\":\"One\",\"keywords\":[\"k\"],\"text\":\"t1\"},{\"id\":\"a\",\"title\":\"Two\",\"keywords\":[\"k\"],\"text\":\"t2\"}]"
+        write_text_atomic("$studio/notes/reference-library.json", dup_json)?
+        let (dup_err, dup_msg) = mct_call_tool(cfg, "reference_list", "{}")?
+        assert dup_err
+        assert dup_msg.contains("duplicate id")
+
+        // Symlinked reference-library.json escaping studio rejected
+        write_text_atomic("$root/outside-lib.json", "[{\"id\":\"a\",\"title\":\"One\",\"keywords\":[\"k\"],\"text\":\"t1\"}]")?
+        std.sys.Fs.remove("$studio/notes/reference-library.json")?
+        std.sys.Fs.symlink("$root/outside-lib.json", "$studio/notes/reference-library.json")?
+        let (sym_err, sym_msg) = mct_call_tool(cfg, "reference", "{\"query\":\"One\"}")?
+        assert sym_err
+        assert sym_msg.contains("inside this studio")
+
+        // Symlinked notes/ dir escaping studio rejected by write_concepts
+        let studio2 = "$root/studio2"
+        std.sys.Fs.make_dir_all(studio2)?
+        std.sys.Fs.make_dir_all("$root/outside-notes")?
+        std.sys.Fs.symlink("$root/outside-notes", "$studio2/notes")?
+        let cfg2 = mct_cfg(studio2, true, false, false)
+        let (wc_err, _) = mct_call_tool(cfg2, "write_concepts", "{\"text\":\"escape\"}")?
+        assert wc_err
+        assert !(std.sys.Fs.exists("$root/outside-notes/concepts.md") ?? false)
+    }
+}
+
+test "mcp_easel_dispatch_paint_look_probe_status_log_and_end_sitting" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp-easel-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let studio = t.path()
+        std.sys.Fs.make_dir_all("$studio/bin")?
+        std.sys.Fs.make_dir_all("$studio/out/easel")?
+        std.sys.Fs.make_dir_all("$studio/notes")?
+        write_text_atomic("$studio/notes/journal.md", "- day 1, 08:00: Started.\nOpen passages: none\n")?
+
+        // Pre-seed a valid 1x1 RGB8 PNG fixture that the POSIX shell mock copies/reports on `look`
+        let png = mct_make_png_rgb8(1, 1, [42u8, 128u8, 200u8])
+        write_atomic("$studio/out/easel/fixture.png", png.view_of(), 0o644)?
+        write_atomic("$studio/out/easel/look1.png", png.view_of(), 0o644)?
+        write_atomic("$studio/out/easel/look2.png", png.view_of(), 0o644)?
+        // Mark fixture.png as stable display companion so repeated looks work deterministically
+        std.sys.Fs.make_dir_all("$studio/out/easel/.display")?
+        write_atomic("$studio/out/easel/.display/fixture.png", png.view_of(), 0o644)?
+
+        let mock_sh = "#!/bin/sh\ncmd=\"$$1\"\ncase \"$$cmd\" in\n  status) printf '3 chunks · 2400px · oil on linen\\n' ;;\n  do) printf 'day 1, 08:30\\nok · chunk 4 (0.2 s to compute)\\n' ;;\n  look) if [ -f out/easel/look1.png ]; then printf 'out/easel/look1.png (1x1, 0.1s)\\n'; else printf 'out/easel/fixture.png (1x1, 0.1s)\\n'; fi ;;\n  probe) printf 'color: rgb(42, 128, 200) value 110\\n' ;;\n  log) printf -- '--@ chunk 1\\ncanvas{size=400}\\n--@ chunk 2\\nwork(m, {pile=p})\\n' ;;\n  *) printf 'ok\\n' ;;\nesac\n"
+        let mock_bytes = std.bytes.of_str(mock_sh)
+        write_atomic("$studio/bin/easel", mock_bytes.view_of(), 0o755)?
+
+        let cfg = mct_cfg(studio, false, true, false)
+
+        // status strips leading counters and appends Sitting 1, untimed
+        let .Some(st_resp) = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":{}}}")? else {
+            assert false
+            return
+        }
+        let stv = std.json.Value.parse(st_resp)?
+        let st_blocks = stv.get("result")?.get("content")?
+        assert st_blocks.len() == 2
+        assert st_blocks.at(0)?.get("text")?.as_str() == .Some("[painting]\noil on linen")
+        assert st_blocks.at(1)?.get("text")?.as_str() == .Some("Sitting 1, untimed")
+
+        // paint hides chunk counter
+        let (p_err, p_txt) = mct_call_tool(cfg, "paint", "{\"lua\":\"print(1)\"}")?
+        assert !p_err
+        assert p_txt.contains("[painting]\n")
+        assert p_txt.contains("\nok")
+        assert !p_txt.contains("chunk 4")
+
+        // look renames look1.png -> <uuid>.png, strips timing from caption, and returns base64 PNG image block
+        let .Some(lk_resp) = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{}}}")? else {
+            assert false
+            return
+        }
+        let lkv = std.json.Value.parse(lk_resp)?
+        let lk_blocks = lkv.get("result")?.get("content")?
+        assert lk_blocks.len() == 2
+        let lk_txt = lk_blocks.at(0)?.get("text")?.as_str() ?? ""
+        assert lk_txt.contains(" (1x1)")
+        assert !lk_txt.contains("0.1s")
+        assert !(std.sys.Fs.exists("$studio/out/easel/look1.png") ?? false)
+        assert lk_blocks.at(1)?.get("type")?.as_str() == .Some("image")
+        assert lk_blocks.at(1)?.get("mimeType")?.as_str() == .Some("image/png")
+        assert lk_blocks.at(1)?.get("data")?.as_str() == .Some(base64_encode(png.view_of()))
+
+        // probe returns numbers and rejects missing/both args
+        let (pr_err, pr_txt) = mct_call_tool(cfg, "probe", "{\"at\":\"10,20\"}")?
+        assert !pr_err && pr_txt.contains("rgb(42, 128, 200)")
+        let (pr_bad, _) = mct_call_tool(cfg, "probe", "{}")?
+        assert pr_bad
+
+        // log normalizes chunk numbers and supports find
+        let (lg_err, lg_txt) = mct_call_tool(cfg, "log", "{\"find\":\"work\"}")?
+        assert !lg_err
+        assert lg_txt.contains("1 line of paintings/lua/painting.lua holds \"work\"")
+        assert lg_txt.contains("--@ chunk")
+        assert !lg_txt.contains("--@ chunk 2")
+
+        // end_sitting advances sitting to 2 and returns handoff + look image
+        let .Some(es_resp) = mcp_handle_request(cfg, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"end_sitting\",\"arguments\":{}}}")? else {
+            assert false
+            return
+        }
+        let esv = std.json.Value.parse(es_resp)?
+        let es_blocks = esv.get("result")?.get("content")?
+        assert es_blocks.len() >= 2
+        let es_txt = es_blocks.at(0)?.get("text")?.as_str() ?? ""
+        assert es_txt.contains("Sitting 2")
+        assert es_txt.contains("Painting clock: day 1, 08:30")
+        assert es_txt.contains("Started.")
+    }
+}
+
+test "mcp_agy_merge_jsonl_with_recorder" {
+    let recorder = "{\"type\":\"session\",\"cwd\":\"/studio\",\"timestamp\":\"2026-10-14T21:06:04.800Z\"}\n{\"type\":\"message\",\"timestamp\":\"2026-10-14T21:06:17.178Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"r1\",\"name\":\"read\",\"arguments\":{\"path\":\"BRIEF.md\"}}]}}\n{\"type\":\"message\",\"timestamp\":\"2026-10-14T21:06:17.180Z\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"r1\",\"content\":[{\"type\":\"text\",\"text\":\"brief body\"}]}}\n"
+    let transcript = "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-10-14T21:06:11Z\",\"content\":\"Hello painter.\"}\n{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-14T21:06:11Z\",\"thinking\":\"Checking brief.\",\"tool_calls\":[{\"name\":\"mcp_easel_read\",\"args\":{\"path\":\"BRIEF.md\",\"toolSummary\":\"Read\"}}]}\n{\"step_index\":2,\"type\":\"GENERIC\",\"created_at\":\"2026-10-14T21:06:17Z\",\"content\":\"ignored duplicate\"}\n{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-14T21:06:17Z\",\"content\":\"I read the brief.\"}\n"
+    let merged = agy_merge_jsonl(recorder, transcript, .Some("gemini-test"))?
+    let lines = merged.trim().lines()
+    // session + model_change + user + planner thinking + toolCall + toolResult + assistant reply = 7 lines
+    assert lines.len() == 7
+    let reply = std.json.Value.parse(lines[6])?
+    assert reply.get("timestamp")?.as_str() == .Some("2026-10-14T21:06:17.180Z")
+    assert reply.get("message")?.get("content")?.at(0)?.get("text")?.as_str() == .Some("I read the brief.")
+}

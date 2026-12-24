@@ -1,0 +1,513 @@
+/// Blood rewrite of `scripts/claude_easel`: runs Claude Code against a local easel studio
+/// using the agy sitting & Studio MCP protocol, supporting Stage-0 `--concepts`/`--cut` and
+/// resumable `--sittings` modes.
+namespace atelier
+
+priv const ce_CONCEPTS_SYSTEM_PROMPT: str = "You are a painter working at an easel in your studio. Read BRIEF.md using the easel read tool. This visit is for choosing a picture only."
+
+priv const ce_SITTINGS_ADDENDUM: str = "\n\nUse the easel MCP tools. The studio has already rolled for your picture; you make every decision from there, and the picture can develop wherever the painting takes it.\n\nA sitting ends when you call `end_sitting`. Use sittings consciously: once a coherent stage of the work reads—such as a provisional whole or a focused round of building or integration—call `end_sitting` to step back and return with fresh eyes rather than trying to carry the entire painting to finish in one sitting. Whenever you judge the painting finished (in this sitting or after returning with fresh eyes), take a whole-canvas look in normal color since your last marks, record your reflections in your journal and call `finish_painting`. When the easel says the painting is finished, give your title and a few sentences about the painting and stop."
+
+@derive(Eq, Show, std.Json)
+priv struct ce_McpServerSpec {
+    r#type: str,
+    command: str,
+    args: Vec<str>,
+    env: Map<str, str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ce_McpServers {
+    easel: ce_McpServerSpec,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ce_McpConfig {
+    mcpServers: ce_McpServers,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ce_PiMember {
+    label: str,
+    args: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ce_ClaudeMember {
+    label: str,
+    host: str,
+    args: Vec<str>,
+}
+
+/// Builds the exact `claude` CLI argument vector for `claude_easel` (without prompt, which is fed on stdin).
+/// Prefixes each tool with `mcp__easel__` unless already prefixed, enforces `--strict-mcp-config`,
+/// and selects `--resume` vs `--session-id`.
+pub fn build_claude_easel_cmd(
+    model: str,
+    effort: str,
+    mcp_config_json: str,
+    tools: [str],
+    system_prompt: str,
+    session_id: str,
+    is_resume: bool,
+) -> Vec<str> {
+    let prefixed: Vec<str> = []
+    for t in tools {
+        if t.starts_with("mcp__easel__") {
+            prefixed.push(t.clone())
+        } else {
+            prefixed.push("mcp__easel__$t")
+        }
+    }
+    let allowed = std.text.join(prefixed, ",")
+    let cmd: Vec<str> = [
+        "claude",
+        "--print",
+        "--model",
+        model.clone(),
+        "--effort",
+        effort.clone(),
+        "--tools",
+        "",
+        "--disable-slash-commands",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+        mcp_config_json.clone(),
+        "--allowedTools",
+        allowed,
+        "--permission-mode",
+        "dontAsk",
+        "--system-prompt",
+        system_prompt.clone(),
+        if is_resume { "--resume" } else { "--session-id" },
+        session_id.clone(),
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]
+    cmd
+}
+
+priv fn ce_claude_reader_args(model: str, effort: str, mcp_json: str, system_prompt: str) -> Vec<str> {
+    [
+        "--print",
+        "--model", model.clone(),
+        "--effort", effort.clone(),
+        "--tools", "",
+        "--disable-slash-commands",
+        "--setting-sources", "",
+        "--strict-mcp-config",
+        "--mcp-config", mcp_json.clone(),
+        "--allowedTools", "mcp__easel__look,mcp__easel__read",
+        "--permission-mode", "dontAsk",
+        "--system-prompt", system_prompt.clone(),
+        "--no-session-persistence",
+        "--output-format", "text",
+    ]
+}
+
+priv fn ce_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .File || st.kind is .Symlink } else { false }
+}
+
+priv fn ce_is_within(path: str, base: str) -> bool {
+    let p = std.path.normalize(path)
+    let b = std.path.normalize(base)
+    p == b || b == "/" || (p.starts_with(b) && p.len() > b.len() && p.byte(b.len()) == '/')
+}
+
+priv fn ce_find_on_path(bin: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    for dir in path_var.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, bin)
+        if ce_is_file(candidate) { return candidate }
+    }
+    bin.clone()
+}
+
+priv fn ce_resolve_atelier(harness: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("ATELIER_BIN") is .Some(b) {
+        if !b.is_empty() { return b }
+    }
+    let pr: Result<str, std.NotFound> = try std.path.parent(harness)
+    if pr is .Ok(repo_root) {
+        let local_bin = std.path.join(repo_root, "out/atelier")
+        if ce_is_file(local_bin) { return local_bin }
+    }
+    ce_find_on_path("atelier")
+}
+
+priv fn ce_build_mcp_config_json(
+    atelier_bin: str,
+    studio: str,
+    mode: str,
+    env_pairs: [(str, str)],
+    sessions_root: Option<str>,
+    concept_count: Option<u64>,
+) -> str {
+    let mcp_args: Vec<str> = [
+        "mcp",
+        "--studio", studio.clone(),
+        "--$mode",
+        "--agy",
+    ]
+    if mode != "critic-only" {
+        if sessions_root is .Some(sr) {
+            mcp_args.push("--sessions-root")
+            mcp_args.push(sr.clone())
+        }
+    }
+    if mode == "concepts-only" {
+        if concept_count is .Some(n) {
+            mcp_args.push("--concept-count")
+            mcp_args.push("$n")
+        }
+    }
+    let env_map: Map<str, str> = Map.new()
+    env_map.insert("PAINTER_CRITIC", "")
+    for kv in env_pairs {
+        env_map.insert(kv.0.clone(), kv.1.clone())
+    }
+    std.json.encode(ce_McpConfig {
+        mcpServers: ce_McpServers {
+            easel: ce_McpServerSpec {
+                r#type: "stdio",
+                command: atelier_bin.clone(),
+                args: mcp_args,
+                env: env_map,
+            },
+        },
+    })
+}
+
+priv fn ce_build_council_json(
+    atelier_bin: str,
+    studio: str,
+    harness: str,
+    critic_dir: str,
+    model: str,
+    effort: str,
+    astra: str,
+) -> str needs { std.sys.Fs } fails { AtelierError } {
+    let critic_prompt = read_text_or_fail(std.path.join(harness, "painter/critic_system_prompt.md"))?
+    let critic_mcp = ce_build_mcp_config_json(atelier_bin, studio, "critic-only", [], .None, .None)
+    let reader_args = ce_claude_reader_args(model, effort, critic_mcp, critic_prompt)
+    let pi_args: Vec<str> = ["--provider", "openai-codex", "--model", astra.clone(), "--thinking", effort.clone()]
+
+    let m1 = std.json.encode(ce_PiMember { label: "$astra · $effort", args: pi_args.clone() })
+    let m2 = std.json.encode(ce_ClaudeMember { label: "$model · $effort", host: "claude-code", args: reader_args })
+    let args_json = std.json.encode(pi_args)
+    let dir_json = std.json.encode(critic_dir)
+    "{\"args\":$args_json,\"dir\":$dir_json,\"council\":[$m1,$m2]}"
+}
+
+priv fn ce_build_claude_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let k = e.key.to_str() catch { std.Malformed { .. } => continue }
+        let v = e.value.to_str() catch { std.Malformed { .. } => continue }
+        if k == "ENABLE_TOOL_SEARCH" || k == "MCP_TOOL_TIMEOUT" || k == "MCP_TIMEOUT" { continue }
+        out.push("$k=$v")
+    }
+    out.push("ENABLE_TOOL_SEARCH=false")
+    out.push("MCP_TOOL_TIMEOUT=1800000")
+    out.push("MCP_TIMEOUT=60000")
+    out
+}
+
+priv fn ce_move_file(src: str, dst: str) needs { std.sys.Fs } fails { AtelierError } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.rename(src, dst)
+    if r.is_ok() { return }
+    let data = std.sys.Fs.read(src) catch { e => fail io_err("read $src", e) }
+    write_atomic(dst, data.view_of(), 0o644)?
+    std.sys.Fs.remove(src) catch { e => fail io_err("remove $src", e) }
+}
+
+priv fn ce_exit_code(ex: std.sys.Exit) -> u8 {
+    match ex {
+        .Code { code } => code
+        .Signal { number } => (128u8 + (number & 127u8))
+        .Unknown => 1u8
+    }
+}
+
+priv fn ce_handle_stream_line(line: str, run_dir: str, mode: str, mut got_result: bool, mut result_is_error: bool) needs { std.sys.Fs, std.sys.Stdio } fails { AtelierError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return }
+    let lb = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(lb.view_of())
+    let ty_r: Result<Option<str>, std.json.Bad> = try cur.opt_str("type")
+    if ty_r == Result.Ok(Option.Some("system")) {
+        let sub_r: Result<Option<str>, std.json.Bad> = try cur.opt_str("subtype")
+        if sub_r == Result.Ok(Option.Some("init")) {
+            let keys = ["model", "tools", "mcp_servers", "session_id"]
+            let out = std.bytes.Bytes.new()
+            out.push_byte('{')
+            for ki in 0..keys.len() {
+                if ki > 0 { out.push_byte(',') }
+                out.push_str("\"${keys[ki]}\":")
+                let fr: Result<Option<std.json.Cursor>, std.json.Bad> = try cur.opt_field(keys[ki])
+                match fr {
+                    .Ok(.Some(fc)) => {
+                        let rr: Result<[u8], std.json.Bad> = try fc.raw()
+                        match rr {
+                            .Ok(raw) => out.push_bytes(raw)
+                            .Err(_) => out.push_str("null")
+                        }
+                    }
+                    _ => out.push_str("null")
+                }
+            }
+            out.push_str("}\n")
+            let s = out.to_str() catch { std.Malformed { .. } => "$trimmed\n" }
+            say(s)
+        }
+    } else if ty_r == Result.Ok(Option.Some("result")) {
+        got_result = true
+        let ie_r: Result<Option<bool>, std.json.Bad> = try cur.opt_bool("is_error")
+        result_is_error = ie_r == Result.Ok(Option.Some(true))
+        let pretty = std.json.format_pretty(trimmed) catch { _ => trimmed.clone() }
+        write_text_atomic(std.path.join(run_dir, "$mode-result.json"), "$pretty\n")?
+    }
+}
+
+/// CLI entrypoint for `atelier claude-easel`:
+/// Supports both `--concepts N --cut M` Stage 0 mode and normal sittings mode with `--resume`,
+/// writing `<mode>.session` and `<mode>-result.json`.
+pub fn cmd_claude_easel(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let studio_arg = ""
+    let run_arg = ""
+    let harness_arg = ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let sessions_root_arg = if home.is_empty() { ".pi/agent/sessions" } else { std.path.join(home, ".pi/agent/sessions") }
+    let model = "claude-fable-5-2"
+    let effort = "xhigh"
+    let astra = "gpt-6.3-astra"
+    let concepts: Option<u64> = .None
+    let cut: Option<u64> = .None
+    let resume: Option<str> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--run" || a == "--harness" || a == "--sessions-root" || a == "--model"
+            || a == "--effort" || a == "--astra" || a == "--concepts" || a == "--cut" || a == "--resume"
+        {
+            if i + 1 >= args.len() { fail err("missing value for $a") }
+            let v = args[i + 1]
+            if a == "--run" { run_arg = v.clone() }
+            else if a == "--harness" { harness_arg = v.clone() }
+            else if a == "--sessions-root" { sessions_root_arg = v.clone() }
+            else if a == "--model" { model = v.clone() }
+            else if a == "--effort" { effort = v.clone() }
+            else if a == "--astra" { astra = v.clone() }
+            else if a == "--concepts" {
+                let n = std.num.parse_u64(v) catch { _ => fail err("invalid --concepts '$v'") }
+                concepts = .Some(n)
+            } else if a == "--cut" {
+                let m = std.num.parse_u64(v) catch { _ => fail err("invalid --cut '$v'") }
+                cut = .Some(m)
+            } else if a == "--resume" {
+                resume = .Some(v.clone())
+            }
+            i += 2
+        } else if a.starts_with("-") {
+            fail err("unknown option '$a'")
+        } else if studio_arg.is_empty() {
+            studio_arg = a.clone()
+            i += 1
+        } else {
+            fail err("unexpected positional argument '$a'")
+        }
+    }
+
+    if studio_arg.is_empty() || run_arg.is_empty() {
+        fail err("usage: atelier claude-easel <studio> --run <dir> [--harness <dir>] [--concepts N --cut M] [--resume <uuid>]")
+    }
+    let studio = std.sys.Fs.resolve(studio_arg) catch { e => fail io_err("resolve studio $studio_arg", e) }
+    let harness_src = if !harness_arg.is_empty() {
+        harness_arg.clone()
+    } else if std.sys.Env.var("ATELIER_REPO") is .Some(r) {
+        std.path.join(r, "harness")
+    } else {
+        "harness"
+    }
+    let harness = std.sys.Fs.resolve(harness_src) catch { e => fail io_err("resolve harness $harness_src", e) }
+    let run_dir = std.path.normalize(run_arg)
+    let sessions_root = std.path.normalize(sessions_root_arg)
+
+    if ce_is_within(run_dir, studio) || ce_is_within(sessions_root, studio) {
+        fail err("keep run files and session links outside the studio")
+    }
+    if !ce_is_file(std.path.join(studio, "bin/easel")) || !ce_is_file(std.path.join(studio, "BRIEF.md")) {
+        fail err("expected an exported studio with a brief")
+    }
+    if cut is .Some(m) {
+        match concepts {
+            .Some(n) if m < n => {}
+            _ => fail err("--cut requires --concepts and must leave at least one picture")
+        }
+    }
+
+    std.sys.Fs.make_dir_all(run_dir) catch { e => fail io_err("mkdir $run_dir", e) }
+    let lock_path = std.path.join(run_dir, ".claude.lock")
+    let lock_fd = std.sys.Fs.open(lock_path, .ReadWriteCreate) catch { e => fail io_err("open $lock_path", e) }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking) catch { e => {
+        if e.kind is .WouldBlock {
+            fail err("Claude Code is already running in this run directory")
+        }
+        fail io_err("flock $lock_path", e)
+    } }
+
+    let atelier_bin = ce_resolve_atelier(harness)
+    let env_pairs: Vec<(str, str)> = [
+        ("EASEL_MCP_MODEL", model.clone()),
+        ("EASEL_MCP_EFFORT", effort.clone()),
+    ]
+    let mode = ""
+    let tools: Vec<str> = []
+    let system_prompt = ""
+    let prompt = ""
+
+    if concepts is .Some(n) {
+        if n < 1 || ce_is_file(std.path.join(run_dir, "die_roll.json")) || ce_is_file(std.path.join(studio, "notes/concepts.md")) {
+            fail err("concepts need a positive count and an unchosen picture")
+        }
+        mode = "concepts-only"
+        tools = ["read", "write_concepts"]
+        system_prompt = ce_CONCEPTS_SYSTEM_PROMPT
+        prompt = "Save $n concepts from the brief with write_concepts. Number them in order, each followed by a separate line Estimate: N/100 with a whole number. Then stop."
+    } else {
+        mode = "sittings"
+        let state_path = std.path.join(studio, "out/easel/sittings.json")
+        if ce_is_file(state_path) {
+            let st_txt = read_text_or_fail(state_path)?
+            let sb = std.bytes.of_str(st_txt)
+            let cur = std.json.Cursor.new(sb.view_of())
+            let done_r: Result<Option<bool>, std.json.Bad> = try cur.opt_bool("complete")
+            if done_r == Result.Ok(Option.Some(true)) {
+                fail err("this painting is already complete")
+            }
+        }
+        let die_roll_path = std.path.join(run_dir, "die_roll.json")
+        if !ce_is_file(die_roll_path) {
+            fail err("choose the picture first with --concepts and --cut")
+        }
+        let dr_txt = read_text_or_fail(die_roll_path)?
+        let dr_b = std.bytes.of_str(dr_txt)
+        let dr_cur = std.json.Cursor.new(dr_b.view_of())
+        let pick_text = try { dr_cur.field("pick")?.field("text")?.as_str()? } catch { e =>
+            fail err("invalid $die_roll_path: ${e.format()}")
+        }
+        tools = [
+            "read", "paint", "look", "note", "status", "log",
+            "reference", "reference_list", "probe", "ask_critic", "end_sitting", "finish_painting",
+        ]
+        env_pairs.push(("PAINTER_CRITIC_CLI", std.path.join(harness, "painter/visit-cli.ts")))
+        let council_json = ce_build_council_json(atelier_bin, studio, harness, std.path.join(run_dir, "critic"), model, effort, astra)?
+        env_pairs.push(("PAINTER_CRITIC", council_json))
+        let base_sys = read_text_or_fail(std.path.join(harness, "painter/system_prompt.md"))?
+        system_prompt = "$base_sys$ce_SITTINGS_ADDENDUM"
+        let launch_msg = read_text_or_fail(std.path.join(harness, "easel_mcp/launch-message.txt"))?.trim()
+        prompt = if resume.is_some() {
+            "Continue the same picture. Check status, journal and log before doing any further work."
+        } else {
+            "Your picture from the die roll: $pick_text\n\n$launch_msg"
+        }
+    }
+
+    let mcp_json = ce_build_mcp_config_json(atelier_bin, studio, mode, env_pairs.view_of(), .Some(sessions_root), concepts)
+    let saved_path = std.path.join(run_dir, "$mode.session")
+    if ce_is_file(saved_path) {
+        let existing = read_text_or_fail(saved_path)?.trim()
+        if resume != Option.Some(existing.clone()) {
+            fail err("this session already exists, resume it with --resume $existing")
+        }
+    }
+    let session_id = match resume {
+        .Some(r) => r
+        .None => random_uuid_v4()?
+    }
+    let argv = build_claude_easel_cmd(model, effort, mcp_json, tools.view_of(), system_prompt, session_id, resume.is_some())
+
+    let cmd = std.sys.command(argv[0])
+    for idx in 1..argv.len() {
+        cmd.args.push(argv[idx].clone())
+    }
+    cmd.cwd = studio.clone()
+    cmd.env = .Some(ce_build_claude_env())
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }) catch { e => fail io_err("spawn claude", e) }
+
+    write_text_atomic(saved_path, "$session_id\n") catch { e => { std.sys.IoChild.abort(move child); fail e } }
+
+    let prompt_bytes = std.bytes.of_str(prompt)
+    child.write_all(prompt_bytes.view_of()) catch { e => { std.sys.IoChild.abort(move child); fail io_err("write prompt to claude", e) } }
+    child.close_stdin()
+
+    let out_buf = std.bytes.Bytes.new()
+    let line_buf = std.bytes.Bytes.new()
+    let got_result = false
+    let result_is_error = false
+    loop {
+        let n = child.read_stdout_some(mut out_buf) catch { e => { std.sys.IoChild.abort(move child); fail io_err("read claude stdout", e) } }
+        if n == 0 { break }
+        let view = out_buf.view_of()
+        for bi in 0..view.len() {
+            let b = view[bi]
+            if b == '\n' {
+                let line = line_buf.to_str() catch { std.Malformed { .. } => "" }
+                line_buf.clear()
+                ce_handle_stream_line(line, run_dir, mode, mut got_result, mut result_is_error) catch { e => { std.sys.IoChild.abort(move child); fail e } }
+            } else {
+                line_buf.push_byte(b)
+            }
+        }
+        out_buf.clear()
+    }
+    if !line_buf.is_empty() {
+        let tail_line = line_buf.to_str() catch { std.Malformed { .. } => "" }
+        ce_handle_stream_line(tail_line, run_dir, mode, mut got_result, mut result_is_error) catch { e => { std.sys.IoChild.abort(move child); fail e } }
+    }
+
+    let exit_st = std.sys.IoChild.wait(move child) catch { e => fail io_err("wait claude", e) }
+    let proc_code = ce_exit_code(exit_st)
+    let code: u8 = if proc_code != 0 {
+        proc_code
+    } else if !got_result || result_is_error {
+        1u8
+    } else {
+        0u8
+    }
+
+    if code == 0 {
+        if cut is .Some(m) {
+            if concepts is .Some(n) {
+                let concepts_path = std.path.join(studio, "notes/concepts.md")
+                let c_txt = read_text_or_fail(concepts_path)?
+                let parsed = parse_concepts(c_txt, n)?
+                let rec = roll_concepts(parsed, m)?
+                let die_roll_path = std.path.join(run_dir, "die_roll.json")
+                if ce_is_file(die_roll_path) {
+                    fail err("refusing to overwrite existing $die_roll_path")
+                }
+                let raw = std.json.encode(rec)
+                let pretty = std.json.format_pretty(raw) catch { _ => raw }
+                write_text_atomic(die_roll_path, "$pretty\n")?
+                ce_move_file(concepts_path, std.path.join(run_dir, "concepts.md"))?
+                say("${format_die_roll_opening(rec)}\n")
+            }
+        }
+    }
+    code
+}

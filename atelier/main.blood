@@ -1,0 +1,86 @@
+/// atelier: zero-Python studio prep, die-roll, runner, inbox, MCP, and verify CLI in Blood.
+namespace atelier
+
+priv fn usage() -> str {
+    r#"atelier: zero-Python studio prep, die-roll, runner, inbox, MCP, and verify CLI
+
+Usage:
+  atelier <command> [options...]
+
+Studio preparation & checks:
+  strip-sources <note.md> [<out.md>]
+  build-reference-library <dest> [--ref HEAD] [--without-subjects] [--repo <dir>]
+  prepare-studio <studio> --run-dir <dir> [--profile friedrich] [--critic] [--die-roll] ...
+  check-studio <run-config.json> [--allow-dirty]
+  launchd-plist --label <label> ... -- <cmd...> | --remote-easel --studio <dir> --token-file <f> --out <dir>
+  mcp-registration <cloudflared.log> [--secret-name EASEL_MCP_AUTHORIZATION]
+  prepare-agy <studio> --sessions-root <dir> [--concepts-only] [--break-seconds 0] [--sitting-seconds N]
+  prepare-capy <profile> <dest> --brief <path> [--studio-notes <path>] [--ref HEAD] [--sessions-root <dir>]
+
+Die roll, inbox & runners:
+  die-roll <message|retry|roll|verify> ...
+  inbox <send|receive|reconcile|settle> <run_dir> [<value>]
+  tell-painter <run_or_studio> <text>
+  run <run-config.json> [--check]
+  stage0 --studio <dir> --run-dir <dir> --model <spec> [--count 10 --cut 4]
+  claude-easel <studio> --run <dir> [--concepts N --cut M] [--resume <uuid>]
+
+MCP server, Agy tools, pacing & verification:
+  mcp --studio <dir> [--concepts-only | --sittings | --critic-only] [--agy] [--sessions-root <dir>]
+  agy-convert [--recorder <path>] --transcript <path> [--output <path>] [--model <id>] [--follow]
+  agy-watch --studio <dir> --agy-dir <dir> --work <dir> [--model <id>] [--interval 2] [--once]
+  replay-pace <frames-dir | painting.lua> [--length T] [--max-hold 1] [--hold 3] [--fps 24] [--out <path>]
+  verify [--easel <path>] [--rust <path>] [--root <dir>] [--full] [FILTER...]
+
+  help | -h | --help
+"#
+}
+
+priv fn dispatch() -> u8 needs { std.sys.Host } fails { AtelierError } {
+    let args = std.os.args()
+    if args.is_empty() {
+        say(usage())
+        return 0u8
+    }
+    let cmd = args[0].clone()
+    let rest = args.slice(1, args.len())
+
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        say(usage())
+        return 0u8
+    }
+    if cmd == "strip-sources" { cmd_strip_sources(rest)?; return 0u8 }
+    if cmd == "build-reference-library" { cmd_build_reference_library(rest)?; return 0u8 }
+    if cmd == "inbox" { cmd_inbox(rest)?; return 0u8 }
+    if cmd == "tell-painter" { cmd_tell_painter(rest)?; return 0u8 }
+    if cmd == "die-roll" { cmd_die_roll(rest)?; return 0u8 }
+    if cmd == "prepare-studio" { cmd_prepare_studio(rest)?; return 0u8 }
+    if cmd == "check-studio" { cmd_check_studio(rest)?; return 0u8 }
+    if cmd == "launchd-plist" { cmd_launchd_plist(rest)?; return 0u8 }
+    if cmd == "mcp-registration" { cmd_mcp_registration(rest)?; return 0u8 }
+    if cmd == "prepare-agy" { cmd_prepare_agy(rest)?; return 0u8 }
+    if cmd == "prepare-capy" { cmd_prepare_capy(rest)?; return 0u8 }
+    if cmd == "run" { return cmd_run(rest)? }
+    if cmd == "stage0" { return cmd_stage0(rest)? }
+    if cmd == "claude-easel" { return cmd_claude_easel(rest)? }
+    if cmd == "mcp" { cmd_mcp(rest)?; return 0u8 }
+    if cmd == "agy-convert" { cmd_agy_convert(rest)?; return 0u8 }
+    if cmd == "agy-watch" { cmd_agy_watch(rest)?; return 0u8 }
+    if cmd == "replay-pace" { cmd_replay_pace(rest)?; return 0u8 }
+    if cmd == "verify" { cmd_verify(rest)?; return 0u8 }
+
+    fail err("unknown command '$cmd' (run `atelier help` for usage)")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            return dispatch()?
+        } catch {
+            AtelierError { msg } => {
+                say_err("atelier: $msg")
+                return 1u8
+            }
+        }
+    }
+}

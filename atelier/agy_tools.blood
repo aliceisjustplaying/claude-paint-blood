@@ -1,0 +1,1471 @@
+/// Agy transcript conversion, conversation watcher, and replay pacing in pure Blood.
+namespace atelier
+
+// ── JSON & String helpers ───────────────────────────────────────────────────
+
+priv fn ag_jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn ag_jbool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn ag_jlist(move xs: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: xs.items }
+}
+
+priv fn ag_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r: Result<std.json.Value, std.NotFound> = try v.get(key)
+    if r is .Ok(x) { .Some(x) } else { .None }
+}
+
+priv fn ag_obj_str(v: std.json.Value, key: str) -> Option<str> {
+    if ag_obj_get(v, key) is .Some(x) { x.as_str() } else { .None }
+}
+
+priv fn ag_obj_i64(v: std.json.Value, key: str) -> Option<i64> {
+    if ag_obj_get(v, key) is .Some(x) { x.as_i64() } else { .None }
+}
+
+priv fn ag_join_path(dir: str, child: str) -> str {
+    if child.starts_with("/") { return child.clone() }
+    if dir.is_empty() { return child.clone() }
+    if dir.ends_with("/") { return "$dir$child" }
+    "$dir/$child"
+}
+
+priv fn ag_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .File } else { false }
+}
+
+priv fn ag_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .Dir } else { false }
+}
+
+priv fn ag_parse_clock_ns(ts: str) -> i64 {
+    if ts.is_empty() { return 0 }
+    let r: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(ts)
+    if r is .Ok(t) { t.ns } else { 0 }
+}
+
+priv fn ag_event_clock_ns(v: std.json.Value) -> i64 {
+    if ag_obj_str(v, "timestamp") is .Some(ts) {
+        return ag_parse_clock_ns(ts)
+    }
+    0
+}
+
+priv fn ag_parse_jsonl(input: str, source_label: str) -> Vec<std.json.Value> fails { AtelierError } {
+    let out: Vec<std.json.Value> = []
+    let line_no: u64 = 0
+    for line in input.lines() {
+        line_no += 1
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let v = std.json.Value.parse(t) catch { _ => fail err("invalid JSON in $source_label, line $line_no") }
+        out.push(v)
+    }
+    out
+}
+
+priv fn ag_detect_model(rows: [std.json.Value]) -> Option<str> {
+    for row in rows {
+        if !row.is_object() { continue }
+        let candidate: Option<str> = if ag_obj_str(row, "event") == .Some("init") {
+            if ag_obj_get(row, "init") is .Some(init_obj) {
+                ag_obj_str(init_obj, "model")
+            } else { .None }
+        } else { .None }
+        if candidate.is_none() {
+            if ag_obj_get(row, "model") is .Some(mobj) {
+                candidate = ag_obj_str(mobj, "id")
+            }
+        }
+        if candidate is .Some(m) {
+            let trimmed = m.trim()
+            if !trimmed.is_empty() && trimmed != "Capy MCP" {
+                return .Some(trimmed)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ag_strip_mcp_prefix(name: str) -> str {
+    if name.starts_with("mcp_easel_") { name[10..].clone() } else { name.clone() }
+}
+
+priv fn ag_clean_tool_args(args_val: std.json.Value) -> std.json.Value {
+    if args_val is .Object { keys, values } {
+        let o = std.json.object()
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            if k == "toolSummary" { continue }
+            o.push(k, values.get(i))
+        }
+        return std.json.ObjectBuilder.finish(move o)
+    }
+    std.json.ObjectBuilder.finish(std.json.object())
+}
+
+priv fn ag_decode_stringified_args(args_val: std.json.Value) -> Option<std.json.Value> {
+    if args_val is .Object { keys, values } {
+        let o = std.json.object()
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if v.as_str() is .Some(s) {
+                let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(s)
+                if parsed is .Ok(pv) {
+                    o.push(k, pv)
+                } else {
+                    return .None
+                }
+            } else {
+                o.push(k, v)
+            }
+        }
+        return .Some(std.json.ObjectBuilder.finish(move o))
+    }
+    .None
+}
+
+priv fn ag_extract_timestamp(row: std.json.Value, fallback: str) -> str {
+    if ag_obj_str(row, "timestamp") is .Some(ts) {
+        if !ts.is_empty() { return ts }
+    }
+    if ag_obj_str(row, "created_at") is .Some(ts) {
+        if !ts.is_empty() { return ts }
+    }
+    if ag_obj_str(row, "event") is .Some(ev_name) {
+        if ag_obj_get(row, ev_name) is .Some(payload) {
+            if ag_obj_str(payload, "timestamp") is .Some(ts) {
+                if !ts.is_empty() { return ts }
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn ag_make_message_event(ts: str, role: str, move blocks: Vec<std.json.Value>) -> std.json.Value {
+    let msg = std.json.object()
+    msg.push("role", ag_jstr(role))
+    msg.push("content", ag_jlist(move blocks))
+    let ev = std.json.object()
+    ev.push("type", ag_jstr("message"))
+    ev.push("timestamp", ag_jstr(ts))
+    ev.push("message", std.json.ObjectBuilder.finish(move msg))
+    std.json.ObjectBuilder.finish(move ev)
+}
+
+priv fn ag_make_tool_result_event(ts: str, call_id: str, is_error: bool, text: str) -> std.json.Value {
+    let blk = std.json.object()
+    blk.push("type", ag_jstr("text"))
+    blk.push("text", ag_jstr(text))
+    let blocks: Vec<std.json.Value> = [std.json.ObjectBuilder.finish(move blk)]
+    let msg = std.json.object()
+    msg.push("role", ag_jstr("toolResult"))
+    msg.push("toolCallId", ag_jstr(call_id))
+    if is_error { msg.push("isError", ag_jbool(true)) }
+    msg.push("content", ag_jlist(move blocks))
+    let ev = std.json.object()
+    ev.push("type", ag_jstr("message"))
+    ev.push("timestamp", ag_jstr(ts))
+    ev.push("message", std.json.ObjectBuilder.finish(move msg))
+    std.json.ObjectBuilder.finish(move ev)
+}
+
+priv fn ag_make_custom_event(ts: str, data: std.json.Value) -> std.json.Value {
+    let ev = std.json.object()
+    ev.push("type", ag_jstr("custom"))
+    ev.push("customType", ag_jstr("agy"))
+    ev.push("timestamp", ag_jstr(ts))
+    ev.push("data", data)
+    std.json.ObjectBuilder.finish(move ev)
+}
+
+priv struct ag_AgentStep {
+    key: str,
+    timestamp: str,
+    thinking: str,
+    text: str,
+    event_index: u64,
+}
+
+priv struct ag_IndexedEvent {
+    clock_ns: i64,
+    order: u64,
+    value: std.json.Value,
+}
+
+priv fn ag_stable_sort_events(events: [std.json.Value]) -> Vec<std.json.Value> {
+    let indexed: Vec<ag_IndexedEvent> = []
+    for i in 0..events.len() {
+        indexed.push(ag_IndexedEvent {
+            clock_ns: ag_event_clock_ns(events[i]),
+            order: i,
+            value: events[i].clone(),
+        })
+    }
+    indexed.sort_by { (a: ag_IndexedEvent, b: ag_IndexedEvent) -> Ordering =>
+        if a.clock_ns < b.clock_ns {
+            Ordering.Less
+        } else if a.clock_ns > b.clock_ns {
+            Ordering.Greater
+        } else if a.order < b.order {
+            Ordering.Less
+        } else if a.order > b.order {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for item in indexed {
+        out.push(item.value.clone())
+    }
+    out
+}
+
+priv fn ag_encode_jsonl(rows: [std.json.Value]) -> str {
+    let out = std.bytes.Bytes.new()
+    for row in rows {
+        out.push_str(std.json.Value.encode(row))
+        out.push_byte('\n')
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn ag_finalize_step(step: ag_AgentStep) -> std.json.Value {
+    let blocks: Vec<std.json.Value> = []
+    if !step.thinking.is_empty() {
+        let tb = std.json.object()
+        tb.push("type", ag_jstr("thinking"))
+        tb.push("thinking", ag_jstr(step.thinking))
+        blocks.push(std.json.ObjectBuilder.finish(move tb))
+    }
+    if !step.text.is_empty() {
+        let xb = std.json.object()
+        xb.push("type", ag_jstr("text"))
+        xb.push("text", ag_jstr(step.text))
+        blocks.push(std.json.ObjectBuilder.finish(move xb))
+    }
+    ag_make_message_event(step.timestamp, "assistant", move blocks)
+}
+
+// ── Public transcript conversion (standalone & recorder-merged) ─────────────
+
+/// Converts Agy session transcript JSONL into Studio-viewer-compatible Pi JSONL lines,
+/// preserving user/assistant messages, thinking blocks, tool calls, tool results, and timestamps.
+pub fn agy_convert_transcript(input_jsonl: str, studio: str) -> str fails { AtelierError } {
+    let rows = ag_parse_jsonl(input_jsonl, "transcript")?
+    let first_ts = ""
+    for row in rows {
+        if row.is_object() {
+            let ts = ag_extract_timestamp(row, "")
+            if !ts.is_empty() {
+                first_ts = ts
+                break
+            }
+        }
+    }
+    let header: Vec<std.json.Value> = []
+    let has_session = false
+    for row in rows {
+        if ag_obj_str(row, "type") == .Some("session") {
+            header.push(row.clone())
+            has_session = true
+            if ag_obj_str(row, "timestamp") is .Some(st) {
+                if !st.is_empty() { first_ts = st }
+            }
+            break
+        }
+    }
+    if !has_session {
+        let sess = std.json.object()
+        sess.push("type", ag_jstr("session"))
+        sess.push("cwd", ag_jstr(studio))
+        sess.push("timestamp", ag_jstr(first_ts))
+        header.push(std.json.ObjectBuilder.finish(move sess))
+    }
+    if ag_detect_model(rows.view_of()) is .Some(model) {
+        let mc = std.json.object()
+        mc.push("type", ag_jstr("model_change"))
+        mc.push("modelId", ag_jstr(model))
+        mc.push("timestamp", ag_jstr(first_ts))
+        header.push(std.json.ObjectBuilder.finish(move mc))
+    }
+
+    let events: Vec<std.json.Value> = []
+    let pending_call_ids: Vec<str> = []
+    let pending_pos: u64 = 0
+    let steps: Vec<ag_AgentStep> = []
+    let has_prose = false
+    let seq_call: u64 = 0
+
+    for row in rows {
+        if !row.is_object() {
+            events.push(ag_make_custom_event(first_ts, row))
+            continue
+        }
+        let rtype = ag_obj_str(row, "type") ?? ""
+        if rtype == "session" || rtype == "model_change" {
+            continue
+        }
+        if rtype == "message" && ag_obj_get(row, "message").is_some() {
+            events.push(row.clone())
+            continue
+        }
+        let ts = ag_extract_timestamp(row, first_ts)
+
+        // Interactive format: USER_INPUT / PLANNER_RESPONSE / GENERIC
+        if ag_obj_i64(row, "step_index") is .Some(step_idx) {
+            if rtype == "USER_INPUT" {
+                let text = ag_obj_str(row, "content") ?? ""
+                if !text.is_empty() {
+                    let b = std.json.object()
+                    b.push("type", ag_jstr("text"))
+                    b.push("text", ag_jstr(text))
+                    let blocks: Vec<std.json.Value> = [std.json.ObjectBuilder.finish(move b)]
+                    events.push(ag_make_message_event(ts, "user", move blocks))
+                }
+                continue
+            }
+            if rtype == "PLANNER_RESPONSE" {
+                let blocks: Vec<std.json.Value> = []
+                if ag_obj_str(row, "thinking") is .Some(th) {
+                    if !th.is_empty() {
+                        let tb = std.json.object()
+                        tb.push("type", ag_jstr("thinking"))
+                        tb.push("thinking", ag_jstr(th))
+                        blocks.push(std.json.ObjectBuilder.finish(move tb))
+                    }
+                }
+                if ag_obj_str(row, "content") is .Some(txt) {
+                    if !txt.is_empty() {
+                        let xb = std.json.object()
+                        xb.push("type", ag_jstr("text"))
+                        xb.push("text", ag_jstr(txt))
+                        blocks.push(std.json.ObjectBuilder.finish(move xb))
+                        has_prose = true
+                    }
+                }
+                if ag_obj_get(row, "tool_calls") is .Some(tcs) {
+                    if tcs.is_array() {
+                        for j in 0..tcs.len() {
+                            if (try tcs.at(j)) is .Ok(call) {
+                                if !call.is_object() { continue }
+                                seq_call += 1
+                                let raw_name = ag_obj_str(call, "name") ?? ""
+                                let clean_name = ag_strip_mcp_prefix(raw_name)
+                                let call_id = ag_obj_str(call, "id") ?? "call-$step_idx-$seq_call"
+                                let raw_args = ag_obj_get(call, "args") ?? std.json.ObjectBuilder.finish(std.json.object())
+                                let args_obj = ag_clean_tool_args(raw_args)
+                                let cb = std.json.object()
+                                cb.push("type", ag_jstr("toolCall"))
+                                cb.push("id", ag_jstr(call_id))
+                                cb.push("name", ag_jstr(clean_name))
+                                cb.push("arguments", args_obj)
+                                blocks.push(std.json.ObjectBuilder.finish(move cb))
+                                pending_call_ids.push(call_id)
+                            }
+                        }
+                    }
+                }
+                if !blocks.is_empty() {
+                    events.push(ag_make_message_event(ts, "assistant", move blocks))
+                }
+                continue
+            }
+            if rtype == "GENERIC" {
+                let explicit_id = ag_obj_str(row, "tool_call_id")
+                let call_id_opt: Option<str> = if explicit_id.is_some() {
+                    explicit_id
+                } else if pending_pos < pending_call_ids.len() {
+                    let id = pending_call_ids[pending_pos].clone()
+                    pending_pos += 1
+                    .Some(id)
+                } else { .None }
+                if call_id_opt is .Some(cid) {
+                    let status_str = ag_obj_str(row, "status") ?? ""
+                    let is_err = status_str == "ERROR" || ag_obj_get(row, "error").is_some()
+                    let text = ag_obj_str(row, "content") ?? (ag_obj_str(row, "error") ?? "")
+                    events.push(ag_make_tool_result_event(ts, cid, is_err, text))
+                }
+                continue
+            }
+        }
+
+        // Stream-json format: init / step_update / result
+        let kind = ag_obj_str(row, "event") ?? ""
+        let payload = if !kind.is_empty() {
+            ag_obj_get(row, kind) ?? std.json.ObjectBuilder.finish(std.json.object())
+        } else {
+            std.json.ObjectBuilder.finish(std.json.object())
+        }
+        if kind == "init" && payload.is_object() {
+            for s in steps { events[s.event_index] = ag_finalize_step(s) }
+            steps.clear()
+            has_prose = false
+            events.push(ag_make_custom_event(ts, row))
+            continue
+        }
+        if kind == "step_update" && payload.is_object() {
+            let stype = ag_obj_str(payload, "step_type") ?? ""
+            if stype == "tool" {
+                let info = ag_obj_get(payload, "tool_info") ?? std.json.ObjectBuilder.finish(std.json.object())
+                let raw_name = ag_obj_str(info, "name") ?? (ag_obj_str(payload, "tool_name") ?? "tool")
+                let name = ag_strip_mcp_prefix(raw_name)
+                let params = ag_obj_get(info, "parameters") ?? std.json.ObjectBuilder.finish(std.json.object())
+                seq_call += 1
+                let call_id = ag_obj_str(params, "call_id") ?? "tool-$seq_call"
+                let cb = std.json.object()
+                cb.push("type", ag_jstr("toolCall"))
+                cb.push("id", ag_jstr(call_id))
+                cb.push("name", ag_jstr(name))
+                cb.push("arguments", ag_clean_tool_args(params))
+                let blocks: Vec<std.json.Value> = [std.json.ObjectBuilder.finish(move cb)]
+                events.push(ag_make_message_event(ts, "assistant", move blocks))
+                if ag_obj_str(info, "output") is .Some(out_txt) {
+                    let is_err = ag_obj_str(payload, "state") == .Some("ERROR")
+                    events.push(ag_make_tool_result_event(ts, call_id, is_err, out_txt))
+                }
+                continue
+            }
+            if stype == "agent_response" {
+                if ag_obj_i64(payload, "step_index") is .Some(sidx) {
+                    let conv = ag_obj_str(payload, "conversation_id") ?? ""
+                    let th = ag_obj_str(payload, "thinking_delta") ?? ""
+                    let tx = ag_obj_str(payload, "text_delta") ?? ""
+                    if !th.is_empty() || !tx.is_empty() {
+                        if !tx.is_empty() { has_prose = true }
+                        let key = "$conv:$sidx"
+                        let found_idx: Option<u64> = .None
+                        for si in 0..steps.len() {
+                            if steps[si].key == key { found_idx = .Some(si); break }
+                        }
+                        if found_idx is .Some(si) {
+                            steps[si].thinking.push(th)
+                            steps[si].text.push(tx)
+                        } else {
+                            let ev_i = events.len()
+                            events.push(std.json.Value.Null)
+                            steps.push(ag_AgentStep {
+                                key,
+                                timestamp: ts,
+                                thinking: th,
+                                text: tx,
+                                event_index: ev_i,
+                            })
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        if kind == "result" && payload.is_object() {
+            if !has_prose {
+                if ag_obj_str(payload, "response") is .Some(resp) {
+                    if !resp.is_empty() {
+                        let xb = std.json.object()
+                        xb.push("type", ag_jstr("text"))
+                        xb.push("text", ag_jstr(resp))
+                        let blocks: Vec<std.json.Value> = [std.json.ObjectBuilder.finish(move xb)]
+                        events.push(ag_make_message_event(ts, "assistant", move blocks))
+                        has_prose = true
+                    }
+                }
+            }
+            events.push(ag_make_custom_event(ts, row))
+            continue
+        }
+        events.push(ag_make_custom_event(ts, row))
+    }
+    for s in steps {
+        events[s.event_index] = ag_finalize_step(s)
+    }
+
+    let sorted = ag_stable_sort_events(events.view_of())
+    let combined: Vec<std.json.Value> = []
+    for h in header { combined.push(h.clone()) }
+    for e in sorted { combined.push(e.clone()) }
+    ag_encode_jsonl(combined.view_of())
+}
+
+priv struct ag_RecorderTool {
+    id: str,
+    name: str,
+    arguments: std.json.Value,
+    called_ns: i64,
+}
+
+/// Full recorder + transcript merger matching `harness/agy/convert.py`.
+pub fn agy_merge_jsonl(recorder_jsonl: str, transcript_jsonl: str, model_opt: Option<str>) -> str fails { AtelierError } {
+    let recorder = ag_parse_jsonl(recorder_jsonl, "recorder")?
+    let transcript = ag_parse_jsonl(transcript_jsonl, "transcript")?
+    let session_opt: Option<std.json.Value> = .None
+    for row in recorder {
+        if !row.is_object() { fail err("recorder entries must be pi event objects") }
+        if session_opt.is_none() && ag_obj_str(row, "type") == .Some("session") {
+            session_opt = .Some(row.clone())
+        }
+    }
+    let .Some(session) = session_opt else { fail err("recorder has no session header") }
+    let session_ts = ag_obj_str(session, "timestamp") ?? ""
+    let model = if model_opt is .Some(m) { m.trim() } else { "" }
+    if model.is_empty() {
+        model = ag_detect_model(transcript.view_of()) ?? ""
+    }
+    if model == "Capy MCP" {
+        fail err("--model must identify the agy model, not the recorder")
+    }
+    let header: Vec<std.json.Value> = [session]
+    if !model.is_empty() {
+        let mc = std.json.object()
+        mc.push("type", ag_jstr("model_change"))
+        mc.push("modelId", ag_jstr(model))
+        mc.push("timestamp", ag_jstr(session_ts))
+        header.push(std.json.ObjectBuilder.finish(move mc))
+    }
+
+    let events: Vec<std.json.Value> = []
+    let tools: Vec<ag_RecorderTool> = []
+    let result_ts_by_id = Map.new<str, str>()
+    for row in recorder {
+        let rtype = ag_obj_str(row, "type") ?? ""
+        if rtype == "session" || rtype == "model_change" { continue }
+        let ev_ns = ag_event_clock_ns(row)
+        if ag_obj_get(row, "message") is .Some(m) {
+            if ag_obj_str(m, "role") == .Some("toolResult") {
+                if ag_obj_str(m, "toolCallId") is .Some(cid) {
+                    result_ts_by_id.insert(cid, ag_obj_str(row, "timestamp") ?? "")
+                }
+            }
+            if ag_obj_get(m, "content") is .Some(carr) {
+                if carr.is_array() {
+                    for i in 0..carr.len() {
+                        if (try carr.at(i)) is .Ok(blk) {
+                            if ag_obj_str(blk, "type") == .Some("toolCall") {
+                                tools.push(ag_RecorderTool {
+                                    id: ag_obj_str(blk, "id") ?? "",
+                                    name: ag_obj_str(blk, "name") ?? "",
+                                    arguments: ag_obj_get(blk, "arguments") ?? std.json.ObjectBuilder.finish(std.json.object()),
+                                    called_ns: ev_ns,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        events.push(row.clone())
+    }
+
+    let tool_index: u64 = 0
+    let after_tools_ts = ""
+    let after_tools_ns: i64 = 0
+    let steps: Vec<ag_AgentStep> = []
+    let has_prose = false
+
+    for num in 0..transcript.len() {
+        let row = transcript[num].clone()
+        if !row.is_object() {
+            events.push(ag_make_custom_event(session_ts, row))
+            continue
+        }
+        let ts = ag_extract_timestamp(row, session_ts)
+        let rtype = ag_obj_str(row, "type") ?? ""
+        if ag_obj_i64(row, "step_index").is_some() && (rtype == "USER_INPUT" || rtype == "PLANNER_RESPONSE" || rtype == "GENERIC") {
+            if rtype == "GENERIC" { continue }
+            if after_tools_ns > ag_parse_clock_ns(ts) {
+                ts = after_tools_ts.clone()
+            }
+            let blocks: Vec<std.json.Value> = []
+            if rtype == "PLANNER_RESPONSE" {
+                if ag_obj_str(row, "thinking") is .Some(th) {
+                    if !th.is_empty() {
+                        let tb = std.json.object()
+                        tb.push("type", ag_jstr("thinking"))
+                        tb.push("thinking", ag_jstr(th))
+                        blocks.push(std.json.ObjectBuilder.finish(move tb))
+                    }
+                }
+            }
+            if ag_obj_str(row, "content") is .Some(txt) {
+                if !txt.is_empty() {
+                    let xb = std.json.object()
+                    xb.push("type", ag_jstr("text"))
+                    xb.push("text", ag_jstr(txt))
+                    blocks.push(std.json.ObjectBuilder.finish(move xb))
+                }
+            }
+            if !blocks.is_empty() {
+                let role = if rtype == "USER_INPUT" { "user" } else { "assistant" }
+                events.push(ag_make_message_event(ts, role, move blocks))
+            }
+            // Align tool calls with recorder timestamps
+            if ag_obj_get(row, "tool_calls") is .Some(tcs) {
+                if tcs.is_array() {
+                    let start_ns = ag_parse_clock_ns(ag_obj_str(row, "created_at") ?? "")
+                    if start_ns != 0 {
+                        let end_ns: i64 = 9_000_000_000_000_000_000i64
+                        for next_i in (num + 1)..transcript.len() {
+                            let nt = ag_obj_str(transcript[next_i], "type") ?? ""
+                            if nt == "USER_INPUT" || nt == "PLANNER_RESPONSE" {
+                                let cns = ag_parse_clock_ns(ag_obj_str(transcript[next_i], "created_at") ?? "")
+                                if cns != 0 {
+                                    end_ns = cns + 1_000_000_000
+                                    break
+                                }
+                            }
+                        }
+                        for j in 0..tcs.len() {
+                            if (try tcs.at(j)) is .Ok(call) {
+                                let raw_name = ag_obj_str(call, "name") ?? ""
+                                let raw_args = ag_obj_get(call, "args") ?? std.json.ObjectBuilder.finish(std.json.object())
+                                let cleaned = ag_clean_tool_args(raw_args)
+                                let decoded_opt = ag_decode_stringified_args(cleaned)
+                                for idx in tool_index..tools.len() {
+                                    let t = tools[idx].clone()
+                                    if t.called_ns < start_ns || t.called_ns >= end_ns { continue }
+                                    if raw_name != "mcp_easel_${t.name}" { continue }
+                                    let args_match = t.arguments == cleaned || (decoded_opt is .Some(dec) && t.arguments == dec)
+                                    if !args_match { continue }
+                                    if result_ts_by_id.lookup(t.id) is .Some(rts) {
+                                        let rns = ag_parse_clock_ns(rts)
+                                        if rns > after_tools_ns {
+                                            after_tools_ns = rns
+                                            after_tools_ts = rts
+                                        }
+                                    }
+                                    tool_index = idx + 1
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        let kind = ag_obj_str(row, "event") ?? ""
+        let payload = if !kind.is_empty() {
+            ag_obj_get(row, kind) ?? std.json.ObjectBuilder.finish(std.json.object())
+        } else {
+            std.json.ObjectBuilder.finish(std.json.object())
+        }
+        if kind == "init" && payload.is_object() {
+            for s in steps { events[s.event_index] = ag_finalize_step(s) }
+            steps.clear()
+            has_prose = false
+            events.push(ag_make_custom_event(ts, row))
+            continue
+        }
+        if kind == "step_update" && ag_obj_str(payload, "step_type") == .Some("tool") {
+            continue
+        }
+        if kind == "result" && payload.is_object() {
+            if !has_prose {
+                if ag_obj_str(payload, "response") is .Some(resp) {
+                    if !resp.is_empty() {
+                        let xb = std.json.object()
+                        xb.push("type", ag_jstr("text"))
+                        xb.push("text", ag_jstr(resp))
+                        let blocks: Vec<std.json.Value> = [std.json.ObjectBuilder.finish(move xb)]
+                        events.push(ag_make_message_event(ts, "assistant", move blocks))
+                        has_prose = true
+                    }
+                }
+            }
+            events.push(ag_make_custom_event(ts, row))
+            continue
+        }
+        if kind == "step_update" && ag_obj_str(payload, "step_type") == .Some("agent_response") {
+            if ag_obj_i64(payload, "step_index") is .Some(sidx) {
+                let conv = ag_obj_str(payload, "conversation_id") ?? ""
+                let th = ag_obj_str(payload, "thinking_delta") ?? ""
+                let tx = ag_obj_str(payload, "text_delta") ?? ""
+                if !th.is_empty() || !tx.is_empty() {
+                    if !tx.is_empty() { has_prose = true }
+                    let key = "$conv:$sidx"
+                    let found_idx: Option<u64> = .None
+                    for si in 0..steps.len() {
+                        if steps[si].key == key { found_idx = .Some(si); break }
+                    }
+                    if found_idx is .Some(si) {
+                        steps[si].thinking.push(th)
+                        steps[si].text.push(tx)
+                    } else {
+                        let ev_i = events.len()
+                        events.push(std.json.Value.Null)
+                        steps.push(ag_AgentStep {
+                            key,
+                            timestamp: ts,
+                            thinking: th,
+                            text: tx,
+                            event_index: ev_i,
+                        })
+                    }
+                    continue
+                }
+            }
+        }
+        events.push(ag_make_custom_event(ts, row))
+    }
+    for s in steps {
+        events[s.event_index] = ag_finalize_step(s)
+    }
+
+    let sorted = ag_stable_sort_events(events.view_of())
+    let combined: Vec<std.json.Value> = []
+    for h in header { combined.push(h.clone()) }
+    for e in sorted { combined.push(e.clone()) }
+    ag_encode_jsonl(combined.view_of())
+}
+
+// ── Replay pacing parser (`extract_replay_pace`) ────────────────────────────
+
+priv fn ag_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn ag_is_ident_char(b: u8) -> bool {
+    ag_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn ag_lua_long_bracket(src: str, pos: u64) -> Option<(u64, u64)> {
+    if pos >= src.len() || src.byte(pos) != '[' { return .None }
+    let i = pos + 1
+    let eqs: u64 = 0
+    while i < src.len() && src.byte(i) == '=' { eqs += 1; i += 1 }
+    if i < src.len() && src.byte(i) == '[' { .Some((eqs, i + 1)) } else { .None }
+}
+
+priv fn ag_lua_close_bracket(src: str, start: u64, eqs: u64) -> u64 {
+    let i = start
+    while i < src.len() {
+        if src.byte(i) == ']' {
+            let j = i + 1
+            let cnt: u64 = 0
+            while j < src.len() && src.byte(j) == '=' && cnt < eqs { cnt += 1; j += 1 }
+            if cnt == eqs && j < src.len() && src.byte(j) == ']' { return j + 1 }
+        }
+        i += 1
+    }
+    src.len()
+}
+
+priv fn ag_strip_lua(chunk: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(chunk.len())
+    let i: u64 = 0
+    let n = chunk.len()
+    while i < n {
+        let b = chunk.byte(i)
+        if b == '-' && i + 1 < n && chunk.byte(i + 1) == '-' {
+            if ag_lua_long_bracket(chunk, i + 2) is .Some((eqs, after)) {
+                i = ag_lua_close_bracket(chunk, after, eqs)
+            } else {
+                i += 2
+                while i < n && chunk.byte(i) != '\n' { i += 1 }
+            }
+        } else if b == '[' {
+            if ag_lua_long_bracket(chunk, i) is .Some((eqs, after)) {
+                out.push_str("\"\"")
+                i = ag_lua_close_bracket(chunk, after, eqs)
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else if b == '"' || b == '\'' {
+            let q = b
+            out.push_str("\"\"")
+            i += 1
+            while i < n && chunk.byte(i) != '\n' {
+                let c = chunk.byte(i)
+                if c == '\\' && i + 1 < n { i += 2 }
+                else if c == q { i += 1; break }
+                else { i += 1 }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn ag_parse_chunk_num(line: str) -> Option<u64> {
+    if !line.starts_with("--@ chunk ") { return .None }
+    let rest = line[10..].trim()
+    if rest.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(rest)?) } catch { _ => .None }
+}
+
+/// Evaluates a simple numeric expression inside `wait(...)` such as `60`, `24 * 60`, `7 * 24 * 60`, `0.5`.
+priv fn ag_eval_wait_expr(expr: str) -> Option<f64> {
+    let s = expr.trim()
+    if s.is_empty() { return .None }
+    // Strip matching outer parentheses
+    while s.starts_with("(") && s.ends_with(")") && s.len() >= 2 {
+        let depth: i64 = 0
+        let balanced = for i in 0..(s.len() - 1) {
+            if s.byte(i) == '(' { depth += 1 }
+            else if s.byte(i) == ')' {
+                depth -= 1
+                if depth == 0 { break false }
+            }
+        } else { true }
+        if balanced { s = s[1..s.len() - 1].trim() } else { break }
+    }
+    // Split on top-level + / -
+    let depth: i64 = 0
+    for k in 0..s.len() {
+        let i = s.len() - 1 - k
+        let b = s.byte(i)
+        if b == ')' { depth += 1 }
+        else if b == '(' { depth -= 1 }
+        else if depth == 0 && i > 0 && (b == '+' || b == '-') {
+            let prev = s.byte(i - 1)
+            if prev == 'e' || prev == 'E' { continue }
+            if ag_eval_wait_expr(s[..i]) is .Some(lhs) {
+                if ag_eval_wait_expr(s[i + 1..]) is .Some(rhs) {
+                    return .Some(if b == '+' { lhs + rhs } else { lhs - rhs })
+                }
+            }
+        }
+    }
+    // Split on top-level * / /
+    depth = 0
+    for k in 0..s.len() {
+        let i = s.len() - 1 - k
+        let b = s.byte(i)
+        if b == ')' { depth += 1 }
+        else if b == '(' { depth -= 1 }
+        else if depth == 0 && (b == '*' || b == '/') {
+            if ag_eval_wait_expr(s[..i]) is .Some(lhs) {
+                if ag_eval_wait_expr(s[i + 1..]) is .Some(rhs) {
+                    if b == '*' { return .Some(lhs * rhs) }
+                    if rhs != 0.0 { return .Some(lhs / rhs) }
+                    return .None
+                }
+            }
+        }
+    }
+    try {
+        let v = std.num.parse_f64(s)?
+        if v.is_finite() && v >= 0.0 { .Some(v) } else { .None }
+    } catch { std.Malformed { .. } => .None }
+}
+
+@derive(Copy)
+priv struct ag_ChunkStats {
+    chunk_num: u64,
+    marks: u64,
+    paints: bool,
+    wait_total: f64,
+    wait_calls: u64,
+}
+
+priv fn ag_analyze_chunk(chunk_num: u64, raw: str, verbs: Set<str>, methods: Set<str>) -> ag_ChunkStats {
+    let code = ag_strip_lua(raw)
+    let n = code.len()
+    let i: u64 = 0
+    let marks: u64 = 0
+    let wait_total: f64 = 0.0
+    let wait_calls: u64 = 0
+
+    while i < n {
+        if ag_is_ident_start(code.byte(i)) {
+            let start = i
+            while i < n && ag_is_ident_char(code.byte(i)) { i += 1 }
+            let word = code[start..i].clone()
+            let prev_idx = start
+            let is_member = false
+            while prev_idx > 0 {
+                let pb = code.byte(prev_idx - 1)
+                if pb == ' ' || pb == '\t' || pb == '\r' || pb == '\n' { prev_idx -= 1 }
+                else {
+                    if pb == '.' || pb == ':' { is_member = true }
+                    break
+                }
+            }
+            let next_idx = i
+            while next_idx < n {
+                let nb = code.byte(next_idx)
+                if nb == ' ' || nb == '\t' || nb == '\r' || nb == '\n' { next_idx += 1 } else { break }
+            }
+            let next_b: u8 = if next_idx < n { code.byte(next_idx) } else { 0u8 }
+            if !is_member && word == "wait" && next_b == '(' {
+                let depth: u64 = 1
+                let j = next_idx + 1
+                while j < n && depth > 0 {
+                    if code.byte(j) == '(' { depth += 1 }
+                    else if code.byte(j) == ')' { depth -= 1 }
+                    if depth > 0 { j += 1 }
+                }
+                let inner = code[next_idx + 1..j].clone()
+                wait_calls += 1
+                if ag_eval_wait_expr(inner) is .Some(w) {
+                    wait_total += w
+                }
+            } else if is_member {
+                if methods.contains(word) && (next_b == '(' || next_b == '{' || next_b == '"') {
+                    marks += 1
+                }
+            } else {
+                let is_call = next_b == '(' || next_b == '{' || next_b == '"'
+                if verbs.contains(word) && is_call {
+                    marks += 1
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    ag_ChunkStats {
+        chunk_num,
+        marks,
+        paints: marks > 0,
+        wait_total,
+        wait_calls,
+    }
+}
+
+/// Parses `--@ chunk N`, `wait(...)`, and mark counts from `painting.lua` and emits a JSON pacing summary.
+pub fn extract_replay_pace(painting_lua: str) -> str fails { AtelierError } {
+    let verbs = Set.new<str>()
+    for v in ["canvas", "work", "blend", "stipple", "lose", "erase", "fix", "smudge", "blow", "tap", "varnish", "cracks", "relief", "paper", "drop"] {
+        let _ = verbs.insert(v.clone())
+    }
+    let methods = Set.new<str>()
+    for m in ["stroke", "gesture", "touch", "spatter", "paint", "sketch", "line", "rule", "hatch", "lay", "scrape", "wipe", "blot", "dust", "side", "wash", "lift"] {
+        let _ = methods.insert(m.clone())
+    }
+
+    let raw_chunks: Vec<(u64, str)> = []
+    let cur_num: u64 = 0
+    let cur_body = ""
+    let in_chunk = false
+    for line in painting_lua.lines() {
+        if ag_parse_chunk_num(line) is .Some(num) {
+            if in_chunk { raw_chunks.push((cur_num, cur_body.clone())) }
+            cur_num = num
+            cur_body = ""
+            in_chunk = true
+        } else if in_chunk {
+            cur_body.push(line)
+            cur_body.push("\n")
+        }
+    }
+    if in_chunk {
+        raw_chunks.push((cur_num, cur_body))
+    }
+
+    let stats: Vec<ag_ChunkStats> = []
+    let total_marks: u64 = 0
+    let painting_chunks: u64 = 0
+    let total_wait: f64 = 0.0
+    let total_wait_calls: u64 = 0
+    let raw_weights: Vec<f64> = []
+    let weight_sum: f64 = 0.0
+
+    for pair in raw_chunks {
+        let st = ag_analyze_chunk(pair.0, pair.1, verbs, methods)
+        total_marks += st.marks
+        if st.paints { painting_chunks += 1 }
+        total_wait += st.wait_total
+        total_wait_calls += st.wait_calls
+        let w = if st.marks > 0 { st.marks.to_f64().pow(0.7) } else { 0.2 }
+        raw_weights.push(w)
+        weight_sum += w
+        stats.push(st)
+    }
+
+    let chunk_objs: Vec<std.json.Value> = []
+    for i in 0..stats.len() {
+        let st = stats[i]
+        let norm_w = if weight_sum > 0.0 { raw_weights[i] / weight_sum } else { 0.0 }
+        let co = std.json.object()
+        co.push("chunk", std.json.Value.from_u64(st.chunk_num))
+        co.push("marks", std.json.Value.from_u64(st.marks))
+        co.push("paints", ag_jbool(st.paints))
+        co.push("wait", std.json.Value.from_f64(st.wait_total))
+        co.push("wait_calls", std.json.Value.from_u64(st.wait_calls))
+        co.push("weight", std.json.Value.from_f64(norm_w))
+        chunk_objs.push(std.json.ObjectBuilder.finish(move co))
+    }
+
+    let out = std.json.object()
+    out.push("chunk_count", std.json.Value.from_u64(stats.len()))
+    out.push("painting_chunks", std.json.Value.from_u64(painting_chunks))
+    out.push("total_marks", std.json.Value.from_u64(total_marks))
+    out.push("total_wait", std.json.Value.from_f64(total_wait))
+    out.push("wait_calls", std.json.Value.from_u64(total_wait_calls))
+    out.push("chunks", ag_jlist(move chunk_objs))
+    std.json.Value.encode(std.json.ObjectBuilder.finish(move out))
+}
+
+// ── Minimal PNG decoder & dynamic frames-dir pacing (`scripts/replay_pace.py`)
+
+priv fn ag_be_u32(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+priv fn ag_paeth(a: i64, b: i64, c: i64) -> u8 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a.to_u8() } else if pb <= pc { b.to_u8() } else { c.to_u8() }
+}
+
+priv fn ag_decode_png_rgb(bytes: [u8]) -> (u64, u64, Vec<u8>) fails { AtelierError } {
+    if bytes.len() < 33 { fail err("PNG too short") }
+    let at: u64 = 8
+    let w: u64 = 0
+    let h: u64 = 0
+    let depth: u8 = 0
+    let color: u8 = 0
+    let idat: Vec<u8> = []
+    while at + 12 <= bytes.len() {
+        let len = ag_be_u32(bytes, at)
+        if at + 12 + len > bytes.len() { fail err("truncated PNG chunk") }
+        let k0 = bytes[at + 4]
+        let k1 = bytes[at + 5]
+        let k2 = bytes[at + 6]
+        let k3 = bytes[at + 7]
+        if k0 == 'I' && k1 == 'H' && k2 == 'D' && k3 == 'R' && len >= 13 {
+            w = ag_be_u32(bytes, at + 8)
+            h = ag_be_u32(bytes, at + 12)
+            depth = bytes[at + 16]
+            color = bytes[at + 17]
+        } else if k0 == 'I' && k1 == 'D' && k2 == 'A' && k3 == 'T' {
+            for i in 0..len { idat.push(bytes[at + 8 + i]) }
+        }
+        at += 12 + len
+    }
+    if depth != 8 || (color != 2 && color != 6) || w == 0 || h == 0 {
+        fail err("unsupported PNG format (want RGB8 or RGBA8)")
+    }
+    let bpp: u64 = if color == 2 { 3 } else { 4 }
+    let stride = w * bpp
+    let need = h * (stride + 1)
+    let opts = std.compress.deflate.Options { max_out: need + 64, size_hint: need }
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), opts) catch { _ => fail err("PNG zlib inflate failed") }
+    if raw.len() < need { fail err("PNG inflated data too short") }
+    let prev = Vec.with_capacity<u8>(stride)
+    for _i in 0..stride { prev.push(0u8) }
+    let cur = Vec.with_capacity<u8>(stride)
+    for _i in 0..stride { cur.push(0u8) }
+    let rgb = Vec.with_capacity<u8>(w * h * 3)
+    for y in 0..h {
+        let row_off = y * (stride + 1)
+        let filt = raw[row_off]
+        for x in 0..stride {
+            let v = raw[row_off + 1 + x].to_i64()
+            let left: i64 = if x >= bpp { cur[x - bpp].to_i64() } else { 0 }
+            let up: i64 = prev[x].to_i64()
+            let upleft: i64 = if x >= bpp { prev[x - bpp].to_i64() } else { 0 }
+            let recon: u8 = if filt == 0 {
+                v.to_u8()
+            } else if filt == 1 {
+                ((v + left) & 255).to_u8()
+            } else if filt == 2 {
+                ((v + up) & 255).to_u8()
+            } else if filt == 3 {
+                ((v + ((left + up) / 2)) & 255).to_u8()
+            } else if filt == 4 {
+                ((v + ag_paeth(left, up, upleft).to_i64()) & 255).to_u8()
+            } else {
+                v.to_u8()
+            }
+            cur[x] = recon
+        }
+        for px in 0..w {
+            rgb.push(cur[px * bpp])
+            rgb.push(cur[px * bpp + 1])
+            rgb.push(cur[px * bpp + 2])
+        }
+        for x in 0..stride { prev[x] = cur[x] }
+    }
+    (w, h, rgb)
+}
+
+priv fn ag_mean_abs_diff_png(a_path: str, b_path: str) -> f64 needs { std.sys.Fs } fails { AtelierError } {
+    let ab = std.sys.Fs.read(a_path) catch { e => fail io_err("read $a_path", e) }
+    let bb = std.sys.Fs.read(b_path) catch { e => fail io_err("read $b_path", e) }
+    let (wa, ha, pa) = ag_decode_png_rgb(ab.view_of())?
+    let (wb, hb, pb) = ag_decode_png_rgb(bb.view_of())?
+    if wa != wb || ha != hb || pa.len() != pb.len() || pa.is_empty() { return 0.0 }
+    let sum: u64 = 0
+    for i in 0..pa.len() {
+        let d = if pa[i] >= pb[i] { pa[i] - pb[i] } else { pb[i] - pa[i] }
+        sum += d.to_u64()
+    }
+    sum.to_f64() / pa.len().to_f64()
+}
+
+priv fn ag_concat_entry(name: str) -> str {
+    let escaped = name.replace("'", "'\\''")
+    "file '$escaped'\n"
+}
+
+priv fn ag_pace_frames_dir(dir: str, out_opt: Option<str>, length: f64, max_hold: f64, hold: f64, fps: u64, floor: f64, gamma: f64, hand_pace: f64, min_frames: u64) needs { std.sys.Fs, std.sys.Stdio } fails { AtelierError } {
+    if length <= hold {
+        fail err("replay_pace: --length must exceed the $hold s final hold")
+    }
+    let tsv = read_text_or_fail(ag_join_path(dir, "frames.tsv"))?
+    let lines = tsv.lines()
+    let ms_files: Vec<str> = []
+    let ms_hand: Vec<f64> = []
+    for i in 1..lines.len() {
+        let parts = lines[i].split("\t")
+        if parts.len() < 2 { continue }
+        let f = parts[0].clone()
+        let h = std.num.parse_f64(parts[1].trim()) catch { _ => continue }
+        if !ms_hand.is_empty() && ms_hand[ms_hand.len() - 1] == h {
+            ms_files[ms_files.len() - 1] = f
+        } else {
+            ms_files.push(f)
+            ms_hand.push(h)
+        }
+    }
+    if ms_files.len() < 2 {
+        fail err("replay_pace: need at least 2 moments in frames.tsv")
+    }
+    let n = ms_files.len()
+    let c: Vec<f64> = [0.0]
+    for i in 1..n {
+        let diff = ag_mean_abs_diff_png(ag_join_path(dir, ms_files[i - 1]), ag_join_path(dir, ms_files[i]))?
+        c.push(diff)
+    }
+    let cs = c.clone()
+    for i in 1..(n - 1) {
+        cs[i] = 0.25 * c[i - 1] + 0.5 * c[i] + 0.25 * c[i + 1]
+    }
+    let ch_sum: f64 = 0.0
+    let hand_sum: f64 = 0.0
+    let ch: Vec<f64> = []
+    let hd: Vec<f64> = []
+    for i in 1..n {
+        let cv = cs[i].pow(gamma)
+        let hv = ms_hand[i].pow(hand_pace) - ms_hand[i - 1].pow(hand_pace)
+        ch.push(cv)
+        hd.push(hv)
+        ch_sum += cv
+        hand_sum += hv
+    }
+    let ch_den = if ch_sum > 1e-12 { ch_sum } else { 1e-12 }
+    let hd_den = if hand_sum > 1e-12 { hand_sum } else { 1e-12 }
+    let w: Vec<f64> = [0.0]
+    for i in 0..(n - 2) {
+        w.push((1.0 - floor) * ch[i] / ch_den + floor * hd[i] / hd_den)
+    }
+    let w_sum: f64 = 0.0
+    for x in w { w_sum += x }
+    let want = length - hold
+    let k = if w_sum > 0.0 { want / w_sum } else { 0.0 }
+    for _iter in 0..50 {
+        let capped_cnt: u64 = 0
+        let free_sum: f64 = 0.0
+        for x in w {
+            if x * k > max_hold { capped_cnt += 1 } else { free_sum += x }
+        }
+        if free_sum <= 0.0 { break }
+        let k2 = (want - capped_cnt.to_f64() * max_hold) / free_sum
+        if (k2 - k).abs() < 1e-9 { break }
+        k = k2
+    }
+    let out_txt = ""
+    let carry: f64 = 0.0
+    let shown: u64 = 0
+    for i in 0..(n - 1) {
+        let dur = if w[i] * k < max_hold { w[i] * k } else { max_hold }
+        carry += dur * fps.to_f64()
+        if carry + 1e-6 >= min_frames.to_f64() {
+            let fr = (carry + 1e-6).floor().to_u64()
+            carry -= fr.to_f64()
+            let sec = fr.to_f64() / fps.to_f64()
+            out_txt.push(ag_concat_entry(ms_files[i]))
+            out_txt.push("duration $sec\n")
+            shown += 1
+        }
+    }
+    let last_line = ag_concat_entry(ms_files[n - 1])
+    let hold_main = hold - 2.0 / fps.to_f64()
+    let one_fr = 1.0 / fps.to_f64()
+    out_txt.push("${last_line}duration $hold_main\n${last_line}duration $one_fr\n$last_line")
+    let dest = out_opt ?? ag_join_path(dir, "concat.txt")
+    write_text_atomic(dest, out_txt)?
+    say_err("$n moments, ${shown + 1} shown, pace dynamic -> $dest")
+}
+
+// ── Watch helpers (`harness/agy/watch.py`) ──────────────────────────────────
+
+priv fn ag_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn ag_is_uuid_at(s: str, at: u64) -> bool {
+    if at + 36 > s.len() { return false }
+    for i in 0..36 {
+        let b = s.byte(at + i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !ag_is_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ag_find_conversations(agy_dir: str, studio: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let log_dir = ag_join_path(agy_dir, "log")
+    if !ag_is_dir(log_dir) { return found }
+    let entries = std.sys.Fs.list(log_dir) catch { std.sys.IoError { .. } => return found }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("cli-") && e.name.ends_with(".log") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    let marker = "workspaceDirs=[$studio]"
+    for name in names {
+        let p = ag_join_path(log_dir, name)
+        let bytes = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        if !text.contains(marker) { continue }
+        for prefix in ["Created conversation ", "Streaming conversation "] {
+            let pos: u64 = 0
+            while pos < text.len() {
+                let hit = text.find_from(prefix, pos) catch { std.NotFound { .. } => break }
+                let id_start = hit + prefix.len()
+                if ag_is_uuid_at(text, id_start) {
+                    let uid = text[id_start..id_start + 36].clone()
+                    if !found.contains(uid) { found.push(uid) }
+                }
+                pos = id_start
+            }
+        }
+    }
+    found
+}
+
+priv fn ag_join_transcripts(agy_dir: str, ids: [str]) -> Vec<u8> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for uid in ids {
+        let path = ag_join_path(agy_dir, "brain/$uid/.system_generated/logs/transcript_full.jsonl")
+        let bytes = std.sys.Fs.read(path) catch { _ => continue }
+        let last_nl: Option<u64> = .None
+        for k in 0..bytes.len() {
+            let i = bytes.len() - 1 - k
+            if bytes[i] == '\n' { last_nl = .Some(i); break }
+        }
+        if last_nl is .Some(end) {
+            out.push_bytes(bytes.view_of()[..end + 1])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ag_trim_incomplete_line(text: str) -> str {
+    if text.ends_with("\n") { return text.clone() }
+    for k in 0..text.len() {
+        let i = text.len() - 1 - k
+        if text.byte(i) == '\n' {
+            return text[..i + 1].clone()
+        }
+    }
+    ""
+}
+
+priv fn ag_write_if_changed(path: str, text: str) -> bool needs { std.sys.Fs } fails { AtelierError } {
+    if ag_is_file(path) {
+        let cur: Result<str, AtelierError> = try read_text_or_fail(path)
+        if cur is .Ok(existing) {
+            if existing == text { return false }
+        }
+    }
+    write_text_atomic(path, text)?
+    true
+}
+
+// ── CLI commands ────────────────────────────────────────────────────────────
+
+pub fn cmd_agy_convert(args: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AtelierError } {
+    let recorder: Option<str> = .None
+    let transcript: Option<str> = .None
+    let output: Option<str> = .None
+    let model: Option<str> = .None
+    let studio: Option<str> = .None
+    let follow = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--recorder" && i + 1 < args.len() { recorder = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--transcript" && i + 1 < args.len() { transcript = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--output" && i + 1 < args.len() { output = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--model" && i + 1 < args.len() { model = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--studio" && i + 1 < args.len() { studio = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--follow" { follow = true; i += 1 }
+        else if !a.starts_with("-") && transcript.is_none() { transcript = .Some(a.clone()); i += 1 }
+        else { fail err("atelier agy-convert: unknown option $a") }
+    }
+
+    let .Some(tr_path) = transcript else {
+        fail err("atelier agy-convert: --transcript <path> is required")
+    }
+    if recorder is .Some(rec_path) {
+        let .Some(out_path) = output else {
+            fail err("atelier agy-convert: --output <path> is required with --recorder")
+        }
+        if out_path == rec_path || out_path == tr_path {
+            fail err("output must be distinct from both source files")
+        }
+        loop {
+            let rec_txt = if ag_is_file(rec_path) { read_text_or_fail(rec_path)? } else if follow { "" } else { fail err("missing recorder $rec_path") }
+            let tr_txt = if ag_is_file(tr_path) { read_text_or_fail(tr_path)? } else if follow { "" } else { fail err("missing transcript $tr_path") }
+            if follow {
+                rec_txt = ag_trim_incomplete_line(rec_txt)
+                tr_txt = ag_trim_incomplete_line(tr_txt)
+            }
+            if !rec_txt.trim().is_empty() {
+                let merged = agy_merge_jsonl(rec_txt, tr_txt, model)?
+                let _ = ag_write_if_changed(out_path, merged)?
+            }
+            if !follow { break }
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+        return
+    }
+
+    let tr_txt = read_text_or_fail(tr_path)?
+    let converted = agy_convert_transcript(tr_txt, studio ?? ".")?
+    if output is .Some(out_path) {
+        let _ = ag_write_if_changed(out_path, converted)?
+    } else {
+        say(converted)
+    }
+}
+
+pub fn cmd_agy_watch(args: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AtelierError } {
+    let studio_arg: Option<str> = .None
+    let agy_dir_arg: Option<str> = .None
+    let model_arg: Option<str> = .None
+    let work_arg: Option<str> = .None
+    let interval_secs: f64 = 2.0
+    let once = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--studio" && i + 1 < args.len() { studio_arg = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--agy-dir" && i + 1 < args.len() { agy_dir_arg = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--model" && i + 1 < args.len() { model_arg = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--work" && i + 1 < args.len() { work_arg = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--interval" && i + 1 < args.len() {
+            interval_secs = std.num.parse_f64(args[i + 1]) catch { _ => fail err("invalid --interval") }
+            i += 2
+        } else if a == "--convert" && i + 1 < args.len() { i += 2 }
+        else if a == "--uv" && i + 1 < args.len() { i += 2 }
+        else if a == "--once" { once = true; i += 1 }
+        else { fail err("atelier agy-watch: unknown option $a") }
+    }
+    let .Some(studio_raw) = studio_arg else { fail err("atelier agy-watch: --studio is required") }
+    let .Some(agy_dir) = agy_dir_arg else { fail err("atelier agy-watch: --agy-dir is required") }
+    let .Some(work_dir) = work_arg else { fail err("atelier agy-watch: --work is required") }
+    let studio = std.sys.Fs.resolve(studio_raw) catch { e => fail io_err("resolve studio", e) }
+    let rec_json_path = ag_join_path(studio, ".agents/recording.json")
+    let rec_cfg = std.json.Value.parse(read_text_or_fail(rec_json_path)?) catch { _ => fail err("invalid recording.json") }
+    let .Some(recorder_path) = ag_obj_str(rec_cfg, "recorder") else { fail err("recording.json missing recorder") }
+    let .Some(output_path) = ag_obj_str(rec_cfg, "output") else { fail err("recording.json missing output") }
+
+    std.sys.Fs.make_dir_all(work_dir) catch { e => fail io_err("mkdir $work_dir", e) }
+    let transcript_path = ag_join_path(work_dir, "transcript.jsonl")
+    let known: Vec<str> = []
+    say("watching agy launches in $studio; feed -> $output_path\n")
+
+    loop {
+        let ids = ag_find_conversations(agy_dir, studio)
+        for uid in ids {
+            if !known.contains(uid) {
+                known.push(uid.clone())
+                say("agy conversation $uid in this studio; following it\n")
+            }
+        }
+        if !ids.is_empty() {
+            let joined = ag_join_transcripts(agy_dir, ids.view_of())
+            let tr_str = std.text.from_utf8_lossy(joined.view_of())
+            let _ = ag_write_if_changed(transcript_path, tr_str)?
+            if ag_is_file(recorder_path) {
+                let rec_txt = ag_trim_incomplete_line(read_text_or_fail(recorder_path)?)
+                if !rec_txt.trim().is_empty() {
+                    let merged = agy_merge_jsonl(rec_txt, tr_str, model_arg)?
+                    let _ = ag_write_if_changed(output_path, merged)?
+                }
+            }
+        }
+        if once { break }
+        let sleep_ms = if interval_secs > 0.0 { (interval_secs * 1000.0).to_i64() } else { 500 }
+        std.sys.Clock.sleep(std.time.millis(sleep_ms))
+    }
+}
+
+pub fn cmd_replay_pace(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { AtelierError } {
+    let target: Option<str> = .None
+    let lua_mode = false
+    let out_opt: Option<str> = .None
+    let length: f64 = 50.0
+    let max_hold: f64 = 1.0
+    let hold: f64 = 3.0
+    let fps: u64 = 24
+    let floor: f64 = 0.2
+    let gamma: f64 = 0.7
+    let hand_pace: f64 = 0.6
+    let min_frames: u64 = 2
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--lua" && i + 1 < args.len() { target = .Some(args[i + 1].clone()); lua_mode = true; i += 2 }
+        else if a == "--out" && i + 1 < args.len() { out_opt = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--length" && i + 1 < args.len() { length = std.num.parse_f64(args[i + 1]) catch { _ => fail err("invalid --length") }; i += 2 }
+        else if a == "--max-hold" && i + 1 < args.len() { max_hold = std.num.parse_f64(args[i + 1]) catch { _ => fail err("invalid --max-hold") }; i += 2 }
+        else if a == "--hold" && i + 1 < args.len() { hold = std.num.parse_f64(args[i + 1]) catch { _ => fail err("invalid --hold") }; i += 2 }
+        else if a == "--fps" && i + 1 < args.len() { fps = std.num.parse_u64(args[i + 1]) catch { _ => fail err("invalid --fps") }; i += 2 }
+        else if a == "--floor" && i + 1 < args.len() { floor = std.num.parse_f64(args[i + 1]) catch { _ => fail err("invalid --floor") }; i += 2 }
+        else if a == "--gamma" && i + 1 < args.len() { gamma = std.num.parse_f64(args[i + 1]) catch { _ => fail err("invalid --gamma") }; i += 2 }
+        else if a == "--hand-pace" && i + 1 < args.len() { hand_pace = std.num.parse_f64(args[i + 1]) catch { _ => fail err("invalid --hand-pace") }; i += 2 }
+        else if a == "--min-frames" && i + 1 < args.len() { min_frames = std.num.parse_u64(args[i + 1]) catch { _ => fail err("invalid --min-frames") }; i += 2 }
+        else if a == "--ramp" && i + 1 < args.len() { i += 2 }
+        else if a == "--ramp-span" && i + 1 < args.len() { i += 2 }
+        else if a == "--open-hold" && i + 1 < args.len() { i += 2 }
+        else if a == "--before" && i + 1 < args.len() { i += 2 }
+        else if a == "--painted-input" || a == "--eval" { i += 1 }
+        else if !a.starts_with("-") && target.is_none() { target = .Some(a.clone()); i += 1 }
+        else { fail err("atelier replay-pace: unknown option $a") }
+    }
+    let .Some(path) = target else {
+        fail err("atelier replay-pace: give a painting.lua file or frames directory")
+    }
+    if lua_mode || path.ends_with(".lua") || ag_is_file(path) {
+        let src = read_text_or_fail(path)?
+        let summary = extract_replay_pace(src)?
+        if out_opt is .Some(dest) {
+            write_text_atomic(dest, "$summary\n")?
+        } else {
+            say("$summary\n")
+        }
+        return
+    }
+    ag_pace_frames_dir(path, out_opt, length, max_hold, hold, fps, floor, gamma, hand_pace, min_frames)?
+}

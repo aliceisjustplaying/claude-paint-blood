@@ -1,0 +1,2607 @@
+/// Zero-Python stdio JSON-RPC 2.0 MCP server for `atelier mcp`.
+namespace atelier
+
+@derive(Eq, Show)
+pub struct McpConfig {
+    pub studio: str,
+    pub concepts_only: bool,
+    pub critic_only: bool = false,
+    pub sittings: bool,
+    pub agy: bool,
+    pub break_seconds: u64,
+    pub sitting_seconds: Option<u64>,
+    pub sessions_root: Option<str>,
+}
+
+const mc_PAGE_BYTES: u64 = 8000
+const mc_REF_PAGE_BYTES: u64 = 4000
+const mc_MAX_ASK_CRITIC_PER_SITTING: u64 = 3
+const mc_B64_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+const mc_STARTING: str = "the easel is starting; retry in a moment"
+const mc_SAVED_SUFFIX: str = " When the reply's text is over 8,000 bytes, the whole text is saved to a file in the studio and this returns its first page."
+
+const mc_SITTING_MSG_DEFAULT: str = SITTING_MSG_V6A
+const mc_FINISHING_MSG_DEFAULT: str = FINISHING_MSG_V6A
+const mc_FINISHING_SELF_DEFAULT: str = FINISHING_MSG_SELF_V6A
+const mc_FINISHING_COUNCIL_DEFAULT: str = FINISHING_MSG_COUNCIL_V6A
+
+// ── Pure Base64 (RFC 4648) ──────────────────────────────────────────────────
+
+pub fn base64_encode(data: [u8]) -> str {
+    let n = data.len()
+    if n == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i + 3 <= n {
+        let b0 = data[i].to_u64()
+        let b1 = data[i + 1].to_u64()
+        let b2 = data[i + 2].to_u64()
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(mc_B64_CHARS.byte((triple >> 18) & 0x3f))
+        out.push_byte(mc_B64_CHARS.byte((triple >> 12) & 0x3f))
+        out.push_byte(mc_B64_CHARS.byte((triple >> 6) & 0x3f))
+        out.push_byte(mc_B64_CHARS.byte(triple & 0x3f))
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let b0 = data[i].to_u64()
+        out.push_byte(mc_B64_CHARS.byte((b0 >> 2) & 0x3f))
+        out.push_byte(mc_B64_CHARS.byte((b0 & 0x03) << 4))
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2 {
+        let b0 = data[i].to_u64()
+        let b1 = data[i + 1].to_u64()
+        out.push_byte(mc_B64_CHARS.byte((b0 >> 2) & 0x3f))
+        out.push_byte(mc_B64_CHARS.byte(((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0f)))
+        out.push_byte(mc_B64_CHARS.byte((b1 & 0x0f) << 2))
+        out.push_byte('=')
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// ── JSON construction helpers ───────────────────────────────────────────────
+
+priv fn mc_jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn mc_jbool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn mc_jlist(move xs: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: xs.items }
+}
+
+priv fn mc_text_block(text: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", mc_jstr("text"))
+    o.push("text", mc_jstr(text))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn mc_image_block(mime: str, data_b64: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", mc_jstr("image"))
+    o.push("mimeType", mc_jstr(mime))
+    o.push("data", mc_jstr(data_b64))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn mc_rpc_ok(id: std.json.Value, result: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("jsonrpc", mc_jstr("2.0"))
+    o.push("id", id)
+    o.push("result", result)
+    std.json.Value.encode(std.json.ObjectBuilder.finish(move o))
+}
+
+priv fn mc_rpc_err(id: std.json.Value, code: i64, message: str) -> str {
+    let eo = std.json.object()
+    eo.push("code", std.json.Value.from_i64(code))
+    eo.push("message", mc_jstr(message))
+    let o = std.json.object()
+    o.push("jsonrpc", mc_jstr("2.0"))
+    o.push("id", id)
+    o.push("error", std.json.ObjectBuilder.finish(move eo))
+    std.json.Value.encode(std.json.ObjectBuilder.finish(move o))
+}
+
+priv fn mc_tool_result(move blocks: Vec<std.json.Value>, is_error: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("content", mc_jlist(move blocks))
+    if is_error {
+        o.push("isError", mc_jbool(true))
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn mc_tool_text(text: str) -> Vec<std.json.Value> {
+    let xs: Vec<std.json.Value> = []
+    xs.push(mc_text_block(text))
+    xs
+}
+
+priv fn mc_obj_has(v: std.json.Value, key: str) -> bool {
+    let r: Result<std.json.Value, std.NotFound> = try v.get(key)
+    r.is_ok()
+}
+
+priv fn mc_obj_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, values: _ } {
+        for i in 0..keys.len() {
+            out.push(keys.get(i).clone())
+        }
+    }
+    out
+}
+
+priv fn mc_obj_get_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r: Result<std.json.Value, std.NotFound> = try v.get(key)
+    if r is .Ok(x) { .Some(x) } else { .None }
+}
+
+priv fn mc_obj_str(v: std.json.Value, key: str) -> Option<str> {
+    if mc_obj_get_opt(v, key) is .Some(x) { x.as_str() } else { .None }
+}
+
+priv fn mc_obj_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if mc_obj_get_opt(v, key) is .Some(x) { x.as_bool() } else { .None }
+}
+
+priv fn mc_obj_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if mc_obj_get_opt(v, key) is .Some(x) { x.as_u64() } else { .None }
+}
+
+priv fn mc_obj_f64(v: std.json.Value, key: str) -> Option<f64> {
+    if mc_obj_get_opt(v, key) is .Some(x) { x.as_f64() } else { .None }
+}
+
+// ── String & Path helpers ───────────────────────────────────────────────────
+
+priv fn mc_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn mc_is_space_char(c: u32) -> bool {
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C
+        || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn mc_split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        if mc_is_space_char(c) {
+            if !cur.is_empty() {
+                out.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            std.text.push_scalar(mut cur, c)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}
+
+priv fn mc_replace_unicode_spaces(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000 {
+            out.push(" ")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn mc_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn mc_join_path(dir: str, child: str) -> str {
+    if child.starts_with("/") { return child.clone() }
+    if dir.is_empty() { return child.clone() }
+    if dir.ends_with("/") { return "$dir$child" }
+    "$dir/$child"
+}
+
+priv fn mc_parent_of(path: str) -> str {
+    for k in 0..path.len() {
+        let i = path.len() - 1 - k
+        if path.byte(i) == '/' {
+            if i == 0 { return "/" }
+            return path[..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn mc_basename(path: str) -> str {
+    for k in 0..path.len() {
+        let i = path.len() - 1 - k
+        if path.byte(i) == '/' {
+            return path[i + 1..].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn mc_ends_with_ci(s: str, suffix: str) -> bool {
+    mc_ascii_lower(s).ends_with(mc_ascii_lower(suffix))
+}
+
+priv fn mc_is_within(path: str, dir: str) -> bool {
+    path == dir || dir == "/" || (path.starts_with(dir) && path.len() > dir.len() && path.byte(dir.len()) == '/')
+}
+
+priv fn mc_rel_below(path: str, dir: str) -> str {
+    if mc_is_within(path, dir) && path.len() > dir.len() {
+        path[dir.len() + 1..].clone()
+    } else if path == dir {
+        "."
+    } else {
+        path.clone()
+    }
+}
+
+priv fn mc_working_dir() -> str needs { std.sys.Fs } fails { AtelierError } {
+    std.sys.Fs.resolve(".") catch { e => fail io_err("resolve .", e) }
+}
+
+/// Resolves every symlink along `path` even when leaf components do not exist yet.
+priv fn mc_normalize_follow(path: str) -> str needs { std.sys.Fs } fails { AtelierError } {
+    let whole = if path.starts_with("/") { path.clone() } else { mc_join_path(mc_working_dir()?, path) }
+    let todo = whole.split("/")
+    todo.reverse()
+    let out: Vec<str> = []
+    let links: u64 = 0
+    while todo.len() > 0 {
+        let part = todo.pop() catch { std.NotFound { .. } => break }
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if out.len() > 0 { let _: Result<str, std.NotFound> = try out.pop() }
+            continue
+        }
+        out.push(part.clone())
+        let cur = "/${std.text.join(out, "/")}"
+        let link_res: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(cur)
+        if link_res is .Ok(target) {
+            links += 1
+            if links > 40 { fail err("too many symbolic links in $path") }
+            if target.starts_with("/") {
+                out.clear()
+            } else if out.len() > 0 {
+                let _: Result<str, std.NotFound> = try out.pop()
+            }
+            let parts = target.split("/")
+            parts.reverse()
+            for p in parts {
+                todo.push(p.clone())
+            }
+        }
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+priv fn mc_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .File } else { false }
+}
+
+priv fn mc_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .Dir } else { false }
+}
+
+priv fn mc_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let ra: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(a)
+    let rb: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(b)
+    if ra is .Ok(sa) {
+        if rb is .Ok(sb) {
+            return sa.dev == sb.dev && sa.inode == sb.inode && sa.inode != 0
+        }
+    }
+    false
+}
+
+priv fn mc_parse_file_url(raw: str) -> str fails { AtelierError } {
+    // Expect file://[host]/path
+    let rest = raw[7..].clone()
+    let slash_idx = rest.find("/") ?? rest.len()
+    let host = rest[..slash_idx].clone()
+    let url_path = if slash_idx < rest.len() { rest[slash_idx..].clone() } else { "/" }
+    if host.contains("@") || host.contains(":") {
+        fail err("Invalid URL")
+    }
+    if !host.is_empty() && mc_ascii_lower(host) != "localhost" {
+        fail err("File URL host must be \"localhost\" or empty")
+    }
+    // Check %2f / %2F and malformed % escapes, then percent-decode
+    let out = std.bytes.Bytes.with_capacity(url_path.len())
+    let i: u64 = 0
+    while i < url_path.len() {
+        let b = url_path.byte(i)
+        if b == '%' {
+            if i + 2 >= url_path.len() { fail err("URI malformed") }
+            let hi = mc_hex_val(url_path.byte(i + 1))
+            let lo = mc_hex_val(url_path.byte(i + 2))
+            let .Some(h) = hi else { fail err("URI malformed") }
+            let .Some(l) = lo else { fail err("URI malformed") }
+            let decoded = (h << 4) | l
+            if decoded == '/' { fail err("File URL path must not include encoded / characters") }
+            out.push_byte(decoded)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail err("URI malformed") }
+}
+
+/// Resolves `value` relative to `studio_root`, refusing escapes outside studio or `bin/easel`.
+priv fn mc_studio_path(studio_root: str, raw_value: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    let val = mc_replace_unicode_spaces(raw_value)
+    if val.starts_with("@") {
+        val = val[1..].clone()
+    }
+    if val == "~" {
+        val = std.sys.Env.var("HOME") ?? "/"
+    } else if val.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? "/"
+        val = mc_join_path(home, val[2..].clone())
+    } else if val.starts_with("file://") {
+        val = mc_parse_file_url(val)?
+    }
+    let resolved_studio = mc_normalize_follow(studio_root)?
+    let candidate = if val.starts_with("/") { val } else { mc_join_path(resolved_studio, val) }
+    let resolved = mc_normalize_follow(candidate)?
+    if !mc_is_within(resolved, resolved_studio) {
+        return .None
+    }
+    let exe = mc_join_path(resolved_studio, "bin/easel")
+    if mc_is_file(exe) && mc_is_file(resolved) && mc_same_file(resolved, exe) {
+        return .None
+    }
+    .Some(resolved)
+}
+
+// ── Text pagination (AGY 8,000-byte pages) ──────────────────────────────────
+
+priv fn mc_split_lines_keepends(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\n' {
+            out.push(text[start..i + 1].clone())
+            start = i + 1
+            i += 1
+        } else if b == '\r' {
+            if i + 1 < text.len() && text.byte(i + 1) == '\n' {
+                out.push(text[start..i + 2].clone())
+                start = i + 2
+                i += 2
+            } else {
+                out.push(text[start..i + 1].clone())
+                start = i + 1
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    if start < text.len() {
+        out.push(text[start..].clone())
+    }
+    out
+}
+
+priv fn mc_text_pages(text: str, limit: u64) -> Vec<str> {
+    let pages: Vec<str> = []
+    let page = ""
+    let size: u64 = 0
+    let lines = mc_split_lines_keepends(text)
+    for raw_line in lines {
+        let line = raw_line.clone()
+        while !line.is_empty() {
+            if size + line.len() <= limit {
+                page.push(line)
+                size += line.len()
+                line = ""
+            } else if size > 0 {
+                pages.push(page.clone())
+                page = ""
+                size = 0
+            } else {
+                let cut = line.floor_char_boundary(limit)
+                if cut == 0 {
+                    // Single scalar larger than limit (impossible for limit >= 4, guard anyway)
+                    let dec = std.text.decode_char(line, 0)
+                    let step = if dec.len > 0 { dec.len } else { 1 }
+                    pages.push(line[..step].clone())
+                    line = line[step..].clone()
+                } else {
+                    pages.push(line[..cut].clone())
+                    line = line[cut..].clone()
+                }
+            }
+        }
+    }
+    if !page.is_empty() || pages.is_empty() {
+        pages.push(page)
+    }
+    pages
+}
+
+priv fn mc_parse_page_param(val: Option<std.json.Value>, tool: str, total: u64) -> u64 fails { AtelierError } {
+    let .Some(v) = val else { return 1 }
+    if v.is_null() { return 1 }
+    if v.is_bool() {
+        fail err("$tool: there is no page ${v.encode()}; pages run from 1 to $total")
+    }
+    let num: Option<u64> = if v.as_u64() is .Some(n) {
+        .Some(n)
+    } else if v.as_f64() is .Some(f) {
+        if f.is_finite() && f >= 1.0 && f == f.floor() { .Some(f.to_u64()) } else { .None }
+    } else if v.as_str() is .Some(s) {
+        try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    } else {
+        .None
+    }
+    let .Some(n) = num else {
+        fail err("$tool: there is no page ${v.encode()}; pages run from 1 to $total")
+    }
+    if n < 1 || n > total {
+        fail err("$tool: there is no page $n; pages run from 1 to $total")
+    }
+    n
+}
+
+priv fn mc_save_long_reply(studio_root: str, text: str, page_limit: u64) -> str needs { std.sys.Fs } fails { AtelierError } {
+    if text.len() <= page_limit { return text.clone() }
+    let name = "${random_hex(6)?}.txt"
+    let rel = "out/easel/replies/$name"
+    let full = mc_join_path(studio_root, rel)
+    write_text_atomic(full, text)?
+    let pages = mc_text_pages(text, page_limit)
+    let quoted_path = std.json.encode(rel)
+    "${pages[0]}\nReply saved in full to $rel. Page 1 of ${pages.len()}. For page 2, call read with {\"path\": $quoted_path, \"page\": 2}"
+}
+
+// ── Reference library (mirrors harness/easel_mcp/references.py) ─────────────
+
+priv struct mc_RefEntry {
+    id: str,
+    title: str,
+    keywords: Vec<str>,
+    text: str,
+}
+
+priv fn mc_load_reference_library(studio_root: str) -> Vec<mc_RefEntry> needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    let resolved_opt = mc_studio_path(studio_root, "notes/reference-library.json")?
+    let .Some(path) = resolved_opt else {
+        fail err("reference: notes/reference-library.json must be inside this studio")
+    }
+    if !mc_is_file(path) {
+        fail err("reference: missing notes/reference-library.json")
+    }
+    let raw = read_text_or_fail(path)?
+    let root = std.json.Value.parse(raw) catch { _ => fail err("reference: invalid notes/reference-library.json") }
+    if !root.is_array() {
+        fail err("reference: invalid notes/reference-library.json")
+    }
+    let entries: Vec<mc_RefEntry> = []
+    let seen = Set.new<str>()
+    for i in 0..root.len() {
+        let item = root.at(i) catch { _ => fail err("reference: invalid notes/reference-library.json") }
+        if !item.is_object() {
+            fail err("reference: invalid notes/reference-library.json")
+        }
+        let .Some(id) = mc_obj_str(item, "id") else { fail err("reference: invalid notes/reference-library.json") }
+        let .Some(title) = mc_obj_str(item, "title") else { fail err("reference: invalid notes/reference-library.json") }
+        let .Some(text) = mc_obj_str(item, "text") else { fail err("reference: invalid notes/reference-library.json") }
+        let .Some(kw_val) = mc_obj_get_opt(item, "keywords") else { fail err("reference: invalid notes/reference-library.json") }
+        if !kw_val.is_array() {
+            fail err("reference: invalid notes/reference-library.json")
+        }
+        let kws: Vec<str> = []
+        for j in 0..kw_val.len() {
+            let wv = kw_val.at(j) catch { _ => fail err("reference: invalid notes/reference-library.json") }
+            let .Some(w) = wv.as_str() else { fail err("reference: invalid notes/reference-library.json") }
+            kws.push(w)
+        }
+        if seen.contains(id) {
+            fail err("reference: notes/reference-library.json has duplicate id \"$id\"; give each entry its own id")
+        }
+        let _ = seen.insert(id.clone())
+        entries.push(mc_RefEntry { id, title, keywords: kws, text })
+    }
+    entries
+}
+
+priv fn mc_ref_paginate(text: str) -> Vec<str> {
+    let pages: Vec<str> = []
+    let cur = ""
+    let size: u64 = 0
+    for c in text.chars() {
+        let width: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if size + width > mc_REF_PAGE_BYTES {
+            pages.push(cur.clone())
+            cur = ""
+            size = 0
+        }
+        std.text.push_scalar(mut cur, c)
+        size += width
+    }
+    if !cur.is_empty() || pages.is_empty() {
+        pages.push(cur)
+    }
+    pages
+}
+
+priv fn mc_call_reference_list(studio_root: str, params: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    if mc_obj_keys(params).len() > 0 {
+        fail err("reference_list: takes no arguments")
+    }
+    let library = mc_load_reference_library(studio_root)?
+    let refs: Vec<std.json.Value> = []
+    for entry in library {
+        let eo = std.json.object()
+        eo.push("id", mc_jstr(entry.id))
+        eo.push("title", mc_jstr(entry.title))
+        refs.push(std.json.ObjectBuilder.finish(move eo))
+    }
+    let out = std.json.object()
+    out.push("references", mc_jlist(move refs))
+    std.json.Value.encode(std.json.ObjectBuilder.finish(move out))
+}
+
+priv fn mc_call_reference(studio_root: str, params: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    let keys = mc_obj_keys(params)
+    for k in keys {
+        if k != "query" && k != "id" && k != "page" {
+            fail err("reference: unknown parameter")
+        }
+    }
+    let has_query = mc_obj_has(params, "query")
+    let has_id = mc_obj_has(params, "id")
+    if has_query == has_id {
+        fail err("reference: give exactly one of query or id")
+    }
+    let has_page = mc_obj_has(params, "page")
+    if has_query {
+        let .Some(q) = mc_obj_str(params, "query") else {
+            fail err("reference: query must be a nonblank string")
+        }
+        if mc_split_words(q).is_empty() {
+            fail err("reference: query must be a nonblank string")
+        }
+        if has_page {
+            fail err("reference: page goes with id")
+        }
+    } else {
+        if mc_obj_str(params, "id").is_none() {
+            fail err("reference: id must be a string")
+        }
+    }
+    let page: u64 = 1
+    if has_page {
+        let .Some(pv) = mc_obj_get_opt(params, "page") else { fail err("reference: page must be an integer starting at 1") }
+        if pv.is_bool() {
+            fail err("reference: page must be an integer starting at 1")
+        }
+        if pv.as_u64() is .Some(n) {
+            if n < 1 { fail err("reference: page must be an integer starting at 1") }
+            page = n
+        } else if pv.as_f64() is .Some(f) {
+            if !f.is_finite() || f < 1.0 || f != f.floor() {
+                fail err("reference: page must be an integer starting at 1")
+            }
+            page = f.to_u64()
+        } else {
+            fail err("reference: page must be an integer starting at 1")
+        }
+    }
+    let library = mc_load_reference_library(studio_root)?
+    if has_query {
+        let q = mc_obj_str(params, "query") ?? ""
+        let words = mc_split_words(mc_ascii_lower(q))
+        let matches: Vec<std.json.Value> = []
+        for entry in library {
+            let hay = mc_ascii_lower("${entry.title} ${std.text.join(entry.keywords, " ")} ${entry.text}")
+            let all_ok = for w in words {
+                if !hay.contains(w) { break false }
+            } else { true }
+            if all_ok {
+                let mo = std.json.object()
+                mo.push("id", mc_jstr(entry.id))
+                mo.push("title", mc_jstr(entry.title))
+                matches.push(std.json.ObjectBuilder.finish(move mo))
+            }
+        }
+        let out = std.json.object()
+        let empty = matches.is_empty()
+        out.push("matches", mc_jlist(move matches))
+        if empty {
+            out.push("message", mc_jstr("No matching references."))
+        }
+        return std.json.Value.encode(std.json.ObjectBuilder.finish(move out))
+    }
+    let want_id = mc_obj_str(params, "id") ?? ""
+    for entry in library {
+        if entry.id == want_id {
+            let pages = mc_ref_paginate(entry.text)
+            if page > pages.len() {
+                fail err("reference: pages run from 1 to ${pages.len()}")
+            }
+            let out = std.json.object()
+            out.push("id", mc_jstr(entry.id))
+            out.push("title", mc_jstr(entry.title))
+            out.push("page", std.json.Value.from_u64(page))
+            out.push("pages", std.json.Value.from_u64(pages.len()))
+            if page < pages.len() {
+                out.push("next_page", std.json.Value.from_u64(page + 1))
+            } else {
+                out.push("next_page", std.json.Value.Null)
+            }
+            out.push("text", mc_jstr(pages[page - 1]))
+            return std.json.Value.encode(std.json.ObjectBuilder.finish(move out))
+        }
+    }
+    fail err("reference: unknown id")
+}
+
+// ── Painting chunk counter (mirrors harness/easel_mcp/painting_chunks.py) ──
+
+priv fn mc_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn mc_is_ident_char(b: u8) -> bool {
+    mc_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn mc_lua_long_bracket(src: str, pos: u64) -> Option<(u64, u64)> {
+    if pos >= src.len() || src.byte(pos) != '[' { return .None }
+    let i = pos + 1
+    let eqs: u64 = 0
+    while i < src.len() && src.byte(i) == '=' {
+        eqs += 1
+        i += 1
+    }
+    if i < src.len() && src.byte(i) == '[' {
+        .Some((eqs, i + 1))
+    } else {
+        .None
+    }
+}
+
+priv fn mc_lua_find_close_bracket(src: str, start: u64, eqs: u64) -> u64 {
+    let i = start
+    while i < src.len() {
+        if src.byte(i) == ']' {
+            let j = i + 1
+            let count: u64 = 0
+            while j < src.len() && src.byte(j) == '=' && count < eqs {
+                count += 1
+                j += 1
+            }
+            if count == eqs && j < src.len() && src.byte(j) == ']' {
+                return j + 1
+            }
+        }
+        i += 1
+    }
+    src.len()
+}
+
+/// Strips Lua comments and replaces string literals with `""`.
+priv fn mc_strip_lua(chunk: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(chunk.len())
+    let i: u64 = 0
+    let n = chunk.len()
+    while i < n {
+        let b = chunk.byte(i)
+        if b == '-' && i + 1 < n && chunk.byte(i + 1) == '-' {
+            if mc_lua_long_bracket(chunk, i + 2) is .Some((eqs, after)) {
+                i = mc_lua_find_close_bracket(chunk, after, eqs)
+            } else {
+                i += 2
+                while i < n && chunk.byte(i) != '\n' { i += 1 }
+            }
+        } else if b == '[' {
+            if mc_lua_long_bracket(chunk, i) is .Some((eqs, after)) {
+                out.push_str("\"\"")
+                i = mc_lua_find_close_bracket(chunk, after, eqs)
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else if b == '"' || b == '\'' {
+            let q = b
+            out.push_str("\"\"")
+            i += 1
+            while i < n && chunk.byte(i) != '\n' {
+                let c = chunk.byte(i)
+                if c == '\\' && i + 1 < n {
+                    i += 2
+                } else if c == q {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn mc_is_chunk_header(line: str) -> bool {
+    if !line.starts_with("--@ chunk ") { return false }
+    let rest = line[10..].trim()
+    if rest.is_empty() { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn mc_chunk_paints(code: str, verbs: Set<str>, methods: Set<str>) -> bool {
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        let b = code.byte(i)
+        if mc_is_ident_start(b) {
+            let start = i
+            while i < n && mc_is_ident_char(code.byte(i)) { i += 1 }
+            let word = code[start..i].clone()
+            // Check preceding non-space char for `.` or `:`
+            let prev_idx = start
+            let is_member = false
+            while prev_idx > 0 {
+                let pb = code.byte(prev_idx - 1)
+                if pb == ' ' || pb == '\t' || pb == '\r' || pb == '\n' {
+                    prev_idx -= 1
+                } else {
+                    if pb == '.' || pb == ':' { is_member = true }
+                    break
+                }
+            }
+            // Check next non-space char
+            let next_idx = i
+            while next_idx < n {
+                let nb = code.byte(next_idx)
+                if nb == ' ' || nb == '\t' || nb == '\r' || nb == '\n' { next_idx += 1 } else { break }
+            }
+            let next_b: u8 = if next_idx < n { code.byte(next_idx) } else { 0u8 }
+            if is_member {
+                if methods.contains(word) && (next_b == '(' || next_b == '{' || next_b == '"') {
+                    return true
+                }
+            } else {
+                let is_assign = next_b == '=' && !(next_idx + 1 < n && code.byte(next_idx + 1) == '=')
+                if verbs.contains(word) && !is_assign {
+                    return true
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn mc_collect_lua_func_defs(code: str, mut verbs: Set<str>, mut methods: Set<str>) {
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        if mc_is_ident_start(code.byte(i)) {
+            let start = i
+            while i < n && mc_is_ident_char(code.byte(i)) { i += 1 }
+            let word = code[start..i].clone()
+            if word == "function" {
+                let j = i
+                while j < n && (code.byte(j) == ' ' || code.byte(j) == '\t') { j += 1 }
+                let last_name = ""
+                while j < n && mc_is_ident_start(code.byte(j)) {
+                    let ns = j
+                    while j < n && mc_is_ident_char(code.byte(j)) { j += 1 }
+                    last_name = code[ns..j].clone()
+                    while j < n && (code.byte(j) == ' ' || code.byte(j) == '\t') { j += 1 }
+                    if j < n && (code.byte(j) == '.' || code.byte(j) == ':') {
+                        j += 1
+                        while j < n && (code.byte(j) == ' ' || code.byte(j) == '\t') { j += 1 }
+                    } else {
+                        break
+                    }
+                }
+                if !last_name.is_empty() && j < n && code.byte(j) == '(' {
+                    let _ = verbs.insert(last_name.clone())
+                    let _ = methods.insert(last_name)
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn mc_count_painting_chunks(source: str, watercolor: bool) -> u64 {
+    let verbs = Set.new<str>()
+    for v in ["canvas", "work", "blend", "stipple", "lose", "erase", "fix", "smudge", "blow", "tap", "varnish", "cracks", "relief"] {
+        let _ = verbs.insert(v.clone())
+    }
+    let methods = Set.new<str>()
+    for m in ["stroke", "gesture", "touch", "spatter", "paint", "sketch", "line", "rule", "hatch", "lay", "scrape", "wipe", "blot", "dust", "side"] {
+        let _ = methods.insert(m.clone())
+    }
+    if watercolor {
+        let _ = verbs.insert("paper")
+        let _ = verbs.insert("drop")
+        let _ = methods.insert("wash")
+        let _ = methods.insert("lift")
+    }
+    let chunks: Vec<str> = []
+    let cur = ""
+    let in_chunk = false
+    for line in source.lines() {
+        if mc_is_chunk_header(line) {
+            if in_chunk { chunks.push(cur.clone()) }
+            cur = ""
+            in_chunk = true
+        } else if in_chunk {
+            cur.push(line)
+            cur.push("\n")
+        }
+    }
+    if in_chunk { chunks.push(cur) }
+    let count: u64 = 0
+    for ch in chunks {
+        let code = mc_strip_lua(ch)
+        if mc_chunk_paints(code, verbs, methods) {
+            count += 1
+            mc_collect_lua_func_defs(code, mut verbs, mut methods)
+        }
+    }
+    count
+}
+
+// ── Sitting state (mirrors harness/easel_mcp/sittings.py) ───────────────────
+
+priv struct mc_SittingState {
+    sitting: u64,
+    started: f64,
+    painting_before: u64,
+    whole: bool,
+    detail: bool,
+    due: Option<f64>,
+    complete: bool,
+    asks: u64,
+    marks: u64,
+    critic_sitting: Option<u64>,
+    critic_opening: Option<str>,
+    critic_verdicts: Option<Vec<str>>,
+}
+
+priv fn mc_now_secs() -> f64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns.to_f64() / 1_000_000_000.0
+}
+
+priv fn mc_is_watercolor(studio_root: str) -> bool needs { std.sys.Fs } {
+    mc_is_file(mc_join_path(studio_root, "bin/watercolor-studio"))
+}
+
+priv fn mc_critic_cli(studio_root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let enabled = std.sys.Env.var("PAINTER_CRITIC") ?? ""
+    if enabled.trim().is_empty() { return .None }
+    if mc_is_watercolor(studio_root) { return .None }
+    if std.sys.Env.var("PAINTER_CRITIC_CLI") is .Some(cli) {
+        if !cli.trim().is_empty() { return .Some(cli) }
+    }
+    let repo_cli = "harness/painter/visit-cli.ts"
+    if mc_is_file(repo_cli) { return .Some(repo_cli) }
+    let studio_cli = mc_join_path(studio_root, "harness/painter/visit-cli.ts")
+    if mc_is_file(studio_cli) { return .Some(studio_cli) }
+    // Allow PAINTER_CRITIC env alone to expose the tool even when visit-cli isn't installed locally
+    .Some("")
+}
+
+priv fn mc_painting_count(studio_root: str, st: mc_SittingState) -> u64 needs { std.sys.Fs } {
+    if mc_is_watercolor(studio_root) { return st.marks }
+    let path = mc_join_path(studio_root, "paintings/lua/painting.lua")
+    let r: Result<str, AtelierError> = try read_text_or_fail(path)
+    if r is .Ok(src) { mc_count_painting_chunks(src, false) } else { 0 }
+}
+
+priv fn mc_state_to_json(st: mc_SittingState) -> str {
+    let o = std.json.object()
+    o.push("sitting", std.json.Value.from_u64(st.sitting))
+    o.push("started", std.json.Value.from_f64(st.started))
+    o.push("painting_before", std.json.Value.from_u64(st.painting_before))
+    o.push("whole", mc_jbool(st.whole))
+    o.push("detail", mc_jbool(st.detail))
+    if st.due is .Some(d) {
+        o.push("due", std.json.Value.from_f64(d))
+    } else {
+        o.push("due", std.json.Value.Null)
+    }
+    o.push("complete", mc_jbool(st.complete))
+    if st.asks > 0 {
+        o.push("asks", std.json.Value.from_u64(st.asks))
+    }
+    if st.marks > 0 {
+        o.push("marks", std.json.Value.from_u64(st.marks))
+    }
+    if st.critic_sitting is .Some(cs) {
+        o.push("critic_sitting", std.json.Value.from_u64(cs))
+    }
+    if st.critic_opening is .Some(co) {
+        o.push("critic_opening", mc_jstr(co))
+    }
+    if st.critic_verdicts is .Some(vs) {
+        let arr: Vec<std.json.Value> = []
+        for x in vs { arr.push(mc_jstr(x)) }
+        o.push("critic_verdicts", mc_jlist(move arr))
+    }
+    "${std.json.Value.encode(std.json.ObjectBuilder.finish(move o))}\n"
+}
+
+priv fn mc_save_sitting_state(studio_root: str, st: mc_SittingState) needs { std.sys.Fs } fails { AtelierError } {
+    let path = mc_join_path(studio_root, "out/easel/sittings.json")
+    write_text_atomic(path, mc_state_to_json(st))?
+}
+
+priv fn mc_load_sitting_state(studio_root: str) -> mc_SittingState needs { std.sys.Fs, std.sys.Clock } fails { AtelierError } {
+    let state_path = mc_join_path(studio_root, "out/easel/sittings.json")
+    let finished_path = mc_join_path(studio_root, "out/easel/finished.json")
+    let st = if mc_is_file(state_path) {
+        let raw = read_text_or_fail(state_path)?
+        let v = std.json.Value.parse(raw) catch { _ => fail err("invalid sittings.json") }
+        let verdicts: Option<Vec<str>> = if mc_obj_get_opt(v, "critic_verdicts") is .Some(vv) {
+            if vv.is_array() {
+                let xs: Vec<str> = []
+                for i in 0..vv.len() {
+                    if (try vv.at(i)) is .Ok(ev) {
+                        if ev.as_str() is .Some(s) { xs.push(s) }
+                    }
+                }
+                .Some(xs)
+            } else { .None }
+        } else { .None }
+        mc_SittingState {
+            sitting: mc_obj_u64(v, "sitting") ?? 1,
+            started: mc_obj_f64(v, "started") ?? mc_now_secs(),
+            painting_before: mc_obj_u64(v, "painting_before") ?? 0,
+            whole: mc_obj_bool(v, "whole") ?? false,
+            detail: mc_obj_bool(v, "detail") ?? false,
+            due: mc_obj_f64(v, "due"),
+            complete: mc_obj_bool(v, "complete") ?? false,
+            asks: mc_obj_u64(v, "asks") ?? 0,
+            marks: mc_obj_u64(v, "marks") ?? 0,
+            critic_sitting: mc_obj_u64(v, "critic_sitting"),
+            critic_opening: mc_obj_str(v, "critic_opening"),
+            critic_verdicts: verdicts,
+        }
+    } else {
+        let init = mc_SittingState {
+            sitting: 1,
+            started: mc_now_secs(),
+            painting_before: 0,
+            whole: false,
+            detail: false,
+            due: .None,
+            complete: false,
+            asks: 0,
+            marks: 0,
+            critic_sitting: .None,
+            critic_opening: .None,
+            critic_verdicts: .None,
+        }
+        init.painting_before = mc_painting_count(studio_root, init)
+        init
+    }
+    if mc_is_file(finished_path) && !st.complete {
+        st.complete = true
+    }
+    mc_save_sitting_state(studio_root, st)?
+    st
+}
+
+priv fn mc_mark_finished(studio_root: str) needs { std.sys.Fs, std.sys.Clock } fails { AtelierError } {
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let o = std.json.object()
+    o.push("at", mc_jstr(at))
+    let path = mc_join_path(studio_root, "out/easel/finished.json")
+    write_text_atomic(path, "${std.json.Value.encode(std.json.ObjectBuilder.finish(move o))}\n")?
+}
+
+priv fn mc_strip_journal_stamp(line: str) -> str {
+    // Matches `^- day \d+, HH:MM: ?`
+    if !line.starts_with("- day ") { return line.clone() }
+    let i: u64 = 6
+    let digits: u64 = 0
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' {
+        i += 1
+        digits += 1
+    }
+    if digits == 0 || i + 8 > line.len() { return line.clone() }
+    if line[i..i + 2] != ", " { return line.clone() }
+    // HH:MM:
+    let h1 = line.byte(i + 2)
+    let h2 = line.byte(i + 3)
+    let c1 = line.byte(i + 4)
+    let m1 = line.byte(i + 5)
+    let m2 = line.byte(i + 6)
+    let c2 = line.byte(i + 7)
+    if !(h1 >= '0' && h1 <= '2' && h2 >= '0' && h2 <= '9' && c1 == ':' && m1 >= '0' && m1 <= '5' && m2 >= '0' && m2 <= '9' && c2 == ':') {
+        return line.clone()
+    }
+    let after = i + 8
+    if after < line.len() && line.byte(after) == ' ' { after += 1 }
+    line[after..].clone()
+}
+
+priv fn mc_clean_md_token(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != '*' && b != '_' && b != '`' {
+            out.push(s[i..i + 1])
+        }
+    }
+    let t = out.trim()
+    while t.ends_with(".") {
+        t = t[..t.len() - 1].trim()
+    }
+    mc_ascii_lower(t)
+}
+
+priv fn mc_journal_open_passages_none(journal: str) -> bool {
+    let lines = journal.lines()
+    let last_idx: Option<u64> = .None
+    let last_rest = ""
+    for i in 0..lines.len() {
+        let stripped = mc_strip_journal_stamp(lines[i])
+        let s = stripped.trim()
+        while !s.is_empty() && (s.byte(0) == '#' || s.byte(0) == '*' || s.byte(0) == '_' || s.byte(0) == ' ') {
+            s = s[1..].clone()
+        }
+        let low = mc_ascii_lower(s)
+        if low.starts_with("open passages") {
+            let after = s[13..].trim()
+            while !after.is_empty() && (after.byte(0) == '*' || after.byte(0) == '_') {
+                after = after[1..].clone()
+            }
+            if after.starts_with(":") {
+                last_idx = .Some(i)
+                last_rest = after[1..].clone()
+            }
+        }
+    }
+    let .Some(idx) = last_idx else { return false }
+    let clean = mc_clean_md_token(last_rest)
+    if clean == "none" { return true }
+    if !clean.is_empty() { return false }
+    for j in (idx + 1)..lines.len() {
+        if mc_strip_journal_stamp(lines[j]) != lines[j] { break }
+        if lines[j].trim().is_empty() { continue }
+        return mc_clean_md_token(lines[j]) == "none"
+    }
+    false
+}
+
+priv fn mc_load_handoff_text(studio_root: str, filename: str, fallback: str) -> str needs { std.sys.Fs } {
+    let candidates = [
+        mc_join_path(studio_root, "bin/mcp/$filename"),
+        mc_join_path(studio_root, "notes/$filename"),
+        mc_join_path(studio_root, "harness/easel_mcp/$filename"),
+        "harness/easel_mcp/$filename",
+    ]
+    for path in candidates {
+        if mc_is_file(path) {
+            let r: Result<str, AtelierError> = try read_text_or_fail(path)
+            if r is .Ok(txt) { return txt.trim() }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn mc_next_sitting_message(studio_root: str, st: mc_SittingState, journal: str, painted: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let has_critic = mc_critic_cli(studio_root).is_some()
+    if has_critic && painted {
+        if st.critic_verdicts is .Some(verdicts) {
+            if !verdicts.is_empty() {
+                let all_fin = for v in verdicts {
+                    if v != "finished" { break false }
+                } else { true }
+                if all_fin {
+                    if verdicts.len() >= 2 {
+                        return mc_load_handoff_text(studio_root, "finishing-message-council.txt", mc_FINISHING_COUNCIL_DEFAULT)
+                    }
+                    return mc_load_handoff_text(studio_root, "finishing-message.txt", mc_FINISHING_MSG_DEFAULT)
+                }
+            }
+        }
+    }
+    if !has_critic && (mc_journal_open_passages_none(journal) || !painted) {
+        return mc_load_handoff_text(studio_root, "finishing-message-self.txt", mc_FINISHING_SELF_DEFAULT)
+    }
+    mc_load_handoff_text(studio_root, "sitting-message.txt", mc_SITTING_MSG_DEFAULT)
+}
+
+priv fn mc_read_journal(studio_root: str) -> str needs { std.sys.Fs } {
+    let path = mc_join_path(studio_root, "notes/journal.md")
+    if !mc_is_file(path) { return "" }
+    let r: Result<str, AtelierError> = try read_text_or_fail(path)
+    if r is .Ok(s) { s } else { "" }
+}
+
+// ── Text sanitization helpers (mirrors server.py) ───────────────────────────
+
+priv fn mc_hide_counters(text: str) -> str {
+    // Replace `[string "chunk N"]` -> `[string "chunk"]`
+    let out = ""
+    let i: u64 = 0
+    let n = text.len()
+    let prefix = "[string \"chunk "
+    while i < n {
+        if i + prefix.len() <= n && text[i..i + prefix.len()] == prefix {
+            let j = i + prefix.len()
+            let digits: u64 = 0
+            while j < n && text.byte(j) >= '0' && text.byte(j) <= '9' {
+                j += 1
+                digits += 1
+            }
+            if digits > 0 && j + 2 <= n && text[j..j + 2] == "\"]" {
+                out.push("[string \"chunk\"]")
+                i = j + 2
+                continue
+            }
+        }
+        let dec = std.text.decode_char(text, i)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        out.push(text[i..i + step])
+        i += step
+    }
+    out
+}
+
+priv fn mc_strip_ok_chunk_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() { return text.clone() }
+    let last_idx = lines.len() - 1
+    let last = lines[last_idx]
+    if last.starts_with("ok · chunk ") {
+        lines[last_idx] = "ok"
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn mc_strip_status_prefix(text: str) -> str {
+    let s = text.clone()
+    // Strip leading `<N> chunks? · `
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    if i > 0 {
+        let rest = s[i..].clone()
+        if rest.starts_with(" chunks · ") {
+            s = rest[11..].clone()
+        } else if rest.starts_with(" chunk · ") {
+            s = rest[10..].clone()
+        }
+    }
+    // Strip leading `<N>px · `
+    let j: u64 = 0
+    while j < s.len() && s.byte(j) >= '0' && s.byte(j) <= '9' { j += 1 }
+    if j > 0 {
+        let rest2 = s[j..].clone()
+        if rest2.starts_with("px · ") {
+            s = rest2[6..].clone()
+        }
+    }
+    s
+}
+
+priv fn mc_tool_words(text: str) -> str {
+    let s = text.replace(
+        "--crop exceeds 1200 pixels per side; choose a smaller crop (crops stay 1:1)",
+        "a crop may be at most 500 units on either side; choose a smaller crop"
+    )
+    for opt in ["crop", "mask", "mode", "size", "grid", "palette", "light", "survey", "compare", "ref", "hold", "at", "pose", "side"] {
+        s = s.replace("--$opt", opt)
+    }
+    s
+}
+
+priv fn mc_strip_chunk_numbers_from_log(log: str) -> str {
+    let out: Vec<str> = []
+    for line in log.lines() {
+        if mc_is_chunk_header(line) {
+            out.push("--@ chunk")
+        } else {
+            out.push(line.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn mc_log_find(log: str, find: str, whole: str) -> str {
+    let lines = log.split("\n")
+    let want = mc_ascii_lower(find)
+    let hits: Vec<u64> = []
+    let hit_set = Set.new<u64>()
+    for i in 0..lines.len() {
+        if mc_ascii_lower(lines[i]).contains(want) {
+            hits.push(i)
+            let _ = hit_set.insert(i)
+        }
+    }
+    if hits.is_empty() {
+        return "no line of $whole holds \"$find\""
+    }
+    let noun = if hits.len() == 1 { "line" } else { "lines" }
+    let verb = if hits.len() == 1 { "holds" } else { "hold" }
+    let suffix = if hits.len() > 100 { " (the first 100 are shown)" } else { "" }
+    let out: Vec<str> = ["${hits.len()} $noun of $whole $verb \"$find\"$suffix"]
+    let shown_hits = if hits.len() > 100 { 100 } else { hits.len() }
+    let last_line: i64 = -1
+    for hi in 0..shown_hits {
+        let idx = hits[hi]
+        let ctx_start: i64 = if idx >= 2 { (idx - 2).to_i64() } else { 0 }
+        let start_i64 = if ctx_start > last_line + 1 { ctx_start } else { last_line + 1 }
+        if last_line >= 0 && start_i64 > last_line + 1 {
+            out.push("--")
+        }
+        let end_idx = if idx + 2 < lines.len() { idx + 2 } else { lines.len() - 1 }
+        let k = start_i64.to_u64()
+        while k <= end_idx {
+            let sep = if hit_set.contains(k) { ":" } else { "-" }
+            out.push("${k + 1}$sep ${lines[k]}")
+            k += 1
+        }
+        let new_last = end_idx.to_i64()
+        if new_last > last_line { last_line = new_last }
+    }
+    std.text.join(out, "\n")
+}
+
+// ── Subprocess execution (<studio>/bin/easel & critic) ──────────────────────
+
+priv fn mc_build_easel_env() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=$home"]
+    for key in ["BLOOD_THREADS", "RAYON_NUM_THREADS", "EASEL_ASYNC_DISPLAY", "EASEL_DISPLAY_THREADS"] {
+        if std.sys.Env.var(key) is .Some(val) {
+            env.push("$key=$val")
+        }
+    }
+    env
+}
+
+priv fn mc_exit_code(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+priv fn mc_run_easel_step(studio_root: str, args: [str], stdin_text: Option<str>, timeout_secs: u64) -> (i64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { AtelierError } {
+    let binary = mc_join_path(studio_root, "bin/easel")
+    let actual_args: Vec<str> = []
+    if mc_is_watercolor(studio_root) {
+        binary = mc_join_path(studio_root, "bin/watercolor-studio")
+        let cmd0 = if args.len() > 0 { args[0].clone() } else { "status" }
+        let mapped = if cmd0 == "do" { "run" } else if cmd0 == "look" { "render" } else if cmd0 == "open" { "init" } else { cmd0 }
+        actual_args.push("--box")
+        actual_args.push("watercolor")
+        actual_args.push(mapped.clone())
+        actual_args.push(studio_root.clone())
+        if mapped == "render" {
+            actual_args.push("look.png")
+            actual_args.push("--mode")
+            actual_args.push("color")
+        }
+        for i in 1..args.len() {
+            actual_args.push(args[i].clone())
+        }
+    } else {
+        for a in args {
+            actual_args.push(a.clone())
+        }
+    }
+    let cmd = std.sys.Command {
+        program: binary.clone(),
+        args: actual_args,
+        cwd: studio_root.clone(),
+        env: .Some(mc_build_easel_env()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        timeout_ns: timeout_secs * 1_000_000_000,
+    }
+    if stdin_text is .Some(text) {
+        let child = std.sys.spawn_stdin(cmd) catch { e => fail io_err("spawn $binary", e) }
+        let bytes = std.bytes.of_str(text)
+        let wr: Result<(), std.sys.IoError> = try std.sys.PipeChild.write_all(mut child, bytes.view_of())
+        std.sys.PipeChild.close_stdin(mut child)
+        if wr is .Err(e) {
+            std.sys.PipeChild.abort(move child)
+            fail io_err("write stdin $binary", e)
+        }
+        let out = std.sys.PipeChild.close(move child) catch { e => fail io_err("wait $binary", e) }
+        if out.timed_out { fail err("the easel didn't answer") }
+        return (mc_exit_code(out.status), out.stdout)
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail io_err("run $binary", e) }
+    if out.timed_out { fail err("the easel didn't answer") }
+    (mc_exit_code(out.status), out.stdout)
+}
+
+priv fn mc_is_replay_progress(line: str) -> bool {
+    line.starts_with("rebuilding from the log (") && line.ends_with(" chunks)")
+}
+
+priv fn mc_easel_ensure_open(studio_root: str, answer_replay: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { AtelierError } {
+    if mc_is_watercolor(studio_root) { return }
+    let opened = false
+    let cmd_args: Vec<str> = ["status"]
+    let tries: u64 = 0
+    while tries < 600 {
+        tries += 1
+        let (code, out) = mc_run_easel_step(studio_root, cmd_args.view_of(), .None, 180)?
+        let trimmed = out.trim()
+        if mc_is_replay_progress(trimmed) {
+            if answer_replay { return }
+            std.sys.Clock.sleep(std.time.millis(100))
+            cmd_args = ["status"]
+            continue
+        }
+        if code != 0 && trimmed == mc_STARTING {
+            std.sys.Clock.sleep(std.time.millis(100))
+            cmd_args = ["status"]
+            continue
+        }
+        if code == 0 { return }
+        if opened {
+            fail err(if !trimmed.is_empty() { trimmed } else { "the easel didn't open" })
+        }
+        opened = true
+        cmd_args = ["open"]
+    }
+    fail err("the easel didn't open in time")
+}
+
+priv fn mc_easel_at(studio_root: str, args: [str], stdin_text: Option<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { AtelierError } {
+    let is_status = args.len() > 0 && args[0] == "status"
+    mc_easel_ensure_open(studio_root, is_status)?
+    let timeout_secs: u64 = if args.len() > 0 && args[0] == "do" { 720 } else { 180 }
+    let (code, out) = mc_run_easel_step(studio_root, args, stdin_text, timeout_secs)?
+    let trimmed = out.trim_end()
+    if code != 0 {
+        fail err(if !trimmed.is_empty() { trimmed } else { "the easel gave no answer" })
+    }
+    trimmed
+}
+
+// ── Look option & output helpers ────────────────────────────────────────────
+
+priv fn mc_format_num_opt(v: std.json.Value) -> Option<str> {
+    if v.as_u64() is .Some(n) { return .Some("$n") }
+    if v.as_i64() is .Some(n) { return .Some("$n") }
+    if v.as_f64() is .Some(f) {
+        if f.is_finite() && f == f.floor() && f >= 0.0 {
+            return .Some("${f.to_u64()}")
+        }
+        return .Some("$f")
+    }
+    .None
+}
+
+priv fn mc_build_look_args(studio_root: str, params: std.json.Value) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    let has_palette = mc_obj_bool(params, "palette") ?? false
+    if has_palette {
+        for k in mc_obj_keys(params) {
+            if k == "palette" || k == "scratch" { continue }
+            if mc_obj_get_opt(params, k) is .Some(v) {
+                if !v.is_null() && !(v.as_bool() == .Some(false)) && !(v.as_str() == .Some("")) {
+                    fail err("look: palette takes no other option")
+                }
+            }
+        }
+        return ["--palette"]
+    }
+    let survey = mc_obj_bool(params, "survey") ?? false
+    let compare_opt = mc_obj_str(params, "compare")
+    let ref_opt = mc_obj_str(params, "ref")
+    let hold_opt = mc_obj_str(params, "hold")
+    if survey && compare_opt.is_some() && !(compare_opt ?? "").is_empty() {
+        fail err("look: survey and compare are two looks; ask for one")
+    }
+    if ref_opt is .Some(rf) {
+        if !rf.is_empty() {
+            if survey || (compare_opt.is_some() && !(compare_opt ?? "").is_empty()) || (hold_opt.is_some() && !(hold_opt ?? "").is_empty()) {
+                fail err("look: ref is a look of its own: no survey, compare or hold")
+            }
+        }
+    }
+    let args: Vec<str> = []
+    if survey { args.push("--survey") }
+    for key in ["compare", "ref", "hold", "at", "pose", "side", "crop", "mask", "mode", "light"] {
+        if mc_obj_str(params, key) is .Some(raw) {
+            if raw.is_empty() { continue }
+            if key == "compare" {
+                let .Some(resolved) = mc_studio_path(studio_root, raw)? else {
+                    fail err("look: compare is the path of an image in this studio")
+                }
+                args.push("--compare")
+                args.push(resolved)
+            } else if key == "ref" {
+                let .Some(resolved) = mc_studio_path(studio_root, raw)? else {
+                    fail err("look: ref is the path of a picture of the motif in this studio")
+                }
+                args.push("--ref")
+                args.push(resolved)
+            } else {
+                args.push("--$key")
+                args.push(raw)
+            }
+        }
+    }
+    if mc_obj_get_opt(params, "size") is .Some(sv) {
+        if !sv.is_null() {
+            if mc_format_num_opt(sv) is .Some(s) {
+                args.push("--size")
+                args.push(s)
+            }
+        }
+    }
+    if mc_obj_get_opt(params, "grid") is .Some(gv) {
+        if gv.as_bool() == .Some(true) {
+            args.push("--grid")
+        } else if !gv.is_bool() && !gv.is_null() {
+            if mc_format_num_opt(gv) is .Some(s) {
+                args.push("--grid")
+                args.push(s)
+            }
+        }
+    }
+    args
+}
+
+priv fn mc_strip_caption_timing(caption: str) -> str {
+    // Convert ` (800x600, 1.2s)` -> ` (800x600)`
+    if !caption.starts_with(" (") { return caption.clone() }
+    let comma = caption.find(", ") catch { std.NotFound { .. } => return caption.clone() }
+    let close = caption.find(")") catch { std.NotFound { .. } => return caption.clone() }
+    if comma < close && caption[close - 1..close] == "s" {
+        return "${caption[..comma]})${caption[close + 1..]}"
+    }
+    caption.clone()
+}
+
+priv fn mc_rename_looks(studio_root: str, said: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    let out_lines: Vec<str> = []
+    let paths: Vec<str> = []
+    for line in said.split("\n") {
+        let png_idx = line.find(".png") catch { std.NotFound { .. } => { out_lines.push(line.clone()); continue } }
+        let rel_path = line[..png_idx + 4].clone()
+        let tail = line[png_idx + 4..].clone()
+        let src_opt = mc_studio_path(studio_root, rel_path)?
+        let .Some(src) = src_opt else {
+            out_lines.push(line.clone())
+            continue
+        }
+        if !mc_is_file(src) {
+            out_lines.push(line.clone())
+            continue
+        }
+        let parent = mc_parent_of(src)
+        let leaf = mc_basename(src)
+        let display_companion = mc_join_path(mc_join_path(parent, ".display"), leaf)
+        let stable = mc_is_file(display_companion)
+        let new_rel = if stable {
+            rel_path.clone()
+        } else {
+            let uuid = random_uuid_v4()?
+            let rel_parent = mc_parent_of(rel_path)
+            if rel_parent == "." { "$uuid.png" } else { "$rel_parent/$uuid.png" }
+        }
+        if !stable {
+            let new_abs = mc_join_path(studio_root, new_rel)
+            std.sys.Fs.rename(src, new_abs) catch { e => fail io_err("rename look $src", e) }
+            let new_leaf = mc_basename(new_rel)
+            for folder in [".gallery", ".relief"] {
+                let sib = mc_join_path(mc_join_path(parent, folder), leaf)
+                if mc_is_file(sib) {
+                    let sib_new = mc_join_path(mc_join_path(parent, folder), new_leaf)
+                    let _: Result<(), std.sys.IoError> = try std.sys.Fs.rename(sib, sib_new)
+                }
+            }
+        }
+        paths.push(new_rel.clone())
+        out_lines.push("$new_rel${mc_strip_caption_timing(tail)}")
+    }
+    (std.text.join(out_lines, "\n"), paths)
+}
+
+priv fn mc_revise_journal(studio_root: str, old: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { AtelierError } {
+    if old.trim().is_empty() {
+        fail err("note: `replaces` is empty; give the exact text of the passage to replace")
+    }
+    let lock_path = mc_join_path(studio_root, "out/easel/journal.lock")
+    let lock_dir = mc_parent_of(lock_path)
+    std.sys.Fs.make_dir_all(lock_dir) catch { e => fail io_err("mkdir $lock_dir", e) }
+    let journal_path = mc_join_path(studio_root, "notes/journal.md")
+    let rev_log_path = mc_join_path(studio_root, "out/easel/journal-revisions.jsonl")
+    try {
+        std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) { =>
+            if !mc_is_file(journal_path) {
+                fail err("note: notes/journal.md has no entries yet")
+            }
+            let before = read_text_or_fail(journal_path)?
+            let at = before.find(old) catch { _ => fail err("note: the passage given in `replaces` isn't in notes/journal.md (it has to match exactly)") }
+            let dup: Result<u64, std.NotFound> = try before.find_from(old, at + 1)
+            if dup.is_ok() {
+                fail err("note: the passage given in `replaces` is in notes/journal.md more than once; give more of it")
+            }
+            let ro = std.json.object()
+            ro.push("at", mc_jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+            ro.push("replaced", mc_jstr(old))
+            ro.push("with", mc_jstr(text))
+            ro.push("before", mc_jstr(before))
+            let line = "${std.json.Value.encode(std.json.ObjectBuilder.finish(move ro))}\n"
+            let existing_rev = if mc_is_file(rev_log_path) { read_text_or_fail(rev_log_path)? } else { "" }
+            write_text_atomic(rev_log_path, "$existing_rev$line")?
+            let updated = "${before[..at]}$text${before[at + old.len()..]}"
+            write_text_atomic(journal_path, updated)?
+            "revised in $journal_path\n"
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_err("lock journal", std.sys.IoError { kind, path })
+        AtelierError { msg } => fail AtelierError { msg }
+    }
+}
+
+// ── Critic visit helper ─────────────────────────────────────────────────────
+
+priv fn mc_visit_critic(studio_root: str, occasion: str, note: Option<str>) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { AtelierError } {
+    let .Some(cli) = mc_critic_cli(studio_root) else { return .None }
+    if cli.is_empty() {
+        fail err("ask_critic: PAINTER_CRITIC is set but no critic CLI script was found")
+    }
+    let req = std.json.object()
+    req.push("occasion", mc_jstr(occasion))
+    if note is .Some(n) { req.push("note", mc_jstr(n)) }
+    let payload = std.json.Value.encode(std.json.ObjectBuilder.finish(move req))
+    let cmd = std.sys.Command {
+        program: "node",
+        args: [cli],
+        cwd: studio_root.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 600_000_000_000,
+    }
+    let child = std.sys.spawn_stdin(cmd) catch { e => fail io_err("spawn critic", e) }
+    let b = std.bytes.of_str(payload)
+    let wr: Result<(), std.sys.IoError> = try std.sys.PipeChild.write_all(mut child, b.view_of())
+    std.sys.PipeChild.close_stdin(mut child)
+    if wr is .Err(e) {
+        std.sys.PipeChild.abort(move child)
+        fail io_err("write critic stdin", e)
+    }
+    let out = std.sys.PipeChild.close(move child) catch { e => fail io_err("wait critic", e) }
+    if mc_exit_code(out.status) != 0 {
+        fail err(out.stderr.trim())
+    }
+    let parsed = std.json.Value.parse(out.stdout) catch { _ => fail err("critic returned invalid JSON") }
+    .Some(parsed)
+}
+
+// ── Tool definitions (tools/list) ───────────────────────────────────────────
+
+priv fn mc_schema_str(desc: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", mc_jstr("string"))
+    if !desc.is_empty() { o.push("description", mc_jstr(desc)) }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn mc_schema_bool(desc: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", mc_jstr("boolean"))
+    if !desc.is_empty() { o.push("description", mc_jstr(desc)) }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn mc_schema_num() -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", mc_jstr("number"))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn mc_schema_page(desc: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", mc_jstr("integer"))
+    o.push("minimum", std.json.Value.from_u64(1))
+    o.push("description", mc_jstr(desc))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn mc_make_tool(name: str, desc: str, props: std.json.Value, required: [str], additional_false: bool, agy: bool) -> std.json.Value {
+    let req_arr: Vec<std.json.Value> = []
+    for r in required { req_arr.push(mc_jstr(r)) }
+    let schema = std.json.object()
+    schema.push("type", mc_jstr("object"))
+    schema.push("properties", props)
+    schema.push("required", mc_jlist(move req_arr))
+    if additional_false {
+        schema.push("additionalProperties", mc_jbool(false))
+    }
+    let t = std.json.object()
+    t.push("name", mc_jstr(name))
+    t.push("description", mc_jstr(desc))
+    t.push("inputSchema", std.json.ObjectBuilder.finish(move schema))
+    if agy {
+        let m = std.json.object()
+        m.push("antigravity/alwaysLoad", mc_jbool(true))
+        t.push("_meta", std.json.ObjectBuilder.finish(move m))
+    }
+    std.json.ObjectBuilder.finish(move t)
+}
+
+priv fn mc_tool_read(agy: bool) -> std.json.Value {
+    let desc = if agy {
+        "Read a file in this studio. PNG files return an image; other files return text. A folder returns the names of what is in it, with / after each folder's name. Text over 8,000 bytes comes back one page at a time, each page ending with one line that gives the page number and the page count."
+    } else {
+        "Read a file in this studio. PNG files return an image; other files return text. A folder returns the names of what is in it, with / after each folder's name."
+    }
+    let props = std.json.object()
+    props.push("path", mc_schema_str(""))
+    if agy {
+        props.push("page", mc_schema_page("Which page of a long text file to return, counting from 1. Leave it out for page 1."))
+    }
+    mc_make_tool("read", desc, std.json.ObjectBuilder.finish(move props), ["path"], true, agy)
+}
+
+priv fn mc_tool_write_concepts(agy: bool) -> std.json.Value {
+    let props = std.json.object()
+    props.push("text", mc_schema_str(""))
+    mc_make_tool(
+        "write_concepts",
+        "Replace notes/concepts.md with your numbered pictures and their estimates, as described under Choosing the picture.",
+        std.json.ObjectBuilder.finish(move props),
+        ["text"],
+        true,
+        agy
+    )
+}
+
+priv fn mc_list_tools(cfg: McpConfig) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let tools: Vec<std.json.Value> = []
+    if cfg.concepts_only {
+        tools.push(mc_tool_read(cfg.agy))
+        tools.push(mc_tool_write_concepts(cfg.agy))
+        let res = std.json.object()
+        res.push("tools", mc_jlist(move tools))
+        return std.json.ObjectBuilder.finish(move res)
+    }
+    if cfg.critic_only {
+        let look_props = std.json.object()
+        look_props.push("crop", mc_schema_str(""))
+        look_props.push("mode", mc_schema_str(""))
+        look_props.push("light", mc_schema_str(""))
+        look_props.push("size", mc_schema_num())
+        look_props.push("compare", mc_schema_str(""))
+        look_props.push("survey", mc_schema_bool(""))
+        let grid_any: Vec<std.json.Value> = [mc_schema_bool(""), mc_schema_num()]
+        let go = std.json.object()
+        go.push("anyOf", mc_jlist(move grid_any))
+        look_props.push("grid", std.json.ObjectBuilder.finish(move go))
+        tools.push(mc_make_tool(
+            "look",
+            "Look at the painting as it is now. Without options: the whole canvas, scaled down. Supports crop, mode, light, size, grid, survey, compare.",
+            std.json.ObjectBuilder.finish(move look_props),
+            [],
+            false,
+            cfg.agy
+        ))
+        tools.push(mc_tool_read(cfg.agy))
+        let res = std.json.object()
+        res.push("tools", mc_jlist(move tools))
+        return std.json.ObjectBuilder.finish(move res)
+    }
+    let watercolor = mc_is_watercolor(cfg.studio)
+    let scratch_desc = if watercolor {
+        "true: use separate scratch paper, with the painting's size, kind and seed, its own brushes, clock and log"
+    } else {
+        "true: the scratch canvas beside the painting instead of the painting. It is set up as the painting's canvas was, with its own palette, brushes and variables, and its own log; nothing done there reaches the painting."
+    }
+
+    // paint
+    let paint_props = std.json.object()
+    paint_props.push("lua", mc_schema_str("the chunk"))
+    paint_props.push("scratch", mc_schema_bool(scratch_desc))
+    paint_props.push("new_scratch", mc_schema_bool("with scratch: put the scratch canvas aside and start a fresh one before this chunk"))
+    let paint_desc = if watercolor {
+        "Run a Lua chunk on watercolor paper (notes/watercolor_easel_guide.md). Successful chunks keep the paper, named brushes and clock for the next chunk. A failed chunk keeps the committed state."
+    } else {
+        "Run a chunk of Lua at the easel (notes/easel_guide.md). The reply is what the chunk printed, the painting's current clock (and live palette count/names when piles are on the board), then `ok`."
+    }
+    tools.push(mc_make_tool("paint", if cfg.agy { "$paint_desc$mc_SAVED_SUFFIX" } else { paint_desc }, std.json.ObjectBuilder.finish(move paint_props), ["lua"], false, cfg.agy))
+
+    // look
+    let look_props = std.json.object()
+    look_props.push("scratch", mc_schema_bool(scratch_desc))
+    look_props.push("crop", mc_schema_str(""))
+    look_props.push("mode", mc_schema_str(""))
+    look_props.push("size", mc_schema_num())
+    if !watercolor {
+        look_props.push("mask", mc_schema_str(""))
+        look_props.push("light", mc_schema_str(""))
+        look_props.push("compare", mc_schema_str(""))
+        look_props.push("ref", mc_schema_str(""))
+        look_props.push("hold", mc_schema_str(""))
+        look_props.push("at", mc_schema_str(""))
+        look_props.push("pose", mc_schema_str(""))
+        look_props.push("side", mc_schema_str(""))
+        look_props.push("survey", mc_schema_bool(""))
+        look_props.push("palette", mc_schema_bool(""))
+        let grid_any: Vec<std.json.Value> = [mc_schema_bool(""), mc_schema_num()]
+        let go = std.json.object()
+        go.push("anyOf", mc_jlist(move grid_any))
+        look_props.push("grid", std.json.ObjectBuilder.finish(move go))
+    }
+    let look_desc = if watercolor {
+        "Look at watercolor paper. The painter sees Color by default; mode can be color, gallery or relief."
+    } else {
+        "Look at the canvas as it is now. Without options: the whole canvas, scaled down. Supports crop, mask, mode, light, size, grid, survey, compare, ref, hold, palette."
+    }
+    tools.push(mc_make_tool("look", look_desc, std.json.ObjectBuilder.finish(move look_props), [], false, cfg.agy))
+
+    // probe (oil/pastel only)
+    if !watercolor {
+        let probe_props = std.json.object()
+        probe_props.push("scratch", mc_schema_bool(scratch_desc))
+        probe_props.push("at", mc_schema_str(""))
+        probe_props.push("crop", mc_schema_str(""))
+        tools.push(mc_make_tool(
+            "probe",
+            "The paint on the canvas as it is now, in numbers. Give at: \"x,y\" or crop: \"x0,y0,x1,y1\".",
+            std.json.ObjectBuilder.finish(move probe_props),
+            [],
+            false,
+            cfg.agy
+        ))
+    }
+
+    // note
+    let note_props = std.json.object()
+    note_props.push("text", mc_schema_str(""))
+    note_props.push("replaces", mc_schema_str(""))
+    tools.push(mc_make_tool(
+        "note",
+        "Add an entry to your journal, notes/journal.md, stamped with the painting's time. To revise what is already there, give the exact passage to change as `replaces`.",
+        std.json.ObjectBuilder.finish(move note_props),
+        ["text"],
+        false,
+        cfg.agy
+    ))
+
+    // status
+    let status_props = std.json.object()
+    status_props.push("scratch", mc_schema_bool(scratch_desc))
+    let status_desc = if cfg.sittings {
+        "The canvas's setup and the current sitting: its number and, when the sitting is timed, the seconds left. While a chunk is still running, how far it has got; while the easel rebuilds the painting from its log, how many of its chunks are done."
+    } else {
+        "The canvas's setup. While a chunk is still running, how far it has got; while the easel rebuilds the painting from its log, how many of its chunks are done."
+    }
+    tools.push(mc_make_tool("status", status_desc, std.json.ObjectBuilder.finish(move status_props), [], false, cfg.agy))
+
+    // log
+    let log_props = std.json.object()
+    log_props.push("scratch", mc_schema_bool(scratch_desc))
+    log_props.push("find", mc_schema_str("Text to look for, in any case."))
+    if cfg.agy {
+        log_props.push("page", mc_schema_page("Which page to return, counting from 1. Leave it out for page 1."))
+    }
+    let log_desc = if cfg.agy {
+        "The painting so far: every chunk that ran, in order (paintings/lua/painting.lua). Text over 8,000 bytes comes back one page at a time, as with read."
+    } else {
+        "The painting so far: every chunk that ran, in order (paintings/lua/painting.lua)."
+    }
+    tools.push(mc_make_tool("log", log_desc, std.json.ObjectBuilder.finish(move log_props), [], false, cfg.agy))
+
+    // reference
+    let ref_props = std.json.object()
+    ref_props.push("query", mc_schema_str("Words to find in the reference text."))
+    ref_props.push("id", mc_schema_str("The id of a search result to read."))
+    ref_props.push("page", mc_schema_page("The page to read, starting at 1."))
+    tools.push(mc_make_tool(
+        "reference",
+        "Search the studio's reference library after choosing a subject or technical question. Give query to find notes, then id to read a result. Text comes in pages; follow next_page until it is null.",
+        std.json.ObjectBuilder.finish(move ref_props),
+        [],
+        true,
+        cfg.agy
+    ))
+
+    // reference_list
+    tools.push(mc_make_tool(
+        "reference_list",
+        "List the studio's available references after choosing a subject or technical question. Read an entry with reference using its id.",
+        std.json.ObjectBuilder.finish(std.json.object()),
+        [],
+        true,
+        cfg.agy
+    ))
+
+    // ask_critic (when PAINTER_CRITIC is set)
+    if mc_critic_cli(cfg.studio).is_some() {
+        let cprops = std.json.object()
+        cprops.push("note", mc_schema_str(""))
+        tools.push(mc_make_tool(
+            "ask_critic",
+            "Ask the critic to visit the studio now. The critic looks at the painting and reads your journal and your note, then writes back whether it thinks the picture is finished and what matters most.",
+            std.json.ObjectBuilder.finish(move cprops),
+            [],
+            false,
+            cfg.agy
+        ))
+    }
+
+    // end_sitting (when --sittings)
+    if cfg.sittings {
+        let end_desc = "End this sitting and step back to return with fresh eyes (use finish_painting to finish the painting). The next sitting starts after the break, when one is set, and this returns the message for the new sitting, its number, the painting's clock, your journal and a look at the whole canvas."
+        tools.push(mc_make_tool(
+            "end_sitting",
+            if cfg.agy { "$end_desc$mc_SAVED_SUFFIX" } else { end_desc },
+            std.json.ObjectBuilder.finish(std.json.object()),
+            [],
+            true,
+            cfg.agy
+        ))
+    }
+
+    // finish_painting
+    let fin_desc = "Finish the painting and end work on it. Can only be called in a fresh sitting in which you have made no marks on the painting, after taking a whole-canvas look in normal color."
+    tools.push(mc_make_tool(
+        "finish_painting",
+        if cfg.agy { "$fin_desc$mc_SAVED_SUFFIX" } else { fin_desc },
+        std.json.ObjectBuilder.finish(std.json.object()),
+        [],
+        true,
+        cfg.agy
+    ))
+
+    // read
+    tools.push(mc_tool_read(cfg.agy))
+
+    let res = std.json.object()
+    res.push("tools", mc_jlist(move tools))
+    std.json.ObjectBuilder.finish(move res)
+}
+
+// ── Individual tool implementations ─────────────────────────────────────────
+
+priv fn mc_call_read(cfg: McpConfig, studio_root: str, params: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    for k in mc_obj_keys(params) {
+        if k != "path" && !(cfg.agy && k == "page") {
+            fail err("read: unknown parameter $k")
+        }
+    }
+    let .Some(raw_path) = mc_obj_str(params, "path") else {
+        fail err("read: path must be a string")
+    }
+    let resolved_opt = mc_studio_path(studio_root, raw_path)?
+    let .Some(path) = resolved_opt else {
+        fail err("read: the path must be a file or a folder in this studio")
+    }
+    let recorder_dir = mc_join_path(studio_root, "out/easel/mcp")
+    if mc_is_within(path, recorder_dir) {
+        fail err("read: the recorder is private to the viewer")
+    }
+    let is_dir = mc_is_dir(path)
+    let is_file = mc_is_file(path)
+    if !is_dir && !is_file {
+        fail err("read: the path must be a file or a folder in this studio")
+    }
+    if is_file && mc_ends_with_ci(path, ".png") {
+        let raw = std.sys.Fs.read(path) catch { e => fail io_err("read $path", e) }
+        let b64 = base64_encode(raw.view_of())
+        let blocks: Vec<std.json.Value> = []
+        if cfg.agy {
+            blocks.push(mc_text_block("Read image file [image/png]"))
+        }
+        blocks.push(mc_image_block("image/png", b64))
+        return blocks
+    }
+    let text = if is_dir {
+        let entries = std.sys.Fs.list(path) catch { e => fail io_err("list $path", e) }
+        let names: Vec<str> = []
+        for ent in entries {
+            if ent.kind is .Dir {
+                names.push("${ent.name}/")
+            } else {
+                names.push(ent.name.clone())
+            }
+        }
+        names.sort()
+        if names.is_empty() { "empty folder" } else { std.text.join(names, "\n") }
+    } else {
+        read_text_or_fail(path)?
+    }
+    if cfg.agy {
+        let pages = mc_text_pages(text, mc_PAGE_BYTES)
+        let n = mc_parse_page_param(mc_obj_get_opt(params, "page"), "read", pages.len())?
+        if pages.len() > 1 {
+            let shown = mc_rel_below(path, studio_root)
+            let q = std.json.encode(shown)
+            let footer = if n < pages.len() {
+                "Page $n of ${pages.len()}. For page ${n + 1}, call read with {\"path\": $q, \"page\": ${n + 1}}"
+            } else {
+                "Page ${pages.len()} of ${pages.len()}, the last page."
+            }
+            text = "${pages[n - 1]}\n$footer"
+        }
+    }
+    mc_tool_text(text)
+}
+
+priv fn mc_call_write_concepts(studio_root: str, params: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    for k in mc_obj_keys(params) {
+        if k != "text" {
+            fail err("write_concepts: only writes notes/concepts.md; unexpected parameter $k")
+        }
+    }
+    let .Some(text) = mc_obj_str(params, "text") else {
+        fail err("write_concepts: text must be a string")
+    }
+    let .Some(target) = mc_studio_path(studio_root, "notes/concepts.md")? else {
+        fail err("write_concepts: notes/concepts.md must be inside this studio")
+    }
+    let expected = mc_join_path(studio_root, "notes/concepts.md")
+    if target != expected {
+        fail err("write_concepts: notes/concepts.md must not escape via symlink")
+    }
+    write_text_atomic(target, text)?
+    mc_tool_text("Saved notes/concepts.md.")
+}
+
+priv fn mc_image_budget() -> (u64, u64) needs { std.sys.Env } {
+    let max_images: u64 = 20
+    if std.sys.Env.var("PAINTER_MAX_IMAGES") is .Some(raw) {
+        let t = raw.trim()
+        if !t.is_empty() {
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+            if parsed is .Some(v) {
+                if v >= 1 { max_images = v }
+            }
+        }
+    }
+    let max_chars: u64 = 12_000_000
+    if std.sys.Env.var("PAINTER_MAX_IMAGE_MB") is .Some(raw) {
+        let t = raw.trim()
+        if !t.is_empty() {
+            if (try std.num.parse_f64(t)) is .Ok(v) {
+                if v.is_finite() && v >= 0.001 {
+                    max_chars = (v * 1_000_000.0 + 0.5).to_u64()
+                }
+            }
+        }
+    }
+    (max_images, max_chars)
+}
+
+priv fn mc_call_look(studio_root: str, params: std.json.Value, scratch: bool) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { AtelierError } {
+    let args: Vec<str> = ["look"]
+    if scratch { args.push("--scratch") }
+    let opts = mc_build_look_args(studio_root, params)?
+    for a in move opts { args.push(move a) }
+    let raw_said = mc_easel_at(studio_root, args.view_of(), .None) catch { e => fail err(mc_tool_words(e.msg)) }
+    let (renamed, paths) = mc_rename_looks(studio_root, raw_said)?
+    let tag = if scratch { "[scratch canvas]\n" } else { "[painting]\n" }
+    let said = "$tag$renamed"
+    if paths.is_empty() {
+        fail err(said)
+    }
+    let encoded: Vec<str> = []
+    for p in paths {
+        let full = mc_join_path(studio_root, p)
+        let bytes = std.sys.Fs.read(full) catch { e => fail io_err("read look $full", e) }
+        encoded.push(base64_encode(bytes.view_of()))
+    }
+    let survey = mc_obj_bool(params, "survey") ?? false
+    let show_count = encoded.len()
+    if survey {
+        let (max_images, max_chars) = mc_image_budget()
+        for i in 0..encoded.len() {
+            if encoded[i].len() > max_chars {
+                fail err("look: survey incomplete: ${paths[i]} alone exceeds the configured image budget; full-detail tiles remain on disk, but this budget cannot deliver them")
+            }
+        }
+        let count: u64 = 0
+        let chars: u64 = 0
+        while count < encoded.len() && count < max_images && chars + encoded[count].len() <= max_chars {
+            chars += encoded[count].len()
+            count += 1
+        }
+        if count < encoded.len() {
+            let rem: Vec<str> = []
+            for j in count..paths.len() { rem.push(paths[j].clone()) }
+            said.push("\nPartial survey: showing tiles 1–$count of ${encoded.len()} within the image budget. The remaining full-detail tiles have not been shown. Read each remaining file in a separate turn before assessing the whole canvas:\n${std.text.join(rem, "\n")}\n")
+        }
+        show_count = count
+    }
+    let blocks: Vec<std.json.Value> = [mc_text_block(said)]
+    for i in 0..show_count {
+        blocks.push(mc_image_block("image/png", encoded[i]))
+    }
+    blocks
+}
+
+priv fn mc_completion_reply(cfg: McpConfig, studio_root: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { AtelierError } {
+    let journal = mc_read_journal(studio_root)
+    let raw = "The painting is finished. Give the painting's title (if you give it one) and a few sentences about the picture in your final reply.\n\nYour journal (notes/journal.md):\n$journal"
+    let text = if cfg.agy { mc_save_long_reply(studio_root, raw, mc_PAGE_BYTES)? } else { raw }
+    mc_tool_text(text)
+}
+
+priv fn mc_extract_clock_line(said: str) -> str {
+    let found = "day 1, 00:00"
+    for line in said.lines() {
+        let t = line.trim()
+        if t.starts_with("day ") && t.contains(", ") && t.contains(":") {
+            found = t
+        }
+    }
+    found
+}
+
+priv fn mc_dispatch_tool(cfg: McpConfig, name: str, params: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { AtelierError } {
+    let studio_root = mc_normalize_follow(cfg.studio)?
+    if cfg.concepts_only {
+        if name == "read" { return mc_call_read(cfg, studio_root, params)? }
+        if name == "write_concepts" { return mc_call_write_concepts(studio_root, params)? }
+        fail err("Unknown tool: $name")
+    }
+    if cfg.critic_only {
+        if name == "read" { return mc_call_read(cfg, studio_root, params)? }
+        if name == "look" { return mc_call_look(studio_root, params, false)? }
+        fail err("Unknown tool: $name")
+    }
+    if name == "read" {
+        return mc_call_read(cfg, studio_root, params)?
+    }
+    if name == "reference_list" {
+        return mc_tool_text(mc_call_reference_list(studio_root, params)?)
+    }
+    if name == "reference" {
+        return mc_tool_text(mc_call_reference(studio_root, params)?)
+    }
+    if name == "finish_painting" {
+        let st = mc_load_sitting_state(studio_root)?
+        if st.complete { return mc_completion_reply(cfg, studio_root)? }
+        if mc_painting_count(studio_root, st) > st.painting_before {
+            fail err("finish_painting: you painted in this sitting; call end_sitting so you can return with fresh eyes (and let any critic visit), then take a whole-canvas look in normal color and call finish_painting")
+        }
+        if !st.whole {
+            fail err("finish_painting: take a whole-canvas look in normal color since your last marks before finishing")
+        }
+        st.complete = true
+        mc_save_sitting_state(studio_root, st)?
+        mc_mark_finished(studio_root)?
+        return mc_completion_reply(cfg, studio_root)?
+    }
+    if name == "end_sitting" {
+        if !cfg.sittings { fail err("Unknown tool: end_sitting") }
+        let st = mc_load_sitting_state(studio_root)?
+        if st.complete { return mc_completion_reply(cfg, studio_root)? }
+        let now = mc_now_secs()
+        if st.due.is_none() {
+            st.due = .Some(now + cfg.break_seconds.to_f64())
+            mc_save_sitting_state(studio_root, st)?
+        }
+        if mc_critic_cli(studio_root).is_some() && st.critic_sitting != .Some(st.sitting) {
+            if mc_visit_critic(studio_root, "sitting", .None)? is .Some(cres) {
+                st.critic_sitting = .Some(st.sitting)
+                st.critic_opening = mc_obj_str(cres, "opening")
+                if mc_obj_get_opt(cres, "verdicts") is .Some(vv) {
+                    if vv.is_array() {
+                        let vs: Vec<str> = []
+                        for i in 0..vv.len() {
+                            if (try vv.at(i)) is .Ok(x) {
+                                if x.as_str() is .Some(s) { vs.push(s) }
+                            }
+                        }
+                        st.critic_verdicts = .Some(vs)
+                    }
+                }
+                mc_save_sitting_state(studio_root, st)?
+            }
+        }
+        if st.due is .Some(due_at) {
+            let rem = due_at - mc_now_secs()
+            if rem > 0.0 {
+                std.sys.Clock.sleep(std.time.millis((rem * 1000.0).to_i64()))
+            }
+        }
+        let clock_said = if mc_is_watercolor(studio_root) {
+            mc_easel_at(studio_root, ["status"], .None)?
+        } else {
+            mc_easel_at(studio_root, ["do", "-"], .Some("print(wait(0))"))?
+        }
+        let clock = mc_extract_clock_line(clock_said)
+        let look_blocks = mc_call_look(studio_root, std.json.ObjectBuilder.finish(std.json.object()), false)?
+        let cur_count = mc_painting_count(studio_root, st)
+        let painted = cur_count > st.painting_before
+        st.sitting += 1
+        st.started = mc_now_secs()
+        st.painting_before = cur_count
+        st.whole = false
+        st.detail = false
+        st.due = .None
+        st.asks = 0
+        mc_save_sitting_state(studio_root, st)?
+        let journal = mc_read_journal(studio_root)
+        let msg = mc_next_sitting_message(studio_root, st, journal, painted)
+        if mc_critic_cli(studio_root).is_some() {
+            if st.critic_opening is .Some(opening) {
+                if !opening.is_empty() { msg = "$opening\n\n$msg" }
+            }
+        }
+        let full_text = "$msg\n\nSitting ${st.sitting}\nPainting clock: $clock\n\nYour journal (notes/journal.md):\n$journal"
+        let reply_text = if cfg.agy { mc_save_long_reply(studio_root, full_text, mc_PAGE_BYTES)? } else { full_text }
+        let out: Vec<std.json.Value> = [mc_text_block(reply_text)]
+        for blk in move look_blocks { out.push(move blk) }
+        return out
+    }
+    if name == "ask_critic" {
+        if mc_critic_cli(studio_root).is_none() { fail err("Unknown tool: ask_critic") }
+        let st_opt: Option<mc_SittingState> = if cfg.sittings {
+            let s = mc_load_sitting_state(studio_root)?
+            if s.asks >= mc_MAX_ASK_CRITIC_PER_SITTING {
+                fail err("ask_critic: you have already asked the critic $mc_MAX_ASK_CRITIC_PER_SITTING times in sitting ${s.sitting}; call end_sitting to step back with fresh eyes and get the end-of-sitting critic visit")
+            }
+            .Some(s)
+        } else { .None }
+        let .Some(cres) = mc_visit_critic(studio_root, "asked", mc_obj_str(params, "note"))? else {
+            fail err("Unknown tool: ask_critic")
+        }
+        if st_opt is .Some(st) {
+            st.asks += 1
+            mc_save_sitting_state(studio_root, st)?
+        }
+        let notes = mc_obj_str(cres, "notes") ?? ""
+        let text = if cfg.agy { mc_save_long_reply(studio_root, notes, mc_PAGE_BYTES)? } else { notes }
+        return mc_tool_text(text)
+    }
+
+    let scratch = mc_obj_bool(params, "scratch") ?? false
+    let tag = if scratch { "[scratch canvas]\n" } else { "[painting]\n" }
+
+    if name == "paint" {
+        let .Some(lua) = mc_obj_str(params, "lua") else { fail err("paint: lua must be a string") }
+        let new_scratch = mc_obj_bool(params, "new_scratch") ?? false
+        if new_scratch && !scratch {
+            fail err("paint: new_scratch goes with scratch: true")
+        }
+        let st_before: Option<(mc_SittingState, u64)> = if cfg.sittings && !scratch {
+            let st = mc_load_sitting_state(studio_root)?
+            if st.complete { fail err("paint: the painting is already finished") }
+            if st.due.is_some() { fail err("paint: this sitting has ended; end_sitting starts the next one") }
+            let cnt = mc_painting_count(studio_root, st)
+            .Some((st, cnt))
+        } else { .None }
+        let args: Vec<str> = ["do", "-"]
+        if scratch { args.push("--scratch") }
+        if new_scratch { args.push("--new") }
+        let said = mc_easel_at(studio_root, args.view_of(), .Some(lua.clone())) catch { e => fail err(mc_hide_counters(e.msg)) }
+        let cleaned = "$tag${mc_hide_counters(mc_strip_ok_chunk_line(said))}"
+        if st_before is .Some((st, before_cnt)) {
+            if mc_is_watercolor(studio_root) && mc_count_painting_chunks("--@ chunk 1\n$lua", true) > 0 {
+                st.marks = before_cnt + 1
+            }
+            if mc_painting_count(studio_root, st) > before_cnt {
+                st.whole = false
+                st.detail = false
+                mc_save_sitting_state(studio_root, st)?
+            }
+        }
+        let final_text = if cfg.agy { mc_save_long_reply(studio_root, cleaned, mc_PAGE_BYTES)? } else { cleaned }
+        return mc_tool_text(final_text)
+    }
+
+    if name == "look" {
+        let blocks = mc_call_look(studio_root, params, scratch)?
+        let has_img = blocks.len() > 1
+        if cfg.sittings && has_img && !scratch {
+            let pal = mc_obj_bool(params, "palette") ?? false
+            let surv = mc_obj_bool(params, "survey") ?? false
+            let hold = !(mc_obj_str(params, "hold") ?? "").is_empty()
+            let mode = mc_obj_str(params, "mode") ?? ""
+            if !pal && !surv && !hold && (mode.is_empty() || mode == "color") {
+                let st = mc_load_sitting_state(studio_root)?
+                if !(mc_obj_str(params, "crop") ?? "").is_empty() {
+                    st.detail = true
+                } else {
+                    st.whole = true
+                }
+                mc_save_sitting_state(studio_root, st)?
+            }
+        }
+        return blocks
+    }
+
+    if name == "probe" {
+        let at_val = mc_obj_str(params, "at") ?? ""
+        let crop_val = mc_obj_str(params, "crop") ?? ""
+        if at_val.is_empty() == crop_val.is_empty() {
+            fail err("probe: give at: \"x,y\" or crop: \"x0,y0,x1,y1\", one of the two")
+        }
+        let args: Vec<str> = ["probe"]
+        if scratch { args.push("--scratch") }
+        if !at_val.is_empty() {
+            args.push("--at")
+            args.push(at_val)
+        } else {
+            args.push("--crop")
+            args.push(crop_val)
+        }
+        let said = mc_easel_at(studio_root, args.view_of(), .None) catch { e => fail err(mc_tool_words(e.msg)) }
+        return mc_tool_text("$tag$said")
+    }
+
+    if name == "note" {
+        let .Some(text) = mc_obj_str(params, "text") else { fail err("note: text must be a string") }
+        if mc_obj_has(params, "replaces") {
+            let .Some(old) = mc_obj_str(params, "replaces") else { fail err("note: replaces must be a string") }
+            return mc_tool_text(mc_revise_journal(studio_root, old, text)?)
+        }
+        let said = mc_easel_at(studio_root, ["note", "-"], .Some(text))?
+        return mc_tool_text(said)
+    }
+
+    if name == "status" {
+        let args: Vec<str> = ["status"]
+        if scratch { args.push("--scratch") }
+        let said = mc_easel_at(studio_root, args.view_of(), .None)?
+        let blocks = mc_tool_text("$tag${mc_strip_status_prefix(said)}")
+        if cfg.sittings {
+            let st = mc_load_sitting_state(studio_root)?
+            let rem_str = if cfg.sitting_seconds is .Some(limit) {
+                let elapsed = mc_now_secs() - st.started
+                let left = if limit.to_f64() > elapsed { (limit.to_f64() - elapsed + 0.5).to_u64() } else { 0 }
+                "$left of $limit seconds left"
+            } else {
+                "untimed"
+            }
+            blocks.push(mc_text_block("Sitting ${st.sitting}, $rem_str"))
+        }
+        return blocks
+    }
+
+    if name == "log" {
+        let args: Vec<str> = ["log"]
+        if scratch { args.push("--scratch") }
+        let raw_log = mc_easel_at(studio_root, args.view_of(), .None)?
+        let said = mc_strip_chunk_numbers_from_log(raw_log)
+        let whole = if scratch { "paintings/lua/scratch.lua" } else { "paintings/lua/painting.lua" }
+        if mc_obj_str(params, "find") is .Some(find_str) {
+            if !find_str.is_empty() {
+                said = mc_log_find(said, find_str, whole)
+            }
+        }
+        let tagged = "$tag$said"
+        if cfg.agy {
+            let pages = mc_text_pages(tagged, mc_PAGE_BYTES)
+            let n = mc_parse_page_param(mc_obj_get_opt(params, "page"), "log", pages.len())?
+            if pages.len() > 1 {
+                let again = std.json.object()
+                again.push("scratch", mc_jbool(scratch))
+                if mc_obj_str(params, "find") is .Some(f) {
+                    if !f.is_empty() { again.push("find", mc_jstr(f)) }
+                }
+                again.push("page", std.json.Value.from_u64(n + 1))
+                let call_str = std.json.Value.encode(std.json.ObjectBuilder.finish(move again))
+                let footer = if n < pages.len() {
+                    "Page $n of ${pages.len()}. For page ${n + 1}, call log with $call_str"
+                } else {
+                    "Page ${pages.len()} of ${pages.len()}, the last page."
+                }
+                return mc_tool_text("${pages[n - 1]}\n$footer")
+            }
+        }
+        return mc_tool_text(tagged)
+    }
+
+    fail err("Unknown tool: $name")
+}
+
+// ── Public JSON-RPC 2.0 request handler ─────────────────────────────────────
+
+pub fn mcp_handle_request(cfg: McpConfig, req_json: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { AtelierError } {
+    let trimmed = req_json.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(trimmed)
+    let .Ok(msg) = parsed else {
+        return .Some(mc_rpc_err(std.json.Value.Null, -32700, "Parse error"))
+    }
+    if !msg.is_object() {
+        return .Some(mc_rpc_err(std.json.Value.Null, -32600, "Invalid Request"))
+    }
+    let id_opt = mc_obj_get_opt(msg, "id")
+    let .Some(method) = mc_obj_str(msg, "method") else {
+        if id_opt is .Some(id) {
+            return .Some(mc_rpc_err(id, -32600, "Invalid Request: missing method"))
+        }
+        return .None
+    }
+    // Notifications have no `id` (or start with `notifications/`)
+    if id_opt.is_none() || method.starts_with("notifications/") {
+        return .None
+    }
+    let .Some(id) = id_opt else { return .None }
+    let params = mc_obj_get_opt(msg, "params") ?? std.json.ObjectBuilder.finish(std.json.object())
+
+    if method == "initialize" {
+        let client_ver = mc_obj_str(params, "protocolVersion") ?? "2024-11-05"
+        let ver = if client_ver == "2024-11-05" || client_ver == "2025-03-26" || client_ver == "2025-06-18" {
+            client_ver
+        } else {
+            "2024-11-05"
+        }
+        let tools_cap = std.json.object()
+        tools_cap.push("listChanged", mc_jbool(false))
+        let caps = std.json.object()
+        caps.push("tools", std.json.ObjectBuilder.finish(move tools_cap))
+        let info = std.json.object()
+        info.push("name", mc_jstr("easel"))
+        info.push("version", mc_jstr("0.1.0"))
+        let res = std.json.object()
+        res.push("protocolVersion", mc_jstr(ver))
+        res.push("capabilities", std.json.ObjectBuilder.finish(move caps))
+        res.push("serverInfo", std.json.ObjectBuilder.finish(move info))
+        return .Some(mc_rpc_ok(id, std.json.ObjectBuilder.finish(move res)))
+    }
+
+    if method == "ping" {
+        return .Some(mc_rpc_ok(id, std.json.ObjectBuilder.finish(std.json.object())))
+    }
+
+    if method == "tools/list" {
+        return .Some(mc_rpc_ok(id, mc_list_tools(cfg)))
+    }
+
+    if method == "tools/call" {
+        let .Some(tool_name) = mc_obj_str(params, "name") else {
+            return .Some(mc_rpc_err(id, -32602, "Invalid params: missing tool name"))
+        }
+        let tool_args = mc_obj_get_opt(params, "arguments") ?? std.json.ObjectBuilder.finish(std.json.object())
+        if !tool_args.is_object() {
+            return .Some(mc_rpc_err(id, -32602, "Invalid params: arguments must be an object"))
+        }
+        let call_res: Result<Vec<std.json.Value>, AtelierError> = try mc_dispatch_tool(cfg, tool_name, tool_args)
+        match call_res {
+            .Ok(blocks) => return .Some(mc_rpc_ok(id, mc_tool_result(move blocks, false))),
+            .Err(e) => return .Some(mc_rpc_ok(id, mc_tool_result(mc_tool_text(e.msg), true))),
+        }
+    }
+
+    .Some(mc_rpc_err(id, -32601, "Method not found: $method"))
+}
+
+// ── Stdio framing (line-delimited & Content-Length) ─────────────────────────
+
+priv fn mc_find_subslice(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0 || hay.len() < needle.len() || from > hay.len() - needle.len() { return .None }
+    let limit = hay.len() - needle.len()
+    let i = from
+    while i <= limit {
+        let matched = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn mc_bytes_slice_to_str(data: [u8], from: u64, to: u64) -> str fails { AtelierError } {
+    std.text.from_utf8_slice(data[from..to]) catch { _ => fail err("invalid UTF-8 on MCP stdin") }
+}
+
+priv fn mc_consume_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    let total = buf.len()
+    if count >= total {
+        buf.clear()
+        return
+    }
+    let rem = std.bytes.Bytes.with_capacity(total - count)
+    rem.push_bytes(buf.view_of()[count..total])
+    buf = move rem
+}
+
+/// Tries to extract one complete JSON-RPC message from `buf`.
+/// Returns `.Some((payload, use_content_length))` when a full frame is buffered.
+priv fn mc_try_read_frame(mut buf: std.bytes.Bytes) -> Option<(str, bool)> fails { AtelierError } {
+    // Skip leading whitespace / blank lines
+    let skip: u64 = 0
+    while skip < buf.len() {
+        let b = buf.view_of()[skip]
+        if b == '\r' || b == '\n' || b == ' ' || b == '\t' { skip += 1 } else { break }
+    }
+    if skip > 0 { mc_consume_prefix(mut buf, skip) }
+    if buf.is_empty() { return .None }
+
+    let view = buf.view_of()
+    // JSON line-delimited mode starts with `{` or `[`
+    if view[0] == '{' || view[0] == '[' {
+        let nl = mc_find_subslice(view, b"\n", 0)
+        let .Some(pos) = nl else { return .None }
+        let end = if pos > 0 && view[pos - 1] == '\r' { pos - 1 } else { pos }
+        let msg = mc_bytes_slice_to_str(view, 0, end)?
+        mc_consume_prefix(mut buf, pos + 1)
+        return .Some((msg, false))
+    }
+
+    // Content-Length header framing mode
+    let sep_len: u64 = 4
+    let hdr_end = mc_find_subslice(view, b"\r\n\r\n", 0)
+    if hdr_end.is_none() {
+        hdr_end = mc_find_subslice(view, b"\n\n", 0)
+        sep_len = 2
+    }
+    let .Some(h_end) = hdr_end else { return .None }
+    let hdr_text = mc_bytes_slice_to_str(view, 0, h_end)?
+    let content_len: Option<u64> = .None
+    for line in hdr_text.lines() {
+        let low = mc_ascii_lower(line)
+        if low.starts_with("content-length:") {
+            let val = line[15..].trim()
+            let n = std.num.parse_u64(val) catch { _ => fail err("invalid Content-Length: $val") }
+            content_len = .Some(n)
+        }
+    }
+    let .Some(body_len) = content_len else {
+        fail err("MCP header block missing Content-Length")
+    }
+    let body_start = h_end + sep_len
+    if view.len() < body_start + body_len { return .None }
+    let body = mc_bytes_slice_to_str(view, body_start, body_start + body_len)?
+    mc_consume_prefix(mut buf, body_start + body_len)
+    .Some((body, true))
+}
+
+priv fn mc_write_frame(resp: str, use_content_length: bool) needs { std.sys.Stdio } fails { AtelierError } {
+    let out = if use_content_length {
+        "Content-Length: ${resp.len()}\r\n\r\n$resp"
+    } else {
+        "$resp\n"
+    }
+    let bytes = std.bytes.of_str(out)
+    std.sys.Stdio.write_out(bytes.view_of()) catch { e => fail io_err("write MCP stdout", e) }
+}
+
+// ── CLI entry point (`atelier mcp`) ─────────────────────────────────────────
+
+pub fn cmd_mcp(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AtelierError } {
+    let studio = std.sys.Env.var("EASEL_ROOT") ?? ""
+    let concepts_only = false
+    let critic_only = false
+    let sittings = false
+    let agy = false
+    let break_seconds: u64 = 0
+    let sitting_seconds: Option<u64> = .None
+    let sessions_root: Option<str> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--studio" && i + 1 < args.len() {
+            studio = args[i + 1].clone()
+            i += 2
+        } else if a == "--sessions-root" && i + 1 < args.len() {
+            sessions_root = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--concepts-only" {
+            concepts_only = true
+            i += 1
+        } else if a == "--critic-only" {
+            critic_only = true
+            i += 1
+        } else if a == "--sittings" {
+            sittings = true
+            i += 1
+        } else if a == "--agy" {
+            agy = true
+            i += 1
+        } else if a == "--break-seconds" && i + 1 < args.len() {
+            let v = std.num.parse_f64(args[i + 1]) catch { _ => fail err("invalid --break-seconds: ${args[i + 1]}") }
+            if !v.is_finite() || v < 0.0 { fail err("sitting and break durations must be finite and nonnegative") }
+            break_seconds = v.to_u64()
+            i += 2
+        } else if a == "--sitting-seconds" && i + 1 < args.len() {
+            let v = std.num.parse_f64(args[i + 1]) catch { _ => fail err("invalid --sitting-seconds: ${args[i + 1]}") }
+            if !v.is_finite() || v < 0.0 { fail err("sitting and break durations must be finite and nonnegative") }
+            sitting_seconds = .Some(v.to_u64())
+            i += 2
+        } else if a == "--concept-count" && i + 1 < args.len() {
+            i += 2
+        } else {
+            fail err("atelier mcp: unknown option $a")
+        }
+    }
+    if studio.is_empty() {
+        fail err("set --studio or EASEL_ROOT to an exported studio")
+    }
+    if sittings && concepts_only {
+        fail err("--concepts-only and --sittings are separate sessions")
+    }
+    if critic_only && (sittings || concepts_only || sessions_root.is_some()) {
+        fail err("--critic-only is a separate, unrecorded reader")
+    }
+    if agy && !sittings && !concepts_only && !critic_only {
+        fail err("--agy goes with --sittings, --concepts-only, or --critic-only")
+    }
+
+    let cfg = McpConfig {
+        studio,
+        concepts_only,
+        critic_only,
+        sittings,
+        agy,
+        break_seconds,
+        sitting_seconds,
+        sessions_root,
+    }
+
+    let buf = std.bytes.Bytes.new()
+    loop {
+        while mc_try_read_frame(mut buf)? is .Some((req_json, framed)) {
+            if mcp_handle_request(cfg, req_json)? is .Some(resp) {
+                mc_write_frame(resp, framed)?
+            }
+        }
+        let n = std.sys.Stdio.read_in(mut buf) catch { e => fail io_err("read MCP stdin", e) }
+        if n == 0 {
+            // Handle trailing line-delimited JSON without final newline
+            if !buf.is_empty() {
+                let tail = buf.to_str() catch { _ => fail err("invalid UTF-8 on MCP stdin") }
+                let trimmed = tail.trim()
+                if !trimmed.is_empty() && (trimmed.starts_with("{") || trimmed.starts_with("[")) {
+                    if mcp_handle_request(cfg, trimmed)? is .Some(resp) {
+                        mc_write_frame(resp, false)?
+                    }
+                }
+            }
+            break
+        }
+    }
+}

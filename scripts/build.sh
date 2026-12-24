@@ -1,9 +1,15 @@
 #!/bin/sh
-# build.sh [--pgo] [OUT]: the easel, at out/easel unless told otherwise.
-# With --pgo it is built twice: once to count what runs while it paints easel/cases/paint, and again with the counts.
+# build.sh [--pgo | --atelier] [OUT]: builds out/easel by default, or out/atelier with --atelier.
+# With --pgo it builds easel twice: once to count what runs while it paints easel/cases/paint, and again with the counts.
 set -eu
 cd "$(dirname "$0")/.."
-PATH="$HOME/.blood/bin:$PATH"
+command -v blood >/dev/null 2>&1 || PATH="$HOME/.blood/bin:$PATH"
+if [ "${1:-}" = --atelier ]; then
+  shift
+  out=${1:-out/atelier}
+  mkdir -p "$(dirname "$out")"
+  exec blood build atelier.main --lto=full -o "$out"
+fi
 pgo=; if [ "${1:-}" = --pgo ] || [ "${1:-}" = --no-pgo ]; then [ "$1" = --no-pgo ] || pgo=1; shift; fi
 out=${1:-out/easel}; mkdir -p "$(dirname "$out")"
 [ "$pgo" ] || exec blood build easel.main --lto=full -o "$out"

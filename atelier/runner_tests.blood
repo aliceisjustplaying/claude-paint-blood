@@ -1,0 +1,550 @@
+/// Comprehensive unit tests for `limits.blood`, `runner.blood`, and `claude_easel.blood`.
+/// All tests are prefixed `runner_` so they can be selected with `blood test atelier/ -k runner_`.
+namespace atelier
+
+priv fn rt_sample_config() -> RunnerConfig {
+    RunnerConfig {
+        studio: "/tmp/paint-studio-test01",
+        source: "/repo/claude-paint",
+        source_revision: "abc123",
+        run_dir: "/tmp/run-test01",
+        profile: "friedrich",
+        expected_box: .Some("friedrich"),
+        lane: "OPUS",
+        blood_threads: 8u32,
+        critic: true,
+        die_roll: true,
+        die_roll_count: 10u64,
+        die_roll_cut: 4u64,
+        painter: "anthropic/claude-opus-5-6:xhigh",
+        critic_model: "anthropic/claude-opus-5-6:xhigh",
+        council: [],
+        tools: "",
+        pi_black_path: "/opt/pi-black.ts",
+    }
+}
+
+priv fn rt_rec(sitting: u64, status: str) -> SittingRecord {
+    SittingRecord {
+        sitting,
+        part: 1u64,
+        status: status.clone(),
+        start: "2026-12-24 00:00:00",
+        end: .Some("2026-12-24 00:10:00"),
+        chunks_before: 0u64,
+        chunks_after: 0u64,
+        effects_before: 0u64,
+        effects_after: 0u64,
+        finished: false,
+        critic_verdict: .None,
+        critic_count: 0u64,
+        open_passages_none: false,
+        final_file: "/tmp/run/p1_s${sitting}_final.txt",
+        sessions: [],
+    }
+}
+
+// ---- Limits Tests ----
+
+test "runner_usage_limit_detection" {
+    // Positive cases (OpenCode Go, Claude 5h/7d, ChatGPT/Codex, sharing limits)
+    assert is_usage_limit("429: {\"type\":\"GoUsageLimitError\",\"message\":\"Go usage limit exceeded\"}")
+    assert is_usage_limit("FreeUsageLimitError: try later")
+    assert is_usage_limit("Usage limit reached. Resets in 2hr 15min")
+    assert is_usage_limit("USAGE LIMIT EXCEEDED")
+    assert is_usage_limit("Account quota exceeded: 5-hour subscription usage limit reached (resets 2026-12-24T02:40:00.000Z).")
+    assert is_usage_limit("You have hit your ChatGPT usage limit (pro plan). Try again in ~42 min.")
+    assert is_usage_limit("You hit the 5-hour usage limit.")
+    assert is_usage_limit("You hit your usage limit")
+    assert is_usage_limit("hit usage limit")
+    assert is_usage_limit("error: usage_limit_reached")
+    assert is_usage_limit("subscription_sharing_usage_limit_exceeded")
+
+    // Negative cases: depleted credits, exhausted balance, workplace admin cap, overload
+    assert !is_usage_limit("402: {\"message\":\"Your credits are depleted\"}")
+    assert !is_usage_limit("Account quota exceeded: account credits exhausted. 429 {}")
+    assert !is_usage_limit("Account quota exceeded: account credits required. 429 {}")
+    assert !is_usage_limit("subscription_sharing_workplace_individual_usage_limit_exceeded")
+    assert !is_usage_limit("overloaded_error")
+    assert !is_usage_limit("")
+}
+
+test "runner_permanent_provider_errors" {
+    // Permanent errors
+    assert is_permanent_provider_error("402: {\"message\":\"Your credits are depleted\"}")
+    assert is_permanent_provider_error("Account quota exceeded: account credits exhausted. 429 {}")
+    assert is_permanent_provider_error("429 credits_required")
+    assert is_permanent_provider_error("HTTP 401 Unauthorized")
+    assert is_permanent_provider_error("status 403 forbidden")
+    assert is_permanent_provider_error("authentication_error: invalid x-api-key")
+    assert is_permanent_provider_error("missing api key")
+    assert is_permanent_provider_error("billing account is not active")
+    assert is_permanent_provider_error("model_not_found: unknown model")
+    assert is_permanent_provider_error("400: invalid_request_error")
+
+    // Non-permanent: usage limits and transient outages
+    assert !is_permanent_provider_error("GoUsageLimitError: usage limit exceeded")
+    assert !is_permanent_provider_error("HTTP 429 rate_limit: exceeded your current quota; check your plan and billing details")
+    assert !is_permanent_provider_error("HTTP 503 overloaded_error")
+    assert !is_permanent_provider_error("ECONNRESET network error")
+}
+
+test "runner_iso8601_epoch_conversion" {
+    // Unix epoch
+    assert parse_iso8601_utc_epoch_s("1970-01-01T00:00:00Z") == .Some(0)
+    // Leap day 2000-02-29 (divisible by 400) -> 11016 days * 86400 = 951782400
+    assert parse_iso8601_utc_epoch_s("2000-02-29T00:00:00Z") == .Some(951_782_400)
+    // Leap day 2024-02-29
+    assert parse_iso8601_utc_epoch_s("2024-02-29T12:30:45.123Z") == .Some(1_709_209_845)
+    // Non-leap years reject Feb 29
+    assert parse_iso8601_utc_epoch_s("2023-02-29T00:00:00Z") == .None
+    assert parse_iso8601_utc_epoch_s("1900-02-29T00:00:00Z") == .None
+    // Positive & negative timezone offsets (+02:00 and -05:00 and compact +0200)
+    let utc = parse_iso8601_utc_epoch_s("2026-12-24T02:40:00.000Z")
+    assert utc == .Some(1_798_080_000)
+    assert parse_iso8601_utc_epoch_s("2026-12-24T04:40:00+02:00") == utc
+    assert parse_iso8601_utc_epoch_s("2026-12-24T04:40:00+0200") == utc
+    assert parse_iso8601_utc_epoch_s("2026-12-23T21:40:00-05:00") == utc
+    // Malformed timestamps rejected
+    assert parse_iso8601_utc_epoch_s("2026-12-24T02:40:00") == .None
+    assert parse_iso8601_utc_epoch_s("2026-13-01T00:00:00Z") == .None
+    assert parse_iso8601_utc_epoch_s("2026-04-31T00:00:00Z") == .None
+    assert parse_iso8601_utc_epoch_s("2026-12-24T24:00:00Z") == .None
+}
+
+test "runner_relative_and_absolute_reset_parsing" {
+    let claude_5h = "Account quota exceeded: 5-hour subscription usage limit reached (resets 2026-12-24T02:40:00.000Z)."
+    let reset_at = 1_798_080_000
+    assert limit_reset_at_epoch_s(claude_5h) == .Some(reset_at)
+    assert limit_reset_at_epoch_s("Resets at 2026-12-24T04:40:00+02:00") == .Some(reset_at)
+
+    // Relative durations
+    assert limit_reset_wait_s("Usage limit reached. Resets in 2hr 15min", 0) == .Some(8100u64)
+    assert limit_reset_wait_s("You have hit your ChatGPT usage limit. Try again in ~42 min.", 0) == .Some(2520u64)
+    assert limit_reset_wait_s("Resets in 1d 3h", 0) == .Some(97200u64)
+    assert limit_reset_wait_s("Resets in 2d 3hr 15min 10s", 0) == .Some(184510u64)
+    assert limit_reset_wait_s("resets in 1.5 hours", 0) == .Some(5400u64)
+
+    // Absolute timestamp fallback clamped at >= 0
+    assert limit_reset_wait_s(claude_5h, reset_at - 36 * 60) == .Some(2160u64)
+    assert limit_reset_wait_s(claude_5h, reset_at + 60) == .Some(0u64)
+    assert limit_reset_wait_s("GoUsageLimitError", 0) == .None
+}
+
+test "runner_first_probe_wait_parity" {
+    let claude_5h = "5-hour usage limit reached (resets 2026-12-24T02:40:00.000Z)"
+    let at = 1_798_080_000
+    // Before reset: at + 60 - now
+    assert first_probe_wait_s(claude_5h, at - 600, at - 300, 1800u64) == 360u64
+    // 30s past reset: still 30s left of the +60s grace buffer
+    assert first_probe_wait_s(claude_5h, at - 600, at + 30, 1800u64) == 30u64
+    // Past at + 60: probe immediately
+    assert first_probe_wait_s(claude_5h, at - 600, at + 60, 1800u64) == 0u64
+
+    // Relative duration subtracts elapsed time since sitting ended
+    assert first_probe_wait_s("Try again in ~42 min.", 1000, 1000, 1800u64) == 2580u64
+    assert first_probe_wait_s("Try again in ~42 min.", 1000, 2000, 1800u64) == 1580u64
+    assert first_probe_wait_s("Try again in ~42 min.", 1000, 5000, 1800u64) == 0u64
+
+    // No named reset time uses default_probe_s minus elapsed
+    assert first_probe_wait_s("GoUsageLimitError", 1000, 1000, 1800u64) == 1800u64
+    assert first_probe_wait_s("GoUsageLimitError", 1000, 1600, 1800u64) == 1200u64
+    assert first_probe_wait_s("GoUsageLimitError", 1000, 3000, 1800u64) == 0u64
+}
+
+// ---- Sitting Message Builder Tests (CRITICAL ARCHITECTURAL INVARIANT) ----
+
+test "runner_build_sitting_message_die_roll_invariant" {
+    let opening = "Your picture from the die roll: A winter harbor under thin fog."
+    // Sitting 1 ALWAYS prepends die_roll_opening
+    let m1 = build_sitting_message(
+        1u64, 0u64, false, .Some(opening.clone()), .None, .None, .None,
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )?
+    assert m1 == "$opening\n\nPAINTER"
+
+    // Sitting 2 with 0 chunks (e.g. Sitting 1 crashed before painting) STILL prepends die_roll_opening
+    let m2_zero = build_sitting_message(
+        2u64, 0u64, false, .Some(opening.clone()), .Some(rt_rec(1u64, "crashed")), .None, .None,
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )?
+    assert m2_zero == "$opening\n\nPAINTER"
+
+    // Empty/whitespace die_roll_opening MUST be rejected!
+    let bad1: Result<str, AtelierError> = try build_sitting_message(
+        1u64, 0u64, false, .Some(""), .None, .None, .None,
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )
+    assert bad1.is_err()
+    let bad2: Result<str, AtelierError> = try build_sitting_message(
+        1u64, 0u64, false, .Some("   \n\t "), .None, .None, .None,
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )
+    assert bad2.is_err()
+
+    // Continuation does NOT prepend die_roll_opening
+    let cont = build_sitting_message(
+        1u64, 0u64, true, .Some(opening.clone()), .None, .None, .None,
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )?
+    assert cont == RUNNER_CONTINUE_MSG
+}
+
+test "runner_build_sitting_message_finishing_and_later_sittings" {
+    // Council-approved finishing (critic_count >= 2 -> finishing_council_msg)
+    let p_council = rt_rec(3u64, "completed")
+    p_council.effects_before = 10u64
+    p_council.effects_after = 25u64
+    p_council.critic_verdict = .Some("finished")
+    p_council.critic_count = 3u64
+    let m_council = build_sitting_message(
+        4u64, 12u64, false, .Some("OPENING"), .Some(p_council), .Some("Verdict: finished\nStrong harmony."), .None,
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )?
+    assert m_council.starts_with("FINISH_COUNCIL")
+    assert m_council.contains("> Verdict: finished")
+    assert !m_council.contains("OPENING")
+
+    // Single-critic finishing (critic_count == 1 -> finishing_msg)
+    let p_single = rt_rec(3u64, "completed")
+    p_single.effects_before = 10u64
+    p_single.effects_after = 20u64
+    p_single.critic_verdict = .Some("finished")
+    p_single.critic_count = 1u64
+    let m_single = build_sitting_message(
+        4u64, 12u64, false, .None, .Some(p_single), .None, .None,
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )?
+    assert m_single == "FINISH_ONE"
+
+    // Self-finishing (no critic, open_passages_none == true)
+    let p_self = rt_rec(2u64, "completed")
+    p_self.effects_before = 0u64
+    p_self.effects_after = 5u64
+    p_self.open_passages_none = true
+    let m_self = build_sitting_message(
+        3u64, 6u64, false, .None, .Some(p_self), .None, .None,
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )?
+    assert m_self == "FINISH_SELF"
+
+    // Normal later sitting quotes open passages and critic notes
+    let p_norm = rt_rec(2u64, "completed")
+    p_norm.effects_before = 5u64
+    p_norm.effects_after = 12u64
+    p_norm.critic_verdict = .Some("not finished")
+    p_norm.critic_count = 2u64
+    let m_norm = build_sitting_message(
+        3u64, 8u64, false, .None, .Some(p_norm),
+        .Some("Verdict: not finished\nDeepen the shadow."),
+        .Some("Open passages:\n- left bank reeds"),
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )?
+    assert m_norm.starts_with("SITTING")
+    assert m_norm.contains("## Passages you left open\n\n> Open passages:\n> - left bank reeds")
+    assert m_norm.contains("## Critic's notes\n\n> Verdict: not finished\n> Deepen the shadow.")
+}
+
+// ---- PAINTER_CRITIC JSON & Council Tests ----
+
+test "runner_painter_critic_json_pi_black_scoping" {
+    // Disabled critic -> .None
+    let cfg_off = rt_sample_config()
+    cfg_off.critic = false
+    assert build_painter_critic_json(cfg_off)? == .None
+
+    // Single Anthropic critic includes -e <pi_black_path> and omits council key
+    let cfg_one = rt_sample_config()
+    let .Some(one_json) = build_painter_critic_json(cfg_one)? else { assert false }
+    assert one_json.contains("\"-e\",\"/opt/pi-black.ts\"")
+    assert one_json.contains("\"dir\":\"/tmp/run-test01/critic\"")
+    assert !one_json.contains("\"council\"")
+
+    // Multi-member council: pi-black STRICTLY on anthropic members, omitted on openai-codex
+    let cfg_council = rt_sample_config()
+    cfg_council.council = [
+        "anthropic/claude-opus-5-6:xhigh",
+        "openai-codex/gpt-6.3-astra:xhigh",
+        "anthropic/claude-fable-5-2:xhigh",
+        "anthropic/claude-sonnet-5-6:high",
+    ]
+    let .Some(cjson) = build_painter_critic_json(cfg_council)? else { assert false }
+    let cb = std.bytes.of_str(cjson)
+    let cur = std.json.Cursor.new(cb.view_of())
+    let arr = cur.field("council")?
+
+    let labels: Vec<str> = []
+    let has_black: Vec<bool> = []
+    let iter = arr
+    loop {
+        let .Some(member) = iter.next_elem()? else { break }
+        labels.push(member.field("label")?.as_str()?)
+        let margs = member.field("args")?
+        let found_black = false
+        let ai = margs
+        loop {
+            let .Some(arg_el) = ai.next_elem()? else { break }
+            if arg_el.as_str()? == "/opt/pi-black.ts" { found_black = true }
+        }
+        has_black.push(found_black)
+    }
+    assert labels == ["Opus 5.6", "Astra 6.3", "Fable 5.2", "Sonnet 5.6"]
+    assert has_black == [true, false, true, true]
+}
+
+// ---- Pi Painter Argv Tests ----
+
+test "runner_pi_painter_argv_tools_and_order" {
+    let cfg = rt_sample_config()
+    let argv = build_pi_painter_argv(cfg, "hello sitting 1", .None)?
+    assert argv == [
+        "pi",
+        "--print",
+        "--no-extensions",
+        "-e", "/repo/claude-paint/harness/painter/painter.ts",
+        "-e", "/repo/claude-paint/harness/painter/compaction.ts",
+        "--system-prompt", "/repo/claude-paint/harness/painter/system_prompt.md",
+        "--tools", "paint,look,probe,note,status,log,read,reference,reference_list,finish_painting,ask_critic",
+        "--no-context-files",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-approve",
+        "-e", "/opt/pi-black.ts",
+        "--provider", "anthropic",
+        "--model", "claude-opus-5-6",
+        "--thinking", "xhigh",
+        "hello sitting 1",
+    ]
+
+    // Verify all 11 tools are present
+    assert argv[10].split(",").len() == 11u64
+
+    // Non-Anthropic provider omits pi-black; session flag sits directly before message; critic=false -> 10 tools
+    let cfg2 = rt_sample_config()
+    cfg2.critic = false
+    cfg2.painter = "openai-codex/gpt-6.3-astra:high"
+    let argv2 = build_pi_painter_argv(cfg2, "Carry on where you left off.", .Some("/tmp/s1.jsonl"))?
+    assert !argv2.contains("/opt/pi-black.ts")
+    assert argv2[10] == RUNNER_BASE_TOOLS
+    assert argv2[10].split(",").len() == 10u64
+    assert argv2[argv2.len() - 3] == "--session"
+    assert argv2[argv2.len() - 2] == "/tmp/s1.jsonl"
+    assert argv2[argv2.len() - 1] == "Carry on where you left off."
+}
+
+// ---- State Machine (`decide_next_action`) Tests ----
+
+test "runner_decide_next_action_state_machine" {
+    // Empty -> RunSitting 1
+    assert decide_next_action([], RUNNER_MAX_CRASHES, RUNNER_MAX_TOTAL_CRASHES)
+        == .RunSitting { sitting: 1u64 }
+
+    // Finish detection
+    let fin = rt_rec(4u64, "completed")
+    fin.finished = true
+    let d_fin = decide_next_action([fin], RUNNER_MAX_CRASHES, RUNNER_MAX_TOTAL_CRASHES)
+    assert d_fin is .Finished { sitting: 4u64, .. }
+
+    // Continuation after interrupted sitting with a session file
+    let intr = rt_rec(2u64, "interrupted")
+    intr.part = 1u64
+    intr.sessions = ["/tmp/sess2.jsonl"]
+    assert decide_next_action([intr], RUNNER_MAX_CRASHES, RUNNER_MAX_TOTAL_CRASHES)
+        == .ContinueSession { sitting: 2u64, part: 2u64, session: "/tmp/sess2.jsonl" }
+
+    // WaitUsageLimit after limited sitting preserves session for continuation once limit lifts
+    let lim = rt_rec(3u64, "limited")
+    lim.part = 2u64
+    lim.sessions = ["/tmp/sess3.jsonl"]
+    assert decide_next_action([lim], RUNNER_MAX_CRASHES, RUNNER_MAX_TOTAL_CRASHES)
+        == .WaitUsageLimit { sitting: 3u64, part: 3u64, session: .Some("/tmp/sess3.jsonl") }
+
+    // Stalled crash limit (6 consecutive crashes without new marks)
+    let stalled_list: Vec<SittingRecord> = []
+    for i in 1u64..=6u64 {
+        stalled_list.push(rt_rec(i, "crashed"))
+    }
+    let d_stalled = decide_next_action(stalled_list.view_of(), RUNNER_MAX_CRASHES, RUNNER_MAX_TOTAL_CRASHES)
+    assert d_stalled is .CrashLimitReached { stalled: 6u64, total: 6u64, .. }
+
+    // New marks reset stall counter, while total crashes still accumulate to 40
+    let many: Vec<SittingRecord> = []
+    let sitting_num: u64 = 1u64
+    let eff: u64 = 0u64
+    for round in 0u64..8u64 {
+        for _ in 0u64..5u64 {
+            let c = rt_rec(sitting_num, "crashed")
+            c.effects_before = eff
+            c.effects_after = eff
+            many.push(c)
+            sitting_num += 1
+        }
+        if round < 7u64 {
+            let ok = rt_rec(sitting_num, "completed")
+            ok.effects_before = eff
+            eff += 3
+            ok.effects_after = eff
+            many.push(ok)
+            sitting_num += 1
+        }
+    }
+    // 8 * 5 = 40 total crashes, stalled is only 5 (< 6), yet total == 40 hits max_total_crashes!
+    let d_total = decide_next_action(many.view_of(), RUNNER_MAX_CRASHES, RUNNER_MAX_TOTAL_CRASHES)
+    assert d_total is .CrashLimitReached { stalled: 5u64, total: 40u64, .. }
+
+    // One fewer crash (39 total, 4 stalled) still runs next sitting
+    let _ = many.pop() catch { std.NotFound { .. } => rt_rec(0u64, "crashed") }
+    assert decide_next_action(many.view_of(), RUNNER_MAX_CRASHES, RUNNER_MAX_TOTAL_CRASHES)
+        == .RunSitting { sitting: sitting_num - 1 }
+}
+
+// ---- Claude Easel Argv Builder Tests ----
+
+test "runner_claude_easel_cmd_builder" {
+    let mcp = "{\"mcpServers\":{\"easel\":{\"type\":\"stdio\"}}}"
+    let tools = ["read", "paint", "look", "finish_painting"]
+
+    // Fresh session uses --session-id
+    let fresh = build_claude_easel_cmd("claude-fable-5-2", "xhigh", mcp, tools, "SYS PROMPT", "1111-2222", false)
+    assert fresh == [
+        "claude",
+        "--print",
+        "--model", "claude-fable-5-2",
+        "--effort", "xhigh",
+        "--tools", "",
+        "--disable-slash-commands",
+        "--setting-sources", "",
+        "--strict-mcp-config",
+        "--mcp-config", mcp.clone(),
+        "--allowedTools", "mcp__easel__read,mcp__easel__paint,mcp__easel__look,mcp__easel__finish_painting",
+        "--permission-mode", "dontAsk",
+        "--system-prompt", "SYS PROMPT",
+        "--session-id", "1111-2222",
+        "--output-format", "stream-json",
+        "--verbose",
+    ]
+
+    // Resume uses --resume and preserves already-prefixed tool names without double-prefixing
+    let resumed = build_claude_easel_cmd("claude-fable-5-2", "high", mcp, ["mcp__easel__read", "write_concepts"], "SYS", "1111-2222", true)
+    assert resumed.contains("--strict-mcp-config")
+    assert resumed.contains("--resume")
+    assert !resumed.contains("--session-id")
+    assert resumed.contains("mcp__easel__read,mcp__easel__write_concepts")
+}
+
+// ---- Additional Edge Cases & Pre-flight / Config / Parser Integration Tests ----
+
+test "runner_retry_hint_and_model_not_found_edge_cases" {
+    assert retry_hint_s("Please retry in 45s or later") == 45u64
+    assert retry_hint_s("retry in 12.4 s; retryDelay: \"60s\"") == 60u64
+    assert retry_hint_s("no hint here") == 0u64
+
+    // Custom model id hint is excluded from unknown-model fatal error (parity with r21_chains.py)
+    assert !is_permanent_provider_error("model foo not found (custom model id)")
+    assert is_permanent_provider_error("model foo does not exist")
+    assert is_permanent_provider_error("model bar is not supported")
+}
+
+test "runner_council_validation_and_custom_labels" {
+    // 1-member council is rejected (must be 2..=26)
+    let cfg1 = rt_sample_config()
+    cfg1.council = ["anthropic/claude-opus-5-6:xhigh"]
+    let r1: Result<Option<str>, AtelierError> = try build_painter_critic_json(cfg1)
+    assert r1.is_err()
+
+    // Anthropic critic with empty pi_black_path is rejected
+    let cfg_no_black = rt_sample_config()
+    cfg_no_black.pi_black_path = ""
+    let r2: Result<Option<str>, AtelierError> = try build_painter_critic_json(cfg_no_black)
+    assert r2.is_err()
+
+    // Non-Anthropic multi-slash model spec (e.g. together/deepseek-ai/...) works without pi_black_path
+    let cfg_together = rt_sample_config()
+    cfg_together.pi_black_path = ""
+    cfg_together.painter = "together/deepseek-ai/DeepSeek-V4.1-Flash-1017:high"
+    cfg_together.critic_model = "openai-codex/gpt-6.3-astra:xhigh"
+    let argv = build_pi_painter_argv(cfg_together, "msg", .None)?
+    assert argv.contains("together")
+    assert argv.contains("deepseek-ai/DeepSeek-V4.1-Flash-1017")
+    assert argv.contains("high")
+    let .Some(cj) = build_painter_critic_json(cfg_together)? else { assert false }
+    assert !cj.contains("pi-black")
+    assert cj.contains("gpt-6.3-astra")
+}
+
+test "runner_preflight_check_mode_and_config_loading" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atelier-runner-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let studio = std.path.join(root, "paint-studio-abc123")
+        let source = std.path.join(root, "source")
+        let run_dir = std.path.join(root, "run")
+
+        std.sys.Fs.make_dir_all(std.path.join(studio, "bin"))?
+        std.sys.Fs.make_dir_all(std.path.join(studio, "paintings/lua"))?
+        std.sys.Fs.make_dir_all(std.path.join(studio, "out/easel/painting"))?
+        std.sys.Fs.make_dir_all(std.path.join(studio, "notes"))?
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.make_dir_all(run_dir)?
+
+        write_text_atomic(std.path.join(studio, "bin/easel"), "#!/bin/sh\n")?
+        write_text_atomic(std.path.join(studio, "bin/box"), "friedrich\n")?
+        write_text_atomic(std.path.join(studio, "BRIEF.md"), "# Brief\n")?
+
+        // Write valid 2-concept die_roll.json (cut 1 -> drops concept 2, picks concept 1)
+        let dr_json = "{\"concepts\":[{\"number\":1,\"text\":\"Misty pine cliff.\",\"estimate\":10},{\"number\":2,\"text\":\"Oak by lake.\",\"estimate\":80}],\"dropped\":[2],\"pick\":{\"number\":1,\"text\":\"Misty pine cliff.\",\"estimate\":10}}\n"
+        write_text_atomic(std.path.join(run_dir, "die_roll.json"), dr_json)?
+
+        // Legacy run-config.json with `"run"` key and omitted optional fields loads cleanly
+        let cfg_path = std.path.join(root, "run-config.json")
+        let cfg_json = "{\"studio\":\"$studio\",\"source\":\"$source\",\"run\":\"$run_dir\",\"expected_box\":\"friedrich\",\"critic\":true,\"die_roll\":true,\"die_roll_count\":2,\"die_roll_cut\":1,\"pi_black_path\":\"/opt/pi-black.ts\"}\n"
+        write_text_atomic(cfg_path, cfg_json)?
+
+        let cfg = load_runner_config(cfg_path)?
+        assert cfg.studio == studio
+        assert cfg.run_dir == run_dir
+        assert cfg.critic
+        assert cfg.die_roll
+        assert resolved_tools(cfg) == RUNNER_CRITIC_TOOLS
+
+        // --check succeeds without creating runner.lock or studios.json
+        let rc = run_painting_loop(cfg.clone(), true)?
+        assert rc == 0u8
+        assert !(std.sys.Fs.exists(std.path.join(run_dir, "runner.lock")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(run_dir, "studios.json")) ?? false)
+
+        // Mismatched expected_box fails preflight
+        let bad_box = cfg.clone()
+        bad_box.expected_box = .Some("giverny")
+        let r_box: Result<u8, AtelierError> = try run_painting_loop(bad_box, true)
+        assert r_box.is_err()
+
+        // Missing die_roll.json fails --check when die_roll == true
+        std.sys.Fs.remove(std.path.join(run_dir, "die_roll.json"))?
+        let r_dr: Result<u8, AtelierError> = try run_painting_loop(cfg.clone(), true)
+        assert r_dr.is_err()
+
+        // cmd_run rejects unknown flag without touching filesystem
+        let r_flag: Result<u8, AtelierError> = try cmd_run([cfg_path.clone(), "--chek"])
+        assert r_flag.is_err()
+
+        // Journal open passages & critic verdict helpers
+        write_text_atomic(std.path.join(studio, "notes/journal.md"), "- day 1, 10:00: Initial lay-in.\nOpen passages:\n- sky\n- day 2, 11:30: **Open passages:** None.\n")?
+        assert rn_journal_open_passages_none(studio)
+
+        let lua_src = "--@ chunk 1\ncanvas{w=300}\n--@ chunk 2\nprint(1)\n"
+        write_text_atomic(std.path.join(studio, "paintings/lua/painting.lua"), lua_src)?
+        assert rn_count_chunks(studio) == 2u64
+        let sha = sha256_str(lua_src)
+        write_text_atomic(std.path.join(studio, "out/easel/painting/painting-effects.json"), "{\"source_sha256\":\"$sha\",\"mark_effects\":[3,0]}\n")?
+        assert rn_count_effects(studio) == .Some(3u64)
+
+        // Studios ownership check accepts matching studio and rejects mismatch
+        rn_check_and_record_studio(run_dir, "OPUS1", "paint-studio-abc123")?
+        rn_check_and_record_studio(run_dir, "OPUS1", "paint-studio-abc123")?
+        let r_other: Result<(), AtelierError> = try rn_check_and_record_studio(run_dir, "OPUS1", "paint-studio-other")
+        assert r_other.is_err()
+    }
+}
+

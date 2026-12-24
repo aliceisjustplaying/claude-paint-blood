@@ -1,0 +1,1159 @@
+/// Lua painting-chunk classifier, engine mark-effects verifier, copied-shape audit,
+/// default-handling audit, and reader-friendly session-log copier.
+namespace atelier
+
+@derive(Eq, Show)
+pub struct ChunkClassification {
+    pub number: u64,
+    pub paints: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CopiedShapeFlag {
+    pub chunk: u64,
+    pub kind: str,
+    pub code: str,
+}
+
+priv const ch_VERBS: [str; 13] = [
+    "canvas", "work", "blend", "stipple", "lose", "erase", "fix",
+    "smudge", "blow", "tap", "varnish", "cracks", "relief",
+]
+
+priv const ch_METHODS: [str; 15] = [
+    "stroke", "gesture", "touch", "spatter", "paint", "sketch", "line", "rule",
+    "hatch", "lay", "scrape", "wipe", "blot", "dust", "side",
+]
+
+priv const ch_WATERCOLOR_EXTRA_VERBS: [str; 2] = ["paper", "drop"]
+priv const ch_WATERCOLOR_EXTRA_METHODS: [str; 2] = ["wash", "lift"]
+
+priv const ch_LOG_LINE_MAX: u64 = 40_000
+priv const ch_LOG_TEXT_MAX: u64 = 12_000
+
+priv fn ch_is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn ch_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ch_is_word(b: u8) -> bool {
+    ch_is_alpha(b) || ch_is_digit(b)
+}
+
+priv fn ch_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn ch_skip_ws(s: str, pos: u64) -> u64 {
+    let p = pos
+    while p < s.len() && ch_is_ws(s.byte(p)) { p += 1 }
+    p
+}
+
+priv fn ch_slice_eq(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < lit.len() {
+        if s.byte(at + i) != lit.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Match Lua long bracket `[=*[ ... ]=*]` starting at `open_pos` (pointing at first `[`).
+/// Returns the index immediately after the closing `]`, or `.None` if not a closed long bracket.
+priv fn ch_match_long_bracket(s: str, open_pos: u64) -> Option<u64> {
+    let n = s.len()
+    if open_pos >= n || s.byte(open_pos) != '[' { return .None }
+    let p = open_pos + 1
+    let eqs: u64 = 0
+    while p < n && s.byte(p) == '=' {
+        eqs += 1
+        p += 1
+    }
+    if p >= n || s.byte(p) != '[' { return .None }
+    p += 1
+    while p < n {
+        if s.byte(p) == ']' {
+            let k: u64 = 0
+            let q = p + 1
+            while k < eqs && q < n && s.byte(q) == '=' {
+                k += 1
+                q += 1
+            }
+            if k == eqs && q < n && s.byte(q) == ']' {
+                return .Some(q + 1)
+            }
+        }
+        p += 1
+    }
+    .None
+}
+
+/// Remove Lua comments (`--[=[...]=]`, `--...`) and replace string literals (`[=[...]=]`, `"..."`, `'...'`) with `""`.
+priv fn ch_strip_code(chunk: str) -> str {
+    let n = chunk.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = chunk.byte(i)
+        if b == '-' && i + 1 < n && chunk.byte(i + 1) == '-' {
+            // Long comment `--[=*[ ... ]=*]` first; falls back to line comment `--[^\n]*` if unclosed.
+            if ch_match_long_bracket(chunk, i + 2) is .Some(end) {
+                i = end
+                continue
+            }
+            let p = i + 2
+            while p < n && chunk.byte(p) != '\n' { p += 1 }
+            i = p
+            continue
+        }
+        if b == '[' {
+            if ch_match_long_bracket(chunk, i) is .Some(end) {
+                out.push_str("\"\"")
+                i = end
+                continue
+            }
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            let p = i + 1
+            let closed: Option<u64> = .None
+            while p < n {
+                let c = chunk.byte(p)
+                if c == q {
+                    closed = .Some(p + 1)
+                    break
+                }
+                if c == '\n' { break }
+                if c == '\\' {
+                    if p + 1 >= n { break }
+                    p += 2
+                } else {
+                    p += 1
+                }
+            }
+            if closed is .Some(end) {
+                out.push_str("\"\"")
+                i = end
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => chunk.clone() }
+}
+
+/// Split a painting log into `(chunk_number, chunk_body)` pairs on `^--@ chunk (\d+)`.
+pub fn split_lua_chunks(source: str) -> Vec<(u64, str)> {
+    let marks: Vec<(u64, u64, u64)> = []
+    let n = source.len()
+    let i: u64 = 0
+    while i < n {
+        let at_line_start = i == 0 || source.byte(i - 1) == '\n'
+        if at_line_start && ch_slice_eq(source, i, "--@ chunk ") {
+            let num_start = i + 10
+            let num_end = num_start
+            while num_end < n && ch_is_digit(source.byte(num_end)) {
+                num_end += 1
+            }
+            if num_end > num_start {
+                let num = std.num.parse_u64(source[num_start..num_end]) ?? 0
+                marks.push((i, num_end, num))
+                i = num_end
+                continue
+            }
+        }
+        i += 1
+    }
+    let out: Vec<(u64, str)> = []
+    let m: u64 = 0
+    while m < marks.len() {
+        let (_, body_start, num) = marks[m]
+        let body_end = if m + 1 < marks.len() { marks[m + 1].0 } else { n }
+        out.push((num, source[body_start..body_end].clone()))
+        m += 1
+    }
+    out
+}
+
+priv fn ch_scan_ident(s: str, pos: u64) -> Option<(str, u64)> {
+    if pos >= s.len() || !ch_is_alpha(s.byte(pos)) { return .None }
+    let end = pos + 1
+    while end < s.len() && ch_is_word(s.byte(end)) { end += 1 }
+    .Some((s[pos..end].clone(), end))
+}
+
+priv fn ch_refers(code: str, names: Set<str>, methods: Set<str>) -> bool {
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        let b = code.byte(i)
+        // Method call: `[.:]\s*(?:methods)\s*[({"]`
+        if (b == '.' || b == ':') && methods.len() > 0 {
+            let p = ch_skip_ws(code, i + 1)
+            if ch_scan_ident(code, p) is .Some((ident, end)) {
+                if methods.contains(ident) {
+                    let r = ch_skip_ws(code, end)
+                    if r < n && (code.byte(r) == '(' || code.byte(r) == '{' || code.byte(r) == '"') {
+                        return true
+                    }
+                }
+            }
+        }
+        // Bare name: `(?<![\w.:])(?:names)(?!\w)(?!\s*=(?!=))`
+        if ch_is_alpha(b) {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                let pb = code.byte(i - 1)
+                !ch_is_word(pb) && pb != '.' && pb != ':'
+            }
+            let end = i + 1
+            while end < n && ch_is_word(code.byte(end)) { end += 1 }
+            if prev_ok && names.len() > 0 {
+                let tok = code[i..end]
+                if names.contains(tok) {
+                    let p = ch_skip_ws(code, end)
+                    let is_assign = p < n && code.byte(p) == '=' && !(p + 1 < n && code.byte(p + 1) == '=')
+                    if !is_assign { return true }
+                }
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ch_collect_func_defs(code: str, mut names: Set<str>, mut methods: Set<str>) {
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        if ch_is_alpha(code.byte(i)) {
+            let prev_is_word = i > 0 && ch_is_word(code.byte(i - 1))
+            let end = i + 1
+            while end < n && ch_is_word(code.byte(end)) { end += 1 }
+            if !prev_is_word {
+                let tok = code[i..end].clone()
+                if tok == "function" {
+                    // \bfunction\s+(?:NAME\s*[.:]\s*)*NAME\s*\(
+                    let p = ch_skip_ws(code, end)
+                    if p > end {
+                        if ch_scan_ident(code, p) is .Some((first, q)) {
+                            let last = first
+                            let cur = q
+                            let ok = true
+                            loop {
+                                let ws = ch_skip_ws(code, cur)
+                                if ws < n && (code.byte(ws) == '.' || code.byte(ws) == ':') {
+                                    let after = ch_skip_ws(code, ws + 1)
+                                    if ch_scan_ident(code, after) is .Some((seg, q2)) {
+                                        last = seg
+                                        cur = q2
+                                    } else {
+                                        ok = false
+                                        break
+                                    }
+                                } else {
+                                    cur = ws
+                                    break
+                                }
+                            }
+                            if ok && cur < n && code.byte(cur) == '(' {
+                                let _ = names.insert(last.clone())
+                                let _ = methods.insert(last)
+                            }
+                        }
+                    }
+                } else {
+                    // (?:\blocal\s+)?\b(NAME)\s*=\s*function\b
+                    let p = ch_skip_ws(code, end)
+                    if p < n && code.byte(p) == '=' && !(p + 1 < n && code.byte(p + 1) == '=') {
+                        let q = ch_skip_ws(code, p + 1)
+                        if ch_scan_ident(code, q) is .Some((rhs, _)) {
+                            if rhs == "function" {
+                                let _ = names.insert(tok.clone())
+                                let _ = methods.insert(tok)
+                            }
+                        }
+                    }
+                }
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn ch_is_not_call_after(code: str, pos: u64) -> bool {
+    let p = ch_skip_ws(code, pos)
+    if p >= code.len() { return true }
+    let b = code.byte(p)
+    b != '(' && b != '{' && b != '"'
+}
+
+priv fn ch_collect_aliases(code: str, mut names: Set<str>, methods: Set<str>) {
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        if ch_is_alpha(code.byte(i)) {
+            let prev_is_word = i > 0 && ch_is_word(code.byte(i - 1))
+            let end = i + 1
+            while end < n && ch_is_word(code.byte(end)) { end += 1 }
+            if !prev_is_word {
+                let lhs = code[i..end].clone()
+                let p = ch_skip_ws(code, end)
+                if p < n && code.byte(p) == '=' && !(p + 1 < n && code.byte(p + 1) == '=') {
+                    let q = ch_skip_ws(code, p + 1)
+                    if ch_scan_ident(code, q) is .Some((rhs1, after1)) {
+                        let matched = false
+                        let ws1 = ch_skip_ws(code, after1)
+                        if ws1 < n && (code.byte(ws1) == '.' || code.byte(ws1) == ':') {
+                            let q2 = ch_skip_ws(code, ws1 + 1)
+                            if ch_scan_ident(code, q2) is .Some((rhs2, after2)) {
+                                if (names.contains(rhs2) || methods.contains(rhs2)) && ch_is_not_call_after(code, after2) {
+                                    matched = true
+                                }
+                            }
+                        }
+                        if !matched && (names.contains(rhs1) || methods.contains(rhs1)) && ch_is_not_call_after(code, after1) {
+                            matched = true
+                        }
+                        if matched {
+                            let _ = names.insert(lhs)
+                        }
+                    }
+                }
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn ch_classify_with(source: str, watercolor: bool) -> Vec<ChunkClassification> {
+    let names = Set.new<str>()
+    let methods = Set.new<str>()
+    for v in ch_VERBS { let _ = names.insert(v.clone()) }
+    for m in ch_METHODS { let _ = methods.insert(m.clone()) }
+    if watercolor {
+        for v in ch_WATERCOLOR_EXTRA_VERBS { let _ = names.insert(v.clone()) }
+        for m in ch_WATERCOLOR_EXTRA_METHODS { let _ = methods.insert(m.clone()) }
+    }
+    let out: Vec<ChunkClassification> = []
+    for (num, chunk) in split_lua_chunks(source) {
+        let code = ch_strip_code(chunk)
+        let paints = false
+        loop {
+            let n_before = names.len()
+            let m_before = methods.len()
+            ch_collect_aliases(code, mut names, methods)
+            paints = ch_refers(code, names, methods)
+            if paints {
+                ch_collect_func_defs(code, mut names, mut methods)
+            }
+            if names.len() == n_before && methods.len() == m_before {
+                break
+            }
+        }
+        out.push(ChunkClassification { number: num, paints })
+    }
+    out
+}
+
+pub fn classify_lua_chunks(source: str) -> Vec<ChunkClassification> {
+    ch_classify_with(source, false)
+}
+
+pub fn classify_lua_chunks_watercolor(source: str) -> Vec<ChunkClassification> {
+    ch_classify_with(source, true)
+}
+
+pub fn count_lua_chunks(source: str) -> u64 {
+    split_lua_chunks(source).len()
+}
+
+pub fn count_painting_chunks(source: str) -> u64 {
+    let total: u64 = 0
+    for c in classify_lua_chunks(source) {
+        if c.paints { total += 1 }
+    }
+    total
+}
+
+pub fn count_painting_chunks_watercolor(source: str) -> u64 {
+    let total: u64 = 0
+    for c in classify_lua_chunks_watercolor(source) {
+        if c.paints { total += 1 }
+    }
+    total
+}
+
+/// Count lines in `bytes` starting with `b"--@ chunk "` (matching Python `bytes.splitlines()`).
+priv fn ch_count_chunk_header_lines(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    let n = bytes.len()
+    let i: u64 = 0
+    let prefix = b"--@ chunk "
+    while i < n {
+        let start = i
+        while i < n && bytes[i] != '\n' && bytes[i] != '\r' { i += 1 }
+        if i - start >= prefix.len() {
+            let matched = true
+            let k: u64 = 0
+            while k < prefix.len() {
+                if bytes[start + k] != prefix[k] { matched = false; break }
+                k += 1
+            }
+            if matched { count += 1 }
+        }
+        if i < n {
+            if bytes[i] == '\r' && i + 1 < n && bytes[i + 1] == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+    }
+    count
+}
+
+/// Verify `out/easel/painting/painting-effects.json` against `paintings/lua/painting.lua`.
+/// Returns `.Some(0)` if `painting.lua` does not exist, `.Some(sum)` if verified, or `.None` on mismatch/corruption.
+pub fn count_painting_effects(studio: str) -> Option<u64> needs { std.sys.Fs } {
+    let source_path = std.path.join(studio, "paintings/lua/painting.lua")
+    if !(std.sys.Fs.exists(source_path) ?? false) {
+        return .Some(0)
+    }
+    let source_bytes = std.sys.Fs.read(source_path) catch { std.sys.IoError { .. } => return .None }
+    let ev_path = std.path.join(studio, "out/easel/painting/painting-effects.json")
+    let ev_bytes = std.sys.Fs.read(ev_path) catch { std.sys.IoError { .. } => return .None }
+    let doc = std.json.Value.parse_bytes(ev_bytes.view_of()) catch { std.json.Bad { .. } => return .None }
+
+    let .Some(sha_v) = doc.get_view("source_sha256") else { return .None }
+    let .Some(sha_s) = sha_v.as_str() else { return .None }
+    if sha_s != sha256_hex(source_bytes.view_of()) { return .None }
+
+    let .Some(eff_v) = doc.get_view("mark_effects") else { return .None }
+    let .List { items } = eff_v.clone() else { return .None }
+    let expected_chunks = ch_count_chunk_header_lines(source_bytes.view_of())
+    if items.len() != expected_chunks { return .None }
+
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        match items.get(i) {
+            .Number { value } => {
+                // Reject negative, float, or exponent forms (Python checks `type(n) is int and n >= 0`).
+                let .Some(v) = (try std.num.parse_u64(value.text)).ok() else { return .None }
+                if v > std.u64.MAX - sum { return .None }
+                sum += v
+            }
+            _ => return .None,
+        }
+        i += 1
+    }
+    .Some(sum)
+}
+
+// ---- copied_shapes.py port ----
+
+priv fn ch_is_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn ch_is_coord_tail(b: u8) -> bool {
+    ch_is_lower(b) || ch_is_digit(b) || b == '_'
+}
+
+/// Match `COORD = [a-z]?[xy][a-z0-9_]*` at `pos` with word boundary on both sides.
+priv fn ch_match_coord(s: str, pos: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if pos >= n { return .None }
+    if pos > 0 && ch_is_word(s.byte(pos - 1)) { return .None }
+    let b0 = s.byte(pos)
+    let start_tail: u64 = 0
+    if b0 == 'x' || b0 == 'y' {
+        start_tail = pos + 1
+    } else if ch_is_lower(b0) && pos + 1 < n && (s.byte(pos + 1) == 'x' || s.byte(pos + 1) == 'y') {
+        start_tail = pos + 2
+    } else {
+        return .None
+    }
+    let end = start_tail
+    while end < n && ch_is_coord_tail(s.byte(end)) { end += 1 }
+    if end < n && ch_is_word(s.byte(end)) { return .None }
+    .Some((s[pos..end].clone(), end))
+}
+
+priv fn ch_split_balanced_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        else if b == ')' || b == ']' || b == '}' { depth -= 1 }
+        else if b == ',' && depth == 0 {
+            out.push(s[start..i].trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..s.len()].trim())
+    out
+}
+
+priv fn ch_arg_axes(arg: str) -> (bool, bool) {
+    let has_x = false
+    let has_y = false
+    let i: u64 = 0
+    while i < arg.len() {
+        if ch_match_coord(arg, i) is .Some((tok, end)) {
+            let p: u64 = 0
+            while p < tok.len() && tok.byte(p) != 'x' && tok.byte(p) != 'y' { p += 1 }
+            if p < tok.len() {
+                if tok.byte(p) == 'x' { has_x = true }
+                if tok.byte(p) == 'y' { has_y = true }
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    (has_x, has_y)
+}
+
+/// Match `^\s*-\s*COORD\b|[\w)\]]\s*-\s*COORD\s*$`.
+priv fn ch_is_reflected_arg(arg: str) -> bool {
+    let n = arg.len()
+    let p = ch_skip_ws(arg, 0)
+    if p < n && arg.byte(p) == '-' {
+        let q = ch_skip_ws(arg, p + 1)
+        if ch_match_coord(arg, q).is_some() { return true }
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = arg.byte(i)
+        if ch_is_word(b) || b == ')' || b == ']' {
+            let p1 = ch_skip_ws(arg, i + 1)
+            if p1 < n && arg.byte(p1) == '-' {
+                let p2 = ch_skip_ws(arg, p1 + 1)
+                if ch_match_coord(arg, p2) is .Some((_, end)) {
+                    if ch_skip_ws(arg, end) == n { return true }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Match `(?:\d{3,}(?:\.\d+)?|2\s*\*\s*\w+)\s*-\s*COORD`.
+priv fn ch_match_mirror_expr(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    let p = pos
+    let digits: u64 = 0
+    while p < n && ch_is_digit(s.byte(p)) { digits += 1; p += 1 }
+    let after_lhs: Option<u64> = if digits >= 3 {
+        if p < n && s.byte(p) == '.' && p + 1 < n && ch_is_digit(s.byte(p + 1)) {
+            p += 1
+            while p < n && ch_is_digit(s.byte(p)) { p += 1 }
+        }
+        .Some(p)
+    } else if pos < n && s.byte(pos) == '2' {
+        let q = ch_skip_ws(s, pos + 1)
+        if q < n && s.byte(q) == '*' {
+            let q2 = ch_skip_ws(s, q + 1)
+            let q3 = q2
+            while q3 < n && ch_is_word(s.byte(q3)) { q3 += 1 }
+            if q3 > q2 { .Some(q3) } else { .None }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(lhs_end) = after_lhs else { return .None }
+    let m = ch_skip_ws(s, lhs_end)
+    if m >= n || s.byte(m) != '-' { return .None }
+    let cpos = ch_skip_ws(s, m + 1)
+    let .Some((_, end)) = ch_match_coord(s, cpos) else { return .None }
+    .Some(end)
+}
+
+/// Flag mirrored or rotated `:at(...)` reads and mirrored `{..., N - coord}` points (port of `copied_shapes.py`).
+pub fn find_copied_shapes(lua: str) -> Vec<CopiedShapeFlag> {
+    let found: Vec<CopiedShapeFlag> = []
+    let chunk: u64 = 0
+    for line in lua.lines() {
+        if line.starts_with("--@ chunk ") {
+            let p: u64 = 10
+            while p < line.len() && ch_is_digit(line.byte(p)) { p += 1 }
+            if p > 10 {
+                chunk = std.num.parse_u64(line[10..p]) ?? chunk
+                continue
+            }
+        }
+        let code_end = line.find("--") ?? line.len()
+        let code = line[..code_end]
+        let n = code.len()
+        // Scan `:at\s*\(((?:[^()]|\([^()]*\))*)\)`
+        let i: u64 = 0
+        while i < n {
+            if ch_slice_eq(code, i, ":at") {
+                let p = ch_skip_ws(code, i + 3)
+                if p < n && code.byte(p) == '(' {
+                    let j = p + 1
+                    let depth: i64 = 1
+                    let valid = true
+                    while j < n && depth > 0 {
+                        let c = code.byte(j)
+                        if c == '(' {
+                            depth += 1
+                            if depth > 2 { valid = false; break }
+                        } else if c == ')' {
+                            depth -= 1
+                        }
+                        j += 1
+                    }
+                    if valid && depth == 0 {
+                        let inner = code[p + 1..j - 1]
+                        let args = ch_split_balanced_args(inner)
+                        if args.len() == 2 {
+                            let (ax_x, ax_y) = ch_arg_axes(args[0])
+                            let (ay_x, ay_y) = ch_arg_axes(args[1])
+                            if ch_is_reflected_arg(args[0]) || ch_is_reflected_arg(args[1]) {
+                                found.push(CopiedShapeFlag { chunk, kind: "mirrored", code: code[i..j].clone() })
+                            } else if (ax_y && !ax_x) || (ay_x && !ay_y) {
+                                found.push(CopiedShapeFlag { chunk, kind: "rotated", code: code[i..j].clone() })
+                            }
+                        }
+                        i = j
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+        // Scan `{[^{}]*?, mirror_expr\s*}` or `{\s*mirror_expr\s*,[^{}]*}`
+        let k: u64 = 0
+        while k < n {
+            if code.byte(k) == '{' {
+                let j = k + 1
+                while j < n && code.byte(j) != '{' && code.byte(j) != '}' { j += 1 }
+                if j < n && code.byte(j) == '}' {
+                    let inner = code[k + 1..j]
+                    let is_mirrored_pt = false
+                    // Case 1: `{\s*mirror_expr\s*,...}`
+                    let p0 = ch_skip_ws(inner, 0)
+                    if ch_match_mirror_expr(inner, p0) is .Some(end0) {
+                        let after0 = ch_skip_ws(inner, end0)
+                        if after0 < inner.len() && inner.byte(after0) == ',' {
+                            is_mirrored_pt = true
+                        }
+                    }
+                    // Case 2: `{..., \s*mirror_expr\s*}`
+                    if !is_mirrored_pt {
+                        let ci: u64 = 0
+                        while ci < inner.len() {
+                            if inner.byte(ci) == ',' {
+                                let p1 = ch_skip_ws(inner, ci + 1)
+                                if ch_match_mirror_expr(inner, p1) is .Some(end1) {
+                                    if ch_skip_ws(inner, end1) == inner.len() {
+                                        is_mirrored_pt = true
+                                        break
+                                    }
+                                }
+                            }
+                            ci += 1
+                        }
+                    }
+                    if is_mirrored_pt {
+                        found.push(CopiedShapeFlag { chunk, kind: "mirrored point", code: code[k..j + 1].clone() })
+                        k = j + 1
+                        continue
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+    found
+}
+
+// ---- defaults_used.py port ----
+
+priv const ch_HANDS: [str; 7] = ["broad", "body", "detail", "hatch", "glaze", "scumble", "blend"]
+priv const ch_CHARS: [str; 4] = ["firm", "searching", "broken", "soft"]
+
+priv fn ch_defaults_strip_code(lua: str) -> str {
+    let n = lua.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if ch_slice_eq(lua, i, "--[[") {
+            let end = lua.find_from("]]", i + 4) catch { std.NotFound { .. } => n }
+            i = if end < n { end + 2 } else { n }
+        } else if ch_slice_eq(lua, i, "--[==[") {
+            let end = lua.find_from("]==]", i + 6) catch { std.NotFound { .. } => n }
+            i = if end < n { end + 4 } else { n }
+        } else if ch_slice_eq(lua, i, "--") {
+            let end = lua.find_from("\n", i + 2) catch { std.NotFound { .. } => n }
+            i = end
+        } else if lua.byte(i) == '"' || lua.byte(i) == '\'' {
+            let q = lua.byte(i)
+            let j = i + 1
+            while j < n && lua.byte(j) != q {
+                if lua.byte(j) == '\\' { j += 2 } else { j += 1 }
+            }
+            let stop = if j < n { j } else { n }
+            out.push_byte(q)
+            let k = i + 1
+            while k < stop {
+                let c = lua.byte(k)
+                if c == '(' || c == ')' || c == '{' || c == '}' { out.push_byte(' ') } else { out.push_byte(c) }
+                k += 1
+            }
+            out.push_byte(q)
+            i = if j < n { j + 1 } else { n }
+        } else {
+            out.push_byte(lua.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => lua.clone() }
+}
+
+priv fn ch_find_calls(code: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        if ch_slice_eq(code, i, name) {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                let pb = code.byte(i - 1)
+                !ch_is_word(pb) && pb != '.' && pb != ':'
+            }
+            let after_name = i + name.len()
+            let next_ok = after_name >= n || !ch_is_word(code.byte(after_name))
+            if prev_ok && next_ok {
+                let p = ch_skip_ws(code, after_name)
+                if p < n && (code.byte(p) == '(' || code.byte(p) == '{') {
+                    let depth: i64 = 0
+                    let j = p
+                    while j < n {
+                        let c = code.byte(j)
+                        if c == '(' || c == '{' || c == '[' { depth += 1 }
+                        else if c == ')' || c == '}' || c == ']' {
+                            depth -= 1
+                            if depth == 0 { break }
+                        }
+                        j += 1
+                    }
+                    out.push(code[p + 1..j].clone())
+                    i = p + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn ch_named_str_arg(args: str, key: str) -> Option<str> {
+    let n = args.len()
+    let i: u64 = 0
+    while i < n {
+        if ch_slice_eq(args, i, key) {
+            let prev_ok = i == 0 || !ch_is_word(args.byte(i - 1))
+            let after = i + key.len()
+            let next_ok = after >= n || !ch_is_word(args.byte(after))
+            if prev_ok && next_ok {
+                let p = ch_skip_ws(args, after)
+                if p < n && args.byte(p) == '=' {
+                    let q = ch_skip_ws(args, p + 1)
+                    if q < n && (args.byte(q) == '"' || args.byte(q) == '\'') {
+                        let quote = args.byte(q)
+                        let s = q + 1
+                        let e = s
+                        while e < n && ch_is_word(args.byte(e)) { e += 1 }
+                        if e > s && e < n && args.byte(e) == quote {
+                            return .Some(args[s..e].clone())
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ch_has_named_arg(args: str, key: str) -> bool {
+    let n = args.len()
+    let i: u64 = 0
+    while i < n {
+        if ch_slice_eq(args, i, key) {
+            let prev_ok = i == 0 || !ch_is_word(args.byte(i - 1))
+            let after = i + key.len()
+            let next_ok = after >= n || !ch_is_word(args.byte(after))
+            if prev_ok && next_ok {
+                let p = ch_skip_ws(args, after)
+                if p < n && args.byte(p) == '=' { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ch_map_inc(mut m: Map<str, u64>, key: str) {
+    let cur = m.lookup(key) ?? 0
+    m.insert(key.clone(), cur + 1)
+}
+
+priv fn ch_u64_map_to_json(m: Map<str, u64>) -> std.json.Value {
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    for k in m.keys_view() {
+        ks.push(k.clone())
+        vs.push(std.json.Value.from_u64(m.lookup(k) ?? 0))
+    }
+    std.json.Value.Object { keys: ks.items, values: vs.items }
+}
+
+priv fn ch_in_slice(list: [str], val: str) -> bool {
+    for item in list { if item == val { return true } }
+    false
+}
+
+/// Count ready-made easel handling call sites (`work`, `blend`, `outline`, `body_of`, `brush`) as JSON.
+pub fn defaults_used_json(lua: str) -> str {
+    let code = ch_defaults_strip_code(lua)
+    let work_map = Map.new<str, u64>()
+    let own_tool: u64 = 0
+    for args in ch_find_calls(code, "work") {
+        let hand = ch_named_str_arg(args, "hand")
+        let key = match hand {
+            .Some(h) => if ch_in_slice(ch_HANDS[..], h) { h } else { "another value" }
+            .None => if ch_has_named_arg(args, "hand") { "set from a variable" } else { "body (default)" }
+        }
+        ch_map_inc(mut work_map, key)
+        if ch_has_named_arg(args, "tool") { own_tool += 1 }
+    }
+    let outline_map = Map.new<str, u64>()
+    for args in ch_find_calls(code, "outline") {
+        let ch = ch_named_str_arg(args, "char")
+        let key = match ch {
+            .Some(c) => if ch_in_slice(ch_CHARS[..], c) { c } else { "another value" }
+            .None => if ch_has_named_arg(args, "char") { "set from a variable" } else { "firm (default)" }
+        }
+        ch_map_inc(mut outline_map, key)
+    }
+    let body_map = Map.new<str, u64>()
+    for args in ch_find_calls(code, "body_of") {
+        let ch = ch_named_str_arg(args, "char")
+        let key = match ch {
+            .Some(c) => if ch_in_slice(ch_CHARS[..], c) { c } else { "another value" }
+            .None => if ch_has_named_arg(args, "char") { "set from a variable" } else { "soft (default)" }
+        }
+        ch_map_inc(mut body_map, key)
+    }
+
+    let ks: Vec<str> = ["counted", "work", "work_with_own_tool", "blend", "outline", "body_of", "brush"]
+    let vs: Vec<std.json.Value> = [
+        .Str { value: "call sites in the log, not runs" },
+        ch_u64_map_to_json(work_map),
+        std.json.Value.from_u64(own_tool),
+        std.json.Value.from_u64(ch_find_calls(code, "blend").len()),
+        ch_u64_map_to_json(outline_map),
+        ch_u64_map_to_json(body_map),
+        std.json.Value.from_u64(ch_find_calls(code, "brush").len()),
+    ]
+    let obj = std.json.Value.Object { keys: ks.items, values: vs.items }
+    std.json.encode_pretty_with(obj, std.json.PrettyOptions { indent: 1 })
+}
+
+// ---- log_copy.py port ----
+
+priv fn ch_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+priv fn ch_cut_text(s: str, limit: u64) -> str {
+    let total = ch_char_count(s)
+    if total <= limit { return s.clone() }
+    let byte_end: u64 = 0
+    let seen: u64 = 0
+    while byte_end < s.len() && seen < limit {
+        let d = std.text.decode_char(s, byte_end)
+        byte_end += d.len
+        seen += 1
+    }
+    "${s[..byte_end]}\n[... ${total - limit} more characters cut in this copy]"
+}
+
+priv fn ch_find_png_in_text(text: str, studio: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && ch_is_ws(text.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !ch_is_ws(text.byte(i)) { i += 1 }
+        if i > start {
+            let tok = text[start..i]
+            // Match `(\S+\.png)\b`: locate `.png` followed by non-word or end of token.
+            let search: u64 = 0
+            while search + 4 <= tok.len() {
+                if ch_slice_eq(tok, search, ".png") && search > 0 {
+                    let after = search + 4
+                    if after == tok.len() || !ch_is_word(tok.byte(after)) {
+                        let raw = tok[..after].clone()
+                        let expanded = if raw.starts_with("~/") {
+                            if std.sys.Env.var("HOME") is .Some(home) { "$home${raw[1..]}" } else { raw }
+                        } else {
+                            raw
+                        }
+                        let full = if expanded.starts_with("/") { expanded } else { std.path.join(studio, expanded) }
+                        let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(full)
+                        if st is .Ok(info) {
+                            if info.kind is .File { return .Some(full) }
+                        }
+                        return .None
+                    }
+                }
+                search += 1
+            }
+        }
+    }
+    .None
+}
+
+priv fn ch_slim_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str { value } => .Str { value: ch_cut_text(value, ch_LOG_TEXT_MAX) }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(ch_slim_value(items.get(i).clone()))
+                i += 1
+            }
+            .List { items: out.items }
+        }
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            let i: u64 = 0
+            while i < keys.len() && i < values.len() {
+                ks.push(keys.get(i).clone())
+                vs.push(ch_slim_value(values.get(i).clone()))
+                i += 1
+            }
+            .Object { keys: ks.items, values: vs.items }
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn ch_keep_msg_key(k: str) -> bool {
+    k == "role" || k == "content" || k == "toolCallId" || k == "toolName"
+        || k == "isError" || k == "stopReason" || k == "errorMessage" || k == "timestamp"
+}
+
+priv fn ch_vec_contains(v: [str], s: str) -> bool {
+    for x in v { if x == s { return true } }
+    false
+}
+
+priv fn ch_val_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn ch_val_get_owned(obj: std.json.Value, key: str) -> std.json.Value {
+    let r: Result<std.json.Value, std.NotFound> = try obj.get(key)
+    match r {
+        .Ok(v) => v
+        .Err(_) => std.json.Value.Null
+    }
+}
+
+/// Write a reader-friendly copy of JSONL session log `src` to `dst`, stripping base64 images and trimming long lines.
+pub fn copy_session_log(src: str, dst: str, studio: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    let raw_bytes = std.sys.Fs.read(src) catch { e => fail io_err("read $src", e) }
+    let raw_text = std.text.from_utf8_lossy(raw_bytes.view_of())
+    let images: Vec<str> = []
+    let out_lines: Vec<str> = []
+    let read_paths = Map.new<str, str>()
+
+    for line in raw_text.lines() {
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+        let .Ok(entry) = parsed else { continue }
+        let transformed = match entry {
+            .Object { keys: e_keys, values: e_vals } => {
+                let eks: Vec<str> = []
+                let evs: Vec<std.json.Value> = []
+                let ei: u64 = 0
+                while ei < e_keys.len() && ei < e_vals.len() {
+                    let k = e_keys.get(ei).clone()
+                    let v = e_vals.get(ei).clone()
+                    if k == "message" {
+                        if v is .Object { keys: m_keys, values: m_vals } {
+                            let role = ch_val_str(v, "role")
+                            let tool_call_id = ch_val_str(v, "toolCallId")
+                            if ch_val_get_owned(v, "content") is .List { items: c_items } {
+                                // First pass: slim assistant toolCall arguments & capture read paths
+                                let pass1: Vec<std.json.Value> = []
+                                let text_parts: Vec<str> = []
+                                let ci: u64 = 0
+                                while ci < c_items.len() {
+                                    let mut_blk = c_items.get(ci).clone()
+                                    if role == "assistant" && ch_val_str(mut_blk, "type") == "toolCall" {
+                                        if ch_val_str(mut_blk, "name") == "read" {
+                                            let args_v = ch_val_get_owned(mut_blk, "arguments")
+                                            let path_s = ch_val_str(args_v, "path")
+                                            let cid = ch_val_str(mut_blk, "id")
+                                            if !path_s.is_empty() && !cid.is_empty() {
+                                                read_paths.insert(cid, path_s)
+                                            }
+                                        }
+                                        if mut_blk is .Object { keys: bks, values: bvs } {
+                                            let nks: Vec<str> = []
+                                            let nvs: Vec<std.json.Value> = []
+                                            let bi: u64 = 0
+                                            while bi < bks.len() && bi < bvs.len() {
+                                                let bk = bks.get(bi).clone()
+                                                let bv = bvs.get(bi).clone()
+                                                nks.push(bk.clone())
+                                                nvs.push(if bk == "arguments" { ch_slim_value(bv) } else { bv })
+                                                bi += 1
+                                            }
+                                            mut_blk = .Object { keys: nks.items, values: nvs.items }
+                                        }
+                                    }
+                                    if ch_val_str(mut_blk, "type") == "text" {
+                                        text_parts.push(ch_val_str(mut_blk, "text"))
+                                    }
+                                    pass1.push(mut_blk)
+                                    ci += 1
+                                }
+                                let joined_text = std.text.join(text_parts, " ")
+                                let new_content: Vec<std.json.Value> = []
+                                for blk in pass1 {
+                                    if !blk.is_object() { continue }
+                                    let btype = ch_val_str(blk, "type")
+                                    if btype == "image" {
+                                        let hint = if !tool_call_id.is_empty() {
+                                            read_paths.lookup(tool_call_id) ?? joined_text.clone()
+                                        } else {
+                                            joined_text.clone()
+                                        }
+                                        let img = ch_find_png_in_text(hint, studio)
+                                        let label = match img {
+                                            .Some(f) => {
+                                                if !ch_vec_contains(images.view_of(), f) { images.push(f.clone()) }
+                                                "[image: $f]"
+                                            }
+                                            .None => "[image: not saved as a file]"
+                                        }
+                                        let iks: Vec<str> = ["type", "text"]
+                                        let ivs: Vec<std.json.Value> = [.Str { value: "text" }, .Str { value: label }]
+                                        new_content.push(.Object { keys: iks.items, values: ivs.items })
+                                    } else if btype == "text" || btype == "thinking" {
+                                        let body = ch_val_str(blk, btype)
+                                        let iks: Vec<str> = ["type", btype.clone()]
+                                        let ivs: Vec<std.json.Value> = [
+                                            .Str { value: btype },
+                                            .Str { value: ch_cut_text(body, ch_LOG_TEXT_MAX) },
+                                        ]
+                                        new_content.push(.Object { keys: iks.items, values: ivs.items })
+                                    } else {
+                                        new_content.push(blk.clone())
+                                    }
+                                }
+                                // Filter message keys to KEEP and replace content
+                                let mks: Vec<str> = []
+                                let mvs: Vec<std.json.Value> = []
+                                let mi: u64 = 0
+                                while mi < m_keys.len() && mi < m_vals.len() {
+                                    let mk = m_keys.get(mi).clone()
+                                    if ch_keep_msg_key(mk) {
+                                        mks.push(mk.clone())
+                                        if mk == "content" {
+                                            mvs.push(.List { items: new_content.clone().items })
+                                        } else {
+                                            mvs.push(m_vals.get(mi).clone())
+                                        }
+                                    }
+                                    mi += 1
+                                }
+                                eks.push(k)
+                                evs.push(.Object { keys: mks.items, values: mvs.items })
+                                ei += 1
+                                continue
+                            }
+                        }
+                    }
+                    eks.push(k)
+                    evs.push(v)
+                    ei += 1
+                }
+                std.json.Value.Object { keys: eks.items, values: evs.items }
+            }
+            other => other,
+        }
+        let encoded = transformed.encode()
+        if encoded.len() > ch_LOG_LINE_MAX {
+            let char_len = ch_char_count(encoded)
+            let t_val = ch_val_get_owned(transformed, "type")
+            let id_val = ch_val_get_owned(transformed, "id")
+            let sks: Vec<str> = ["type", "id", "note"]
+            let svs: Vec<std.json.Value> = [
+                t_val,
+                id_val,
+                .Str { value: "entry cut in this copy: $char_len characters" },
+            ]
+            out_lines.push((std.json.Value.Object { keys: sks.items, values: svs.items }).encode())
+        } else {
+            out_lines.push(encoded)
+        }
+    }
+    write_text_atomic(dst, "${std.text.join(out_lines, "\n")}\n")?
+    images
+}
+
+/// Copy every session log into `dst_dir/log1.jsonl`, `log2.jsonl`, ... returning `(copies, images)`.
+pub fn copy_session_logs(logs: [str], studio: str, dst_dir: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    std.sys.Fs.make_dir_all(dst_dir) catch { e => fail io_err("mkdir $dst_dir", e) }
+    let copies: Vec<str> = []
+    let images: Vec<str> = []
+    let idx: u64 = 0
+    while idx < logs.len() {
+        let dst = std.path.join(dst_dir, "log${idx + 1}.jsonl")
+        let found = copy_session_log(logs[idx], dst, studio)?
+        for f in found {
+            if !ch_vec_contains(images.view_of(), f) { images.push(f.clone()) }
+        }
+        copies.push(dst)
+        idx += 1
+    }
+    (copies, images)
+}

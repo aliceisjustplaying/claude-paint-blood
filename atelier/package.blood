@@ -1,0 +1,6 @@
+Package {
+    name: "atelier"
+    version: "0.1.0"
+    entry: "atelier.main"
+    deps: []
+}

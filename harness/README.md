@@ -6,17 +6,19 @@ Everything needed to run autonomous painters and critics against a Blood easel s
 
 | Path | What it provides |
 |---|---|
-| `harness/painter/` | **Pi** painter extension (`painter.ts`), deterministic compaction (`compaction.ts`, `summary.ts`), easel tools (`easel-tools.ts`, `easel-client.ts`), image history & vision (`image-history.ts`, `vision.ts`, `pace.ts`), subscription quota waiting (`limits.ts`), direct inbox (`inbox.ts`, `inbox.py`), Stage-0 concept die roll (`concepts.ts`, `die_roll.py`), and **critics** (`critic.ts`, `visit.ts`, `visit-cli.ts`, `critic_system_prompt.md`). See [`harness/painter/README.md`](painter/README.md). |
-| `harness/easel_mcp/` | **Easel MCP** server (`server.py` stdio, `http_server.py` Streamable HTTP) with sitting handoffs (`sittings.py`), critic visits (`critic.py`), Stage-0 concepts (`concepts.py`), and reference-library tools (`references.py`). Used by **agy**, **Claude Code**, and **Capy**. See [`harness/easel_mcp/README.md`](easel_mcp/README.md) and [`harness/easel_mcp/REMOTE.md`](easel_mcp/REMOTE.md). |
-| `harness/agy/` | **Antigravity (`agy`)** custom agent (`painter.md`), launch/die-roll workflow (`LAUNCH.md`), and live transcript-to-viewer converter (`convert.py`, `watch.py`). See [`harness/agy/LAUNCH.md`](agy/LAUNCH.md). |
-| `scripts/claude_easel` | **Claude Code** launcher on a local oil easel with sitting tools, `--concepts`/`--cut` die roll, `--resume`, and a dual-critic council (Pi + Claude Code). |
-| `scripts/export_r16_studio` | Exports a self-contained painter studio (`bin/easel` built from Blood, `bin/studio`, `bin/box`, `notes/`, `notes/reference-library.json`). |
-| `scripts/prepare_friedrich_studio` | Prepares a free-subject Friedrich studio and runner (for Pi or `--agy`), optionally with `--critic` and `--die-roll`. |
-| `scripts/prepare_agy_studio`, `scripts/agy_die_roll` | Configures an exported studio for `agy` and runs Stage-0 die-roll handoff. |
-| `scripts/prepare_capy_studio` | Exports a studio with its own MCP stdio server copy and prints its registration JSON. |
-| `scripts/tell-painter` | Sends a direct message into a running Pi painter's inbox (`painter-inbox.json`). |
-| `scripts/finish_painting`, `scripts/replay_clip` | Post-session finishing (from `live.ckpt` or replay) and hand-time timelapse rendering using Blood's `out/easel`. |
-| `notes/round29/runner/` | House multi-sitting Pi runner (`r21_chains.py`), brief template, studio notes, and painting-effect counters. |
+| `atelier/` | **Zero-Python Blood CLI (`out/atelier`)** built via `scripts/build_atelier.sh`: studio preparation (`prepare-studio`, `check-studio`, `prepare-agy`, `prepare-capy`), source stripping & reference library (`strip-sources`, `build-reference-library`), Stage-0 die roll (`die-roll`, `stage0`), Pi multi-sitting runner (`run`), Claude Code launcher (`claude-easel`), inbox (`inbox`, `tell-painter`), stdio MCP server (`mcp`), Agy transcript tools (`agy-convert`, `agy-watch`), dynamic replay pacing (`replay-pace`), launchd/MCP registration (`launchd-plist`, `mcp-registration`), and verification (`verify`). |
+| `harness/painter/` | **Pi** painter extension (`painter.ts`), deterministic compaction (`compaction.ts`, `summary.ts`), easel tools (`easel-tools.ts`, `easel-client.ts`), image history & vision (`image-history.ts`, `vision.ts`, `pace.ts`), subscription quota waiting (`limits.ts`), direct inbox (`inbox.ts`, backed by `out/atelier inbox`), Stage-0 concept tool (`concepts.ts`), and **critics** (`critic.ts`, `visit.ts`, `visit-cli.ts`, `critic_system_prompt.md`). See [`harness/painter/README.md`](painter/README.md). |
+| `harness/easel_mcp/` | **Easel MCP** schemas, prompt texts, and docs (`tools.json`, `sitting-tools.json`, `critic-tools.json`, `*-message*.txt`, `README.md`, `REMOTE.md`), served by Blood's `atelier mcp`. |
+| `harness/agy/` | **Antigravity (`agy`)** custom agent (`painter.md`) and launch/die-roll workflow (`LAUNCH.md`), paired with `atelier agy-convert` and `atelier agy-watch`. See [`harness/agy/LAUNCH.md`](agy/LAUNCH.md). |
+| `scripts/build_atelier.sh` | Builds Blood's `out/atelier` CLI (`scripts/build.sh --atelier` also builds it). |
+| `scripts/claude_easel` | Zero-Python shim over `atelier claude-easel` for **Claude Code** on a local oil easel with sitting tools, `--concepts`/`--cut` die roll, `--resume`, and a dual-critic council (Pi + Claude Code). |
+| `scripts/export_r16_studio` | Exports a self-contained painter studio (`bin/easel` built from Blood, `bin/studio`, `bin/box`, stripped `notes/`, `notes/reference-library.json`). |
+| `scripts/prepare_friedrich_studio` | Zero-Python shim over `atelier prepare-studio` to prepare a studio and `run-config.json`, optionally with `--critic` and `--die-roll`. |
+| `scripts/prepare_agy_studio`, `scripts/agy_die_roll` | Zero-Python shims over `atelier prepare-agy` and `atelier die-roll`. |
+| `scripts/prepare_capy_studio` | Zero-Python shim over `atelier prepare-capy` to export a studio and print its `atelier mcp` stdio registration JSON. |
+| `scripts/tell-painter` | Zero-Python shim over `atelier tell-painter` to queue a direct message in `painter-inbox.json`. |
+| `scripts/finish_painting`, `scripts/replay_clip`, `scripts/replay_pace` | Post-session finishing and hand-time timelapse rendering using Blood's `out/easel` and `out/atelier replay-pace`. |
+| `notes/round29/runner/` | Historical Round 29 runner notes, `brief_template.md`, and `studio_notes.md`. |
 
 ## Export a studio first
 
@@ -32,17 +34,17 @@ Available profiles: `friedrich`, `giverny`, `hopper`, `sargent`, `inness`, `alma
 
 ### Pi (autonomous multi-sitting runner)
 
-Prepare a studio and runner (add `--critic`, `--painter PROVIDER/MODEL:THINKING`, `--critic-model PROVIDER/MODEL:THINKING`, `--die-roll` as needed):
+Build `out/atelier` (`scripts/build_atelier.sh`), then prepare and run a studio (add `--critic`, `--painter PROVIDER/MODEL:THINKING`, `--critic-model PROVIDER/MODEL:THINKING`, `--council ...`, `--die-roll` as needed):
 
 ```sh
-scripts/prepare_friedrich_studio /path/to/paint-studio-abcdef \
-  --house notes/round29/runner \
-  --runner-dir /path/to/runner \
+out/atelier prepare-studio /path/to/paint-studio-abcdef \
+  --run-dir /path/to/run \
   --studio-notes notes/round29/runner/studio_notes.md \
   --critic --die-roll
 
-/path/to/runner/run.py --check   # inspect config without launching
-/path/to/runner/run.py           # run sittings until finish_painting
+out/atelier check-studio /path/to/run/run-config.json
+out/atelier run /path/to/run/run-config.json --check   # inspect config & assembled Sitting-1 message
+out/atelier run /path/to/run/run-config.json           # run sittings until finish_painting
 ```
 
 Send a note to a running Pi painter at any time with `scripts/tell-painter /path/to/paint-studio-abcdef "Your message"`.
@@ -94,41 +96,12 @@ To finish a painting, the painter must call `finish_painting` in a fresh sitting
 
 ## Testing the harnesses
 
-Build the Blood easel once (`scripts/build.sh`), then run:
+Build Blood's `easel` and `atelier` (`scripts/build.sh && scripts/build_atelier.sh`), then run:
 
 ```sh
-EASEL_BIN="$PWD/out/easel" TMPDIR=/tmp node --test \
-  harness/painter/test/concepts.test.ts \
-  harness/painter/test/context-images.test.ts \
-  harness/painter/test/critic.test.ts \
-  harness/painter/test/easel-client.test.ts \
-  harness/painter/test/easel-tools.test.ts \
-  harness/painter/test/image-history.test.ts \
-  harness/painter/test/inbox-hooks.test.ts \
-  harness/painter/test/inbox.test.ts \
-  harness/painter/test/journal.test.ts \
-  harness/painter/test/limit-abort.test.ts \
-  harness/painter/test/limits.test.ts \
-  harness/painter/test/note-publication.test.ts \
-  harness/painter/test/notebook.test.ts \
-  harness/painter/test/pace.test.ts \
-  harness/painter/test/recovery.test.ts \
-  harness/painter/test/references.test.ts \
-  harness/painter/test/summary.test.ts \
-  harness/painter/test/vision-payload.test.ts \
-  harness/painter/test/visit-lifecycle.test.ts
+blood check
+blood test --all-reaching
 
-uv run --no-project python -m unittest \
-  harness/painter/test/friedrich_models_test.py \
-  harness/painter/test/test_die_roll.py \
-  harness/painter/test/inbox_test.py
-
-uv run --no-project --script harness/easel_mcp/test_protocol.py ProtocolTests PreparationTests
-uv run --no-project --script harness/easel_mcp/test_critic.py CriticTests
-uv run --no-project --script harness/easel_mcp/test_critic_prepare.py
-uv run --no-project --script harness/easel_mcp/test_concepts.py
-uv run --no-project --script harness/easel_mcp/test_agy.py
-uv run --no-project --script harness/easel_mcp/test_remote.py
-uv run --no-project --script harness/easel_mcp/test_references.py
-(cd harness/agy && uv run --no-project python -m unittest test_convert.py test_watch.py)
+EASEL_BIN="$PWD/out/easel" ATELIER_BIN="$PWD/out/atelier" TMPDIR=/tmp node --test \
+  harness/painter/test/*.test.ts
 ```

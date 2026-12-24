@@ -1,0 +1,652 @@
+/// Pure usage-limit detection, permanent provider error classification, and reset-time parsing.
+/// Replaces `usage_limit`, `limit_reset_at`, `limit_reset_s`, `first_probe_wait`, and `probe_fatal`
+/// from `r21_chains.py` and `harness/painter/limits.ts`.
+namespace atelier
+
+priv fn lm_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn lm_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn lm_is_word(b: u8) -> bool {
+    lm_is_ascii_alpha(b) || lm_is_ascii_digit(b) || b == '_'
+}
+
+priv fn lm_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn lm_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn lm_starts_at(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() { return false }
+    let j: u64 = 0
+    while j < pat.len() {
+        if s.byte(at + j) != pat.byte(j) { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn lm_word_before(s: str, at: u64) -> bool {
+    at == 0 || !lm_is_word(s.byte(at - 1))
+}
+
+priv fn lm_word_after(s: str, end: u64) -> bool {
+    end >= s.len() || !lm_is_word(s.byte(end))
+}
+
+/// True if `pat` (ASCII lowercase) occurs in `lower` with word boundaries on both sides.
+priv fn lm_contains_word_phrase(lower: str, pat: str) -> bool {
+    if pat.is_empty() || pat.len() > lower.len() { return false }
+    let limit = lower.len() - pat.len()
+    let i: u64 = 0
+    while i <= limit {
+        if lm_starts_at(lower, i, pat) && lm_word_before(lower, i) && lm_word_after(lower, i + pat.len()) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Matches `\bhit (?:your |the )?(?:[\w-]+\s+)?usage limit\b` on lowercased text.
+priv fn lm_matches_hit_usage_limit(lower: str) -> bool {
+    let target = "usage limit"
+    let i: u64 = 0
+    while i + 4 + target.len() <= lower.len() {
+        if lm_starts_at(lower, i, "hit ") && lm_word_before(lower, i) {
+            let p = i + 4
+            if lm_check_after_hit(lower, p) { return true }
+            if lm_starts_at(lower, p, "your ") && lm_check_after_hit(lower, p + 5) { return true }
+            if lm_starts_at(lower, p, "the ") && lm_check_after_hit(lower, p + 4) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Checks `(?:[\w-]+\s+)?usage limit\b` starting at `p`.
+priv fn lm_check_after_hit(lower: str, p: u64) -> bool {
+    let target = "usage limit"
+    if lm_starts_at(lower, p, target) && lm_word_after(lower, p + target.len()) {
+        return true
+    }
+    let q = p
+    while q < lower.len() && (lm_is_word(lower.byte(q)) || lower.byte(q) == '-') {
+        q += 1
+    }
+    if q == p { return false }
+    let ws = q
+    while ws < lower.len() && lm_is_space(lower.byte(ws)) {
+        ws += 1
+    }
+    if ws == q { return false }
+    lm_starts_at(lower, ws, target) && lm_word_after(lower, ws + target.len())
+}
+
+/// Whether a provider error is a time-resetting usage limit (OpenCode Go, Claude 5h/7d,
+/// or ChatGPT/Codex usage windows), rather than a crash or depleted credit balance.
+pub fn is_usage_limit(text: str) -> bool {
+    if text.is_empty() { return false }
+    let lower = lm_ascii_lower(text)
+    if lower.contains("gousagelimiterror") { return true }
+    if lower.contains("freeusagelimiterror") { return true }
+    if lm_contains_word_phrase(lower, "usage limit exceeded") { return true }
+    if lm_contains_word_phrase(lower, "usage limit reached") { return true }
+    if lm_contains_word_phrase(lower, "usage_limit_reached") { return true }
+    if lm_contains_word_phrase(lower, "subscription_sharing_usage_limit_exceeded") { return true }
+    lm_matches_hit_usage_limit(lower)
+}
+
+/// True if `lower` has an HTTP status prefix immediately before `code_str` (3 ASCII digits)
+/// with a word boundary after the 3 digits.
+/// Matches `(?:"code"\W{0,3}|\bHTTP\W{0,2}|\bstatus(?: code)?\W{0,3}|\berror \((?=\d{3}\))|(?:^|\s)(?=\d{3}:\s))` + code + `\b`.
+priv fn lm_has_status_code(lower: str, code_first: u8, code_second_any: bool, code_second: u8, code_third_any: bool, code_third: u8) -> bool {
+    let i: u64 = 0
+    while i + 3 <= lower.len() {
+        let d0 = lower.byte(i)
+        let d1 = lower.byte(i + 1)
+        let d2 = lower.byte(i + 2)
+        let match_digits = d0 == code_first
+            && (if code_second_any { lm_is_ascii_digit(d1) } else { d1 == code_second })
+            && (if code_third_any { lm_is_ascii_digit(d2) } else { d2 == code_third })
+        if match_digits && lm_word_after(lower, i + 3) {
+            if lm_has_status_prefix(lower, i) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lm_has_status_prefix(lower: str, at: u64) -> bool {
+    // `(?:^|\s)(?=\d{3}:\s)`
+    if (at == 0 || lm_is_space(lower.byte(at - 1)))
+        && at + 4 < lower.len()
+        && lower.byte(at + 3) == ':'
+        && lm_is_space(lower.byte(at + 4))
+    {
+        return true
+    }
+    // `\berror \((?=\d{3}\))`
+    if at >= 7 && at + 3 < lower.len() && lower.byte(at + 3) == ')'
+        && lm_starts_at(lower, at - 7, "error (")
+        && lm_word_before(lower, at - 7)
+    {
+        return true
+    }
+    // Count up to 3 non-word chars immediately before `at`
+    let back: u64 = 0
+    while back < 3 && back < at && !lm_is_word(lower.byte(at - 1 - back)) {
+        back += 1
+        let p = at - back
+        // `"code"\W{0,3}`
+        if p >= 6 && lm_starts_at(lower, p - 6, "\"code\"") { return true }
+        // `\bhttp\W{0,2}`
+        if back <= 2 && p >= 4 && lm_starts_at(lower, p - 4, "http") && lm_word_before(lower, p - 4) {
+            return true
+        }
+        // `\bstatus code\W{0,3}`
+        if p >= 11 && lm_starts_at(lower, p - 11, "status code") && lm_word_before(lower, p - 11) {
+            return true
+        }
+        // `\bstatus\W{0,3}`
+        if p >= 6 && lm_starts_at(lower, p - 6, "status") && lm_word_before(lower, p - 6) {
+            return true
+        }
+    }
+    // Also allow 0 non-word chars for `"code"`/`http`/`status`
+    if at >= 6 && lm_starts_at(lower, at - 6, "\"code\"") { return true }
+    if at >= 4 && lm_starts_at(lower, at - 4, "http") && lm_word_before(lower, at - 4) { return true }
+    if at >= 11 && lm_starts_at(lower, at - 11, "status code") && lm_word_before(lower, at - 11) { return true }
+    if at >= 6 && lm_starts_at(lower, at - 6, "status") && lm_word_before(lower, at - 6) { return true }
+    false
+}
+
+priv fn lm_has_rate_limit(lower: str) -> bool {
+    let i: u64 = 0
+    while i + 9 <= lower.len() {
+        if lm_starts_at(lower, i, "rate") {
+            if lm_starts_at(lower, i + 4, "limit") { return true }
+            if i + 10 <= lower.len() && lm_starts_at(lower, i + 5, "limit") { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lm_has_timeout(lower: str) -> bool {
+    lower.contains("timeout") || lower.contains("timed out") || lower.contains("time out") || lower.contains("timedout")
+}
+
+priv fn lm_is_transient_error(lower: str) -> bool {
+    if lm_has_status_code(lower, '4', false, '2', false, '9') { return true }
+    if lm_has_status_code(lower, '5', true, '0', true, '0') { return true }
+    if lm_has_rate_limit(lower) { return true }
+    if lower.contains("too many requests") { return true }
+    if lower.contains("exceeded your current quota") { return true }
+    if lower.contains("overloaded") { return true }
+    if lm_has_timeout(lower) { return true }
+    if lower.contains("econnreset") || lower.contains("econnrefused") || lower.contains("enotfound") || lower.contains("eai_again") {
+        return true
+    }
+    if lower.contains("network") || lower.contains("server_error") { return true }
+    lm_contains_word_phrase(lower, "is unavailable")
+}
+
+/// Matches `(?:invalid|incorrect|missing)\W+(?:x-)?api\W?key` on lowercased text.
+priv fn lm_has_bad_api_key(lower: str) -> bool {
+    let prefixes = ["invalid", "incorrect", "missing"]
+    let i: u64 = 0
+    while i < lower.len() {
+        for pref in prefixes {
+            if lm_starts_at(lower, i, pref) {
+                let p = i + pref.len()
+                let nw = p
+                while nw < lower.len() && !lm_is_word(lower.byte(nw)) {
+                    nw += 1
+                }
+                if nw > p {
+                    let q = nw
+                    if lm_starts_at(lower, q, "x-") { q += 2 }
+                    if lm_starts_at(lower, q, "api") {
+                        let r = q + 3
+                        if lm_starts_at(lower, r, "key") { return true }
+                        if r < lower.len() && !lm_is_word(lower.byte(r)) && lm_starts_at(lower, r + 1, "key") {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Matches `\bmodel\b[^\n.]{0,80}\b(not found|does not exist|is not supported)\b`
+/// excluding `not found|does not exist` when followed within 40 chars on the same line by `custom model id`.
+priv fn lm_has_unknown_model(lower: str) -> bool {
+    if lower.contains("unknown model") || lower.contains("model_not_found") || lower.contains("not_found_error") {
+        return true
+    }
+    let i: u64 = 0
+    while i + 5 <= lower.len() {
+        if lm_starts_at(lower, i, "model") && lm_word_before(lower, i) && lm_word_after(lower, i + 5) {
+            let p = i + 5
+            let max_end = if p + 80 < lower.len() { p + 80 } else { lower.len() }
+            let j = p
+            while j < max_end {
+                let b = lower.byte(j)
+                if b == '\n' || b == '.' { break }
+                if lm_starts_at(lower, j, "is not supported") && lm_word_before(lower, j) && lm_word_after(lower, j + 16) {
+                    return true
+                }
+                let matched_len: u64 = if lm_starts_at(lower, j, "not found") && lm_word_before(lower, j) && lm_word_after(lower, j + 9) {
+                    9u64
+                } else if lm_starts_at(lower, j, "does not exist") && lm_word_before(lower, j) && lm_word_after(lower, j + 14) {
+                    14u64
+                } else {
+                    0u64
+                }
+                if matched_len > 0 {
+                    // Reject if `custom model id` appears within 40 chars on the same line
+                    let after = j + matched_len
+                    let look_end = if after + 40 < lower.len() { after + 40 } else { lower.len() }
+                    let custom = false
+                    let k = after
+                    while k < look_end && lower.byte(k) != '\n' {
+                        if lm_starts_at(lower, k, "custom model id") {
+                            custom = true
+                            break
+                        }
+                        k += 1
+                    }
+                    if !custom { return true }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Returns a human-readable reason if a provider error is permanent (waiting will not resolve it),
+/// or `.None` if it is a time-resetting usage limit, transient outage, or unknown error.
+pub fn permanent_provider_error_reason(text: str) -> Option<str> {
+    if text.is_empty() || is_usage_limit(text) { return .None }
+    let lower = lm_ascii_lower(text)
+    // Depleted/required credits are permanent even when returned with HTTP 429.
+    if lower.contains("credits_required")
+        || lower.contains("out_of_credits")
+        || lower.contains("credits are depleted")
+        || lower.contains("account credits exhausted")
+        || lower.contains("account credits required")
+        || lower.contains("credits exhausted")
+    {
+        return .Some("no credit or billing on the account")
+    }
+    if lm_is_transient_error(lower) {
+        return .None
+    }
+    // Auth / API key refused
+    if lm_has_status_code(lower, '4', false, '0', false, '1')
+        || lm_has_status_code(lower, '4', false, '0', false, '3')
+        || lower.contains("no api key")
+        || lm_has_bad_api_key(lower)
+        || lower.contains("authentication_error")
+        || lower.contains("permission_error")
+        || lm_contains_word_phrase(lower, "unauthorized")
+        || lm_contains_word_phrase(lower, "forbidden")
+        || lower.contains("token is expired")
+        || lower.contains("expired token")
+        || lower.contains("expired credentials")
+    {
+        return .Some("the API key or its access was refused")
+    }
+    // Billing / depleted credit / quota exhausted
+    if lm_has_status_code(lower, '4', false, '0', false, '2')
+        || lower.contains("payment required")
+        || lower.contains("credit balance")
+        || lower.contains("quota exhausted")
+        || lm_contains_word_phrase(lower, "billing")
+    {
+        return .Some("no credit or billing on the account")
+    }
+    // Unknown / unsupported model
+    if lm_has_unknown_model(lower) {
+        return .Some("the model isn't known to the provider")
+    }
+    // Malformed request
+    if lm_has_status_code(lower, '4', false, '0', false, '0')
+        || lower.contains("invalid_request_error")
+    {
+        return .Some("the request was malformed")
+    }
+    .None
+}
+
+/// True when a provider error is permanent (depleted credits, invalid API key, unauthorized,
+/// billing/quota exhausted, unknown model, or malformed request) and waiting will not fix it.
+pub fn is_permanent_provider_error(text: str) -> bool {
+    permanent_provider_error_reason(text).is_some()
+}
+
+/// Howard Hinnant's pure civil-date to Unix-day algorithm (days since 1970-01-01).
+priv fn lm_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yr = if m <= 2 { y - 1 } else { y }
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn lm_is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+priv fn lm_days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if lm_is_leap_year(y) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+priv fn lm_parse_digits(s: str, at: u64, count: u64) -> Option<i64> {
+    if at + count > s.len() { return .None }
+    let v: i64 = 0
+    let i: u64 = 0
+    while i < count {
+        let b = s.byte(at + i)
+        if !lm_is_ascii_digit(b) { return .None }
+        v = v * 10 + (b - '0').to_i64()
+        i += 1
+    }
+    .Some(v)
+}
+
+/// Parses an ISO-8601 timestamp with timezone (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:?MM)`)
+/// into UTC Unix epoch seconds using pure Hinnant civil-date arithmetic.
+pub fn parse_iso8601_utc_epoch_s(ts: str) -> Option<i64> {
+    if ts.len() < 20 { return .None }
+    if ts.byte(4) != '-' || ts.byte(7) != '-' { return .None }
+    let sep = ts.byte(10)
+    if sep != 'T' && sep != 't' { return .None }
+    if ts.byte(13) != ':' || ts.byte(16) != ':' { return .None }
+
+    let .Some(year) = lm_parse_digits(ts, 0, 4) else { return .None }
+    let .Some(month) = lm_parse_digits(ts, 5, 2) else { return .None }
+    let .Some(day) = lm_parse_digits(ts, 8, 2) else { return .None }
+    let .Some(hour) = lm_parse_digits(ts, 11, 2) else { return .None }
+    let .Some(minute) = lm_parse_digits(ts, 14, 2) else { return .None }
+    let .Some(second) = lm_parse_digits(ts, 17, 2) else { return .None }
+
+    if month < 1 || month > 12 { return .None }
+    let max_day = lm_days_in_month(year, month)
+    if day < 1 || day > max_day { return .None }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+        return .None
+    }
+
+    let p: u64 = 19
+    if p < ts.len() && ts.byte(p) == '.' {
+        p += 1
+        let frac_start = p
+        while p < ts.len() && lm_is_ascii_digit(ts.byte(p)) {
+            p += 1
+        }
+        if p == frac_start { return .None }
+    }
+    if p >= ts.len() { return .None }
+
+    let tz = ts.byte(p)
+    let offset_s: i64 = 0
+    if tz == 'Z' || tz == 'z' {
+        if p + 1 != ts.len() { return .None }
+    } else if tz == '+' || tz == '-' {
+        let sign: i64 = if tz == '+' { 1 } else { -1 }
+        p += 1
+        let .Some(tz_h) = lm_parse_digits(ts, p, 2) else { return .None }
+        p += 2
+        if p < ts.len() && ts.byte(p) == ':' { p += 1 }
+        let .Some(tz_m) = lm_parse_digits(ts, p, 2) else { return .None }
+        p += 2
+        if p != ts.len() { return .None }
+        if tz_h > 23 || tz_m > 59 { return .None }
+        offset_s = sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return .None
+    }
+
+    let days = lm_days_from_civil(year, month, day)
+    .Some(days * 86400 + hour * 3600 + minute * 60 + second - offset_s)
+}
+
+/// Scans an ISO-8601 timestamp starting at byte `at` in `text`, returning its end byte offset if matched.
+priv fn lm_scan_iso8601_end(text: str, at: u64) -> Option<u64> {
+    if at + 20 > text.len() { return .None }
+    if text.byte(at + 4) != '-' || text.byte(at + 7) != '-' { return .None }
+    let sep = text.byte(at + 10)
+    if sep != 'T' && sep != 't' { return .None }
+    if text.byte(at + 13) != ':' || text.byte(at + 16) != ':' { return .None }
+    // Verify digit positions so slicing is guaranteed ASCII char-boundary safe
+    if lm_parse_digits(text, at, 4).is_none()
+        || lm_parse_digits(text, at + 5, 2).is_none()
+        || lm_parse_digits(text, at + 8, 2).is_none()
+        || lm_parse_digits(text, at + 11, 2).is_none()
+        || lm_parse_digits(text, at + 14, 2).is_none()
+        || lm_parse_digits(text, at + 17, 2).is_none()
+    {
+        return .None
+    }
+    let p = at + 19
+    if p < text.len() && text.byte(p) == '.' {
+        p += 1
+        let start = p
+        while p < text.len() && lm_is_ascii_digit(text.byte(p)) { p += 1 }
+        if p == start { return .None }
+    }
+    if p >= text.len() { return .None }
+    let tz = text.byte(p)
+    if tz == 'Z' || tz == 'z' {
+        return .Some(p + 1)
+    }
+    if tz == '+' || tz == '-' {
+        let q = p + 1
+        if lm_parse_digits(text, q, 2).is_none() { return .None }
+        q += 2
+        if q < text.len() && text.byte(q) == ':' { q += 1 }
+        if lm_parse_digits(text, q, 2).is_none() { return .None }
+        return .Some(q + 2)
+    }
+    .None
+}
+
+/// Extracts Unix epoch seconds from `resets (at)? <iso8601>` inside provider error text.
+pub fn limit_reset_at_epoch_s(text: str) -> Option<i64> {
+    let lower = lm_ascii_lower(text)
+    let i: u64 = 0
+    while i + 5 < lower.len() {
+        if lm_starts_at(lower, i, "reset") && lm_word_before(lower, i) {
+            let p = i + 5
+            if p < lower.len() && lower.byte(p) == 's' { p += 1 }
+            let ws1 = p
+            while ws1 < lower.len() && lm_is_space(lower.byte(ws1)) { ws1 += 1 }
+            if ws1 > p {
+                let q = ws1
+                if lm_starts_at(lower, q, "at") {
+                    let ws2 = q + 2
+                    while ws2 < lower.len() && lm_is_space(lower.byte(ws2)) { ws2 += 1 }
+                    if ws2 > q + 2 { q = ws2 }
+                }
+                if lm_scan_iso8601_end(text, q) is .Some(end) {
+                    if parse_iso8601_utc_epoch_s(text[q..end]) is .Some(epoch) {
+                        return .Some(epoch)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Maps a lowercase duration unit token to seconds, or `0.0` if unrecognized.
+priv fn lm_unit_seconds(lower: str, start: u64, end: u64) -> f64 {
+    let len = end - start
+    if len == 0 { return 0.0 }
+    // `start..end` is verified ASCII letters (`'a'..'z'`), so slicing is always valid UTF-8.
+    let u = lower[start..end]
+    if u == "d" || u == "day" || u == "days" { return 86400.0 }
+    if u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours" { return 3600.0 }
+    if u == "m" || u == "min" || u == "mins" || u == "minute" || u == "minutes" { return 60.0 }
+    if u == "s" || u == "sec" || u == "secs" || u == "second" || u == "seconds" { return 1.0 }
+    0.0
+}
+
+/// Parses a non-negative ASCII decimal number starting at `at`, returning `(value, next_pos)`.
+priv fn lm_parse_decimal(s: str, at: u64) -> Option<(f64, u64)> {
+    let p = at
+    let val: f64 = 0.0
+    let digits: u64 = 0
+    while p < s.len() && lm_is_ascii_digit(s.byte(p)) {
+        val = val * 10.0 + (s.byte(p) - '0').to_f64()
+        digits += 1
+        p += 1
+    }
+    if p < s.len() && s.byte(p) == '.' {
+        p += 1
+        let scale: f64 = 0.1
+        while p < s.len() && lm_is_ascii_digit(s.byte(p)) {
+            val += (s.byte(p) - '0').to_f64() * scale
+            scale *= 0.1
+            digits += 1
+            p += 1
+        }
+    }
+    if digits == 0 { return .None }
+    .Some((val, p))
+}
+
+/// Parses `(?:resets?|try again) in ~?((?:\s*[\d.]+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b)+)`.
+priv fn lm_parse_relative_wait_s(lower: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < lower.len() {
+        let after: u64 = if lm_starts_at(lower, i, "resets in ") {
+            i + 10
+        } else if lm_starts_at(lower, i, "reset in ") {
+            i + 9
+        } else if lm_starts_at(lower, i, "try again in ") {
+            i + 13
+        } else {
+            0u64
+        }
+        if after > 0 {
+            let p = after
+            if p < lower.len() && lower.byte(p) == '~' { p += 1 }
+            let total: f64 = 0.0
+            let matched: u64 = 0
+            loop {
+                let q = p
+                while q < lower.len() && lm_is_space(lower.byte(q)) { q += 1 }
+                let .Some(num) = lm_parse_decimal(lower, q) else { break }
+                let r = num.1
+                while r < lower.len() && lm_is_space(lower.byte(r)) { r += 1 }
+                let u_start = r
+                while r < lower.len() && lm_is_ascii_alpha(lower.byte(r)) { r += 1 }
+                if r == u_start || !lm_word_after(lower, r) { break }
+                let mult = lm_unit_seconds(lower, u_start, r)
+                if mult == 0.0 { break }
+                total += num.0 * mult
+                matched += 1
+                p = r
+            }
+            if matched > 0 {
+                return .Some((total + 0.5).floor().to_u64())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Seconds until a usage limit resets, from relative durations like `"Resets in 2hr 15min"` /
+/// `"Try again in ~42 min"` or an ISO-8601 timestamp `(resets 2026-12-24T02:40:00.000Z)`,
+/// clamped at `>= 0`.
+pub fn limit_reset_wait_s(text: str, now_epoch_s: i64) -> Option<u64> {
+    let lower = lm_ascii_lower(text)
+    if lm_parse_relative_wait_s(lower) is .Some(secs) {
+        return .Some(secs)
+    }
+    if limit_reset_at_epoch_s(text) is .Some(at) {
+        return .Some(if at > now_epoch_s { (at - now_epoch_s).to_u64() } else { 0u64 })
+    }
+    .None
+}
+
+/// Exact Round 40/41 `first_probe_wait` calculation: seconds before the first probe after a
+/// sitting that ended on a usage limit at `ended_epoch_s`.
+/// - Absolute ISO reset timestamp: `max(0, at + 60 - now_epoch_s)`
+/// - Relative duration: `max(0, (reset + 60) - (now_epoch_s - ended_epoch_s))`
+/// - No named reset time: `max(0, default_probe_s - (now_epoch_s - ended_epoch_s))`
+pub fn first_probe_wait_s(text: str, ended_epoch_s: i64, now_epoch_s: i64, default_probe_s: u64) -> u64 {
+    if limit_reset_at_epoch_s(text) is .Some(at) {
+        let target = at + 60
+        return if target > now_epoch_s { (target - now_epoch_s).to_u64() } else { 0u64 }
+    }
+    let base: i64 = match limit_reset_wait_s(text, now_epoch_s) {
+        .Some(reset) => reset.to_i64() + 60
+        .None => default_probe_s.to_i64()
+    }
+    let rem = base - (now_epoch_s - ended_epoch_s)
+    if rem > 0 { rem.to_u64() } else { 0u64 }
+}
+
+/// Longest `"retry in Ns"` or `"retryDelay": "Ns"` hint in provider error text, rounded up (0 if none).
+pub fn retry_hint_s(text: str) -> u64 {
+    let lower = lm_ascii_lower(text)
+    let best: f64 = 0.0
+    let i: u64 = 0
+    while i < lower.len() {
+        if lm_starts_at(lower, i, "retry in ") {
+            if lm_parse_decimal(lower, i + 9) is .Some(num) {
+                let q = num.1
+                while q < lower.len() && lm_is_space(lower.byte(q)) { q += 1 }
+                if q < lower.len() && lower.byte(q) == 's' && num.0 > best {
+                    best = num.0
+                }
+            }
+        } else if lm_starts_at(lower, i, "retrydelay") {
+            let p = i + 10
+            while p < lower.len() && !lm_is_word(lower.byte(p)) { p += 1 }
+            if lm_parse_decimal(lower, p) is .Some(num) {
+                if num.1 < lower.len() && lower.byte(num.1) == 's' && num.0 > best {
+                    best = num.0
+                }
+            }
+        }
+        i += 1
+    }
+    if best <= 0.0 { 0u64 } else { best.ceil().to_u64() }
+}

@@ -1,0 +1,126 @@
+/// Shared utilities for `atelier`: error type, SHA-256, CSPRNG, atomic writes, and UTC timestamps.
+namespace atelier
+
+@derive(Eq, Show)
+pub struct AtelierError {
+    pub msg: str,
+}
+
+pub fn err(msg: str) -> AtelierError {
+    AtelierError { msg: msg.clone() }
+}
+
+pub fn io_err(ctx: str, e: std.sys.IoError) -> AtelierError {
+    AtelierError { msg: "$ctx: ${std.text.show(e.kind)} (${e.path})" }
+}
+
+pub fn hex_encode(data: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i].to_u64()
+        out.push_byte(hex.byte((b >> 4) & 0x0f))
+        out.push_byte(hex.byte(b & 0x0f))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_encode(digest[..])
+}
+
+pub fn sha256_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    sha256_hex(b.view_of())
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Fs } fails { AtelierError } {
+    if n == 0 { return [] }
+    let fd = std.sys.Fs.open("/dev/urandom", .Read) catch { e => fail io_err("open /dev/urandom", e) }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    while buf.len() < n {
+        let need = n - buf.len()
+        let got = std.sys.Fs.read_some_max(fd, mut buf, need) catch { e => { std.sys.Fs.close_quiet(move fd); fail io_err("read /dev/urandom", e) } }
+        if got == 0 {
+            std.sys.Fs.close_quiet(move fd)
+            fail err("unexpected EOF from /dev/urandom")
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn random_hex(num_bytes: u64) -> str needs { std.sys.Fs } fails { AtelierError } {
+    let b = random_bytes(num_bytes)?
+    hex_encode(b.view_of())
+}
+
+/// Uniform CSPRNG integer in `0..bound` using rejection sampling (zero modulo bias).
+pub fn random_u64_below(bound: u64) -> u64 needs { std.sys.Fs } fails { AtelierError } {
+    if bound == 0 { fail err("random_u64_below: bound must be >= 1") }
+    if bound == 1 { return 0 }
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    let limit = max_u64 - ((max_u64 - bound + 1) % bound)
+    loop {
+        let raw = random_bytes(8)?
+        let v: u64 = raw[0].to_u64()
+            | (raw[1].to_u64() << 8)
+            | (raw[2].to_u64() << 16)
+            | (raw[3].to_u64() << 24)
+            | (raw[4].to_u64() << 32)
+            | (raw[5].to_u64() << 40)
+            | (raw[6].to_u64() << 48)
+            | (raw[7].to_u64() << 56)
+        if v <= limit { return v % bound }
+    }
+}
+
+pub fn random_uuid_v4() -> str needs { std.sys.Fs } fails { AtelierError } {
+    let b = random_bytes(16)?
+    let mut_b = b
+    mut_b[6] = ((mut_b[6] & 0x0fu8) | 0x40u8)
+    mut_b[8] = ((mut_b[8] & 0x3fu8) | 0x80u8)
+    let h = hex_encode(mut_b.view_of())
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+pub fn write_atomic(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { AtelierError } {
+    let pr: Result<str, std.NotFound> = try std.path.parent(path)
+    if pr is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch { e => fail io_err("mkdir $parent", e) }
+        }
+    }
+    let af = std.sys.AtomicFile.create(path, mode) catch { e => fail io_err("create atomic $path", e) }
+    std.sys.AtomicFile.write_all(af, data) catch { e => { std.sys.AtomicFile.abort(move af); fail io_err("write atomic $path", e) } }
+    std.sys.AtomicFile.commit(move af) catch { e => fail io_err("commit atomic $path", e) }
+}
+
+pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { AtelierError } {
+    let b = std.bytes.of_str(text)
+    write_atomic(path, b.view_of(), 0o644)?
+}
+
+pub fn read_text_or_fail(path: str) -> str needs { std.sys.Fs } fails { AtelierError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail AtelierError { msg: "read $path: ${std.text.show(kind)} ($p)" }
+        std.Malformed { .. } => fail err("invalid UTF-8 in $path")
+    }
+}
+
+pub fn say(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    let _: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(b.view_of())
+}
+
+pub fn say_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+test "util_sha256_and_hex" {
+    assert sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

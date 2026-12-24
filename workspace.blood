@@ -1,1 +1,1 @@
-Workspace { members: ["paint", "lua", "easel", "keep", "vendor/image"] }
+Workspace { members: ["paint", "lua", "easel", "keep", "vendor/image", "atelier"] }

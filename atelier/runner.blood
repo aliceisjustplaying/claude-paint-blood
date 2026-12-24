@@ -1,0 +1,1810 @@
+/// Typed multi-sitting Pi painter runner and Stage-0 concept die-roll runner.
+/// Replaces `r21_chains.py`, `harness/painter/run_friedrich.py`, and Stage-0 runner scripts.
+///
+/// Architectural invariant: Sitting 1 opening message construction (`build_sitting_message`) and
+/// Pi command assembly (`build_pi_painter_argv`) are pure, typed functions so `die_roll_opening`
+/// and the full 11-tool list (`ask_critic` included when `critic == true`) can never be dropped.
+namespace atelier
+
+pub const RUNNER_MAX_CRASHES: u64 = 6u64
+pub const RUNNER_MAX_TOTAL_CRASHES: u64 = 40u64
+
+pub const RUNNER_BASE_TOOLS: str = CANONICAL_TOOLS_NO_CRITIC
+pub const RUNNER_CRITIC_TOOLS: str = CANONICAL_TOOLS
+
+pub const RUNNER_CONTINUE_MSG: str = "Carry on where you left off."
+
+pub const RUNNER_PAINTER_MSG: str = PAINTER_MSG_V6A
+pub const RUNNER_SITTING_MSG: str = SITTING_MSG_V6A
+pub const RUNNER_FINISHING_MSG: str = FINISHING_MSG_V6A
+pub const RUNNER_FINISHING_COUNCIL_MSG: str = FINISHING_MSG_COUNCIL_V6A
+pub const RUNNER_FINISHING_SELF_MSG: str = FINISHING_MSG_SELF_V6A
+
+priv const rn_LIMIT_PROBE_S: u64 = 1800u64
+priv const rn_LIMIT_GIVE_UP_H: u64 = 24u64
+priv const rn_CRASH_WAITS: [u64; 6] = [90u64, 180u64, 300u64, 600u64, 900u64, 1200u64]
+priv const rn_CRITIC_SITTING_HEADER: str = "From the critic's visit at the end of a sitting:"
+priv const rn_CRITIC_ASKED_HEADER: str = "From the critic's visit you asked for:"
+
+@derive(Eq, Show, std.Json)
+pub struct RunnerConfig {
+    pub studio: str,
+    pub source: str,
+    pub source_revision: str,
+    pub run_dir: str,
+    pub profile: str = "friedrich",
+    pub expected_box: Option<str> = .None,
+    pub lane: str = "OPUS",
+    pub blood_threads: u32 = 0u32,
+    pub critic: bool = false,
+    pub die_roll: bool = false,
+    pub die_roll_count: u64 = 16u64,
+    pub die_roll_cut: u64 = 10u64,
+    pub painter: str = "anthropic/claude-opus-5-5:xhigh",
+    pub critic_model: str = "anthropic/claude-opus-5-5:xhigh",
+    pub council: Vec<str> = [],
+    pub tools: str = "",
+    pub pi_black_path: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SittingRecord {
+    pub sitting: u64,
+    pub part: u64 = 1u64,
+    pub status: str,
+    pub start: str,
+    pub end: Option<str> = .None,
+    pub chunks_before: u64 = 0u64,
+    pub chunks_after: u64 = 0u64,
+    pub effects_before: u64 = 0u64,
+    pub effects_after: u64 = 0u64,
+    pub finished: bool = false,
+    pub critic_verdict: Option<str> = .None,
+    pub critic_count: u64 = 0u64,
+    pub open_passages_none: bool = false,
+    pub final_file: str = "",
+    pub sessions: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub enum RunnerDecision {
+    RunSitting { sitting: u64 },
+    ContinueSession { sitting: u64, part: u64, session: str },
+    Finished { sitting: u64, reason: str },
+    CrashLimitReached { stalled: u64, total: u64, reason: str },
+    WaitUsageLimit { sitting: u64, part: u64, session: Option<str> },
+}
+
+priv struct rn_ModelSpec {
+    provider: str,
+    model: str,
+    thinking: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct rn_SingleCriticJson {
+    args: Vec<str>,
+    dir: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct rn_CouncilMemberJson {
+    label: str,
+    args: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct rn_CouncilCriticJson {
+    args: Vec<str>,
+    dir: str,
+    council: Vec<rn_CouncilMemberJson>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct rn_OutcomeJson {
+    status: str,
+    reason: str,
+    error: Option<str> = .None,
+    finished_at: Option<i64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct rn_CheckReport {
+    studio: str,
+    source: str,
+    source_revision: str,
+    run_dir: str,
+    profile: str,
+    expected_box: Option<str>,
+    lane: str,
+    blood_threads: u32,
+    critic: bool,
+    die_roll: bool,
+    die_roll_count: u64,
+    die_roll_cut: u64,
+    painter: str,
+    critic_model: str,
+    council: Vec<str>,
+    tools: str,
+    pi_black_path: str,
+    chunks: u64,
+    effects: Option<u64>,
+    die_roll_opening: Option<str>,
+    first_sitting_message: str,
+    first_sitting_cmd: Vec<str>,
+    painter_critic: Option<str>,
+    max_crashes: u64,
+    max_total_crashes: u64,
+    limit_probe_s: u64,
+    limit_give_up_h: u64,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct rn_Sitting0Attempt {
+    sitting: u64,
+    attempt: u64,
+    message: str,
+    status: str,
+    error: Option<str> = .None,
+}
+
+// ---- Model specs, labels, tools, and PAINTER_CRITIC JSON ----
+
+priv fn rn_parse_model_spec(raw: str) -> rn_ModelSpec fails { AtelierError } {
+    let spec = raw.trim()
+    let slash = spec.find("/") catch { std.NotFound { .. } => fail err("invalid model spec '$spec': expected PROVIDER/MODEL:THINKING") }
+    let provider = spec[..slash].clone()
+    let rest = spec[slash + 1..].clone()
+    let colon: Option<u64> = .None
+    for k in 0..rest.len() {
+        let idx = rest.len() - 1 - k
+        if rest.byte(idx) == ':' {
+            colon = .Some(idx)
+            break
+        }
+    }
+    let .Some(cidx) = colon else {
+        fail err("invalid model spec '$spec': expected PROVIDER/MODEL:THINKING")
+    }
+    let model = rest[..cidx].clone()
+    let thinking = rest[cidx + 1..].clone()
+    if provider.is_empty() || model.is_empty() || thinking.is_empty() {
+        fail err("invalid model spec '$spec': expected PROVIDER/MODEL:THINKING")
+    }
+    rn_ModelSpec { provider, model, thinking }
+}
+
+priv fn rn_model_args(spec: rn_ModelSpec, pi_black_path: str) -> Vec<str> fails { AtelierError } {
+    let out: Vec<str> = []
+    if spec.provider == "anthropic" {
+        let bp = pi_black_path.trim()
+        if bp.is_empty() {
+            fail err("pi_black_path is required for anthropic provider (model '${spec.model}')")
+        }
+        out.push("-e")
+        out.push(bp)
+    }
+    out.push("--provider")
+    out.push(spec.provider.clone())
+    out.push("--model")
+    out.push(spec.model.clone())
+    out.push("--thinking")
+    out.push(spec.thinking.clone())
+    out
+}
+
+priv fn rn_capitalize(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b0 = s.byte(0)
+    if b0 >= 'a' && b0 <= 'z' {
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        out.push_byte(b0 - 32u8)
+        let i: u64 = 1
+        while i < s.len() {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+        out.to_str() catch { std.Malformed { .. } => s.clone() }
+    } else {
+        s.clone()
+    }
+}
+
+priv fn rn_is_digits_or_dot(s: str) -> bool {
+    if s.is_empty() { return false }
+    let has_digit = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { has_digit = true }
+        else if b != '.' { return false }
+    }
+    has_digit
+}
+
+/// Derives a concise human label for a council member from its model id:
+/// `claude-opus-5-6` -> `Opus 5.6`, `gpt-6.3-astra` -> `Astra 6.3`,
+/// `claude-fable-5-2` -> `Fable 5.2`, `claude-sonnet-5-6` -> `Sonnet 5.6`.
+priv fn rn_council_label(model: str) -> str {
+    let leaf = model.clone()
+    let last_slash: Option<u64> = .None
+    for k in 0..leaf.len() {
+        let idx = leaf.len() - 1 - k
+        if leaf.byte(idx) == '/' {
+            last_slash = .Some(idx)
+            break
+        }
+    }
+    if last_slash is .Some(i) {
+        leaf = leaf[i + 1..].clone()
+    }
+    if leaf.starts_with("claude-") {
+        let rest_str = leaf[7..].clone()
+        let parts = rest_str.split("-")
+        if parts.len() >= 2 {
+            let name = rn_capitalize(parts[0])
+            let ver: Vec<str> = []
+            let rest: Vec<str> = []
+            let i: u64 = 1
+            while i < parts.len() {
+                if rn_is_digits_or_dot(parts[i]) && rest.is_empty() {
+                    ver.push(parts[i].clone())
+                } else {
+                    rest.push(rn_capitalize(parts[i]))
+                }
+                i += 1
+            }
+            let out = name
+            if !ver.is_empty() {
+                out.push(" ")
+                out.push(std.text.join(ver, "."))
+            }
+            if !rest.is_empty() {
+                out.push(" ")
+                out.push(std.text.join(rest, " "))
+            }
+            return out
+        }
+    }
+    if leaf.starts_with("gpt-") {
+        let rest_str = leaf[4..].clone()
+        let parts = rest_str.split("-")
+        if parts.len() >= 2 && rn_is_digits_or_dot(parts[0]) {
+            let ver = parts[0].clone()
+            let names: Vec<str> = []
+            let i: u64 = 1
+            while i < parts.len() {
+                names.push(rn_capitalize(parts[i]))
+                i += 1
+            }
+            return "${std.text.join(names, " ")} $ver"
+        }
+    }
+    leaf
+}
+
+/// Resolves the painter's `--tools` list. Defaults strictly to the full 11-tool list
+/// (including `ask_critic`) when `critic == true`, and ensures `ask_critic` is never dropped.
+pub fn resolved_tools(cfg: RunnerConfig) -> str {
+    let raw = cfg.tools.trim()
+    if raw.is_empty() {
+        return if cfg.critic { CANONICAL_TOOLS } else { CANONICAL_TOOLS_NO_CRITIC }
+    }
+    if cfg.critic {
+        let has_ask = false
+        for tok in raw.split(",") {
+            if tok.trim() == "ask_critic" { has_ask = true }
+        }
+        if !has_ask {
+            return "$raw,ask_critic"
+        }
+    }
+    raw
+}
+
+/// Builds the exact `PAINTER_CRITIC` JSON string for a single critic or multi-member council,
+/// adding `-e <pi_black_path>` strictly on `anthropic` provider members.
+pub fn build_painter_critic_json(cfg: RunnerConfig) -> Option<str> fails { AtelierError } {
+    if !cfg.critic { return .None }
+    let critic_dir = std.path.join(cfg.run_dir, "critic")
+    if cfg.council.is_empty() {
+        let spec = rn_parse_model_spec(cfg.critic_model)?
+        let args = rn_model_args(spec, cfg.pi_black_path)?
+        return .Some(std.json.encode(rn_SingleCriticJson { args, dir: critic_dir }))
+    }
+    if cfg.council.len() < 2 || cfg.council.len() > 26 {
+        fail err("council must have between 2 and 26 critics (got ${cfg.council.len()})")
+    }
+    let members: Vec<rn_CouncilMemberJson> = []
+    let seen: Set<str> = Set.new()
+    for raw_entry in cfg.council {
+        let entry = raw_entry.trim()
+        let explicit_label: Option<str> = .None
+        let spec_str = entry.clone()
+        // Allow optional `Label=provider/model:thinking` syntax
+        let eq: Result<u64, std.NotFound> = try entry.find("=")
+        let slash: Result<u64, std.NotFound> = try entry.find("/")
+        if eq is .Ok(ei) {
+            let before_slash = match slash {
+                .Ok(si) => ei < si
+                .Err(_) => true
+            }
+            if before_slash {
+                explicit_label = .Some(entry[..ei].trim())
+                spec_str = entry[ei + 1..].trim()
+            }
+        }
+        let spec = rn_parse_model_spec(spec_str)?
+        let args = rn_model_args(spec, cfg.pi_black_path)?
+        let label = match explicit_label {
+            .Some(l) if !l.is_empty() => l
+            _ => rn_council_label(spec.model)
+        }
+        if seen.contains(label) {
+            let with_thinking = "$label (${spec.thinking})"
+            if seen.contains(with_thinking) {
+                fail err("duplicate council critic label '$label'")
+            }
+            label = with_thinking
+        }
+        let _ = seen.insert(label.clone())
+        members.push(rn_CouncilMemberJson { label, args })
+    }
+    let primary_args = if !cfg.critic_model.trim().is_empty() {
+        rn_model_args(rn_parse_model_spec(cfg.critic_model)?, cfg.pi_black_path)?
+    } else {
+        members[0].args.clone()
+    }
+    .Some(std.json.encode(rn_CouncilCriticJson { args: primary_args, dir: critic_dir, council: members }))
+}
+
+// ---- Pure Sitting Message Builder (CRITICAL ARCHITECTURAL INVARIANT) ----
+
+priv fn rn_md_quote(text: str) -> str {
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + lines.len() * 3)
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte('\n') }
+        let line = lines[i]
+        if line.is_empty() {
+            out.push_byte('>')
+        } else {
+            out.push_str("> ")
+            out.push_str(line)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn rn_record_added_painting(s: SittingRecord) -> bool {
+    if s.effects_after > s.effects_before { return true }
+    if s.effects_before == 0 && s.effects_after == 0 && s.chunks_after > s.chunks_before { return true }
+    false
+}
+
+priv fn rn_interrupted_notice(before_chunks: u64) -> str {
+    "\n\nThe previous sitting was interrupted. The easel now holds $before_chunks saved chunks. Check the end of `log` and the current canvas before repeating any action. Trust what is on the easel if your journal is behind. Pick up the most important open passage. If the painting already holds, take a whole-canvas look in normal color, record your reflections in your journal and call `finish_painting`."
+}
+
+/// Pure, unit-tested sitting opening message builder.
+/// Hard invariant: when `!is_continuation && (k == 1 || before_chunks == 0)`, if `die_roll_opening`
+/// is `.Some(opening)`, it MUST be non-empty and is ALWAYS prepended as `"$opening\n\n$painter_msg"`.
+pub fn build_sitting_message(
+    k: u64,
+    before_chunks: u64,
+    is_continuation: bool,
+    die_roll_opening: Option<str>,
+    prev: Option<SittingRecord>,
+    critic_notes: Option<str>,
+    open_passages: Option<str>,
+    painter_msg: str,
+    sitting_msg: str,
+    finishing_msg: str,
+    finishing_council_msg: str,
+    finishing_self_msg: str,
+) -> str fails { AtelierError } {
+    if is_continuation {
+        let msg = RUNNER_CONTINUE_MSG.clone()
+        if prev is .Some(p) {
+            if (p.status == "crashed" || p.status == "interrupted") && before_chunks > 0 {
+                msg.push(rn_interrupted_notice(before_chunks))
+            }
+        }
+        return msg
+    }
+
+    // Sitting 1 or unstarted canvas: always prepend non-empty die_roll_opening when present.
+    if k == 1 || before_chunks == 0 {
+        let msg = match die_roll_opening {
+            .Some(opening) => {
+                let clean = opening.trim()
+                if clean.is_empty() {
+                    fail err("die_roll_opening must be non-empty for sitting 1")
+                }
+                "$clean\n\n$painter_msg"
+            }
+            .None => painter_msg.clone()
+        }
+        return msg
+    }
+
+    // Later fresh sitting (`k > 1 && before_chunks > 0`).
+    let msg = ""
+    let is_critic_finish = false
+    let is_self_finish = false
+    if prev is .Some(p) {
+        let painted = rn_record_added_painting(p)
+        if p.status == "completed" && painted && p.critic_verdict == Option.Some("finished") {
+            msg = if p.critic_count >= 2 { finishing_council_msg.clone() } else { finishing_msg.clone() }
+            is_critic_finish = true
+        } else if p.status == "completed" && p.critic_verdict.is_none() && (p.open_passages_none || (!p.finished && !painted)) {
+            msg = finishing_self_msg.clone()
+            is_self_finish = true
+        } else {
+            msg = sitting_msg.clone()
+        }
+    } else {
+        msg = sitting_msg.clone()
+    }
+
+    if !is_critic_finish && !is_self_finish {
+        if open_passages is .Some(op) {
+            let trimmed = op.trim()
+            if !trimmed.is_empty() {
+                msg.push("\n\n## Passages you left open\n\n")
+                msg.push(rn_md_quote(trimmed))
+            }
+        }
+    }
+    if !is_self_finish {
+        if critic_notes is .Some(cn) {
+            let trimmed = cn.trim()
+            if !trimmed.is_empty() {
+                msg.push("\n\n## Critic's notes\n\n")
+                msg.push(rn_md_quote(trimmed))
+            }
+        }
+    }
+
+    if prev is .Some(p) {
+        if p.status == "crashed" || p.status == "interrupted" {
+            msg.push(rn_interrupted_notice(before_chunks))
+        }
+    }
+    msg
+}
+
+// ---- Pi Painter Argv Builder ----
+
+/// Builds the exact Pi CLI argv for a painter sitting.
+/// Order: `pi --print --no-extensions -e painter.ts -e compaction.ts --system-prompt system_prompt.md
+/// --tools <tools> --no-context-files --no-skills --no-prompt-templates --no-approve
+/// [-e pi-black.ts] --provider <p> --model <m> --thinking <t> [--session <s>] <message>`.
+pub fn build_pi_painter_argv(cfg: RunnerConfig, message: str, session_path: Option<str>) -> Vec<str> fails { AtelierError } {
+    if cfg.source.trim().is_empty() {
+        fail err("RunnerConfig.source must be non-empty")
+    }
+    let harness_dir = std.path.join(cfg.source, "harness/painter")
+    let spec = rn_parse_model_spec(cfg.painter)?
+    let model_args = rn_model_args(spec, cfg.pi_black_path)?
+    let tools = resolved_tools(cfg)
+
+    let argv: Vec<str> = [
+        "pi",
+        "--print",
+        "--no-extensions",
+        "-e",
+        std.path.join(harness_dir, "painter.ts"),
+        "-e",
+        std.path.join(harness_dir, "compaction.ts"),
+        "--system-prompt",
+        std.path.join(harness_dir, "system_prompt.md"),
+        "--tools",
+        tools,
+        "--no-context-files",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-approve",
+    ]
+    for a in model_args {
+        argv.push(a.clone())
+    }
+    if session_path is .Some(s) {
+        if !s.trim().is_empty() {
+            argv.push("--session")
+            argv.push(s.clone())
+        }
+    }
+    argv.push(message.clone())
+    argv
+}
+
+priv fn rn_build_probe_argv(cfg: RunnerConfig) -> Vec<str> fails { AtelierError } {
+    let spec = rn_parse_model_spec(cfg.painter)?
+    let model_args = rn_model_args(spec, cfg.pi_black_path)?
+    let argv: Vec<str> = [
+        "pi",
+        "--print",
+        "--no-session",
+        "--no-extensions",
+        "--no-tools",
+        "--no-context-files",
+        "--no-skills",
+        "--no-prompt-templates",
+    ]
+    for a in model_args {
+        argv.push(a.clone())
+    }
+    argv.push("Reply with the word ok.")
+    argv
+}
+
+// ---- Pure Sitting State Machine ----
+
+priv fn rn_crash_counts(sittings: [SittingRecord]) -> (u64, u64) {
+    let stalled: u64 = 0
+    let total: u64 = 0
+    for s in sittings {
+        let failed = s.status == "crashed"
+        if failed { total += 1 }
+        if s.effects_after > s.effects_before {
+            stalled = 0
+        } else if failed {
+            stalled += 1
+        }
+    }
+    (stalled, total)
+}
+
+/// Pure next-action decision for the multi-sitting loop.
+pub fn decide_next_action(sittings: [SittingRecord], max_crashes: u64, max_total_crashes: u64) -> RunnerDecision {
+    if sittings.is_empty() {
+        return .RunSitting { sitting: 1u64 }
+    }
+    let last = sittings[sittings.len() - 1]
+    if last.status == "completed" && last.finished {
+        return .Finished {
+            sitting: last.sitting,
+            reason: "the painter is done: sitting ${last.sitting} called finish_painting",
+        }
+    }
+    let (stalled, total) = rn_crash_counts(sittings)
+    if stalled >= max_crashes || total >= max_total_crashes {
+        return .CrashLimitReached {
+            stalled,
+            total,
+            reason: "NOT FINISHED: $stalled crashes without new marks (limit $max_crashes), $total in total (limit $max_total_crashes)",
+        }
+    }
+    let max_sitting: u64 = 0
+    for s in sittings {
+        if s.sitting > max_sitting { max_sitting = s.sitting }
+    }
+    if last.status == "limited" {
+        let sess: Option<str> = if !last.sessions.is_empty() {
+            .Some(last.sessions[last.sessions.len() - 1].clone())
+        } else {
+            .None
+        }
+        return .WaitUsageLimit { sitting: last.sitting, part: last.part + 1, session: sess }
+    }
+    if (last.status == "interrupted" || last.status == "running") && !last.sessions.is_empty() {
+        return .ContinueSession {
+            sitting: last.sitting,
+            part: last.part + 1,
+            session: last.sessions[last.sessions.len() - 1].clone(),
+        }
+    }
+    .RunSitting { sitting: max_sitting + 1 }
+}
+
+// ---- Config & Filesystem Helpers ----
+
+priv fn rn_default_pi_black() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "" }
+    else { std.path.join(home, ".pi/agent/git/github.com/aliceisjustplaying/pi-black/extensions/pi-black.ts") }
+}
+
+priv fn rn_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .File || st.kind is .Symlink } else { false }
+}
+
+priv fn rn_basename(path: str) -> str {
+    let p = path.clone()
+    while p.len() > 1 && p.ends_with("/") {
+        p = p[..p.len() - 1].clone()
+    }
+    for k in 0..p.len() {
+        let i = p.len() - 1 - k
+        if p.byte(i) == '/' { return p[i + 1..].clone() }
+    }
+    p
+}
+
+priv fn rn_val_opt_str(obj: std.json.Value, key: str, path: str) -> Option<str> fails { AtelierError } {
+    match obj.get_view(key) {
+        .None => .None
+        .Some(v) => {
+            if v.is_null() { return .None }
+            let .Some(s) = v.as_str() else { fail err("invalid config $path: field '$key' must be a string or null") }
+            .Some(s)
+        }
+    }
+}
+
+priv fn rn_val_opt_u64(obj: std.json.Value, key: str, path: str) -> Option<u64> fails { AtelierError } {
+    match obj.get_view(key) {
+        .None => .None
+        .Some(v) => {
+            if v.is_null() { return .None }
+            let .Some(n) = v.as_u64() else { fail err("invalid config $path: field '$key' must be a nonnegative integer") }
+            .Some(n)
+        }
+    }
+}
+
+priv fn rn_val_opt_bool(obj: std.json.Value, key: str, path: str) -> Option<bool> fails { AtelierError } {
+    match obj.get_view(key) {
+        .None => .None
+        .Some(v) => {
+            if v.is_null() { return .None }
+            let .Some(b) = v.as_bool() else { fail err("invalid config $path: field '$key' must be a boolean") }
+            .Some(b)
+        }
+    }
+}
+
+/// Loads `RunnerConfig` from JSON, accepting both `"run_dir"` and legacy `"run"`,
+/// handling nullable optional fields cleanly, and supplying safe defaults.
+pub fn load_runner_config(path: str) -> RunnerConfig needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    let text = read_text_or_fail(path)?
+    let root = std.json.Value.parse(text) catch { e => fail err("invalid config $path: ${e.format()}") }
+    if !root.is_object() {
+        fail err("invalid config $path: expected JSON object")
+    }
+    let .Some(studio_val) = rn_val_opt_str(root, "studio", path)? else { fail err("$path: missing required 'studio' field") }
+    let .Some(source_val) = rn_val_opt_str(root, "source", path)? else { fail err("$path: missing required 'source' field") }
+    let source_revision = rn_val_opt_str(root, "source_revision", path)? ?? ""
+    let run_dir = match rn_val_opt_str(root, "run_dir", path)? {
+        .Some(v) => v
+        .None => match rn_val_opt_str(root, "run", path)? {
+            .Some(v) => v
+            .None => fail err("$path: missing required 'run_dir' (or 'run') field")
+        }
+    }
+    let profile = rn_val_opt_str(root, "profile", path)? ?? "friedrich"
+    let expected_box = rn_val_opt_str(root, "expected_box", path)?
+    let lane = rn_val_opt_str(root, "lane", path)? ?? "OPUS"
+    let blood_threads_u64 = rn_val_opt_u64(root, "blood_threads", path)? ?? 0u64
+    let critic = rn_val_opt_bool(root, "critic", path)? ?? false
+    let die_roll = rn_val_opt_bool(root, "die_roll", path)? ?? false
+    let die_roll_count = rn_val_opt_u64(root, "die_roll_count", path)? ?? 16u64
+    let die_roll_cut = rn_val_opt_u64(root, "die_roll_cut", path)? ?? 10u64
+    let painter = rn_val_opt_str(root, "painter", path)? ?? "anthropic/claude-opus-5-5:xhigh"
+    let tools = rn_val_opt_str(root, "tools", path)? ?? ""
+    let pi_black_path = rn_val_opt_str(root, "pi_black_path", path)? ?? rn_default_pi_black()
+
+    let council: Vec<str> = []
+    if root.get_view("council") is .Some(cv) {
+        if !cv.is_null() {
+            if !cv.is_array() {
+                fail err("invalid config $path: 'council' must be an array")
+            }
+            for i in 0..cv.len() {
+                let el = cv.at(i) catch { _ => fail err("invalid council in $path") }
+                let .Some(item) = el.as_str() else { fail err("council entry must be a string in $path") }
+                council.push(item)
+            }
+        }
+    }
+    let critic_model = match rn_val_opt_str(root, "critic_model", path)? {
+        .Some(cm) => cm
+        .None => if council.is_empty() { "anthropic/claude-opus-5-5:xhigh" } else { "" }
+    }
+
+    RunnerConfig {
+        studio: studio_val,
+        source: source_val,
+        source_revision,
+        run_dir,
+        profile,
+        expected_box,
+        lane,
+        blood_threads: blood_threads_u64.to_u32(),
+        critic,
+        die_roll,
+        die_roll_count,
+        die_roll_cut,
+        painter,
+        critic_model,
+        council,
+        tools,
+        pi_black_path,
+    }
+}
+
+priv fn rn_read_painting_lua(studio: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(studio, "paintings/lua/painting.lua")
+    let r: Result<str, std.sys.IoError> = try { std.sys.Fs.read_text(path) catch { std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p }, std.Malformed { .. } => "" } }
+    match r {
+        .Ok(text) => text
+        .Err(_) => ""
+    }
+}
+
+priv fn rn_count_chunks(studio: str) -> u64 needs { std.sys.Fs } {
+    count_lua_chunks(rn_read_painting_lua(studio))
+}
+
+priv fn rn_count_painting_chunks(studio: str) -> u64 needs { std.sys.Fs } {
+    count_painting_chunks(rn_read_painting_lua(studio))
+}
+
+priv fn rn_count_effects(studio: str) -> Option<u64> needs { std.sys.Fs } {
+    count_painting_effects(studio)
+}
+
+priv fn rn_is_finished(studio: str) -> bool needs { std.sys.Fs } {
+    rn_is_file(std.path.join(studio, "out/easel/finished.json"))
+}
+
+priv fn rn_now_epoch_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn rn_pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn rn_format_utc_stamp() -> str needs { std.sys.Clock } {
+    let dt = std.time.utc(std.sys.Clock.wall())
+    "${dt.date.year}-${rn_pad2(dt.date.month.to_u64())}-${rn_pad2(dt.date.day.to_u64())} ${rn_pad2(dt.time.hour.to_u64())}:${rn_pad2(dt.time.minute.to_u64())}:${rn_pad2(dt.time.second.to_u64())}"
+}
+
+priv fn rn_log(run_dir: str, tag: str, msg: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let line = "${rn_format_utc_stamp()} $tag: $msg\n"
+    say(line)
+    let log_path = std.path.join(run_dir, "chains.log")
+    let fd_r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(log_path, .Append)
+    if move fd_r is .Ok(fd) {
+        let b = std.bytes.of_str(line)
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, b.view_of())
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn rn_write_json_pretty<T: std.Json>(path: str, val: T) needs { std.sys.Fs } fails { AtelierError } {
+    let raw = std.json.encode(val)
+    let pretty = std.json.format_pretty(raw) catch { e => fail err("format JSON for $path: ${e.format()}") }
+    write_text_atomic(path, "$pretty\n")?
+}
+
+// ---- Environment & Subprocess Execution ----
+
+priv fn rn_strip_env_key(k: str) -> bool {
+    k.starts_with("EASEL_") || k.starts_with("PAINTER_")
+}
+
+priv fn rn_build_child_env(extra: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let override_keys: Set<str> = Set.new()
+    for pair in extra {
+        let _ = override_keys.insert(pair.0.clone())
+    }
+    for e in std.sys.Env.vars_bytes() {
+        let k = e.key.to_str() catch { std.Malformed { .. } => continue }
+        let v = e.value.to_str() catch { std.Malformed { .. } => continue }
+        if rn_strip_env_key(k) || override_keys.contains(k) { continue }
+        entries.push("$k=$v")
+    }
+    for pair in extra {
+        entries.push("${pair.0}=${pair.1}")
+    }
+    entries
+}
+
+priv fn rn_exit_code(ex: std.sys.Exit) -> u8 {
+    match ex {
+        .Code { code } => code
+        .Signal { number } => (128u8 + (number & 127u8))
+        .Unknown => 1u8
+    }
+}
+
+priv fn rn_run_to_files(argv: [str], cwd: str, out_path: str, err_path: str, env_entries: Vec<str>) -> u8 needs { std.sys.Process } fails { AtelierError } {
+    if argv.is_empty() { fail err("empty command argv") }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        cmd.args.push(argv[i].clone())
+    }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env_entries.clone())
+    cmd.stdout = .File { path: out_path.clone(), append: false }
+    cmd.stderr = .File { path: err_path.clone(), append: false }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail io_err("run ${argv[0]}", e) }
+    rn_exit_code(out.status)
+}
+
+priv fn rn_run_capture(argv: [str], cwd: str, env_opt: Option<Vec<str>>, timeout_ns: u64) -> std.sys.Output needs { std.sys.Process } fails { AtelierError } {
+    if argv.is_empty() { fail err("empty command argv") }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        cmd.args.push(argv[i].clone())
+    }
+    cmd.cwd = cwd.clone()
+    cmd.env = env_opt.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_ns
+    std.sys.Process.run_status(cmd) catch { e => fail io_err("run ${argv[0]}", e) }
+}
+
+priv fn rn_open_easel(studio: str, run_dir: str, tag: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let easel_bin = std.path.join(studio, "bin/easel")
+    let studio_marker = std.path.join(studio, "bin/studio")
+    let painter_mode = false
+    if rn_is_file(studio_marker) {
+        let t: Result<str, AtelierError> = try read_text_or_fail(studio_marker)
+        if t is .Ok(s) {
+            if s.trim().starts_with("painter") { painter_mode = true }
+        }
+    }
+    let clean_env = rn_build_child_env([])
+    let open_args: Vec<str> = if painter_mode {
+        [easel_bin.clone(), "open"]
+    } else {
+        [easel_bin.clone(), "open", "painting"]
+    }
+    let r: Result<std.sys.Output, AtelierError> = try rn_run_capture(open_args.view_of(), studio, .Some(clean_env.clone()), 0u64)
+    if r is .Ok(out) {
+        if rn_exit_code(out.status) == 0 { return true }
+        if !painter_mode && out.stderr.contains("takes no name") {
+            let retry: Result<std.sys.Output, AtelierError> = try rn_run_capture([easel_bin, "open"], studio, .Some(clean_env), 0u64)
+            if retry is .Ok(out2) {
+                if rn_exit_code(out2.status) == 0 { return true }
+                rn_log(run_dir, tag, "EASEL OPEN FAILED: ${out2.stderr.trim()}")
+                return false
+            }
+        }
+        rn_log(run_dir, tag, "EASEL OPEN FAILED: ${out.stderr.trim()}")
+        return false
+    }
+    rn_log(run_dir, tag, "EASEL OPEN FAILED to spawn")
+    false
+}
+
+priv fn rn_close_easel(studio: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let easel_bin = std.path.join(studio, "bin/easel")
+    let clean_env = rn_build_child_env([])
+    let r: Result<std.sys.Output, AtelierError> = try rn_run_capture([easel_bin, "close"], studio, .Some(clean_env), 60_000_000_000u64)
+    match r {
+        .Err(e) => .Some("easel close failed: ${e.msg}")
+        .Ok(out) => {
+            if out.timed_out { return .Some("easel close timed out after 60 s") }
+            let code = rn_exit_code(out.status)
+            if code != 0 {
+                let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+                return .Some("easel close exited $code: $detail")
+            }
+            .None
+        }
+    }
+}
+
+// ---- Session Discovery, Critic Verdict & Journal Parsing ----
+
+priv fn rn_session_dir(studio: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let trimmed = studio.clone()
+    while trimmed.starts_with("/") { trimmed = trimmed[1..].clone() }
+    while trimmed.ends_with("/") { trimmed = trimmed[..trimmed.len() - 1].clone() }
+    let slug = "--${trimmed.replace("/", "-")}--"
+    std.path.join(std.path.join(home, ".pi/agent/sessions"), slug)
+}
+
+priv fn rn_list_jsonl(dir: str) -> Vec<(str, i64)> needs { std.sys.Fs } {
+    let out: Vec<(str, i64)> = []
+    let lr: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let .Ok(entries) = lr else { return out }
+    for e in entries {
+        if !e.name.ends_with(".jsonl") { continue }
+        let full = std.path.join(dir, e.name)
+        let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(full)
+        let mtime: i64 = if st_r is .Ok(st) { st.modified.ns } else { 0 }
+        out.push((full, mtime))
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.1, b.1) }
+    out
+}
+
+priv fn rn_session_error(files: [str]) -> Option<str> needs { std.sys.Fs } {
+    for k in 0..files.len() {
+        let path = files[files.len() - 1 - k]
+        let tr: Result<str, AtelierError> = try read_text_or_fail(path)
+        let .Ok(text) = tr else { continue }
+        let lines = text.lines()
+        for j in 0..lines.len() {
+            let line = lines[lines.len() - 1 - j].trim()
+            if line.is_empty() || !line.contains("\"assistant\"") { continue }
+            let lb = std.bytes.of_str(line)
+            let cur = std.json.Cursor.new(lb.view_of())
+            let msg_r: Result<Option<std.json.Cursor>, std.json.Bad> = try cur.opt_field("message")
+            let .Ok(.Some(msg)) = msg_r else { continue }
+            let role_r: Result<Option<str>, std.json.Bad> = try msg.opt_str("role")
+            if role_r != Result.Ok(Option.Some("assistant")) { continue }
+            let stop_r: Result<Option<str>, std.json.Bad> = try msg.opt_str("stopReason")
+            if stop_r == Result.Ok(Option.Some("error")) {
+                let err_r: Result<Option<str>, std.json.Bad> = try msg.opt_str("errorMessage")
+                let em = match err_r {
+                    .Ok(.Some(s)) if !s.is_empty() => s
+                    _ => "unknown provider error"
+                }
+                return .Some(em)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn rn_strip_md_punct(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != '*' && b != '_' && b != '`' { out.push_byte(b) }
+    }
+    let cleaned = (out.to_str() catch { std.Malformed { .. } => s.clone() }).trim()
+    while !cleaned.is_empty() {
+        let last = cleaned.byte(cleaned.len() - 1)
+        if last == '.' || last == '!' || last == '?' || last == ';' || last == ':' || last == ',' {
+            cleaned = cleaned[..cleaned.len() - 1].trim()
+        } else {
+            break
+        }
+    }
+    cleaned
+}
+
+priv fn rn_is_council_heading(line: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with("##") { return false }
+    let rest = t[2..].trim()
+    if !rest.starts_with("Critic") { return false }
+    let tail = rest[6..].trim()
+    tail.len() == 1 && tail.byte(0) >= 'A' && tail.byte(0) <= 'Z'
+}
+
+priv fn rn_parse_verdict_line(line: str) -> Option<str> {
+    let clean = rn_strip_md_punct(line)
+    let low = std.bytes.Bytes.with_capacity(clean.len())
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        low.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    let s = low.to_str() catch { std.Malformed { .. } => return .None }
+    if !s.starts_with("verdict") { return .None }
+    let rest = s[7..].trim()
+    if !rest.starts_with(":") { return .None }
+    let rhs = rest[1..].trim()
+    if rhs == "finished" { return .Some("finished") }
+    if rhs.starts_with("not") && rhs.ends_with("finished") {
+        let mid = rhs[3..rhs.len() - 8]
+        if !mid.is_empty() && mid.trim().is_empty() {
+            return .Some("not finished")
+        }
+    }
+    .None
+}
+
+priv fn rn_critic_verdict_and_count(studio: str, since_epoch_s: i64) -> (Option<str>, u64) needs { std.sys.Fs } {
+    if rn_is_file(std.path.join(studio, "out/easel/critic-visit.failed")) {
+        return (.None, 0u64)
+    }
+    let path = std.path.join(studio, "notes/critic.md")
+    let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    let .Ok(st) = st_r else { return (.None, 0u64) }
+    if st.modified.ns / 1_000_000_000 < since_epoch_s {
+        return (.None, 0u64)
+    }
+    let tr: Result<str, AtelierError> = try read_text_or_fail(path)
+    let .Ok(text) = tr else { return (.None, 0u64) }
+    let body = if text.starts_with(rn_CRITIC_SITTING_HEADER) {
+        text[rn_CRITIC_SITTING_HEADER.len()..].clone()
+    } else if text.starts_with(rn_CRITIC_ASKED_HEADER) {
+        text[rn_CRITIC_ASKED_HEADER.len()..].clone()
+    } else {
+        return (.None, 0u64)
+    }
+
+    let lines = body.lines()
+    let has_council = false
+    for l in lines {
+        if rn_is_council_heading(l) { has_council = true; break }
+    }
+    let sections: Vec<Vec<str>> = []
+    if has_council {
+        let in_sec = false
+        for l in lines {
+            if rn_is_council_heading(l) {
+                sections.push([])
+                in_sec = true
+            } else if in_sec {
+                sections[sections.len() - 1].push(l.clone())
+            }
+        }
+    } else {
+        sections.push(lines)
+    }
+    if sections.is_empty() { return (.None, 0u64) }
+
+    let all_finished = true
+    let any_not_finished = false
+    for sec in sections {
+        let first = ""
+        for l in sec {
+            if !l.trim().is_empty() { first = l.clone(); break }
+        }
+        match rn_parse_verdict_line(first) {
+            .Some("finished") => {}
+            .Some("not finished") => { all_finished = false; any_not_finished = true }
+            _ => { all_finished = false }
+        }
+    }
+    let count = sections.len()
+    if all_finished { (.Some("finished"), count) }
+    else if any_not_finished { (.Some("not finished"), count) }
+    else { (.None, count) }
+}
+
+priv fn rn_strip_journal_stamp(line: str) -> (bool, str) {
+    if !line.starts_with("- day ") { return (false, line.clone()) }
+    let p: u64 = 6
+    let d_start = p
+    while p < line.len() && line.byte(p) >= '0' && line.byte(p) <= '9' { p += 1 }
+    if p == d_start || p + 8 > line.len() { return (false, line.clone()) }
+    if line.byte(p) != ',' || line.byte(p + 1) != ' ' { return (false, line.clone()) }
+    if line.byte(p + 4) != ':' || line.byte(p + 7) != ':' { return (false, line.clone()) }
+    let q = p + 8
+    if q < line.len() && line.byte(q) == ' ' { q += 1 }
+    (true, line[q..].clone())
+}
+
+priv fn rn_open_passages_rest(line: str) -> Option<str> {
+    let (_, stripped) = rn_strip_journal_stamp(line)
+    let p: u64 = 0
+    while p < stripped.len() {
+        let b = stripped.byte(p)
+        if b == '#' || b == '*' || b == '_' || b == ' ' || b == '\t' { p += 1 } else { break }
+    }
+    let rest = stripped[p..].clone()
+    let low = std.bytes.Bytes.with_capacity(rest.len())
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        low.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    let lower = low.to_str() catch { std.Malformed { .. } => return .None }
+    if !lower.starts_with("open passages") { return .None }
+    let q: u64 = 13
+    while q < rest.len() {
+        let b = rest.byte(q)
+        if b == ' ' || b == '\t' || b == '*' || b == '_' { q += 1 } else { break }
+    }
+    if q >= rest.len() || rest.byte(q) != ':' { return .None }
+    .Some(rest[q + 1..].clone())
+}
+
+priv fn rn_is_none_word(s: str) -> bool {
+    let clean = rn_strip_md_punct(s)
+    clean == "none" || clean == "None" || clean == "NONE"
+}
+
+priv fn rn_journal_open_passages_none(studio: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(studio, "notes/journal.md")
+    let tr: Result<str, AtelierError> = try read_text_or_fail(path)
+    let .Ok(text) = tr else { return false }
+    let lines = text.lines()
+    let last_idx: Option<u64> = .None
+    let last_rest = ""
+    for i in 0..lines.len() {
+        if rn_open_passages_rest(lines[i]) is .Some(r) {
+            last_idx = .Some(i)
+            last_rest = r
+        }
+    }
+    let .Some(idx) = last_idx else { return false }
+    if rn_is_none_word(last_rest) { return true }
+    if !rn_strip_md_punct(last_rest).is_empty() { return false }
+    let j = idx + 1
+    while j < lines.len() {
+        let (stamped, _) = rn_strip_journal_stamp(lines[j])
+        if stamped { break }
+        if !lines[j].trim().is_empty() {
+            return rn_is_none_word(lines[j])
+        }
+        j += 1
+    }
+    false
+}
+
+// ---- Stage 0 Concepts & Die Roll (via die_roll.blood) ----
+
+priv fn rn_move_file(src: str, dst: str) needs { std.sys.Fs } fails { AtelierError } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.rename(src, dst)
+    if r.is_ok() { return }
+    let data = std.sys.Fs.read(src) catch { e => fail io_err("read $src", e) }
+    write_atomic(dst, data.view_of(), 0o644)?
+    std.sys.Fs.remove(src) catch { e => fail io_err("remove $src", e) }
+}
+
+priv fn rn_run_stage0(studio: str, source: str, run_dir: str, model_spec: str, pi_black_path: str, count: u64, cut: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { AtelierError } {
+    if count < 1 || cut >= count {
+        fail err("stage0 requires count >= 1 and 0 <= cut < count (got count=$count, cut=$cut)")
+    }
+    let record_path = std.path.join(run_dir, "die_roll.json")
+    if rn_is_file(record_path) {
+        let rec = load_validated_die_roll(record_path, count, cut)?
+        return format_die_roll_opening(rec)
+    }
+    if rn_count_chunks(studio) > 0 {
+        fail err("sitting 0 requires a pristine painting")
+    }
+    std.sys.Fs.make_dir_all(run_dir) catch { e => fail io_err("mkdir $run_dir", e) }
+
+    let log_a = std.path.join(studio, "paintings/lua/painting.lua")
+    let log_b = std.path.join(studio, "out/easel/painting/committed.lua")
+    let before_a: Option<Vec<u8>> = (try std.sys.Fs.read(log_a)).ok()
+    let before_b: Option<Vec<u8>> = (try std.sys.Fs.read(log_b)).ok()
+
+    let state_path = std.path.join(run_dir, "sitting_0.json")
+    let attempts: Vec<rn_Sitting0Attempt> = if rn_is_file(state_path) {
+        let txt = read_text_or_fail(state_path)?
+        std.json.decode<Vec<rn_Sitting0Attempt>>(txt) catch { e => fail err("invalid $state_path: ${e.format()}") }
+    } else {
+        []
+    }
+    if !attempts.is_empty() && attempts[attempts.len() - 1].status != "invalid" {
+        fail err("sitting 0 was interrupted or failed; refusing to guess or roll again")
+    }
+
+    let spec = rn_parse_model_spec(model_spec)?
+    let model_args = rn_model_args(spec, pi_black_path)?
+    let harness_dir = std.path.join(source, "harness/painter")
+    let retry_msg = die_roll_retry_msg(count)
+
+    let attempt_idx = attempts.len()
+    while attempt_idx < 2 {
+        let msg = if attempt_idx == 0 { SITTING_ZERO_MSG } else { retry_msg.clone() }
+        attempts.push(rn_Sitting0Attempt { sitting: 0u64, attempt: attempt_idx + 1, message: msg.clone(), status: "running", error: .None })
+        rn_write_json_pretty(state_path, attempts)?
+
+        let argv: Vec<str> = [
+            "pi", "--print", "--no-extensions",
+            "-e", std.path.join(harness_dir, "concepts.ts"),
+            "-e", std.path.join(harness_dir, "compaction.ts"),
+            "--system-prompt", std.path.join(harness_dir, "system_prompt.md"),
+            "--tools", "read,write_concepts",
+            "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-approve",
+        ]
+        for a in model_args { argv.push(a.clone()) }
+        argv.push(msg)
+
+        let child_env = rn_build_child_env([("PAINTER_CRITIC", "")])
+        let out_file = std.path.join(run_dir, "sitting_0_${attempt_idx + 1}.out")
+        let err_file = std.path.join(run_dir, "sitting_0_${attempt_idx + 1}.err")
+        let rc = rn_run_to_files(argv.view_of(), studio, out_file, err_file, child_env)?
+
+        let after_a: Option<Vec<u8>> = (try std.sys.Fs.read(log_a)).ok()
+        let after_b: Option<Vec<u8>> = (try std.sys.Fs.read(log_b)).ok()
+        if before_a != after_a || before_b != after_b {
+            attempts[attempts.len() - 1].status = "marked"
+            rn_write_json_pretty(state_path, attempts)?
+            fail err("SITTING 0 CHANGED THE PAINTING; nothing was cleaned up")
+        }
+        if rc != 0 {
+            attempts[attempts.len() - 1].status = "failed"
+            rn_write_json_pretty(state_path, attempts)?
+            fail err("sitting 0 exited $rc; see $err_file")
+        }
+        let concepts_path = std.path.join(studio, "notes/concepts.md")
+        let parsed: Result<Vec<Concept>, AtelierError> = try {
+            let txt = read_text_or_fail(concepts_path)?
+            parse_concepts(txt, count)?
+        }
+        match parsed {
+            .Err(e) => {
+                attempts[attempts.len() - 1].status = "invalid"
+                attempts[attempts.len() - 1].error = .Some(e.msg.clone())
+                rn_write_json_pretty(state_path, attempts)?
+                attempt_idx += 1
+            }
+            .Ok(concepts) => {
+                let rec = roll_concepts(concepts, cut)?
+                rn_write_json_pretty(record_path, rec)?
+                if rn_is_file(concepts_path) {
+                    rn_move_file(concepts_path, std.path.join(run_dir, "concepts.md"))?
+                }
+                attempts[attempts.len() - 1].status = "completed"
+                rn_write_json_pretty(state_path, attempts)?
+                return format_die_roll_opening(rec)
+            }
+        }
+    }
+    fail err("notes/concepts.md did not parse after two sitting-0 attempts; no die was rolled")
+}
+
+// ---- Probe & Limit Waiting ----
+
+priv fn rn_has_ok_word(s: str) -> bool {
+    let lower = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        lower.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    let t = lower.to_str() catch { std.Malformed { .. } => return false }
+    let i: u64 = 0
+    while i + 2 <= t.len() {
+        let before_ok = i == 0 || !((t.byte(i - 1) >= 'a' && t.byte(i - 1) <= 'z') || (t.byte(i - 1) >= '0' && t.byte(i - 1) <= '9') || t.byte(i - 1) == '_')
+        if before_ok && t.byte(i) == 'o' && t.byte(i + 1) == 'k' {
+            let end = i + 2
+            if end + 2 <= t.len() && t.byte(end) == 'a' && t.byte(end + 1) == 'y' {
+                end += 2
+            }
+            let after_ok = end >= t.len() || !((t.byte(end) >= 'a' && t.byte(end) <= 'z') || (t.byte(end) >= '0' && t.byte(end) <= '9') || t.byte(end) == '_')
+            if after_ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn rn_wait_out_limit(cfg: RunnerConfig, tag: str, limit_text: str, ended_epoch_s: i64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AtelierError } {
+    let t0 = rn_now_epoch_s()
+    let wait_s = first_probe_wait_s(limit_text, ended_epoch_s, t0, rn_LIMIT_PROBE_S)
+    let give_up_s = (rn_LIMIT_GIVE_UP_H * 3600).to_i64()
+    let probe_argv = rn_build_probe_argv(cfg)?
+    let probe_dir = std.path.join(cfg.run_dir, "probe")
+    let attempt: u64 = 0
+    loop {
+        let now = rn_now_epoch_s()
+        if (now + wait_s.to_i64()) - t0 > give_up_s {
+            rn_log(cfg.run_dir, tag, "usage limit has not lifted in ${rn_LIMIT_GIVE_UP_H}h ($attempt probes); painter stops (rerun to continue)")
+            return false
+        }
+        rn_log(cfg.run_dir, tag, "usage limit; probing provider again in ${wait_s / 60} min (not a crash)")
+        if wait_s > 0 {
+            std.sys.Clock.sleep(std.time.seconds(wait_s.to_i64()))
+        }
+        std.sys.Fs.make_dir_all(probe_dir) catch { e => fail io_err("mkdir $probe_dir", e) }
+        attempt += 1
+        let env = rn_build_child_env([])
+        let pr_r: Result<std.sys.Output, AtelierError> = try rn_run_capture(probe_argv.view_of(), probe_dir, .Some(env), 600_000_000_000u64)
+        let pr = match pr_r {
+            .Ok(o) => o
+            .Err(e) => {
+                rn_log(cfg.run_dir, tag, "probe error (attempt $attempt): ${e.msg}; retrying in ${rn_LIMIT_PROBE_S / 60} min")
+                wait_s = rn_LIMIT_PROBE_S
+                continue
+            }
+        }
+        if pr.timed_out {
+            rn_log(cfg.run_dir, tag, "probe timed out (attempt $attempt); retrying in ${rn_LIMIT_PROBE_S / 60} min")
+            wait_s = rn_LIMIT_PROBE_S
+            continue
+        }
+        let combined = "${pr.stdout}${pr.stderr}"
+        if is_usage_limit(combined) {
+            rn_log(cfg.run_dir, tag, "still usage-limited (attempt $attempt)")
+            wait_s = match limit_reset_wait_s(combined, rn_now_epoch_s()) {
+                .Some(r) => r + 60
+                .None => rn_LIMIT_PROBE_S
+            }
+            continue
+        }
+        let code = rn_exit_code(pr.status)
+        if code == 0 && rn_has_ok_word(pr.stdout) {
+            rn_log(cfg.run_dir, tag, "provider available again (attempt $attempt)")
+            return true
+        }
+        if permanent_provider_error_reason(combined) is .Some(why) {
+            rn_log(cfg.run_dir, tag, "PROBE FATAL (attempt $attempt): $why; waiting won't fix it")
+            return false
+        }
+        rn_log(cfg.run_dir, tag, "probe failed (attempt $attempt, exit $code); retrying in ${rn_LIMIT_PROBE_S / 60} min")
+        wait_s = rn_LIMIT_PROBE_S
+    }
+}
+
+priv fn rn_crash_wait_s(stalled: u64, err_text: str) -> u64 {
+    let idx = if stalled == 0 { 0u64 } else if stalled > 6 { 5u64 } else { stalled - 1 }
+    let base = rn_CRASH_WAITS[idx]
+    let hint = retry_hint_s(err_text)
+    let hinted = if hint > 0 { hint + 15 } else { 0u64 }
+    if hinted > base { hinted } else { base }
+}
+
+// ---- Studios Ownership Check ----
+
+priv fn rn_check_and_record_studio(run_dir: str, studio_key: str, studio_name: str) needs { std.sys.Fs } fails { AtelierError } {
+    let mapping_path = std.path.join(run_dir, "studios.json")
+    if rn_is_file(mapping_path) {
+        let text = read_text_or_fail(mapping_path)?
+        let b = std.bytes.of_str(text)
+        let cur = std.json.Cursor.new(b.view_of())
+        let iter = cur
+        let found_mine = false
+        let count: u64 = 0
+        loop {
+            let nf = iter.next_field() catch { e => fail err("invalid $mapping_path: ${e.format()}") }
+            let .Some(field) = nf else { break }
+            let v = field.value.as_str() catch { e => fail err("invalid value in $mapping_path: ${e.format()}") }
+            count += 1
+            if field.key_eq(studio_key) {
+                if v != studio_name {
+                    fail err("run belongs to another studio: $mapping_path maps $studio_key -> $v (expected $studio_name)")
+                }
+                found_mine = true
+            }
+        }
+        if !found_mine && count > 0 {
+            fail err("run belongs to another studio: $mapping_path does not contain key $studio_key")
+        }
+        if found_mine { return }
+    }
+    let k_enc = std.json.encode(studio_key)
+    let v_enc = std.json.encode(studio_name)
+    write_text_atomic(mapping_path, "{\n  $k_enc: $v_enc\n}\n")?
+}
+
+// ---- Main Painting Loop & Pre-flight Check ----
+
+/// Verifies studio/config pre-flight invariants and either prints full structured `--check`
+/// JSON (including the ACTUAL assembled `first_sitting_message` and `first_sitting_cmd`) or
+/// executes the resumable multi-sitting painting loop.
+pub fn run_painting_loop(cfg0: RunnerConfig, check_only: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AtelierError } {
+    let cfg = cfg0.clone()
+    if cfg.lane.trim().is_empty() { cfg.lane = "OPUS" }
+    if cfg.pi_black_path.trim().is_empty() { cfg.pi_black_path = rn_default_pi_black() }
+
+    // Pre-flight verification (non-mutating; identical for --check and live run)
+    let easel_bin = std.path.join(cfg.studio, "bin/easel")
+    if !rn_is_file(easel_bin) {
+        fail err("studio is missing bin/easel: $easel_bin")
+    }
+    let brief_path = std.path.join(cfg.studio, "BRIEF.md")
+    if !rn_is_file(brief_path) {
+        fail err("studio is missing BRIEF.md: $brief_path")
+    }
+    if cfg.expected_box is .Some(want_box) {
+        let box_path = std.path.join(cfg.studio, "bin/box")
+        let actual_box = read_text_or_fail(box_path)?.trim()
+        if actual_box != want_box {
+            fail err("expected studio box '$want_box' in $box_path, found '$actual_box'")
+        }
+    }
+    if !cfg.source_revision.trim().is_empty() {
+        let git_out = rn_run_capture(["git", "-C", cfg.source.clone(), "rev-parse", "HEAD"], cfg.source, .None, 30_000_000_000u64)?
+        if rn_exit_code(git_out.status) != 0 {
+            fail err("failed to verify source revision in ${cfg.source}: ${git_out.stderr.trim()}")
+        }
+        let head = git_out.stdout.trim()
+        if head != cfg.source_revision.trim() {
+            fail err("prepared source revision changed: expected ${cfg.source_revision.trim()}, HEAD is $head")
+        }
+    }
+
+    let tools = resolved_tools(cfg)
+    let critic_json = build_painter_critic_json(cfg)?
+
+    let die_roll_path = std.path.join(cfg.run_dir, "die_roll.json")
+    let die_roll_opening: Option<str> = if cfg.die_roll {
+        if rn_is_file(die_roll_path) {
+            let rec = load_validated_die_roll(die_roll_path, cfg.die_roll_count, cfg.die_roll_cut)?
+            .Some(format_die_roll_opening(rec))
+        } else if check_only {
+            fail err("die_roll is enabled but $die_roll_path is missing (run atelier stage0 first)")
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    if check_only {
+        let first_msg = build_sitting_message(
+            1u64, 0u64, false, die_roll_opening.clone(), .None, .None, .None,
+            PAINTER_MSG_V6A, SITTING_MSG_V6A, FINISHING_MSG_V6A, FINISHING_MSG_COUNCIL_V6A, FINISHING_MSG_SELF_V6A,
+        )?
+        let first_cmd = build_pi_painter_argv(cfg, first_msg, .None)?
+        let report = rn_CheckReport {
+            studio: cfg.studio.clone(),
+            source: cfg.source.clone(),
+            source_revision: cfg.source_revision.clone(),
+            run_dir: cfg.run_dir.clone(),
+            profile: cfg.profile.clone(),
+            expected_box: cfg.expected_box.clone(),
+            lane: cfg.lane.clone(),
+            blood_threads: cfg.blood_threads,
+            critic: cfg.critic,
+            die_roll: cfg.die_roll,
+            die_roll_count: cfg.die_roll_count,
+            die_roll_cut: cfg.die_roll_cut,
+            painter: cfg.painter.clone(),
+            critic_model: cfg.critic_model.clone(),
+            council: cfg.council.clone(),
+            tools,
+            pi_black_path: cfg.pi_black_path.clone(),
+            chunks: rn_count_chunks(cfg.studio),
+            effects: rn_count_effects(cfg.studio),
+            die_roll_opening,
+            first_sitting_message: first_msg,
+            first_sitting_cmd: first_cmd,
+            painter_critic: critic_json,
+            max_crashes: RUNNER_MAX_CRASHES,
+            max_total_crashes: RUNNER_MAX_TOTAL_CRASHES,
+            limit_probe_s: rn_LIMIT_PROBE_S,
+            limit_give_up_h: rn_LIMIT_GIVE_UP_H,
+        }
+        let raw = std.json.encode(report)
+        let pretty = std.json.format_pretty(raw) catch { e => fail err("format check JSON: ${e.format()}") }
+        say("$pretty\n")
+        return 0u8
+    }
+
+    // Live execution: create run directories and acquire exclusive non-blocking flock.
+    let lane_dir = std.path.join(cfg.run_dir, cfg.lane)
+    std.sys.Fs.make_dir_all(lane_dir) catch { e => fail io_err("mkdir $lane_dir", e) }
+    let lock_path = std.path.join(cfg.run_dir, "runner.lock")
+    let lock_fd = std.sys.Fs.open(lock_path, .ReadWriteCreate) catch { e => fail io_err("open $lock_path", e) }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking) catch { e => {
+        if e.kind is .WouldBlock {
+            fail err("another runner already holds $lock_path")
+        }
+        fail io_err("flock $lock_path", e)
+    } }
+
+    let tag = "${cfg.lane}1"
+    rn_check_and_record_studio(cfg.run_dir, tag, rn_basename(cfg.studio))?
+
+    // Run Stage 0 automatically if die_roll is enabled and die_roll.json is not yet present.
+    if cfg.die_roll && die_roll_opening.is_none() {
+        die_roll_opening = .Some(rn_run_stage0(
+            cfg.studio, cfg.source, cfg.run_dir, cfg.painter, cfg.pi_black_path,
+            cfg.die_roll_count, cfg.die_roll_cut,
+        )?)
+    }
+
+    let sittings_path = std.path.join(lane_dir, "p1_sittings.json")
+    let outcome_path = std.path.join(lane_dir, "p1_outcome.json")
+    if rn_is_file(outcome_path) {
+        let prev_txt = read_text_or_fail(outcome_path)?
+        let prev_r: Result<rn_OutcomeJson, std.json.Bad> = try std.json.decode<rn_OutcomeJson>(prev_txt)
+        if prev_r is .Ok(prev_out) {
+            if prev_out.status == "finished" { return 0u8 }
+        }
+    }
+
+    let sittings: Vec<SittingRecord> = if rn_is_file(sittings_path) {
+        let txt = read_text_or_fail(sittings_path)?
+        std.json.decode<Vec<SittingRecord>>(txt) catch { e => fail err("invalid $sittings_path: ${e.format()}") }
+    } else {
+        []
+    }
+
+    // Reconcile any sitting left in "running" state by a killed runner.
+    let reconciled = false
+    for s in mut sittings {
+        if s.status == "running" {
+            s.status = "interrupted"
+            s.chunks_after = rn_count_chunks(cfg.studio)
+            s.effects_after = rn_count_effects(cfg.studio) ?? s.effects_before
+            s.end = .Some(rn_format_utc_stamp())
+            if s.sessions.is_empty() {
+                let found = rn_list_jsonl(rn_session_dir(cfg.studio))
+                if !found.is_empty() {
+                    s.sessions.push(found[found.len() - 1].0.clone())
+                }
+            }
+            reconciled = true
+        }
+    }
+    if reconciled {
+        rn_write_json_pretty(sittings_path, sittings)?
+    }
+
+    let last_error_text = ""
+    let last_ended_epoch_s = rn_now_epoch_s()
+    let painter_finished = false
+    let why_done = ""
+
+    loop {
+        let decision = decide_next_action(sittings.view_of(), RUNNER_MAX_CRASHES, RUNNER_MAX_TOTAL_CRASHES)
+        let k: u64 = 1u64
+        let part: u64 = 1u64
+        let is_cont = false
+        let cont_session: Option<str> = .None
+
+        match decision {
+            .Finished { reason, .. } => {
+                painter_finished = true
+                why_done = reason
+                rn_log(cfg.run_dir, tag, why_done)
+                break
+            }
+            .CrashLimitReached { reason, .. } => {
+                painter_finished = false
+                why_done = reason
+                rn_log(cfg.run_dir, tag, why_done)
+                break
+            }
+            .WaitUsageLimit { sitting, part: p, session } => {
+                if !rn_wait_out_limit(cfg, tag, last_error_text, last_ended_epoch_s)? {
+                    return 1u8
+                }
+                if session is .Some(sp) {
+                    k = sitting
+                    part = p
+                    is_cont = true
+                    cont_session = .Some(sp)
+                } else {
+                    let max_s: u64 = 0
+                    for s in sittings { if s.sitting > max_s { max_s = s.sitting } }
+                    k = max_s + 1
+                }
+            }
+            .ContinueSession { sitting, part: p, session } => {
+                k = sitting
+                part = p
+                is_cont = true
+                cont_session = .Some(session)
+            }
+            .RunSitting { sitting } => {
+                if !sittings.is_empty() && sittings[sittings.len() - 1].status == "crashed" {
+                    let (stalled, _) = rn_crash_counts(sittings.view_of())
+                    let wait_s = rn_crash_wait_s(stalled, last_error_text)
+                    rn_log(cfg.run_dir, tag, "waiting ${wait_s}s after crash before sitting $sitting")
+                    std.sys.Clock.sleep(std.time.seconds(wait_s.to_i64()))
+                }
+                k = sitting
+            }
+        }
+
+        if !rn_open_easel(cfg.studio, cfg.run_dir, tag) {
+            return 1u8
+        }
+
+        let before_chunks = rn_count_chunks(cfg.studio)
+        let before_effects = rn_count_effects(cfg.studio) ?? rn_count_painting_chunks(cfg.studio)
+        let prev_opt: Option<SittingRecord> = if !sittings.is_empty() {
+            .Some(sittings[sittings.len() - 1].clone())
+        } else {
+            .None
+        }
+
+        let rec_chunks_before = before_chunks
+        let rec_effects_before = before_effects
+        let sitting_painted = false
+        if is_cont {
+            if prev_opt is .Some(prev_rec) {
+                rec_chunks_before = prev_rec.chunks_before
+                rec_effects_before = prev_rec.effects_before
+                sitting_painted = before_effects > prev_rec.effects_before
+                    || (prev_rec.effects_before == 0 && before_effects == 0 && before_chunks > prev_rec.chunks_before)
+            }
+        }
+
+        // Write `.painter-run` pointer atomically for inbox delivery (`tell-painter`).
+        write_text_atomic(std.path.join(cfg.studio, ".painter-run"), "$lane_dir\n")?
+
+        let msg = build_sitting_message(
+            k, before_chunks, is_cont, die_roll_opening.clone(), prev_opt, .None, .None,
+            PAINTER_MSG_V6A, SITTING_MSG_V6A, FINISHING_MSG_V6A, FINISHING_MSG_COUNCIL_V6A, FINISHING_MSG_SELF_V6A,
+        )?
+        let argv = build_pi_painter_argv(cfg, msg, cont_session.clone())?
+
+        let extra_env: Vec<(str, str)> = [
+            ("PAINTER_INBOX_DIR", lane_dir.clone()),
+            ("PAINTER_INBOX_SITTING", "$k"),
+        ]
+        if cfg.blood_threads > 0 {
+            extra_env.push(("BLOOD_THREADS", "${cfg.blood_threads}"))
+        }
+        if critic_json is .Some(cj) {
+            extra_env.push(("PAINTER_CRITIC", cj.clone()))
+        }
+        if !is_cont && k > 1 && before_chunks > 0 {
+            extra_env.push(("PAINTER_SITTING_RECOVERY", "1"))
+            extra_env.push(("PAINTER_OPEN_PASSAGES", "1"))
+        }
+        if sitting_painted {
+            extra_env.push(("PAINTER_SITTING_PAINTED", "1"))
+        }
+        let child_env = rn_build_child_env(extra_env.view_of())
+
+        let stem = if part > 1 { "p1_s${k}_part${part}" } else { "p1_s$k" }
+        let final_file = std.path.join(lane_dir, "${stem}_final.txt")
+        let err_file = std.path.join(lane_dir, "${stem}_err.txt")
+
+        let sess_dir = rn_session_dir(cfg.studio)
+        let known_set: Set<str> = Set.new()
+        for entry in rn_list_jsonl(sess_dir) {
+            let _ = known_set.insert(entry.0.clone())
+        }
+
+        let start_stamp = rn_format_utc_stamp()
+        let t0 = rn_now_epoch_s()
+        sittings.push(SittingRecord {
+            sitting: k,
+            part,
+            status: "running",
+            start: start_stamp,
+            end: .None,
+            chunks_before: rec_chunks_before,
+            chunks_after: before_chunks,
+            effects_before: rec_effects_before,
+            effects_after: before_effects,
+            finished: false,
+            critic_verdict: .None,
+            critic_count: 0u64,
+            open_passages_none: false,
+            final_file: final_file.clone(),
+            sessions: [],
+        })
+        rn_write_json_pretty(sittings_path, sittings)?
+        rn_log(cfg.run_dir, tag, "sitting $k (part $part, chunks=$before_chunks, effects=$before_effects)")
+
+        let rc = rn_run_to_files(argv.view_of(), cfg.studio, final_file, err_file, child_env)?
+
+        let new_sessions: Vec<str> = []
+        if cont_session is .Some(cs) {
+            new_sessions.push(cs)
+        }
+        for entry in rn_list_jsonl(sess_dir) {
+            if !known_set.contains(entry.0) && !new_sessions.contains(entry.0) {
+                new_sessions.push(entry.0.clone())
+            }
+        }
+
+        let api_err = rn_session_error(new_sessions.view_of())
+        let err_text = read_text_or_fail(err_file) catch { _ => "" }
+        let crashed = rc != 0 || api_err.is_some()
+        let why = match api_err {
+            .Some(e) => e
+            .None => if !err_text.trim().is_empty() { err_text.trim() } else { "exit $rc" }
+        }
+        let limited = crashed && is_usage_limit("$why\n$err_text")
+        last_error_text = "$why\n$err_text"
+        last_ended_epoch_s = rn_now_epoch_s()
+
+        let status = if limited { "limited" } else if crashed { "crashed" } else { "completed" }
+        let after_chunks = rn_count_chunks(cfg.studio)
+        let after_effects = rn_count_effects(cfg.studio) ?? rn_count_painting_chunks(cfg.studio)
+        let finished_now = status == "completed" && rn_is_finished(cfg.studio)
+        let (verdict, c_count) = if status == "completed" {
+            rn_critic_verdict_and_count(cfg.studio, t0)
+        } else {
+            (Option<str>.None, 0u64)
+        }
+        let op_none = status == "completed" && rn_journal_open_passages_none(cfg.studio)
+
+        let idx = sittings.len() - 1
+        sittings[idx].status = status.clone()
+        sittings[idx].end = .Some(rn_format_utc_stamp())
+        sittings[idx].chunks_after = after_chunks
+        sittings[idx].effects_after = after_effects
+        sittings[idx].finished = finished_now
+        sittings[idx].critic_verdict = verdict
+        sittings[idx].critic_count = c_count
+        sittings[idx].open_passages_none = op_none
+        sittings[idx].sessions = new_sessions
+        rn_write_json_pretty(sittings_path, sittings)?
+
+        rn_log(cfg.run_dir, tag, "sitting $k ended ($status, exit=$rc, chunks $before_chunks -> $after_chunks, effects $before_effects -> $after_effects)")
+    }
+
+    let finished_at: Option<i64> = if painter_finished { .Some(rn_now_epoch_s()) } else { .None }
+    if painter_finished {
+        rn_write_json_pretty(outcome_path, rn_OutcomeJson {
+            status: "finalization_failed",
+            reason: why_done.clone(),
+            error: .Some("final save pending"),
+            finished_at,
+        })?
+    }
+    let close_err = rn_close_easel(cfg.studio)
+    let final_status = if painter_finished {
+        if close_err.is_some() { "finalization_failed" } else { "finished" }
+    } else {
+        "crash_limit_reached"
+    }
+    rn_write_json_pretty(outcome_path, rn_OutcomeJson {
+        status: final_status.clone(),
+        reason: why_done.clone(),
+        error: close_err.clone(),
+        finished_at,
+    })?
+
+    if !sittings.is_empty() {
+        let last_final = sittings[sittings.len() - 1].final_file.clone()
+        if rn_is_file(last_final) {
+            let content_r: Result<str, AtelierError> = try read_text_or_fail(last_final)
+            if content_r is .Ok(content) {
+                write_text_atomic(std.path.join(lane_dir, "p1_final.txt"), content)?
+            }
+        }
+    }
+    if final_status == "finished" {
+        let ts_s = finished_at ?? 0
+        write_text_atomic(std.path.join(lane_dir, "p1.painted"), "$ts_s ${sittings.len()} record(s): $why_done\n")?
+        0u8
+    } else {
+        1u8
+    }
+}
+
+// ---- CLI Entrypoints ----
+
+/// CLI entrypoint: `atelier run <run-config.json> [--check]`
+pub fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AtelierError } {
+    let config_path: Option<str> = .None
+    let check_only = false
+    for a in args {
+        if a == "--check" {
+            if check_only { fail err("duplicate --check flag") }
+            check_only = true
+        } else if a.starts_with("-") {
+            fail err("unknown option '$a' (usage: atelier run <run-config.json> [--check])")
+        } else if config_path.is_none() {
+            config_path = .Some(a.clone())
+        } else {
+            fail err("unexpected extra argument '$a' (usage: atelier run <run-config.json> [--check])")
+        }
+    }
+    let .Some(path) = config_path else {
+        fail err("usage: atelier run <run-config.json> [--check]")
+    }
+    let cfg = load_runner_config(path)?
+    run_painting_loop(cfg, check_only)?
+}
+
+/// CLI entrypoint: `atelier stage0 --studio <dir> --run-dir <dir> --model <spec> [--source <dir>] [--pi-black <path>] [--count 10] [--cut 4]`
+pub fn cmd_stage0(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AtelierError } {
+    let studio = ""
+    let run_dir = ""
+    let model_spec = ""
+    let source = ""
+    let pi_black = rn_default_pi_black()
+    let count: u64 = 10u64
+    let cut: u64 = 4u64
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1 >= args.len() {
+            fail err("missing value for $flag")
+        }
+        let val = args[i + 1]
+        if flag == "--studio" { studio = val.clone() }
+        else if flag == "--run-dir" { run_dir = val.clone() }
+        else if flag == "--model" { model_spec = val.clone() }
+        else if flag == "--source" { source = val.clone() }
+        else if flag == "--pi-black" { pi_black = val.clone() }
+        else if flag == "--count" {
+            count = std.num.parse_u64(val) catch { _ => fail err("invalid --count '$val'") }
+        } else if flag == "--cut" {
+            cut = std.num.parse_u64(val) catch { _ => fail err("invalid --cut '$val'") }
+        } else {
+            fail err("unknown option '$flag'")
+        }
+        i += 2
+    }
+    if studio.is_empty() || run_dir.is_empty() || model_spec.is_empty() {
+        fail err("usage: atelier stage0 --studio <dir> --run-dir <dir> --model <spec> [--source <dir>] [--count 10 --cut 4]")
+    }
+    if source.is_empty() {
+        source = std.sys.Fs.resolve(".") catch { e => fail io_err("resolve cwd", e) }
+    }
+    let opening = rn_run_stage0(studio, source, run_dir, model_spec, pi_black, count, cut)?
+    say("$opening\n")
+    0u8
+}

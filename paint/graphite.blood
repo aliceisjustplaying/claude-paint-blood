@@ -592,9 +592,10 @@ pub fn Canvas.draw(mut c: Canvas, lead: Lead, marks: [GraphiteMark], worn_mm: f3
                     let a1 = a0 + da
                     let r0 = q.reflectance()
                     if q.optics is .Some(o) {
+                        let o2 = o
                         let g = q.non_pastel - q.non_pastel_floor
-                        o.graphite = (g * o.graphite + da * lead.flake) / (g + da)
-                        q.optics = .Some(o)
+                        o2.graphite = (g * o2.graphite + da * lead.flake) / (g + da)
+                        q.optics = .Some(o2)
                     } else { for k in 0..3 { q.r[k] = (a0 * q.r[k] + da * lead.flake) / a1 } }
                     q.lift = (a0 * q.lift + da * lift) / a1
                     q.a = a1

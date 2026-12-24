@@ -1,0 +1,1347 @@
+/// Studio preparation, hardened pre-launch verification, launchd/systemd plists,
+/// remote MCP registration, and Agy/Capy studio builders.
+/// Replaces `prepare_friedrich_studio`, `prepare_agy_studio`, `prepare_capy_studio`,
+/// `prepare_remote_easel_launchd`, and `easel_mcp_registration`.
+namespace atelier
+
+@derive(Eq, Show, std.Json)
+pub struct RunConfig {
+    pub studio: str,
+    pub source: str,
+    pub source_revision: str,
+    pub run: str,
+    pub profile: str,
+    pub expected_box: Option<str>,
+    pub lane: str,
+    pub blood_threads: u64,
+    pub critic: bool,
+    pub die_roll: bool,
+    pub die_roll_count: u64,
+    pub die_roll_cut: u64,
+    pub painter: str,
+    pub critic_model: Option<str>,
+    pub council: Vec<str>,
+    pub tools: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioCheckSummary {
+    pub ok: bool,
+    pub studio: str,
+    pub profile: str,
+    pub expected_box: Option<str>,
+    pub tools: str,
+    pub critic: bool,
+    pub die_roll: bool,
+    pub die_roll_verified: bool,
+    pub die_roll_pick: Option<u64>,
+    pub require_pristine: bool,
+    pub journal_empty: bool,
+    pub tube_count: u64,
+}
+
+priv const ST_TUBE_TABLE_HEADER: str = "| tube | pigment | hiding | stiffness | tinting strength | drying |"
+priv const ST_GUIDE_TOOLS_HEADER: str = "| tool | what it does |\n|---|---|\n"
+
+priv fn st_join(dir: str, name: str) -> str {
+    if name.starts_with("/") { name.clone() }
+    else if dir.ends_with("/") { "$dir$name" }
+    else if dir.is_empty() { name.clone() }
+    else { "$dir/$name" }
+}
+
+priv fn st_basename(path: str) -> str {
+    let trimmed = path.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[..trimmed.len() - 1].clone()
+    }
+    let i = trimmed.len()
+    while i > 0 {
+        i -= 1
+        if trimmed.byte(i) == '/' {
+            return trimmed[i + 1..].clone()
+        }
+    }
+    trimmed
+}
+
+priv fn st_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn st_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .File } else { false }
+}
+
+priv fn st_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .Dir } else { false }
+}
+
+priv fn st_pretty_json(raw: str) -> str {
+    let formatted = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw.clone() }
+    "$formatted\n"
+}
+
+priv fn st_has_ws_or_ctrl(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Validates and parses `PROVIDER/MODEL:THINKING`.
+/// Supports model names containing `/` (e.g. `together/deepseek-ai/DeepSeek-V4.1-Flash-1017:high`).
+pub fn parse_model_spec(spec: str) -> (str, str, str) fails { AtelierError } {
+    if spec.is_empty() || st_has_ws_or_ctrl(spec) {
+        fail err("invalid model spec '$spec': expected PROVIDER/MODEL:THINKING")
+    }
+    let slash = spec.find("/") catch { _ => fail err("invalid model spec '$spec': expected PROVIDER/MODEL:THINKING") }
+    if slash == 0 || slash + 1 >= spec.len() {
+        fail err("invalid model spec '$spec': expected PROVIDER/MODEL:THINKING")
+    }
+    let provider = spec[..slash].clone()
+    let rest = spec[slash + 1..]
+    let colon_opt: Option<u64> = .None
+    let i = rest.len()
+    while i > 0 {
+        i -= 1
+        if rest.byte(i) == ':' {
+            colon_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(colon) = colon_opt else {
+        fail err("invalid model spec '$spec': expected PROVIDER/MODEL:THINKING")
+    }
+    if colon == 0 || colon + 1 >= rest.len() {
+        fail err("invalid model spec '$spec': expected PROVIDER/MODEL:THINKING")
+    }
+    let model = rest[..colon].clone()
+    let thinking = rest[colon + 1..].clone()
+    (provider, model, thinking)
+}
+
+/// Extracts the markdown tube table from `notes/easel_guide.md` and counts tube rows.
+priv fn st_extract_guide_tube_table(guide_text: str) -> (str, u64) fails { AtelierError } {
+    let lines = guide_text.lines()
+    let found_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i] == ST_TUBE_TABLE_HEADER {
+            if found_idx.is_some() {
+                fail err("notes/easel_guide.md contains more than one tube table")
+            }
+            found_idx = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(start) = found_idx else {
+        fail err("notes/easel_guide.md has no tube table")
+    }
+    let table_lines: Vec<str> = []
+    let j = start
+    while j < lines.len() && lines[j].starts_with("|") {
+        table_lines.push(lines[j].clone())
+        j += 1
+    }
+    let rows = if table_lines.len() >= 2 { table_lines.len() - 2 } else { 0 }
+    (std.text.join(table_lines, "\n"), rows)
+}
+
+priv fn st_studio_has_chunks(studio: str) -> bool needs { std.sys.Fs } fails { AtelierError } {
+    for rel in ["paintings/lua/painting.lua", "out/easel/painting/committed.lua"] {
+        let p = st_join(studio, rel)
+        if st_is_file(p) {
+            let txt = read_text_or_fail(p)?
+            if count_lua_chunks(txt) > 0 { return true }
+        }
+    }
+    false
+}
+
+/// Hardened pre-launch verification with configurable `require_pristine`.
+pub fn check_studio_ready_with(cfg: RunConfig, require_pristine: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { AtelierError } {
+    // 1. Validate profile, box contract, model specs, and canonical tools.
+    let prof = parse_profile(cfg.profile)?
+    let spec = profile_spec(prof)
+    if cfg.expected_box != spec.expected_box {
+        fail err("expected_box mismatch for profile '${cfg.profile}'")
+    }
+    let _ = parse_model_spec(cfg.painter)?
+    if cfg.critic_model is .Some(cm) {
+        if !cfg.critic {
+            fail err("critic_model requires critic=true")
+        }
+        let _ = parse_model_spec(cm)?
+    }
+    if !cfg.critic && !cfg.council.is_empty() {
+        fail err("council requires critic=true")
+    }
+    for member in cfg.council {
+        let _ = parse_model_spec(member)?
+    }
+    let expected_tools = if cfg.critic { CANONICAL_TOOLS } else { CANONICAL_TOOLS_NO_CRITIC }
+    if cfg.tools != expected_tools {
+        fail err("tools mismatch: got '${cfg.tools}', expected '$expected_tools'")
+    }
+
+    // 2. Verify studio directory and `bin/easel`.
+    if !st_is_dir(cfg.studio) {
+        fail err("studio directory does not exist: ${cfg.studio}")
+    }
+    let easel_path = st_join(cfg.studio, "bin/easel")
+    if !st_is_file(easel_path) {
+        fail err("missing studio easel binary: $easel_path")
+    }
+
+    // 3. Verify `bin/box` matches `expected_box` (and is absent for Blank/WetOnWet).
+    let box_path = st_join(cfg.studio, "bin/box")
+    match cfg.expected_box {
+        .Some(want) => {
+            if !st_is_file(box_path) {
+                fail err("missing $box_path: expected box '$want'")
+            }
+            let actual = read_text_or_fail(box_path)?.trim()
+            if actual != want {
+                fail err("bin/box mismatch in ${cfg.studio}: got '$actual', expected '$want'")
+            }
+        }
+        .None => {
+            if st_exists(box_path) {
+                fail err("unexpected $box_path for profile '${cfg.profile}' (expected default tube box)")
+            }
+        }
+    }
+
+    // 4. Run `bin/easel tubes --markdown` and compare against `notes/easel_guide.md`.
+    let abs_easel = std.sys.Fs.resolve(easel_path) catch { e => fail io_err("resolve $easel_path", e) }
+    let cmd = std.sys.Command {
+        program: abs_easel,
+        args: ["tubes", "--markdown"],
+        cwd: "/",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail io_err("run bin/easel tubes --markdown", e) }
+    if !(out.status is .Code { code: 0 }) {
+        fail err("bin/easel tubes --markdown failed: ${out.stderr.trim()}")
+    }
+    let easel_table = out.stdout.trim()
+    if !easel_table.starts_with(ST_TUBE_TABLE_HEADER) {
+        fail err("bin/easel tubes --markdown returned unexpected header")
+    }
+    let guide_path = st_join(cfg.studio, "notes/easel_guide.md")
+    if !st_is_file(guide_path) {
+        fail err("missing $guide_path")
+    }
+    let guide_text = read_text_or_fail(guide_path)?
+    let (guide_table, tube_count) = st_extract_guide_tube_table(guide_text)?
+    if guide_table != easel_table {
+        fail err("notes/easel_guide.md tube table disagrees with bin/easel tubes --markdown")
+    }
+
+    // 5. Verify `BRIEF.md`.
+    let brief_path = st_join(cfg.studio, "BRIEF.md")
+    if !st_is_file(brief_path) {
+        fail err("missing $brief_path")
+    }
+    let brief_text = read_text_or_fail(brief_path)?
+    if brief_text.trim().is_empty() {
+        fail err("$brief_path is empty")
+    }
+    for ph in ["{OPENING}", "{STUDIO}", "{READING}"] {
+        if brief_text.contains(ph) {
+            fail err("$brief_path still contains unexpanded placeholder $ph")
+        }
+    }
+    if cfg.die_roll {
+        if cfg.die_roll_count < 1 || cfg.die_roll_cut >= cfg.die_roll_count {
+            fail err("invalid die_roll configuration: count=${cfg.die_roll_count}, cut=${cfg.die_roll_cut}")
+        }
+        if !brief_text.contains("## Choosing the picture") {
+            fail err("$brief_path is missing '## Choosing the picture' required for die_roll")
+        }
+    }
+
+    // 6. Refuse leftover `notes/concepts.md` in a painting studio.
+    let concepts_path = st_join(cfg.studio, "notes/concepts.md")
+    if st_exists(concepts_path) {
+        fail err("$concepts_path still exists in painting studio (must be rolled and archived first)")
+    }
+
+    // 7. Check `notes/journal.md` and painted chunks when `require_pristine`.
+    let journal_path = st_join(cfg.studio, "notes/journal.md")
+    let journal_empty = true
+    if st_is_file(journal_path) {
+        let jtxt = read_text_or_fail(journal_path)?
+        journal_empty = jtxt.trim().is_empty()
+    }
+    if require_pristine {
+        if !journal_empty {
+            fail err("$journal_path is non-empty in a fresh studio")
+        }
+        if st_studio_has_chunks(cfg.studio)? {
+            fail err("studio ${cfg.studio} already has painted chunks")
+        }
+    }
+
+    // 8. Validate `die_roll.json` when present.
+    let die_roll_verified = false
+    let die_roll_pick: Option<u64> = .None
+    if !cfg.run.is_empty() {
+        let dr_path = st_join(cfg.run, "die_roll.json")
+        if st_exists(dr_path) {
+            let rec = load_validated_die_roll(dr_path, cfg.die_roll_count, cfg.die_roll_cut)?
+            die_roll_verified = true
+            die_roll_pick = .Some(rec.pick.number)
+        }
+    }
+
+    let summary = StudioCheckSummary {
+        ok: true,
+        studio: cfg.studio.clone(),
+        profile: cfg.profile.clone(),
+        expected_box: cfg.expected_box.clone(),
+        tools: cfg.tools.clone(),
+        critic: cfg.critic,
+        die_roll: cfg.die_roll,
+        die_roll_verified,
+        die_roll_pick,
+        require_pristine,
+        journal_empty,
+        tube_count,
+    }
+    st_pretty_json(std.json.encode(summary))
+}
+
+/// Hardened pre-launch verification for a fresh studio (`require_pristine = true`).
+pub fn check_studio_ready(cfg: RunConfig) -> str needs { std.sys.Fs, std.sys.Process } fails { AtelierError } {
+    check_studio_ready_with(cfg, true)?
+}
+
+/// Inserts the `| \`ask_critic\` | <desc> |` row at the end of the tools table in `notes/easel_guide.md`.
+/// Idempotent if `| \`ask_critic\` |` is already present.
+pub fn insert_ask_critic_in_guide(guide_text: str, critic_desc: str) -> str fails { AtelierError } {
+    let start_hdr = guide_text.find(ST_GUIDE_TOOLS_HEADER) catch {
+        _ => fail err("easel guide is missing the '| tool | what it does |' table")
+    }
+    let body_start = start_hdr + ST_GUIDE_TOOLS_HEADER.len()
+    let blank: Result<u64, std.NotFound> = try guide_text.find_from("\n\n", body_start)
+    let table_end = if blank is .Ok(pos) { pos + 1 } else { guide_text.len() }
+    if guide_text[body_start..table_end].contains("| `ask_critic` |") {
+        return guide_text.clone()
+    }
+    let row = "| `ask_critic` | $critic_desc |\n"
+    if blank is .Ok(_) {
+        "${guide_text[..table_end]}$row${guide_text[table_end..]}"
+    } else if guide_text.ends_with("\n") {
+        "$guide_text$row"
+    } else {
+        "$guide_text\n$row"
+    }
+}
+
+priv fn st_xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Renders an XML-escaped macOS `launchd` plist (omitting `EnvironmentVariables` when `env` is empty).
+pub fn render_launchd_plist(
+    label: str,
+    program_args: Vec<str>,
+    workdir: str,
+    env: Vec<(str, str)>,
+    stdout_log: str,
+    stderr_log: str,
+    keep_alive: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    out.push_str("<dict>\n")
+    out.push_str("  <key>Label</key>\n")
+    out.push_str("  <string>${st_xml_escape(label)}</string>\n")
+    out.push_str("  <key>ProgramArguments</key>\n")
+    out.push_str("  <array>\n")
+    for arg in program_args {
+        out.push_str("    <string>${st_xml_escape(arg)}</string>\n")
+    }
+    out.push_str("  </array>\n")
+    if !workdir.is_empty() {
+        out.push_str("  <key>WorkingDirectory</key>\n")
+        out.push_str("  <string>${st_xml_escape(workdir)}</string>\n")
+    }
+    if !env.is_empty() {
+        out.push_str("  <key>EnvironmentVariables</key>\n")
+        out.push_str("  <dict>\n")
+        for pair in env {
+            out.push_str("    <key>${st_xml_escape(pair.0)}</key>\n")
+            out.push_str("    <string>${st_xml_escape(pair.1)}</string>\n")
+        }
+        out.push_str("  </dict>\n")
+    }
+    out.push_str("  <key>ProcessType</key>\n")
+    out.push_str("  <string>Interactive</string>\n")
+    out.push_str("  <key>RunAtLoad</key>\n")
+    out.push_str("  <true/>\n")
+    out.push_str("  <key>KeepAlive</key>\n")
+    if keep_alive {
+        out.push_str("  <true/>\n")
+        out.push_str("  <key>ThrottleInterval</key>\n")
+        out.push_str("  <integer>15</integer>\n")
+    } else {
+        out.push_str("  <false/>\n")
+    }
+    if !stdout_log.is_empty() {
+        out.push_str("  <key>StandardOutPath</key>\n")
+        out.push_str("  <string>${st_xml_escape(stdout_log)}</string>\n")
+    }
+    if !stderr_log.is_empty() {
+        out.push_str("  <key>StandardErrorPath</key>\n")
+        out.push_str("  <string>${st_xml_escape(stderr_log)}</string>\n")
+    }
+    out.push_str("</dict>\n")
+    out.push_str("</plist>\n")
+    out.to_str() ?? ""
+}
+
+priv fn st_systemd_quote(value: str, escape_dollar: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '\\' { out.push_str("\\\\") }
+        else if b == '"' { out.push_str("\\\"") }
+        else if b == '%' { out.push_str("%%") }
+        else if b == '$' && escape_dollar { out.push_byte('$'); out.push_byte('$') }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Renders a Linux systemd user unit matching `prepare_remote_easel_launchd`.
+pub fn render_systemd_unit(
+    label: str,
+    program_args: Vec<str>,
+    workdir: str,
+    stdout_log: str,
+    stderr_log: str,
+    keep_alive: bool,
+) -> str {
+    let quoted: Vec<str> = []
+    let i: u64 = 0
+    while i < program_args.len() {
+        quoted.push(st_systemd_quote(program_args[i], i > 0))
+        i += 1
+    }
+    let exec_start = std.text.join(quoted, " ")
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("[Unit]\nDescription=$label\n\n[Service]\nType=simple\nExecStart=$exec_start\n")
+    if keep_alive {
+        out.push_str("Restart=always\nRestartSec=15\n")
+    }
+    if !workdir.is_empty() {
+        out.push_str("WorkingDirectory=${workdir.replace("%", "%%")}\n")
+    }
+    if !stdout_log.is_empty() {
+        out.push_str("StandardOutput=append:${stdout_log.replace("%", "%%")}\n")
+    }
+    if !stderr_log.is_empty() {
+        out.push_str("StandardError=append:${stderr_log.replace("%", "%%")}\n")
+    }
+    out.push_str("\n[Install]\nWantedBy=default.target\n")
+    out.to_str() ?? ""
+}
+
+priv fn st_is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn st_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn st_is_word(b: u8) -> bool {
+    st_is_alpha(b) || st_is_digit(b) || b == '_'
+}
+
+priv fn st_is_valid_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = name.byte(0)
+    if !(st_is_alpha(first) || first == '_') { return false }
+    let i: u64 = 1
+    while i < name.len() {
+        if !st_is_word(name.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Extracts the latest `https://[a-z0-9-]+\.trycloudflare\.com\b` URL from a cloudflared log.
+priv fn st_latest_trycloudflare_url(log: str) -> Option<str> {
+    let prefix = "https://"
+    let suffix = ".trycloudflare.com"
+    let latest: Option<str> = .None
+    let pos: u64 = 0
+    while pos + prefix.len() <= log.len() {
+        let found: Result<u64, std.NotFound> = try log.find_from(prefix, pos)
+        let .Ok(start) = found else { break }
+        let p = start + prefix.len()
+        let host_start = p
+        while p < log.len() {
+            let b = log.byte(p)
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
+                p += 1
+            } else {
+                break
+            }
+        }
+        if p > host_start && log[p..].starts_with(suffix) {
+            let url_end = p + suffix.len()
+            let boundary_ok = url_end == log.len() || !st_is_word(log.byte(url_end))
+            if boundary_ok {
+                latest = .Some(log[start..url_end].clone())
+                pos = url_end
+                continue
+            }
+        }
+        pos = start + 1
+    }
+    latest
+}
+
+/// Renders remote MCP registration JSON from the latest quick-tunnel URL in `cloudflared_log`.
+/// Replaces `scripts/easel_mcp_registration`.
+pub fn render_mcp_registration(cloudflared_log: str, secret_name: str) -> str fails { AtelierError } {
+    if !st_is_valid_env_name(secret_name) {
+        fail err("secret-name must be an environment variable name: '$secret_name'")
+    }
+    let .Some(latest_url) = st_latest_trycloudflare_url(cloudflared_log) else {
+        fail err("no quick-tunnel URL found in the cloudflared log")
+    }
+    let mcp_url = "$latest_url/mcp"
+    let raw = "{\"source\":{\"transport\":{\"type\":\"http\",\"url\":${std.json.encode(mcp_url)},\"auth\":{\"type\":\"headers\",\"credential_header_names\":[\"Authorization\"]}}},\"server_key\":\"easel-remote\",\"display_name\":\"Easel remote\",\"secrets\":{\"credential_header:Authorization\":{\"project_env\":${std.json.encode(secret_name)}}},\"reason\":\"Paint at the Mac easel and show its looks in the studio.\"}"
+    st_pretty_json(raw)
+}
+
+priv fn st_is_hex_lower(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn st_valid_studio_folder_name(name: str) -> bool {
+    let prefix = "paint-studio-"
+    if !name.starts_with(prefix) { return false }
+    let hex = name[prefix.len()..]
+    if hex.is_empty() { return false }
+    let i: u64 = 0
+    while i < hex.len() {
+        if !st_is_hex_lower(hex.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn st_which(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if program.contains("/") {
+        if st_is_file(program) { return .Some(program.clone()) }
+        return .None
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = st_join(dir, program)
+        if st_is_file(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn st_resolve_repo(repo_arg: str) -> str needs { std.sys.Fs, std.sys.Env } fails { AtelierError } {
+    let raw = if !repo_arg.is_empty() {
+        repo_arg.clone()
+    } else {
+        std.sys.Env.var("ATELIER_REPO") ?? "."
+    }
+    std.sys.Fs.resolve(raw) catch { e => fail io_err("resolve $raw", e) }
+}
+
+priv fn st_resolve_atelier_bin(atelier_arg: str, abs_repo: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !atelier_arg.is_empty() { return atelier_arg.clone() }
+    if std.sys.Env.var("ATELIER_BIN") is .Some(b) {
+        if !b.is_empty() { return b }
+    }
+    let repo_bin = st_join(abs_repo, "out/atelier")
+    if st_is_file(repo_bin) { return repo_bin }
+    st_which("atelier") ?? repo_bin
+}
+
+priv fn st_git_head(repo: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: ["-C", repo.clone(), "rev-parse", "HEAD"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10_000_000_000,
+    }
+    let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    if r is .Ok(out) {
+        if out.status is .Code { code: 0 } {
+            let rev = out.stdout.trim()
+            if !rev.is_empty() { return rev }
+        }
+    }
+    "unknown"
+}
+
+priv fn st_write_new_exclusive(path: str, data: [u8]) needs { std.sys.Fs } fails { AtelierError } {
+    let pr: Result<str, std.NotFound> = try std.path.parent(path)
+    if pr is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch { e => fail io_err("mkdir $parent", e) }
+        }
+    }
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail io_err("create $path", e) }
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close_quiet(move fd)
+    if wr is .Err(e) {
+        let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+        if rm is .Err(re) {
+            fail err("write $path: ${std.text.show(e.kind)}; cleanup remove failed: ${std.text.show(re.kind)}")
+        }
+        fail io_err("write $path", e)
+    }
+}
+
+priv fn st_is_relative_to(path: str, ancestor: str) -> bool {
+    let a = ancestor.clone()
+    while a.len() > 1 && a.ends_with("/") {
+        a = a[..a.len() - 1].clone()
+    }
+    path == a || a == "/" || (path.starts_with(a) && path.byte(a.len()) == '/')
+}
+
+/// Prepares an exported studio for painting by writing `BRIEF.md`, optional `studio_notes.md`,
+/// `ask_critic` row in `notes/easel_guide.md`, and `run-config.json`, then runs `check_studio_ready`.
+pub fn prepare_studio(
+    cfg: RunConfig,
+    runner_dir: str,
+    studio_notes_text: Option<str>,
+    brief_template: Option<str>,
+    critic_desc: Option<str>,
+) -> RunConfig needs { std.sys.Fs, std.sys.Process } fails { AtelierError } {
+    let prof = parse_profile(cfg.profile)?
+    let spec = profile_spec(prof)
+    if cfg.expected_box != spec.expected_box {
+        fail err("expected_box does not match profile '${cfg.profile}'")
+    }
+    let _ = parse_model_spec(cfg.painter)?
+    if cfg.critic_model is .Some(cm) {
+        if !cfg.critic { fail err("--critic-model requires --critic") }
+        let _ = parse_model_spec(cm)?
+    }
+    if !cfg.critic && !cfg.council.is_empty() {
+        fail err("--council requires --critic")
+    }
+    for m in cfg.council {
+        let _ = parse_model_spec(m)?
+    }
+    let expected_tools = if cfg.critic { CANONICAL_TOOLS } else { CANONICAL_TOOLS_NO_CRITIC }
+    if cfg.tools != expected_tools {
+        fail err("tools mismatch: got '${cfg.tools}', expected '$expected_tools'")
+    }
+    let brief_path = st_join(cfg.studio, "BRIEF.md")
+    if st_exists(brief_path) {
+        fail err("the brief already exists: $brief_path")
+    }
+    if st_exists(st_join(cfg.studio, "out")) || st_studio_has_chunks(cfg.studio)? {
+        fail err("prepare a new empty studio, not an existing painting")
+    }
+    let lua_dir = st_join(cfg.studio, "paintings/lua")
+    if st_is_dir(lua_dir) {
+        let entries = std.sys.Fs.list(lua_dir) catch { e => fail io_err("list $lua_dir", e) }
+        if !entries.is_empty() {
+            fail err("prepare a new empty studio, not an existing painting ($lua_dir is not empty)")
+        }
+    }
+    for retired in ["notes/research/friedrich_painter.md", "notes/research/trees.md"] {
+        if st_exists(st_join(cfg.studio, retired)) {
+            fail err("the new studio already has retired required reading: $retired")
+        }
+    }
+    if !st_is_file(st_join(cfg.studio, "notes/reference-library.json")) {
+        fail err("export the reference library before preparing the brief")
+    }
+
+    let tpl = match brief_template {
+        .Some(t) => t,
+        .None => BRIEF_TEMPLATE_V6A,
+    }
+    let dr_opt: Option<(u64, u64)> = if cfg.die_roll {
+        .Some((cfg.die_roll_count, cfg.die_roll_cut))
+    } else {
+        .None
+    }
+    let brief = render_brief(tpl, spec, cfg.studio, cfg.critic, dr_opt)?
+
+    let guide_path = st_join(cfg.studio, "notes/easel_guide.md")
+    let updated_guide: Option<str> = if cfg.critic && st_is_file(guide_path) {
+        let gtxt = read_text_or_fail(guide_path)?
+        let desc = match critic_desc {
+            .Some(d) => d,
+            .None => ASK_CRITIC_TOOL_DESC,
+        }
+        .Some(insert_ask_critic_in_guide(gtxt, desc)?)
+    } else {
+        .None
+    }
+
+    if studio_notes_text is .Some(notes) {
+        let stripped_notes = strip_sources_text(notes)?
+        write_text_atomic(st_join(cfg.studio, "notes/studio_notes.md"), stripped_notes)?
+    }
+    if prof == .WetOnWet {
+        let wow_dst = st_join(cfg.studio, "notes/research/wet_on_wet.md")
+        if st_is_file(wow_dst) {
+            let wow_raw = read_text_or_fail(wow_dst)?
+            write_text_atomic(wow_dst, strip_sources_text(wow_raw)?)?
+        } else if !cfg.source.is_empty() {
+            let wow_src = st_join(cfg.source, "notes/research/wet_on_wet.md")
+            if st_is_file(wow_src) {
+                let wow_raw = read_text_or_fail(wow_src)?
+                write_text_atomic(wow_dst, strip_sources_text(wow_raw)?)?
+            }
+        }
+    }
+    write_text_atomic(brief_path, brief)?
+    if updated_guide is .Some(g) {
+        write_text_atomic(guide_path, g)?
+    }
+    let target_dir = if runner_dir.is_empty() { cfg.run.clone() } else { runner_dir.clone() }
+    if !target_dir.is_empty() {
+        let cfg_path = st_join(target_dir, "run-config.json")
+        write_text_atomic(cfg_path, st_pretty_json(std.json.encode(cfg)))?
+    }
+    let _ = check_studio_ready(cfg)?
+    cfg.clone()
+}
+
+priv fn st_parse_u64(flag: str, val: str) -> u64 fails { AtelierError } {
+    std.num.parse_u64(val) catch { _ => fail err("invalid integer for $flag: '$val'") }
+}
+
+/// CLI: `atelier prepare-studio <studio> [--profile friedrich] --run-dir <dir> [--runner-dir <dir>] [--source <repo>] [--studio-notes <file>] [--template <file>] [--lane OPUS] [--blood-threads 4] [--critic] [--die-roll] [--count 10] [--cut 4] [--painter SPEC] [--critic-model SPEC] [--council S1,S2,S3]`
+pub fn cmd_prepare_studio(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let studio = ""
+    let profile_s = "friedrich"
+    let run_dir = ""
+    let runner_dir = ""
+    let source = ""
+    let studio_notes_path = ""
+    let template_path = ""
+    let lane = "OPUS"
+    let blood_threads: u64 = 4
+    let critic = false
+    let die_roll = false
+    let count: u64 = 10
+    let cut: u64 = 4
+    let painter = "anthropic/claude-opus-5-6:xhigh"
+    let critic_model: Option<str> = .None
+    let council: Vec<str> = []
+    let council_explicit = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--profile" && i + 1 < args.len() { profile_s = args[i + 1].clone(); i += 2 }
+        else if a == "--run-dir" && i + 1 < args.len() { run_dir = args[i + 1].clone(); i += 2 }
+        else if a == "--runner-dir" && i + 1 < args.len() { runner_dir = args[i + 1].clone(); i += 2 }
+        else if a == "--house" && i + 1 < args.len() { i += 2 }
+        else if a == "--source" && i + 1 < args.len() { source = args[i + 1].clone(); i += 2 }
+        else if a == "--studio-notes" && i + 1 < args.len() { studio_notes_path = args[i + 1].clone(); i += 2 }
+        else if a == "--template" && i + 1 < args.len() { template_path = args[i + 1].clone(); i += 2 }
+        else if a == "--lane" && i + 1 < args.len() { lane = args[i + 1].clone(); i += 2 }
+        else if a == "--blood-threads" && i + 1 < args.len() { blood_threads = st_parse_u64(a, args[i + 1])?; i += 2 }
+        else if a == "--critic" { critic = true; i += 1 }
+        else if a == "--no-critic" { critic = false; i += 1 }
+        else if a == "--die-roll" { die_roll = true; i += 1 }
+        else if a == "--count" && i + 1 < args.len() { count = st_parse_u64(a, args[i + 1])?; i += 2 }
+        else if a == "--cut" && i + 1 < args.len() { cut = st_parse_u64(a, args[i + 1])?; i += 2 }
+        else if a == "--painter" && i + 1 < args.len() { painter = args[i + 1].clone(); i += 2 }
+        else if a == "--critic-model" && i + 1 < args.len() { critic_model = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--council" && i + 1 < args.len() {
+            council_explicit = true
+            council.clear()
+            for item in args[i + 1].split(",") {
+                let t = item.trim()
+                if !t.is_empty() { council.push(t.clone()) }
+            }
+            i += 2
+        }
+        else if !a.starts_with("-") && studio.is_empty() { studio = a.clone(); i += 1 }
+        else { fail err("unexpected argument for prepare-studio: '$a'") }
+    }
+    if studio.is_empty() {
+        fail err("usage: atelier prepare-studio <studio> --run-dir <dir> [--profile friedrich] [--critic] [--die-roll]")
+    }
+    if critic_model.is_some() && !critic {
+        fail err("--critic-model requires --critic")
+    }
+    if council_explicit && !critic {
+        fail err("--council requires --critic")
+    }
+    let abs_studio = std.sys.Fs.resolve(studio) catch { e => fail io_err("resolve $studio", e) }
+    if run_dir.is_empty() {
+        if !runner_dir.is_empty() {
+            run_dir = st_join(runner_dir, "run")
+        } else {
+            fail err("prepare-studio requires --run-dir or --runner-dir")
+        }
+    }
+    let abs_source = st_resolve_repo(source)?
+    let prof = parse_profile(profile_s)?
+    let spec = profile_spec(prof)
+    if critic && critic_model.is_none() && !council_explicit {
+        for m in DEFAULT_COUNCIL {
+            council.push(m.clone())
+        }
+    }
+    let cfg = RunConfig {
+        studio: abs_studio,
+        source: abs_source.clone(),
+        source_revision: st_git_head(abs_source),
+        run: run_dir,
+        profile: spec.name.clone(),
+        expected_box: spec.expected_box.clone(),
+        lane,
+        blood_threads,
+        critic,
+        die_roll,
+        die_roll_count: count,
+        die_roll_cut: cut,
+        painter,
+        critic_model,
+        council,
+        tools: if critic { CANONICAL_TOOLS } else { CANONICAL_TOOLS_NO_CRITIC },
+    }
+    let notes_opt: Option<str> = if studio_notes_path.is_empty() {
+        .None
+    } else {
+        .Some(read_text_or_fail(studio_notes_path)?)
+    }
+    let tpl_opt: Option<str> = if template_path.is_empty() {
+        .None
+    } else {
+        .Some(read_text_or_fail(template_path)?)
+    }
+    let prepared = prepare_studio(cfg, runner_dir, notes_opt, tpl_opt, .None)?
+    say(st_pretty_json(std.json.encode(prepared)))
+}
+
+/// CLI: `atelier check-studio <run-config.json> [--allow-dirty]`
+pub fn cmd_check_studio(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AtelierError } {
+    let config_path = ""
+    let require_pristine = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--allow-dirty" {
+            require_pristine = false
+            i += 1
+        } else if a == "--config" && i + 1 < args.len() {
+            config_path = args[i + 1].clone()
+            i += 2
+        } else if !a.starts_with("-") && config_path.is_empty() {
+            config_path = a.clone()
+            i += 1
+        } else {
+            fail err("unexpected argument for check-studio: '$a'")
+        }
+    }
+    if config_path.is_empty() {
+        fail err("usage: atelier check-studio <run-config.json> [--allow-dirty]")
+    }
+    let raw = read_text_or_fail(config_path)?
+    let cfg = std.json.decode<RunConfig>(raw) catch {
+        e => fail err("invalid run-config.json in $config_path: ${std.text.show(e)}")
+    }
+    let report = check_studio_ready_with(cfg, require_pristine)?
+    say(report)
+}
+
+/// CLI: `atelier launchd-plist`
+///   Single plist:
+///     atelier launchd-plist --label <L> [--workdir <D>] [--stdout <P>] [--stderr <P>] [--keep-alive] [--env K=V]... [--out <file>] -- <cmd...>
+///   Remote easel dual services (replaces `scripts/prepare_remote_easel_launchd`):
+///     atelier launchd-plist --remote-easel --studio <dir> --token-file <file> --out <dir> [--port 8790] [--uv <path>] [--cloudflared <path>] [--repo <dir>] [--systemd]
+pub fn cmd_launchd_plist(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let remote_easel = for a in args {
+        if a == "--remote-easel" { break true }
+    } else {
+        false
+    }
+    if remote_easel {
+        let studio = ""
+        let token_file = ""
+        let out_dir = ""
+        let port: u64 = 8790
+        let atelier_bin = ""
+        let cloudflared = ""
+        let repo = ""
+        let use_systemd = std.os.linux()
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--remote-easel" { i += 1 }
+            else if a == "--studio" && i + 1 < args.len() { studio = args[i + 1].clone(); i += 2 }
+            else if a == "--token-file" && i + 1 < args.len() { token_file = args[i + 1].clone(); i += 2 }
+            else if a == "--out" && i + 1 < args.len() { out_dir = args[i + 1].clone(); i += 2 }
+            else if a == "--port" && i + 1 < args.len() { port = st_parse_u64(a, args[i + 1])?; i += 2 }
+            else if a == "--atelier" && i + 1 < args.len() { atelier_bin = args[i + 1].clone(); i += 2 }
+            else if a == "--uv" && i + 1 < args.len() { i += 2 }
+            else if a == "--cloudflared" && i + 1 < args.len() { cloudflared = args[i + 1].clone(); i += 2 }
+            else if a == "--repo" && i + 1 < args.len() { repo = args[i + 1].clone(); i += 2 }
+            else if a == "--systemd" { use_systemd = true; i += 1 }
+            else if a == "--plist" { use_systemd = false; i += 1 }
+            else { fail err("unexpected argument for launchd-plist --remote-easel: '$a'") }
+        }
+        if studio.is_empty() || token_file.is_empty() || out_dir.is_empty() {
+            fail err("usage: atelier launchd-plist --remote-easel --studio <dir> --token-file <file> --out <dir> [--port 8790]")
+        }
+        if port < 1024 || port > 65535 {
+            fail err("port must be between 1024 and 65535")
+        }
+        if cloudflared.is_empty() {
+            let .Some(found_cf) = st_which("cloudflared") else { fail err("install cloudflared or supply --cloudflared") }
+            cloudflared = found_cf
+        }
+        if use_systemd && (out_dir.contains("\n") || out_dir.contains("\r")) {
+            fail err("the service staging path must not contain line breaks")
+        }
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.is_empty() {
+            let active = if use_systemd {
+                let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? st_join(home, ".config")
+                st_join(xdg, "systemd/user")
+            } else {
+                st_join(home, "Library/LaunchAgents")
+            }
+            if st_is_relative_to(out_dir, active) {
+                fail err("stage these files outside $active until the tunnel is approved")
+            }
+        }
+        let abs_repo = st_resolve_repo(repo)?
+        let bin = st_resolve_atelier_bin(atelier_bin, abs_repo)
+        std.sys.Fs.make_dir_all(out_dir) catch { e => fail io_err("mkdir $out_dir", e) }
+        let abs_out = std.sys.Fs.resolve(out_dir) catch { e => fail io_err("resolve $out_dir", e) }
+        let logs = st_join(abs_out, "logs")
+        std.sys.Fs.make_dir_all(logs) catch { e => fail io_err("mkdir $logs", e) }
+
+        let http_label = "art.stillwet.easel-mcp.http"
+        let http_args: Vec<str> = [
+            bin, "mcp",
+            "--studio", studio, "--token-file", token_file, "--port", "$port",
+        ]
+        let tunnel_label = "art.stillwet.easel-mcp.tunnel"
+        let tunnel_args: Vec<str> = [
+            cloudflared, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:$port",
+            "--http-host-header", "localhost:$port", "--logfile", st_join(logs, "tunnel.log"),
+        ]
+        let empty_env: Vec<(str, str)> = []
+        let ext = if use_systemd { "service" } else { "plist" }
+        let http_path = st_join(abs_out, "$http_label.$ext")
+        let tunnel_path = st_join(abs_out, "$tunnel_label.$ext")
+        let http_body = if use_systemd {
+            render_systemd_unit(http_label, http_args, abs_repo, st_join(logs, "http.log"), st_join(logs, "http.log"), true)
+        } else {
+            render_launchd_plist(http_label, http_args, abs_repo, empty_env, st_join(logs, "http.log"), st_join(logs, "http.log"), true)
+        }
+        let tunnel_body = if use_systemd {
+            render_systemd_unit(tunnel_label, tunnel_args, abs_repo, st_join(logs, "tunnel-output.log"), st_join(logs, "tunnel-output.log"), true)
+        } else {
+            render_launchd_plist(tunnel_label, tunnel_args, abs_repo, empty_env, st_join(logs, "tunnel-output.log"), st_join(logs, "tunnel-output.log"), true)
+        }
+        let hb = std.bytes.of_str(http_body)
+        st_write_new_exclusive(http_path, hb.view_of())?
+        let tb = std.bytes.of_str(tunnel_body)
+        st_write_new_exclusive(tunnel_path, tb.view_of())?
+        say("$http_path\n$tunnel_path\n")
+        return
+    }
+
+    let label = ""
+    let workdir = ""
+    let stdout_log = ""
+    let stderr_log = ""
+    let out_file = ""
+    let keep_alive = false
+    let env: Vec<(str, str)> = []
+    let prog_args: Vec<str> = []
+    let in_cmd = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if in_cmd {
+            prog_args.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { in_cmd = true; i += 1 }
+        else if a == "--label" && i + 1 < args.len() { label = args[i + 1].clone(); i += 2 }
+        else if a == "--workdir" && i + 1 < args.len() { workdir = args[i + 1].clone(); i += 2 }
+        else if a == "--stdout" && i + 1 < args.len() { stdout_log = args[i + 1].clone(); i += 2 }
+        else if a == "--stderr" && i + 1 < args.len() { stderr_log = args[i + 1].clone(); i += 2 }
+        else if a == "--out" && i + 1 < args.len() { out_file = args[i + 1].clone(); i += 2 }
+        else if a == "--keep-alive" { keep_alive = true; i += 1 }
+        else if a == "--env" && i + 1 < args.len() {
+            let kv = args[i + 1]
+            let eq = kv.find("=") catch { _ => fail err("invalid --env '$kv': expected KEY=VALUE") }
+            if eq == 0 { fail err("invalid --env '$kv': empty key") }
+            env.push((kv[..eq].clone(), kv[eq + 1..].clone()))
+            i += 2
+        } else {
+            fail err("unexpected argument for launchd-plist: '$a'")
+        }
+    }
+    if label.is_empty() || prog_args.is_empty() {
+        fail err("usage: atelier launchd-plist --label <label> [--workdir <dir>] [--env K=V]... -- <program> [args...]")
+    }
+    let plist = render_launchd_plist(label, prog_args, workdir, env, stdout_log, stderr_log, keep_alive)
+    if out_file.is_empty() {
+        say(plist)
+    } else {
+        write_text_atomic(out_file, plist)?
+        say("$out_file\n")
+    }
+}
+
+/// CLI: `atelier mcp-registration <cloudflared.log> [--secret-name EASEL_MCP_AUTHORIZATION]`
+pub fn cmd_mcp_registration(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { AtelierError } {
+    let log_path = ""
+    let secret_name = "EASEL_MCP_AUTHORIZATION"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--secret-name" && i + 1 < args.len() {
+            secret_name = args[i + 1].clone()
+            i += 2
+        } else if !a.starts_with("-") && log_path.is_empty() {
+            log_path = a.clone()
+            i += 1
+        } else {
+            fail err("unexpected argument for mcp-registration: '$a'")
+        }
+    }
+    if log_path.is_empty() {
+        fail err("usage: atelier mcp-registration <cloudflared.log> [--secret-name EASEL_MCP_AUTHORIZATION]")
+    }
+    let log_text = read_text_or_fail(log_path)?
+    let json = render_mcp_registration(log_text, secret_name)?
+    say(json)
+}
+
+priv fn st_copy_file(src: str, dst: str) needs { std.sys.Fs } fails { AtelierError } {
+    let pr: Result<str, std.NotFound> = try std.path.parent(dst)
+    if pr is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch { e => fail io_err("mkdir $parent", e) }
+        }
+    }
+    let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {}) catch { e => fail io_err("copy $src -> $dst", e) }
+}
+
+priv fn st_encode_str_array(xs: Vec<str>) -> str {
+    let items: Vec<str> = Vec.with_capacity(xs.len())
+    for x in xs {
+        items.push(std.json.encode(x))
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn st_encode_str_map(pairs: Vec<(str, str)>) -> str {
+    let items: Vec<str> = Vec.with_capacity(pairs.len())
+    for p in pairs {
+        items.push("${std.json.encode(p.0)}:${std.json.encode(p.1)}")
+    }
+    "{${std.text.join(items, ",")}}"
+}
+
+/// CLI: `atelier prepare-agy <studio> --sessions-root <dir> [--break-seconds 0] [--sitting-seconds N] [--concepts-only] [--critic-config JSON] [--repo <dir>] [--atelier <path>]`
+/// Replaces `scripts/prepare_agy_studio` (zero-Python, launches `atelier mcp`).
+pub fn cmd_prepare_agy(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let studio = ""
+    let sessions_root = ""
+    let break_seconds = "0"
+    let sitting_seconds: Option<str> = .None
+    let concepts_only = false
+    let critic_config: Option<str> = .None
+    let repo = ""
+    let atelier_bin = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--sessions-root" && i + 1 < args.len() { sessions_root = args[i + 1].clone(); i += 2 }
+        else if a == "--break-seconds" && i + 1 < args.len() { break_seconds = args[i + 1].clone(); i += 2 }
+        else if a == "--sitting-seconds" && i + 1 < args.len() { sitting_seconds = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--concepts-only" { concepts_only = true; i += 1 }
+        else if a == "--critic-config" && i + 1 < args.len() { critic_config = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--repo" && i + 1 < args.len() { repo = args[i + 1].clone(); i += 2 }
+        else if a == "--atelier" && i + 1 < args.len() { atelier_bin = args[i + 1].clone(); i += 2 }
+        else if a == "--uv" && i + 1 < args.len() { i += 2 }
+        else if !a.starts_with("-") && studio.is_empty() { studio = a.clone(); i += 1 }
+        else { fail err("unexpected argument for prepare-agy: '$a'") }
+    }
+    if studio.is_empty() || sessions_root.is_empty() {
+        fail err("usage: atelier prepare-agy <studio> --sessions-root <dir> [--break-seconds 0] [--sitting-seconds N] [--concepts-only]")
+    }
+    let bs_val = std.num.parse_f64(break_seconds) catch { _ => fail err("durations must be finite and nonnegative") }
+    if !bs_val.is_finite() || bs_val < 0.0 {
+        fail err("durations must be finite and nonnegative")
+    }
+    if sitting_seconds is .Some(ss) {
+        let ss_val = std.num.parse_f64(ss) catch { _ => fail err("durations must be finite and nonnegative") }
+        if !ss_val.is_finite() || ss_val < 0.0 {
+            fail err("durations must be finite and nonnegative")
+        }
+    }
+    let abs_studio = std.sys.Fs.resolve(studio) catch { e => fail io_err("resolve $studio", e) }
+    let studio_name = st_basename(abs_studio)
+    if !st_valid_studio_folder_name(studio_name) {
+        fail err("the studio folder must be named paint-studio-<hex> for the viewer")
+    }
+    let has_oil = st_is_file(st_join(abs_studio, "bin/easel"))
+    let has_wc = st_is_file(st_join(abs_studio, "bin/watercolor-studio"))
+    if !has_oil && !has_wc {
+        fail err("the prepared studio is missing bin/easel or bin/watercolor-studio")
+    }
+    if !st_is_file(st_join(abs_studio, "BRIEF.md")) {
+        fail err("the prepared studio is missing BRIEF.md")
+    }
+    if st_exists(st_join(abs_studio, ".agents/mcp_config.json")) || st_exists(st_join(abs_studio, ".agents/agents/easel-painter.md")) {
+        fail err("the studio already has agy configuration")
+    }
+    let abs_repo = st_resolve_repo(repo)?
+    let bin = st_resolve_atelier_bin(atelier_bin, abs_repo)
+    let abs_sessions = std.sys.Fs.resolve(sessions_root) catch { std.sys.IoError { .. } => sessions_root.clone() }
+    let runtime = st_join(abs_studio, "bin/mcp")
+    std.sys.Fs.make_dir_all(runtime) catch { e => fail io_err("mkdir $runtime", e) }
+    let mcp_assets = [
+        "tools.json", "sitting-tools.json", "sitting-message.txt", "finishing-message.txt",
+        "finishing-message-council.txt", "finishing-message-self.txt", "critic-tools.json",
+    ]
+    for name in mcp_assets {
+        let src = st_join(abs_repo, "harness/easel_mcp/$name")
+        if st_is_file(src) {
+            st_copy_file(src, st_join(runtime, name))?
+        }
+    }
+    st_copy_file(st_join(abs_repo, "harness/agy/painter.md"), st_join(abs_studio, ".agents/agents/easel-painter.md"))?
+    st_copy_file(st_join(abs_repo, "harness/agy/LAUNCH.md"), st_join(abs_studio, "LAUNCH.md"))?
+
+    let srv_args: Vec<str> = [
+        "mcp", "--studio", abs_studio.clone(),
+        if concepts_only { "--concepts-only" } else { "--sittings" },
+        "--agy", "--break-seconds", break_seconds,
+        "--sessions-root", abs_sessions.clone(),
+    ]
+    if sitting_seconds is .Some(ss) {
+        srv_args.push("--sitting-seconds")
+        srv_args.push(ss.clone())
+    }
+    let env_pairs: Vec<(str, str)> = [
+        ("PAINTER_CRITIC_CLI", st_join(abs_repo, "harness/painter/visit-cli.ts")),
+    ]
+    let effective_critic = ""
+    if critic_config is .Some(cc) {
+        env_pairs.push(("PAINTER_CRITIC", cc.clone()))
+        effective_critic = cc.clone()
+    } else if concepts_only {
+        env_pairs.push(("PAINTER_CRITIC", ""))
+    } else if std.sys.Env.var("PAINTER_CRITIC") is .Some(ev) {
+        env_pairs.push(("PAINTER_CRITIC", ev.clone()))
+        effective_critic = ev.clone()
+    }
+
+    if !concepts_only && !effective_critic.is_empty() && has_oil && !has_wc {
+        for gname in ["easel_guide.md", "watercolor_easel_guide.md"] {
+            let gpath = st_join(abs_studio, "notes/$gname")
+            if st_is_file(gpath) {
+                let gtxt = read_text_or_fail(gpath)?
+                if !gtxt.contains(CRITIC_READING_SINGLE) {
+                    write_text_atomic(gpath, "$gtxt\n\n$CRITIC_READING_SINGLE")?
+                }
+            }
+        }
+    }
+
+    let cfg_raw = "{\"mcpServers\":{\"easel\":{\"command\":${std.json.encode(bin)},\"args\":${st_encode_str_array(srv_args)},\"cwd\":${std.json.encode(abs_studio)},\"env\":${st_encode_str_map(env_pairs)}}}}"
+    let cfg_json = st_pretty_json(cfg_raw)
+    write_text_atomic(st_join(abs_studio, ".agents/mcp_config.json"), cfg_json)?
+
+    let stripped = abs_studio.clone()
+    while stripped.starts_with("/") { stripped = stripped[1..].clone() }
+    while stripped.ends_with("/") { stripped = stripped[..stripped.len() - 1].clone() }
+    let folder = "--${stripped.replace("/", "-")}--"
+    if !folder.contains("-src-a-") {
+        folder = "--mcp-src-a-$studio_name--"
+    }
+    let rec_raw = "{\"recorder\":${std.json.encode(st_join(abs_studio, "out/easel/mcp/session.jsonl"))},\"output\":${std.json.encode(st_join(st_join(abs_sessions, folder), "agy.jsonl"))}}"
+    write_text_atomic(st_join(abs_studio, ".agents/recording.json"), st_pretty_json(rec_raw))?
+    say(cfg_json)
+}
+
+priv fn st_replace_studio_folder_line(brief: str, dest: str) -> str fails { AtelierError } {
+    let lines = brief.lines()
+    let hits: u64 = 0
+    let out: Vec<str> = Vec.with_capacity(lines.len())
+    let suffix = ": this brief, your notes and the easel."
+    for line in lines {
+        if line.starts_with("- The folder ") && line.ends_with(suffix) && line.len() > 13 + suffix.len() {
+            hits += 1
+            out.push("- The folder $dest$suffix")
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if hits != 1 {
+        fail err("the approved brief must have exactly one house-template studio-folder line")
+    }
+    let joined = std.text.join(out, "\n")
+    if brief.ends_with("\n") { "$joined\n" } else { joined }
+}
+
+priv fn st_is_note_path_char(b: u8) -> bool {
+    st_is_alpha(b) || st_is_digit(b) || b == '_' || b == '.' || b == '/' || b == '-'
+}
+
+priv fn st_find_note_md_refs(brief: str) -> Vec<str> {
+    let refs: Vec<str> = []
+    let prefix = "notes/"
+    let pos: u64 = 0
+    while pos + prefix.len() <= brief.len() {
+        let found: Result<u64, std.NotFound> = try brief.find_from(prefix, pos)
+        let .Ok(start) = found else { break }
+        let p = start + prefix.len()
+        while p < brief.len() && st_is_note_path_char(brief.byte(p)) { p += 1 }
+        let cand = brief[start..p]
+        if cand.ends_with(".md") && cand.len() > 9 {
+            let s = cand.clone()
+            if !refs.contains(s) { refs.push(move s) }
+        }
+        pos = p
+    }
+    refs
+}
+
+/// CLI: `atelier prepare-capy <profile> <dest> --brief <path> [--studio-notes <path>] [--ref HEAD] [--sessions-root <dir>] [--repo <dir>] [--atelier <path>]`
+/// Replaces `scripts/prepare_capy_studio` (zero-Python, launches `atelier mcp`).
+pub fn cmd_prepare_capy(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { AtelierError } {
+    let profile = ""
+    let dest = ""
+    let brief_src = ""
+    let studio_notes = ""
+    let git_ref = "HEAD"
+    let sessions_root = ""
+    let repo = ""
+    let atelier_bin = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--brief" && i + 1 < args.len() { brief_src = args[i + 1].clone(); i += 2 }
+        else if a == "--studio-notes" && i + 1 < args.len() { studio_notes = args[i + 1].clone(); i += 2 }
+        else if a == "--ref" && i + 1 < args.len() { git_ref = args[i + 1].clone(); i += 2 }
+        else if a == "--sessions-root" && i + 1 < args.len() { sessions_root = args[i + 1].clone(); i += 2 }
+        else if a == "--repo" && i + 1 < args.len() { repo = args[i + 1].clone(); i += 2 }
+        else if a == "--atelier" && i + 1 < args.len() { atelier_bin = args[i + 1].clone(); i += 2 }
+        else if a == "--uv" && i + 1 < args.len() { i += 2 }
+        else if !a.starts_with("-") && profile.is_empty() { profile = a.clone(); i += 1 }
+        else if !a.starts_with("-") && dest.is_empty() { dest = a.clone(); i += 1 }
+        else { fail err("unexpected argument for prepare-capy: '$a'") }
+    }
+    if profile.is_empty() || dest.is_empty() || brief_src.is_empty() {
+        fail err("usage: atelier prepare-capy <profile> <dest> --brief <path> [--studio-notes <path>] [--ref HEAD] [--sessions-root <dir>]")
+    }
+    let abs_repo = st_resolve_repo(repo)?
+    let bin = st_resolve_atelier_bin(atelier_bin, abs_repo)
+    let raw_brief = read_text_or_fail(brief_src)?
+    let updated_brief = st_replace_studio_folder_line(raw_brief, dest)?
+
+    if st_is_dir(dest) {
+        let entries = std.sys.Fs.list(dest) catch { e => fail io_err("list $dest", e) }
+        if !entries.is_empty() {
+            fail err("destination already exists and is not empty: $dest")
+        }
+    } else if st_exists(dest) {
+        fail err("destination already exists: $dest")
+    }
+
+    let export_script = st_join(abs_repo, "scripts/export_r16_studio")
+    let exp_cmd = std.sys.Command {
+        program: "env",
+        args: ["R16_BRANCH=$git_ref", export_script, profile.clone(), dest.clone()],
+        cwd: abs_repo.clone(),
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 600_000_000_000,
+    }
+    let exp_out = std.sys.Process.run_status(exp_cmd) catch { e => fail io_err("run export_r16_studio", e) }
+    if !(exp_out.status is .Code { code: 0 }) {
+        fail err("export_r16_studio failed for profile '$profile'")
+    }
+    if !studio_notes.is_empty() {
+        st_copy_file(studio_notes, st_join(dest, "notes/studio_notes.md"))?
+    }
+    let missing: Vec<str> = []
+    for rel in st_find_note_md_refs(updated_brief) {
+        if !st_is_file(st_join(dest, rel)) {
+            missing.push(rel.clone())
+        }
+    }
+    if !missing.is_empty() {
+        fail err("the approved brief names missing notes: ${std.text.join(missing, ", ")}")
+    }
+    write_text_atomic(st_join(dest, "BRIEF.md"), updated_brief)?
+    let runtime = st_join(dest, "bin/mcp")
+    std.sys.Fs.make_dir_all(runtime) catch { e => fail io_err("mkdir $runtime", e) }
+    let tools_src = st_join(abs_repo, "harness/easel_mcp/tools.json")
+    if st_is_file(tools_src) {
+        st_copy_file(tools_src, st_join(runtime, "tools.json"))?
+    }
+    let abs_dest = std.sys.Fs.resolve(dest) catch { std.sys.IoError { .. } => dest.clone() }
+    let reg_args: Vec<str> = [
+        "mcp", "--studio", abs_dest.clone(),
+    ]
+    if !sessions_root.is_empty() {
+        let abs_sess = std.sys.Fs.resolve(sessions_root) catch { std.sys.IoError { .. } => sessions_root.clone() }
+        reg_args.push("--sessions-root")
+        reg_args.push(abs_sess)
+    }
+    let reg_raw = "{\"command\":${std.json.encode(bin)},\"args\":${st_encode_str_array(reg_args)},\"cwd\":${std.json.encode(abs_dest)},\"env\":{}}"
+    say(st_pretty_json(reg_raw))
+}
