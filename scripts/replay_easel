@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# The Blood easel (`out/easel`), used in developer mode outside studios:
+# builds it with scripts/build.sh unless --no-build, then prints its path.
+# Set EASEL_BIN to point at an already-built binary.
+#
+#   scripts/replay_easel [--no-build]
+#
+# (scripts/finish_painting and scripts/replay_clip take their easel from here.)
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+easel=${EASEL_BIN:-$repo/out/easel}
+case ${1:-} in
+  "") [ -x "$easel" ] || "$repo/scripts/build.sh" "$easel" >&2 ;;
+  --no-build) ;;
+  *) echo "usage: $0 [--no-build]" >&2; exit 2 ;;
+esac
+echo "$easel"

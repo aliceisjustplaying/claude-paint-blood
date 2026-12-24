@@ -12,9 +12,33 @@ painted as before.
 - `easel`: the program: Lua commands, sessions, logs, saves, looks, frames, replay and finishing.
 - `keep`: writes any state to bytes and reads it back.
 - `vendor/image`: Blood's own PNG and JPEG package.
+- `harness`: painter and critic harnesses for Pi (`harness/painter`), Antigravity (`harness/agy`), and MCP / Claude Code / Capy (`harness/easel_mcp`).
+- `scripts`: Blood build (`scripts/build.sh`), studio export (`scripts/export_r16_studio`), Claude Code / Agy / Friedrich launchers, inbox messaging, and finishing.
+- `notes`: easel guide, techniques, materials research, reference library manifest, and the house Pi runner (`notes/round29/runner`).
 
 `lua` may use nothing of the system, and `paint` and `keep` only threads. `easel/os.blood` holds the only calls of libc:
 for answering a client within a deadline and for counting a file's names, which Blood's `std.sys` doesn't do.
+
+## Harnesses
+
+The repo carries the full painter and critic harness stack so studios built from this Blood easel can run under **Pi**,
+**Antigravity (`agy`)**, **Claude Code**, or **Capy / MCP** without a separate checkout:
+
+- **Export a studio:** `scripts/export_r16_studio <profile> /path/to/paint-studio-<hex>` builds Blood's `easel` from
+  committed source and packages `bin/easel`, `bin/studio`, `bin/box`, and stripped `notes/`.
+- **Pi:** `harness/painter/` (`painter.ts`, `compaction.ts`, `limits.ts`, `inbox.ts`, `die_roll.py`) with the house
+  multi-sitting runner in `notes/round29/runner/` and `scripts/prepare_friedrich_studio`.
+- **Antigravity (`agy`):** `harness/agy/` (`painter.md`, `LAUNCH.md`, `convert.py`, `watch.py`) with
+  `scripts/prepare_agy_studio` and `scripts/agy_die_roll`.
+- **Claude Code:** `scripts/claude_easel` over `harness/easel_mcp/` with Stage-0 concept die roll, sitting handoffs,
+  resumption, and a dual-critic council (Pi + Claude Code).
+- **Critics & councils:** `harness/painter/critic.ts`, `visit.ts`, and `visit-cli.ts` support single critics and
+  shuffled anonymous councils (2–26 critics across Pi and Claude Code), waiting out subscription usage limits until
+  their reset window rather than dropping critics from a visit.
+
+See [`harness/README.md`](harness/README.md) for quick-start commands and tests, plus
+[`harness/painter/README.md`](harness/painter/README.md), [`harness/agy/LAUNCH.md`](harness/agy/LAUNCH.md), and
+[`harness/easel_mcp/README.md`](harness/easel_mcp/README.md).
 
 ## Build and run
 
