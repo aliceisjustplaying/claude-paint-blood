@@ -191,12 +191,13 @@ test "runner_build_sitting_message_die_roll_invariant" {
 }
 
 test "runner_build_sitting_message_finishing_and_later_sittings" {
-    // Council-approved finishing (critic_count >= 2 -> finishing_council_msg)
+    // Council-approved finishing requires open_passages_none == true
     let p_council = rt_rec(3u64, "completed")
     p_council.effects_before = 10u64
     p_council.effects_after = 25u64
     p_council.critic_verdict = .Some("finished")
     p_council.critic_count = 3u64
+    p_council.open_passages_none = true
     let m_council = build_sitting_message(
         4u64, 12u64, false, .Some("OPENING"), .Some(p_council), .Some("Verdict: finished\nStrong harmony."), .None,
         "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
@@ -205,12 +206,28 @@ test "runner_build_sitting_message_finishing_and_later_sittings" {
     assert m_council.contains("> Verdict: finished")
     assert !m_council.contains("OPENING")
 
+    // Council-approved BUT painter left open passages -> SITTING (v6b guard)
+    let p_open = rt_rec(1u64, "completed")
+    p_open.effects_before = 0u64
+    p_open.effects_after = 23u64
+    p_open.critic_verdict = .Some("finished")
+    p_open.critic_count = 3u64
+    p_open.open_passages_none = false
+    let m_open = build_sitting_message(
+        2u64, 23u64, false, .Some("OPENING"), .Some(p_open),
+        .Some("Verdict: finished"), .Some("Open passages:\n- upper half flat"),
+        "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
+    )?
+    assert m_open.starts_with("SITTING")
+    assert m_open.contains("## Passages you left open")
+
     // Single-critic finishing (critic_count == 1 -> finishing_msg)
     let p_single = rt_rec(3u64, "completed")
     p_single.effects_before = 10u64
     p_single.effects_after = 20u64
     p_single.critic_verdict = .Some("finished")
     p_single.critic_count = 1u64
+    p_single.open_passages_none = true
     let m_single = build_sitting_message(
         4u64, 12u64, false, .None, .Some(p_single), .None, .None,
         "PAINTER", "SITTING", "FINISH_ONE", "FINISH_COUNCIL", "FINISH_SELF",
