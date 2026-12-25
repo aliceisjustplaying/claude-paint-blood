@@ -1726,7 +1726,7 @@ priv fn mc_list_tools(cfg: McpConfig) -> std.json.Value needs { std.sys.Fs, std.
         look_props.push("grid", std.json.ObjectBuilder.finish(move go))
         tools.push(mc_make_tool(
             "look",
-            "Look at the painting as it is now. Without options: the whole canvas, scaled down. Supports crop, mode, light, size, grid, survey, compare.",
+            "Look at the painting as it is now, lit in gallery light by default. Without options: the whole canvas, scaled down. Supports crop, mode (value, squint, edges, mirror, relief, gallery, flat), light, size, grid, survey, compare.",
             std.json.ObjectBuilder.finish(move look_props),
             [],
             false,
@@ -1781,7 +1781,7 @@ priv fn mc_list_tools(cfg: McpConfig) -> std.json.Value needs { std.sys.Fs, std.
     let look_desc = if watercolor {
         "Look at watercolor paper. The painter sees Color by default; mode can be color, gallery or relief."
     } else {
-        "Look at the canvas as it is now. Without options: the whole canvas, scaled down. Supports crop, mask, mode, light, size, grid, survey, compare, ref, hold, palette."
+        "Look at the canvas as it is now, lit in gallery light by default. Without options: the whole canvas, scaled down. Supports crop, mask, mode (value, squint, edges, mirror, relief, gallery, flat), light, size, grid, survey, compare, ref, hold, palette."
     }
     tools.push(mc_make_tool("look", look_desc, std.json.ObjectBuilder.finish(move look_props), [], false, cfg.agy))
 
@@ -2246,7 +2246,8 @@ priv fn mc_dispatch_tool(cfg: McpConfig, name: str, params: std.json.Value) -> V
             let surv = mc_obj_bool(params, "survey") ?? false
             let hold = !(mc_obj_str(params, "hold") ?? "").is_empty()
             let mode = mc_obj_str(params, "mode") ?? ""
-            if !pal && !surv && !hold && (mode.is_empty() || mode == "color") {
+            let light_arg = !(mc_obj_str(params, "light") ?? "").is_empty()
+            if !pal && !surv && !hold && !light_arg && (mode.is_empty() || mode == "normal" || mode == "color" || mode == "gallery") {
                 let st = mc_load_sitting_state(studio_root)?
                 if !(mc_obj_str(params, "crop") ?? "").is_empty() {
                     st.detail = true

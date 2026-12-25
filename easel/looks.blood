@@ -52,10 +52,15 @@ pub fn Worker.companions(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std
     let ok = true
     for preset in DISPLAY_PRESETS {
         for v in views {
-            let lit = v.0.clone()
-            lit.light = .Some(preset.light)
             let r: Result<(), Trouble> = try {
-                let (_, png) = if sc { render_prepared(w.scratch[0].q.s.optics[0], lit)? } else { render_prepared(w.q.s.optics[0], lit)? }
+                let same = if v.0.light is .Some(l) { l.0 == preset.light.0 && l.1 == preset.light.1 } else { false }
+                let png = if same {
+                    read_file(v.1)?
+                } else {
+                    let lit = v.0.clone()
+                    lit.light = .Some(preset.light)
+                    (if sc { render_prepared(w.scratch[0].q.s.optics[0], lit)? } else { render_prepared(w.q.s.optics[0], lit)? }).1
+                }
                 let path = "${folder_of(v.1)}/${preset.folder}/${name_of(v.1)}"
                 // They can be made again: only a display that is told about them waits for the disk.
                 if later { write_atomic(path, png)? } else { ensure_parent(path)?; std.sys.Fs.write_atomic(path, png) catch { e => fail path_trouble(path, e) } }
@@ -119,7 +124,7 @@ pub fn Worker.look(mut w: Worker, args: [str]) -> str needs { std.tasks.Tasks, s
     if compare is .Some(p) { return w.compare(rest, p)? }
     let v = w.view(rest)?
     w.need_canvas()?
-    w.q.s.prepare(false)
+    w.q.s.prepare(true)
     let (p, png) = render_prepared(w.q.s.optics[0], v)?
     let path = w.file_look(v, png)?
     let scale = crop_scale(w.q.s.canvas.f, v, p.w, p.h)?
@@ -143,8 +148,11 @@ fn Worker.survey(mut w: Worker, args: [str]) -> str needs { std.tasks.Tasks, std
     let rows = paint.umax((f.height() / 500.0).ceil().to_u64(), 1)
     let tw = f.width() / cols.to_f32()
     let th = f.height() / rows.to_f32()
-    w.q.s.prepare(false)
-    let lit: Vec<[f32; 3]> = if view.light is .Some(l) { w.q.s.optics[0].seen_lit(l.0, l.1, 1.0) } else { w.q.s.optics[0].color().to_vec() }
+    w.q.s.prepare(true)
+    let extra: Vec<[f32; 3]> = []
+    if view.light is .Some(l) {
+        if w.q.s.optics[0].prepared_light(l.0, l.1) is .None { extra = w.q.s.optics[0].seen_lit(l.0, l.1, 1.0) }
+    }
     let out = "survey: $rows rows x $cols columns of ${fixed(tw.to_f64(), 0)} x ${fixed(th.to_f64(), 0)} units, at full detail\n"
     let views: Vec<(View, str)> = []
     for r in 0..rows {
@@ -152,7 +160,12 @@ fn Worker.survey(mut w: Worker, args: [str]) -> str needs { std.tasks.Tasks, std
             let c: [f32; 4] = [k.to_f32() * tw, r.to_f32() * th, (k + 1).to_f32() * tw, (r + 1).to_f32() * th]
             let v = view.clone()
             v.crop = .Some(c)
-            let (p, png) = render_pixels(f, v, lit)?
+            let (p, png) = if view.light is .Some(l) {
+                if w.q.s.optics[0].prepared_light(l.0, l.1) is .Some(px) { render_pixels(f, v, px)? }
+                else { render_pixels(f, v, extra)? }
+            } else {
+                render_pixels(f, v, w.q.s.optics[0].color())?
+            }
             let path = w.file_look(v, png)?
             out.push("$path (${p.w}x${p.h}): row ${r + 1} column ${k + 1} (${rust_f32(c[0])},${rust_f32(c[1])},${rust_f32(c[2])},${rust_f32(c[3])})\n")
             views.push((v, path))
@@ -257,14 +270,14 @@ fn Worker.hold(mut w: Worker, name: str, at0: paint.Pt, pose: Option<str>, side:
     if w.q.s.paper { if w.q.held_stick(name) is .Some(h) {
         let ps = stick_pose(pose, side)?
         let p = paint.Pose { force: ps[0], alt: paint.to_radians(ps[1]), az: paint.to_radians(ps[2]), roll: paint.to_radians(h.1 + ps[3]) }
-        let (at, pv, img) = w.hold_setup(at0, v, 60.0, "look --hold takes --at, --pose or --side, --crop, --mask, --mode value, squint, relief or gallery and --light, nothing else")?
+        let (at, pv, img) = w.hold_setup(at0, v, 60.0, "look --hold takes --at, --pose or --side, --crop, --mask, --mode value, squint, relief, gallery or flat and --light, nothing else")?
         let note = show_contact(mut img, w.q.s.canvas, crop_bounds(w.q.s.canvas.f, pv)?, h.0, at, p)
         let path = new_look(w.dir(), img.png()?)?
         return "$path (${img.w}x${img.h}, ${secs_since(from)}s): $name held at ${rust_f32(at0.x)},${rust_f32(at0.y)}: $note\n"
     } }
     if pose.is_some() || side.is_some() { fail trouble("look --hold $name: --pose and --side hold a pastel stick, not a knife or a pile") }
     let (load, blade, full) = w.q.held_paint(name)?
-    let (at, pv, passage) = w.hold_setup(at0, v, HOLD_HALF, "look --hold takes --at, --crop, --mask, --mode value, squint, relief or gallery and --light, nothing else")?
+    let (at, pv, passage) = w.hold_setup(at0, v, HOLD_HALF, "look --hold takes --at, --crop, --mask, --mode value, squint, relief, gallery or flat and --light, nothing else")?
     let c = w.q.s.canvas.f
     let b = held_blade(w.q.s.canvas, w.q.s.tubes, load, blade, full, v)?
     let r = crop_bounds(c, pv)?

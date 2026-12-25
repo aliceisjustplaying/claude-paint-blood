@@ -1,12 +1,13 @@
 /// The painting knife in Lua: `knife{}`, and laying and scraping with it.
 namespace easel
 
-pub const KNIFE_METHODS: [Native; 5] = [
+pub const KNIFE_METHODS: [Native; 6] = [
     Native { name: "load", id: TOOLS + 40 }
     Native { name: "wipe", id: TOOLS + 41 }
     Native { name: "fullness", id: TOOLS + 42 }
     Native { name: "lay", id: TOOLS + 43 }
     Native { name: "scrape", id: TOOLS + 44 }
+    Native { name: "reload", id: TOOLS + 45 }
 ]
 
 fn Studio.knives(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
@@ -35,6 +36,13 @@ fn Studio.knives(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks,
         42 => { let v = s.p.tools.knives.at[i].v.fullness(); ret_f32(mut l, v) }
         43 => s.knife_pull(l, i, true)?
         44 => s.knife_pull(l, i, false)?
+        45 => {
+            let amount = check_load(opt_f32(l, 2)?, 0.6, true, true, "k:reload")?
+            let (load, color) = s.take_paint(l.arg(1), "k:reload", 0.0, [])?
+            s.p.tools.knives.at[i].v.wipe()
+            s.p.tools.knives.at[i].v.load(load, amount)
+            s.trip(color)?
+        }
         _ => fail bad("no such command")
     }
 }

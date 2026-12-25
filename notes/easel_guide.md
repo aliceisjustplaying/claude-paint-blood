@@ -28,7 +28,7 @@ done. Its tools:
 |---|---|
 | `paint` | runs a chunk of Lua. The reply is what the chunk printed, the painting's current clock (and live palette count/names when piles are on the board), then `ok` |
 | `look` | shows you the canvas as it is now, or your palette (see [Looking](#looking)) |
-| `probe` | gives the paint at a point (`at: "x,y"`) or averaged over an area (`crop: "x0,y0,x1,y1"`) in numbers: its color and value from 0 to 255 without the gallery's light, the color as a look without a mode shows it; the same two in the gallery's light, the color as mode `gallery` shows it and the value as mode `value` shows it; and whether it is open, setting, tacky or dry; it can't tell which piles the paint came from |
+| `probe` | gives the paint at a point (`at: "x,y"`) or averaged over an area (`crop: "x0,y0,x1,y1"`) in numbers: its color and value from 0 to 255 without the gallery's light (as mode `flat` shows it); the same two in the gallery's light, as a default look (and modes `gallery` and `value`) shows it; and whether it is open, setting, tacky or dry; it can't tell which piles the paint came from |
 | `note` | adds an entry to your journal (see [The journal](#the-journal)) |
 | `status` | the canvas's setup; while a chunk is still running, how far it has got; while the easel rebuilds the painting from its log, how many of its chunks are done |
 | `log` | the painting so far: every chunk that ran, each after a line `--@ chunk`; with `find: "<text>"`, only the lines that hold that text, each with its line number and the two lines before and after it |
@@ -287,7 +287,8 @@ b:reload(q, 0.8)                         -- wipe most of the old paint off, then
 b:wipe(0.85)                             -- remove 85% of the paint onto the rag
 b:fullness()                             -- paint left, 0..1
 b:stroke({{120, 640}, {260, 470}, {430, 420}},
-  {pressure={0.9, 0.3}, ramps={0.05, 0.4}, orient="across", shake=1, swell={1, 1.3, 0.8}, clip=m})
+  {pressure={0.9, 0.3}, ramps={0.05, 0.4}, orient="across", shake=1, swell={1, 1.3, 0.8}, ruler=false, clip=m})
+b:rule({120, 400}, {820, 400}, {pressure=0.8, orient="across"}) -- straight along a mahlstick/straightedge
 b:touch(400, 300, {pressure=0.6, drag={1, 0}, twist=0.2, angle=0.3, clip=m})
 b:mark_width(0.4)                        -- the width of a mark at this pressure (units)
 b:pressure_for(0.5)                      -- the pressure for a 0.5-unit line
@@ -299,7 +300,11 @@ through wet paint carries some of it. Pressure ranges from 0 (lifted)
 to 1 (fully pressed); a stroke's `pressure` takes a number for constant
 pressure or `{start, end}`. A touch's `pressure` takes a number.
 `ramps` gives the press-down and lift-off fractions, `swell` pressure factors
-along the stroke, `orient` `"across"`, `"along"` or a fixed angle.
+along the stroke, `orient` `"across"`, `"along"` or a fixed angle, and
+`ruler=true` steadies the hand along a straightedge (`shake=0`, crisp
+`ramps={0.02, 0.02}` unless given). `b:rule(a, b, {pressure=, ramps=, orient=, swell=})`
+is shorthand for a ruled straight brush stroke between two points `{x, y}`
+against a mahlstick or straightedge.
 
 Brushes are blunt unless given a `point` (0 blunt, 1 a full point). A
 pointed round or rigger lays a hairline at light pressure and spreads to
@@ -332,7 +337,8 @@ and push walls up along its edges, the coarser the hair (`hair`) the
 coarser the clumps. Fluid paint levels out.
 
 **The knife.** `k = knife{width=<units>}` is a painting knife, its blade
-that long. `k:load(p, amount)` picks up paint, `k:wipe()` cleans it.
+that long. `k:load(p, amount)` picks up paint, `k:reload(p, amount)` wipes
+the blade clean and loads fresh paint, and `k:wipe()` cleans it.
 `k:lay(points, {pressure={a, b}, angle=, lift=})` drags it along the points
 with the blade across the path (or at a fixed `angle`): it rests on the
 surface's high points and stands off them by less the harder it is pressed,
@@ -865,7 +871,9 @@ top of it.
 
 ## Looking
 
-`look` shows you the canvas as it is now, with wet paint as laid. A whole
+`look` shows you the canvas as it is now, lit in gallery light (115°, 55°,
+as the picture hangs on a wall so impasto, ridges, gloss and wet sheen show
+clearly), with wet paint as laid. A whole
 view shows all of it, scaled down, like stepping back. A crop shows the
 canvas at its full detail, 2.4 pixels to a canvas unit, when it fits within
 1200 pixels a side; a wider crop is scaled down to fit, and `size` sets a
@@ -875,14 +883,15 @@ position and width/height.
 
 | `look` with | shows |
 |---|---|
-| nothing | the whole canvas, scaled down |
+| nothing | the whole canvas, scaled down, in gallery light |
 | `crop: "300,200,500,350"` | a window in canvas units, at full detail |
 | `mode: "value"` | in grays |
 | `mode: "squint"` | blurred, as through half-closed eyes |
 | `mode: "edges"` | the picture's edges drawn over a dim gray of it: orange where an edge is hard, blue where it is soft, brighter the more the lightness changes across it; hard and soft as they read at the size of the image the look returns |
 | `mode: "mirror"` | flipped left to right |
 | `mode: "relief"` | under a raking light from the upper left, so the paint's ridges, furrows and slabs show (wet paint shines) |
-| `mode: "gallery"` | as the picture hangs: lit from above and a little left at 55°, so impasto models softly |
+| `mode: "gallery"` | as the picture hangs: lit from above and a little left at 55° (the default light) |
+| `mode: "flat"` | unlit paint color without relief shading or specular sheen |
 | `mode: "relief"`, `light: "45,15"` | the light from that azimuth (degrees: 0 from the right, 90 from the top) and elevation (0 to 90); the lower the light, the harsher; at 0 the lamp lies in the canvas's plane: flat paint gets only the room's light, ridges are lit on the lamp side; at 90 it is overhead and casts no shadow |
 | `mode: "value,squint"`, `size: 600` | modes combine; `size` sets the long side |
 | `grid: true` | a squared grid in canvas units, labeled along the edges |

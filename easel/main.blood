@@ -3,7 +3,7 @@ namespace easel
 
 const USAGE_HEAD: str = "easel: a live painting session (see notes/easel_guide.md)\n\n"
 const USAGE_A: str = "  easel do '<lua>'  |  easel do -f chunk.lua  |  easel do - (stdin)     [--look] also looks afterwards
-  easel look [--crop x0,y0,x1,y1] [--mode value,squint,edges,mirror,relief,gallery] [--light az,el] [--grid [step]] [--size 1000] [--mask name[,name]]
+  easel look [--crop x0,y0,x1,y1] [--mode value,squint,edges,mirror,relief,gallery,flat] [--light az,el] [--grid [step]] [--size 1000] [--mask name[,name]]
              [--survey]   the whole canvas at full detail, in tiles
              [--compare <earlier look png>]   that look beside this one
              [--ref <picture>]   the motif (a photo or study in the studio) beside the canvas, same view

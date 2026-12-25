@@ -129,10 +129,11 @@ The sections on [broken color](#broken-color), [impasto](#impasto),
   filling a broad region with dozens of tight parallel scanlines from a
   narrow brush: broad overlapping gestures cover cleanly and read as paint.
 - **Range of marks.** `b:gesture` varies pressure through a turn, `b:stroke`
-  drives clean bands or structural edges, `b:touch` lays discrete dabs and
-  pointillist dots, and `k:lay` pulls crisp planes and broken ridges. A wide
-  range of sizes gives some marks more weight than others; one size and shape
-  over an area reads as texture or pattern.
+  drives clean bands or structural edges, `b:rule(a, b, ...)` (or `b:stroke`
+  with `ruler=true`) pulls straight architectural edges along a mahlstick,
+  `b:touch` lays discrete dabs and pointillist dots, and `k:lay` pulls crisp
+  planes and broken ridges. A wide range of sizes gives some marks more weight
+  than others; one size and shape over an area reads as texture or pattern.
 - **Mark direction.** Direction can turn with a form, bind neighboring areas
   through a shared rhythm, or stay independent of what is depicted.
 - **Pale passages.** Soft edges and little texture let a pale passage read as
@@ -213,10 +214,11 @@ The sections on [broken color](#broken-color), [impasto](#impasto),
 - In stiff paint the hairs gather into clumps: strokes lie in ridges and
   furrows, walls rise along their sides, a bead where they end. Fluid paint
   levels flat, which suits a glaze.
-- Check it with `look` and `mode: "relief"` (a low light at 25°, from
-  any side you give with `light=`: it exaggerates relief) and with
-  `mode: "gallery"` (55°, as the picture is seen on a wall). Judge the
-  picture under the gallery light; use raking light to inspect the surface.
+- Your default `look` already shows the painting in gallery light (55°, as
+  seen on a wall), so impasto ridges, brush furrows and wet sheen are visible
+  right away. Check surface relief further with `mode: "relief"` (low raking
+  light at 25° from any `light=`), or `mode: "flat"` if you ever want unlit
+  pigment color alone.
 - Let impasto set before painting into it, unless you want the new stroke
   to drag the old one along.
 
@@ -272,9 +274,11 @@ either can come at any point where the paint beneath is dry.
   forms over them, or paint right up to a boundary and cut the edge back
   cleanly with the neighbor's color — just as oil painters carve a silhouette
   from both sides.
-- **Clean edges without stencils.** Use a crisp `flat` brush (`orient="along"`
-  or a fixed angle) or the edge of a `knife` to run a straight architectural
-  edge, roof line or horizon. Let the background set (`wait`) if you need a
+- **Clean edges without stencils.** Use `b:rule(a, b, {orient="across"})`
+  (or `orient="along"` on a crisp `flat`, or `b:stroke(..., {ruler=true})`)
+  like a brush pulled along a mahlstick, or pull the straight edge of a
+  `knife` (`k:lay`, `k:reload`), for clean architectural edges, roof lines,
+  window frames or horizons. Let the background set (`wait`) if you need a
   sharp edge without picking up wet paint underneath.
 - **Wipe before changing value.** A brush that just crossed a dark carries
   dark into the next pale stroke; `b:wipe(0.95)` or a separate brush for

@@ -174,8 +174,8 @@ export function registerEaselTools(
 			description:
 				"The paint on the canvas as it is now, in numbers. at: \"x,y\" in canvas units, a point; or crop: \"x0,y0,x1,y1\" (two opposite corners), the average over that area. " +
 				"The reply gives the paint's color as red, green and blue from 0 to 255 and its value from 0 (black) to 255 (white), twice. " +
-				"The line \"color\" has them without the gallery's light; that color is what a look without a mode shows. " +
-				"The line \"in gallery light\" has them in the gallery's light; that color is what mode \"gallery\" shows, and that value is what the gray mode \"value\" shows. " +
+				"The line \"in gallery light\" has them in the gallery's light; that color is what a default look (and mode \"gallery\") shows, and that value is what the gray mode \"value\" shows. " +
+				"The line \"color\" has them without the gallery's light; that color is what mode \"flat\" shows. " +
 				"Last, whether the paint there is open, setting, tacky or dry (over an area, the share of each). " +
 				"It doesn't say which piles the paint came from: the canvas keeps the color, not the piles.",
 			parameters: Type.Object({ scratch, at: Type.Optional(Type.String()), crop: Type.Optional(Type.String()) }),
@@ -274,16 +274,16 @@ export function registerLook(pi: ExtensionAPI, studio: string, limits: PruneLimi
 		name: "look",
 		label: "look",
 		description: critic?.description ??
-			"Look at the canvas as it is now. Without options: the whole canvas, scaled down. " +
+			"Look at the canvas as it is now, lit in gallery light (as the picture hangs, 115°, 55°) by default. Without options: the whole canvas, scaled down. " +
 			"crop: \"x0,y0,x1,y1\" in canvas units (two opposite corners), at full detail up to 1200 pixels a side; larger crops are scaled down. The reply gives the scale in pixels per canvas unit. " +
 			(physical ? "" : "mask: a global mask's name (or several, comma-separated), shown as outlines and a light fill over the view. ") +
-			"mode: \"value\" (the picture in grays, its lightness alone, in the gallery light), \"squint\", \"edges\" (the picture's edges drawn over a dim gray of it: orange where an edge is hard, blue where it is soft, brighter the more the lightness changes across it; hard and soft as they read at the size of the image the look returns), \"mirror\", \"relief\" (a raking light on the paint's ridges and furrows), \"gallery\" (the light the picture hangs in) or several, comma-separated. " +
-			"light: \"azimuth,elevation\" in degrees for the relief light (default \"135,25\", from the upper left). size: the long side in pixels. " +
+			"mode: \"value\" (the picture in grays, its lightness alone, in the gallery light), \"squint\", \"edges\" (the picture's edges drawn over a dim gray of it: orange where an edge is hard, blue where it is soft, brighter the more the lightness changes across it; hard and soft as they read at the size of the image the look returns), \"mirror\", \"relief\" (a raking light on the paint's ridges and furrows), \"gallery\" (the default gallery light), \"flat\" (unlit paint color without surface shading) or several, comma-separated. " +
+			"light: \"azimuth,elevation\" in degrees for custom relief light (e.g. \"135,25\", raking from the upper left). size: the long side in pixels. " +
 			"grid: true, or a spacing in canvas units. " +
 			"survey: true surveys the whole canvas at full detail, as several tiles (with mode, not crop or size); a partial reply lists remaining tiles to read in separate turns. " +
 			"compare: the path of an image in this studio, usually an earlier look, resized to the current view's height and shown left of it; to compare an earlier look, supply matching crop, mode and light options explicitly. " +
 			"ref: the path of a picture of the motif in this studio (a photograph, a study), fitted to the canvas's shape (scaled to cover it and centered, so a picture of another shape loses its edges) and shown left of the same view of the canvas: the same crop, size, mode and grid, as a picture pinned beside the easel. " +
-			"hold: the name of a knife (what is on it) or a pile (a fresh load), with at: \"x,y\" (canvas units): the loaded knife held up to the canvas there, its paint thick on the blade (crop sets the passage). Supports mode value, squint, relief or gallery" + (physical ? " and light;" : ", light and mask;") + " size, grid, mirror and edges are unavailable with hold. It shows the paint on the knife, not how it would look laid. " +
+			"hold: the name of a knife (what is on it) or a pile (a fresh load), with at: \"x,y\" (canvas units): the loaded knife held up to the canvas there, its paint thick on the blade (crop sets the passage). Supports mode value, squint, relief, gallery or flat" + (physical ? " and light;" : ", light and mask;") + " size, grid, mirror and edges are unavailable with hold. It shows the paint on the knife, not how it would look laid. " +
 			"palette: true shows the palette board instead: each pile knifed out thick and smeared thin across a black stripe.",
 		parameters: Type.Object({
 			scratch,
@@ -336,7 +336,7 @@ export function registerLook(pi: ExtensionAPI, studio: string, limits: PruneLimi
 			const reads = [];
 			for (const path of paths) reads.push(await read.execute(id, { path: critic ? critic.resolve(path) : path }, signal, onUpdate, ctx));
 			const images = reads.flatMap((r) => r.content.filter((c) => c.type === "image"));
-			if (!onScratch && !p.crop && !p.palette && !p.hold && !p.survey && (!p.mode || p.mode === "color") && images.length > 0) {
+			if (!onScratch && !p.crop && !p.palette && !p.hold && !p.survey && !p.light && (!p.mode || p.mode === "normal" || p.mode === "color" || p.mode === "gallery") && images.length > 0) {
 				onWholeLook?.();
 			}
 			if (p.survey) return { ...reads[0], ...surveyReply(said, paths, images, limits) };

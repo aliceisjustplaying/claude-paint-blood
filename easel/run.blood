@@ -204,7 +204,7 @@ pub fn run(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
         log_line("surface ${q.s.canvas.f.w}x${q.s.canvas.f.h} µm → $p")
     }
     if o.look {
-        let (p, png) = render_canvas(q.s.canvas, View {})?
+        let (p, png) = render_canvas(q.s.canvas, View { light: if light.is_some() { light } else { .Some(GALLERY_LIGHT) } })?
         let path = with_ext(out, "look.png")
         std.sys.Fs.write(path, png) catch { e => fail path_trouble(path, e) }
         say("$path (${p.w}x${p.h})\n")

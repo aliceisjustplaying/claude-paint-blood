@@ -11,11 +11,12 @@ pub struct View {
     /// 0: a step that suits.
     pub grid: Option<f32> = .None
     pub light: Option<(f32, f32)> = .None
+    pub explicit_light: bool = false
     pub palette: bool = false
     pub mask: Vec<str> = []
     pub overlays: Vec<paint.Mask> = []
 }
-const LOOK_ARGS: str = "--crop x0,y0,x1,y1 --mode value,squint,edges,mirror,relief,gallery --light azimuth,elevation --grid [step] --size N --mask name[,name] | --palette"
+const LOOK_ARGS: str = "--crop x0,y0,x1,y1 --mode value,squint,edges,mirror,relief,gallery,flat --light azimuth,elevation --grid [step] --size N --mask name[,name] | --palette"
 const RAKING: (f32, f32) = (135.0, 25.0)
 /// Pixels a unit, at most.
 const LOOK_SCALE: f32 = 2.4
@@ -63,6 +64,7 @@ fn sorted_crop(p: [f32]) -> [f32; 4] { [paint.fmin(p[0], p[2]), paint.fmin(p[1],
 
 pub fn View.parse(args: [str]) -> View fails { Trouble } {
     let v = View {}
+    let flat = false
     let cur = Args.new(args)
     while cur.next() is .Some(a) {
         let needs = "$a needs a value"
@@ -73,20 +75,21 @@ pub fn View.parse(args: [str]) -> View fails { Trouble } {
         } else if a == "--mode" {
             for m0 in cur.value(needs)?.split(",") {
                 let m = m0.trim()
-                if m == "normal" || m == "" {}
+                if m == "normal" || m == "color" || m == "" {}
                 else if m == "value" || m == "gray" { v.value = true }
                 else if m == "squint" || m == "blur" { v.squint = true }
                 else if m == "edges" || m == "edge" { v.edges = true }
                 else if m == "mirror" { v.mirror = true }
-                else if m == "relief" || m == "raking" { if v.light is .None { v.light = .Some(RAKING) } }
-                else if m == "gallery" { if v.light is .None { v.light = .Some(GALLERY_LIGHT) } }
-                else { fail trouble("--mode $m: normal, value, squint, edges, mirror, relief, gallery (comma-separated)") }
+                else if m == "flat" || m == "unlit" { flat = true; v.explicit_light = true }
+                else if m == "relief" || m == "raking" { v.explicit_light = true; if v.light is .None { v.light = .Some(RAKING) } }
+                else if m == "gallery" { v.explicit_light = true; if v.light is .None { v.light = .Some(GALLERY_LIGHT) } }
+                else { fail trouble("--mode $m: normal, color, value, squint, edges, mirror, relief, gallery, flat (comma-separated)") }
             }
         }
         else if a == "--value" { v.value = true }
         else if a == "--squint" { v.squint = true }
         else if a == "--mirror" { v.mirror = true }
-        else if a == "--light" { v.light = .Some(light_of(cur.value(needs)?) catch { Trouble { msg } => fail trouble("--$msg") }) }
+        else if a == "--light" { v.light = .Some(light_of(cur.value(needs)?) catch { Trouble { msg } => fail trouble("--$msg") }); v.explicit_light = true }
         else if a == "--size" {
             let n = std.num.parse_u64(cur.value(needs)?) ?? std.u64.MAX
             if n == std.u64.MAX { fail trouble("--size N (px)") }
@@ -108,12 +111,13 @@ pub fn View.parse(args: [str]) -> View fails { Trouble } {
         }
         else { fail trouble("look: unknown argument ${quoted(a)} ($LOOK_ARGS)") }
     }
-    if v.palette && (v.crop.is_some() || v.value || v.squint || v.edges || v.mirror || v.light.is_some() || v.size.is_some() || v.grid.is_some() || !v.mask.is_empty()) { fail trouble("look: --palette takes no other option") }
-    if (v.value || v.edges) && v.light is .None { v.light = .Some(GALLERY_LIGHT) }
+    if v.palette && (v.crop.is_some() || v.value || v.squint || v.edges || v.mirror || v.light.is_some() || v.explicit_light || v.size.is_some() || v.grid.is_some() || !v.mask.is_empty()) { fail trouble("look: --palette takes no other option") }
+    if flat && v.light.is_some() { fail trouble("look: --mode flat cannot be combined with a light") }
+    if !v.palette && !flat && v.light is .None { v.light = .Some(GALLERY_LIGHT) }
     v
 }
 /// Whether the display shows this look in its own lights too.
-pub fn View.display_eligible(v: View) -> bool { !(v.value || v.squint || v.edges || v.mirror || v.light.is_some() || v.palette || !v.mask.is_empty()) }
+pub fn View.display_eligible(v: View) -> bool { !(v.value || v.squint || v.edges || v.mirror || v.explicit_light || v.palette || !v.mask.is_empty()) }
 
 /// Canvas units to picture pixels and back.
 @derive(Copy)
@@ -416,6 +420,25 @@ test "crops are cut where the reference cuts them, and edges tell hard from soft
         assert g.0.w == 200
         let bad_view: Result<View, Trouble> = try View.parse(["--mode", "upside"])
         assert bad_view.is_err()
+        // Gallery light is the default for look; flat/unlit turns relief lighting off.
+        let def = View.parse([])?
+        assert def.light == Option.Some(GALLERY_LIGHT) && def.display_eligible()
+        let col = View.parse(["--mode", "color"])?
+        assert col.light == Option.Some(GALLERY_LIGHT) && col.display_eligible()
+        let flat = View.parse(["--mode", "flat"])?
+        assert flat.light.is_none() && !flat.display_eligible()
+        let unlit = View.parse(["--mode", "unlit,squint"])?
+        assert unlit.light.is_none() && unlit.squint
+        let rel = View.parse(["--mode", "relief"])?
+        assert rel.light == Option.Some(RAKING) && !rel.display_eligible()
+        let gal = View.parse(["--mode", "gallery"])?
+        assert gal.light == Option.Some(GALLERY_LIGHT) && !gal.display_eligible()
+        let mir = View.parse(["--mode", "mirror"])?
+        assert mir.light == Option.Some(GALLERY_LIGHT) && !mir.display_eligible()
+        let pal = View.parse(["--palette"])?
+        assert pal.palette && pal.light.is_none()
+        let clash: Result<View, Trouble> = try View.parse(["--mode", "flat", "--light", "90,30"])
+        assert clash.is_err()
     }
 }
 /// The strongest colour along a middle row over an edge.

@@ -2,7 +2,7 @@
 namespace easel
 
 pub const TOOL_NAMES: [Native; 2] = [Native { name: "brush", id: TOOLS + 0 }, Native { name: "knife", id: TOOLS + 1 }]
-pub const BRUSH_METHODS: [Native; 11] = [
+pub const BRUSH_METHODS: [Native; 12] = [
     Native { name: "load", id: TOOLS + 20 }
     Native { name: "reload", id: TOOLS + 21 }
     Native { name: "wipe", id: TOOLS + 22 }
@@ -14,6 +14,7 @@ pub const BRUSH_METHODS: [Native; 11] = [
     Native { name: "gesture", id: TOOLS + 28 }
     Native { name: "spatter", id: TOOLS + 29 }
     Native { name: "dust", id: BRUSH_DUST }
+    Native { name: "rule", id: TOOLS + 31 }
 ]
 /// Only where there is pastel to brush off (`Studio.paper`).
 const BRUSH_DUST: u32 = TOOLS + 30
@@ -50,7 +51,8 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
             let clip: Option<paint.Mask> = .None
             if opt_table(l, 2)? is .Some(o) {
                 if s.physical && !(field(l, o, "clip") is .Nil) { fail bad("stroke: clip= is not available in physical studio mode — shape edges directly with brush or knife strokes") }
-                if s.physical { check_keys(l, o, ["pressure", "ramps", "orient", "shake", "swell"], "stroke")? } else { check_keys(l, o, ["pressure", "ramps", "orient", "shake", "swell", "clip"], "stroke")? }
+                if s.physical { check_keys(l, o, ["pressure", "ramps", "orient", "shake", "swell", "ruler"], "stroke")? } else { check_keys(l, o, ["pressure", "ramps", "orient", "shake", "swell", "ruler", "clip"], "stroke")? }
+                if opt_flag(l, o, "ruler") ?? false { g.shake = 0.0; g.attack = 0.02; g.release = 0.02 }
                 if pair(l, o, "pressure")? is .Some(p) { g.p0 = p.0; g.p1 = p.1 }
                 if pair(l, o, "ramps")? is .Some(p) { g.attack = p.0; g.release = p.1 }
                 if orient_of(l, field(l, o, "orient"))? is .Some(a) { g.orient = a }
@@ -98,8 +100,27 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
             l.ret(.Int(landed.to_i64()))
         }
         30 => s.brush_dust(mut l, i)?
+        31 => s.brush_rule(l, i)?
         _ => fail bad("no such command")
     }
+}
+/// A straight brush stroke pulled along a mahlstick or straightedge (`b:rule(a, b, {...})`).
+fn Studio.brush_rule(mut s: Studio, l: lua.Lua, i: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    let a = points(l, l.arg(1))?
+    let b = points(l, l.arg(2))?
+    if a.len() != 1 || b.len() != 1 { fail bad("rule(a, b): two points {x, y}") }
+    let g = paint.Gesture { pts: [a[0], b[0]], attack: 0.02, release: 0.02, shake: 0.0, swell: [] }
+    let clip: Option<paint.Mask> = .None
+    if opt_table(l, 3)? is .Some(o) {
+        if s.physical && !(field(l, o, "clip") is .Nil) { fail bad("rule: clip= is not available in physical studio mode — shape edges directly with brush or knife strokes") }
+        if s.physical { check_keys(l, o, ["pressure", "ramps", "orient", "swell"], "rule")? } else { check_keys(l, o, ["pressure", "ramps", "orient", "swell", "clip"], "rule")? }
+        if pair(l, o, "pressure")? is .Some(p) { g.p0 = p.0; g.p1 = p.1 }
+        if pair(l, o, "ramps")? is .Some(p) { g.attack = p.0; g.release = p.1 }
+        if orient_of(l, field(l, o, "orient"))? is .Some(a) { g.orient = a }
+        if opt_nums(l, o, "swell")? is .Some(v) { g.swell = v.clone() }
+        clip = s.clip_mask(field(l, o, "clip"))?
+    }
+    s.drag_brush(i, g, clip)?
 }
 /// A tool was wiped clean, which takes a moment.
 fn Studio.count_wipe(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {

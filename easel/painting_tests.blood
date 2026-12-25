@@ -57,10 +57,13 @@ test "physical studio mode allows physical tools and refuses non-physical helper
             b = brush('filbert', 24)
             b:load(p, 0.8); b:load(q, 0.4, {side=1, share=0.4})
             b:stroke({{100, 200}, {800, 220}}, {pressure={0.8, 0.4}, orient='across'})
+            b:stroke({{100, 260}, {800, 260}}, {pressure=0.7, orient='along', ruler=true})
+            b:rule({100, 280}, {800, 280}, {pressure={0.7, 0.6}, orient='across'})
             b:gesture({{120, 350, 0.7}, {480, 310, 0.9}, {860, 380, 0.1}}, {wobble=3})
             b:touch(500, 500, {pressure=0.7})
             b:spatter{at={300, 400}, toward={80, 30}, force=0.7}
             k = knife{width=28}; k:load(q, 0.8); k:lay({{200, 600}, {700, 620}}, {pressure={0.5, 0.4}})
+            k:reload(p, 0.7); k:lay({{200, 640}, {700, 660}}, {pressure=0.5})
             k:scrape({{300, 610}, {500, 615}}, {pressure=0.8})
             r = rag{width=25}; r:dip(0.6); r:wipe({{150, 250}, {450, 250}}, {pressure=0.5}); r:blot(500, 500, {pressure=0.4}); r:refold()
             c = pencil('2B'); c:line({{100, 100}, {300, 120}}); c:rule({100, 140}, {300, 140}); c:sketch({{100, 160}, {300, 170}}); c:sharpen()
@@ -77,6 +80,8 @@ test "physical studio mode allows physical tools and refuses non-physical helper
         }
         // Method and option refusals.
         assert refusal(mut q, "b:stroke({{100, 100}, {200, 100}}, {clip=1})").contains("physical studio mode")
+        assert refusal(mut q, "b:rule({100, 100}, {200, 100}, {clip=1})").contains("physical studio mode")
+        assert refusal(mut q, "b:rule({{100, 100}, {200, 100}}, {300, 100})").contains("two points")
         assert refusal(mut q, "b:gesture({{100, 100, 0.5}, {200, 100, 0.5}}, {clip=1})").contains("physical studio mode")
         assert refusal(mut q, "b:touch(100, 100, {clip=1})").contains("physical studio mode")
         assert refusal(mut q, "b:spatter{at={100, 100}, toward={50, 0}, clip=1}").contains("physical studio mode")
@@ -90,5 +95,21 @@ test "physical studio mode allows physical tools and refuses non-physical helper
         assert logged_physical(prog)
         // Finishing hooks remain available for non-painter finishing scripts.
         assert q.run("print(varnish ~= nil and cracks ~= nil and relief ~= nil)")?.out == "true\n"
+    }
+}
+test "b:rule matches b:stroke with ruler=true and k:reload wipes before loading" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = Session.new(96, paint.Palette.cobalt_box(), true, true, "/nonexistent")?
+        let b = Session.new(96, paint.Palette.cobalt_box(), true, true, "/nonexistent")?
+        a.replay = true
+        b.replay = true
+        let setup = "$TEST_CANVAS; p = pile{{\"cobalt blue\", 1}}; br = brush('flat', 16); br:load(p, 0.9)"
+        let _ = a.run(setup)?
+        let _ = b.run(setup)?
+        let _ = a.run("br:rule({120, 240}, {840, 240}, {pressure={0.8, 0.6}, orient='across'})")?
+        let _ = b.run("br:stroke({{120, 240}, {840, 240}}, {pressure={0.8, 0.6}, orient='across', ruler=true})")?
+        assert a.s.canvas.wet.vol == b.s.canvas.wet.vol && a.s.canvas.seen() == b.s.canvas.seen()
+        let _ = a.run("q = pile{{\"lead white\", 1}}; k = knife{width=24}; k:load(p, 0.9); k:reload(q, 0.5); print(string.format('%.2f', k:fullness()))")?
+        assert a.s.out == "0.50\n"
     }
 }

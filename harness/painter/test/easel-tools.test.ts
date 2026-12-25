@@ -106,6 +106,8 @@ esac
 		await assert.rejects(freshSitting.finish_painting.execute("id", {}), /whole-canvas look in normal color/);
 		await freshSitting.look.execute("id", { crop: "0,0,10,10" });
 		await freshSitting.look.execute("id", { mode: "value" });
+		await freshSitting.look.execute("id", { mode: "flat" });
+		await freshSitting.look.execute("id", { light: "135,25" });
 		await freshSitting.look.execute("id", { scratch: true });
 		await freshSitting.paint.execute("id", { lua: "b:stroke({{0,0},{10,10}})", scratch: true });
 		await assert.rejects(freshSitting.finish_painting.execute("id", {}), /whole-canvas look in normal color/);
