@@ -525,8 +525,7 @@ priv fn Canvas.work_paint_batches(mut c: Canvas, move pass: Pass, w: WorkTiles, 
         let dirty: Option<Rect> = .None
         let timed_out = false
         let apart = tiles_apart(tiles)
-        let want = umin(max_threads, apart)
-        if want < 2 {
+        if tiles.len() < 2 {
             let dip = NoDip {}
             for q in tiles {
                 if deadline.expired() { timed_out = true; break }
@@ -534,13 +533,13 @@ priv fn Canvas.work_paint_batches(mut c: Canvas, move pass: Pass, w: WorkTiles, 
                 sf.settle(ch)
                 dirty = bounds_union(dirty, ch)
             }
-        } else if tile_dag_par(tiles, w) >= want {
-            let (back, changed, expired) = tiles_run(tiles, want, move sf, c.reads(), w, deadline)
+        } else if apart >= max_threads && tile_dag_par(tiles, w) >= max_threads {
+            let (back, changed, expired) = tiles_run(tiles, max_threads, move sf, c.reads(), w, deadline)
             sf = move back
             dirty = changed
             timed_out = expired
         } else {
-            let (back, changed, expired) = work_tiles_pipelined(tiles, want, move sf, c.reads(), w, frame, deadline)
+            let (back, changed, expired) = work_tiles_pipelined(tiles, umin(max_threads, tiles.len()), move sf, c.reads(), w, frame, deadline)
             sf = move back
             dirty = changed
             timed_out = expired
@@ -720,14 +719,23 @@ priv fn work_tiles_pipelined(
     let skims = sf.skim > 0.0
     let dry = sf.dry.len() > 0
     let absorb = sf.absorb.len() > 0
+    let scale = sf.scale
+    let fw = sf.fw
+    let fh = sf.fh
+    let early = sf.early
     let ptiles: Vec<PipeTile> = Vec.with_capacity(tiles.len())
     let total_strokes: u64 = 0
     for q in tiles {
         let len = me.tiles[q.t].len()
         if len == 0 { continue }
         let rects: Vec<Option<Rect>> = Vec.with_capacity(len)
+        let tool = run.tool
         for i in 0..len {
-            let r: Option<Rect> = if me.tiles[q.t][i].rect is .Some(pr) { pr.meet(frame) } else { .None }
+            if me.tiles[q.t][i].fresh { tool = me.tiles[q.t][i].tool ?? run.tool }
+            let r: Option<Rect> = if me.tiles[q.t][i].rect is .Some(pr) {
+                let tight: Option<Rect> = if early { .Some(pr) } else { footprint_gesture(tool, me.tiles[q.t][i].g, scale, fw, fh, pr) }
+                if tight is .Some(tr) { tr.meet(frame) } else { .None }
+            } else { .None }
             rects.push(r)
         }
         let suffix: Vec<Option<Rect>> = Vec.filled(len + 1, .None)

@@ -18,6 +18,11 @@ pub fn footprint_planned(tool: Tool, pts: [Pt], shake: f32, orient: Orient, scal
     let .Some(c) = footprint_conservative(tool, pts, shake, scale, w, h)? else { return .None }
     r.meet(c)
 }
+/// The pixels a stroke with a known gesture can reach, intersected with its planned box.
+pub fn footprint_gesture(tool: Tool, g: Gesture, scale: f32, w: u64, h: u64, planned: Rect) -> Option<Rect> {
+    let .Some(r) = footprint_bound(tool, g.pts, g.shake, g.orient, .Some(g), scale, w, h) else { return .None }
+    r.meet(planned)
+}
 pub fn footprint_conservative(tool: Tool, pts: [Pt], shake: f32, scale: f32, w: u64, h: u64) -> Option<Rect> fails { PaintError } {
     let .Some(r) = stroke_footprint(tool, pts, shake, scale, w, h) else { fail PaintError { msg: "non-finite brush footprint (gesture or tool parameters)" } }
     r

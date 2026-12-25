@@ -110,7 +110,8 @@ pub fn Latent.add_scaled(mut l: Latent, other: Latent, w: f32) {
 @overflow(wrap)
 pub fn Latent.set_scaled(mut l: Latent, other: Latent, w: f32) {
     let og = latent_groups(other.mask)
-    let clr = latent_groups(l.mask) & ~og
+    let old: u64 = if l.mask == FILMS_OPEN { 0x1_1111_1111_1111 } else { latent_groups(l.mask) }
+    let clr = old & ~og
     if clr != 0 {
         let z = std.simd.f32x4.splat(0.0)
         while clr != 0 {
@@ -145,7 +146,8 @@ pub fn Latent.scale_color(mut l: Latent, factor: f32) {
 @overflow(wrap)
 pub fn Latent.copy_from(mut l: Latent, other: Latent) {
     let og = latent_groups(other.mask)
-    let clr = latent_groups(l.mask) & ~og
+    let old: u64 = if l.mask == FILMS_OPEN { 0x1_1111_1111_1111 } else { latent_groups(l.mask) }
+    let clr = old & ~og
     if clr != 0 {
         let z = std.simd.f32x4.splat(0.0)
         while clr != 0 {
@@ -179,7 +181,7 @@ pub fn Latent.blend_parts(mut l: Latent, other: Latent, weight: f32) {
 pub fn Latent.zero_active(mut l: Latent) {
     if l.mask != 0 {
         let z = std.simd.f32x4.splat(0.0)
-        let g = latent_groups(l.mask)
+        let g: u64 = if l.mask == FILMS_OPEN { 0x1_1111_1111_1111 } else { latent_groups(l.mask) }
         while g != 0 {
             let k = umin(g.trailing_zeros(), 48)
             g &= g - 1
@@ -250,7 +252,7 @@ pub fn films_push(mut films: Vec<Layer>, move top: Layer) {
 @inline(never)
 fn films_widen(mut films: Vec<Layer>) {
     let n = films.len()
-    let wide: Vec<Layer> = Vec.with_capacity(n + umax(n, 2))
+    let wide: Vec<Layer> = Vec.with_capacity(if n == 0 { 2 } else { n + umax(n / 2, 1) })
     if n > 0 { for q in move std.mem.take(mut films) { wide.push(q) } }
     films = move wide
 }
@@ -508,4 +510,14 @@ test "trimming a canvas's films changes none of them" {
         assert keep.bytes(w) == was && w.lat[2].layers.cap() < 5 && w.lat[0].layers.cap() == 0
         assert w.lat[10].layers.len() == 5 && w.lat[10].layers.cap() < 10
     }
+}
+test "copy_from clears stale pigment channels left under FILMS_OPEN" {
+    let a = Latent.empty()
+    a.color[24] = 0.75
+    a.mask = FILMS_OPEN
+    let b = Latent.empty()
+    b.color[0] = 0.5
+    b.mask = 1
+    a.copy_from(b)
+    assert a.mask == 1 && a.color[0] == 0.5 && a.color[24] == 0.0
 }
