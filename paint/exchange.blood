@@ -21,9 +21,9 @@ pub struct Acc {
 priv fn Acc.empty() -> Acc { Acc { vol: 0.0, cure: 0.0, cover: 0.0, solv: 0.0, lat: Latent.empty(), hide: props_of([0.0; 10]), j: 0, k: 0.0 } }
 @cold
 @overflow(wrap)
-priv fn acc_gather_first(mut a: Acc, lat: Latent, hd: Props, cure: f32, cover: f32, solv: f32, v: f32) {
+priv fn acc_gather_first(mut a: Acc, oc: LatColor, om: u64, op: Shares, hd: Props, cure: f32, cover: f32, solv: f32, v: f32) {
     a.vol = v
-    a.lat.set_scaled(lat, v)
+    a.lat.set_scaled_raw(oc, om, op, v)
     let k = std.simd.f32x4.splat(v)
     a.hide = Props { a: hd.a * k, b: hd.b * k, c: hd.c * v }
     a.cure = cure * v
@@ -32,29 +32,40 @@ priv fn acc_gather_first(mut a: Acc, lat: Latent, hd: Props, cure: f32, cover: f
 }
 @inline(always)
 @overflow(wrap)
-priv fn Acc.gather(mut a: Acc, lat: Latent, hd: Props, cure: f32, cover: f32, solv: f32, v: f32) {
+priv fn Acc.gather_raw(mut a: Acc, oc: LatColor, om: u64, op: Shares, hd: Props, cure: f32, cover: f32, solv: f32, v: f32) {
     if a.vol == 0.0 {
-        acc_gather_first(mut a, lat, hd, cure, cover, solv, v)
+        acc_gather_first(mut a, oc, om, op, hd, cure, cover, solv, v)
         return
     }
     a.vol += v
-    a.lat.add_scaled(lat, v)
-    a.lat.add_parts(lat, v)
+    a.lat.add_scaled_raw(oc, om, v)
+    a.lat.parts.add(op, v)
     a.hide.gather(hd, v)
     a.cure += cure * v
     a.cover += cover * v
     a.solv += solv * v
 }
+@inline(always)
+@overflow(wrap)
+priv fn Acc.gather(mut a: Acc, lat: Latent, hd: Props, cure: f32, cover: f32, solv: f32, v: f32) {
+    a.gather_raw(lat.color, lat.mask, lat.parts, hd, cure, cover, solv, v)
+}
+@inline(always)
+@overflow(wrap)
+priv fn Acc.gather_flat(mut a: Acc, lat: FlatLat, hd: Props, cure: f32, cover: f32, solv: f32, v: f32) {
+    a.gather_raw(lat.color, lat.mask, lat.parts, hd, cure, cover, solv, v)
+}
 @inline(never)
 @overflow(wrap)
-priv fn gather_cells(mut cells: [Acc], idxs: [u64; 4], moved: [f32; 4], n: u64, lat: Latent, hp: Props, cure: f32, src_cover: f32, src_solv: f32) {
+priv fn gather_cells(mut cells: [Acc], idxs: [u64; 4], moved: [f32; 4], n: u64, oc: LatColor, om: u64, op: Shares, hp: Props, cure: f32, src_cover: f32, src_solv: f32) {
     let clen = cells.len()
     if n == 0 || n > 4 || clen == 0 { return }
-    let og = latent_groups(lat.mask)
+    let packed = oc.more.len() == 0 && om != 0
+    let om_n = om.popcount()
     let v4: [simd<f32, 4>; 4] = [f4(0.0); 4]
     let first: [bool; 4] = [false; 4]
-    let all_add = true
-    let all_first = true
+    let all_same = packed
+    let all_first = packed
     for q in 0..n {
         let c = idxs[q]
         if c >= clen { return }
@@ -64,23 +75,16 @@ priv fn gather_cells(mut cells: [Acc], idxs: [u64; 4], moved: [f32; 4], n: u64, 
         let is_f = cells[c].vol == 0.0
         first[q] = is_f
         if is_f {
-            all_add = false
+            all_same = false
             cells[c].vol = v
             cells[c].hide = Props { a: hp.a * kv, b: hp.b * kv, c: hp.c * v }
             cells[c].cure = cure * v
             cells[c].cover = src_cover * v
             cells[c].solv = src_solv * v
-            let clr = latent_groups(cells[c].lat.mask) & ~og
-            if clr != 0 {
-                let z = f4(0.0)
-                while clr != 0 {
-                    let k = umin(clr.trailing_zeros(), 48)
-                    clr &= clr - 1
-                    std.simd.f32x4.store_slice(z, mut cells[c].lat.color, k)
-                }
+            cells[c].lat.parts.set_scaled(op, v)
+            if all_first && (cells[c].lat.color.more.len() > 0 || cells[c].lat.mask == FILMS_OPEN || cells[c].lat.mask.popcount() > om_n) {
+                all_first = false
             }
-            cells[c].lat.mask = lat.mask
-            cells[c].lat.parts.set_scaled(lat.parts, v)
         } else {
             all_first = false
             cells[c].vol += v
@@ -88,48 +92,42 @@ priv fn gather_cells(mut cells: [Acc], idxs: [u64; 4], moved: [f32; 4], n: u64, 
             cells[c].cure += cure * v
             cells[c].cover += src_cover * v
             cells[c].solv += src_solv * v
-            cells[c].lat.mask |= lat.mask
-            cells[c].lat.parts.add(lat.parts, v)
+            cells[c].lat.parts.add(op, v)
+            if all_same && (cells[c].lat.mask != om || cells[c].lat.color.more.len() > 0) {
+                all_same = false
+            }
         }
     }
-    if og == 0 { return }
     let last = clen - 1
-    if all_add {
-        let g = og
-        while g != 0 {
-            let k = umin(g.trailing_zeros(), 48)
-            g &= g - 1
-            let src = std.simd.f32x4.load_slice(lat.color, k)
+    if all_same {
+        for sq in 0..4 {
+            if 4 * sq >= om_n { break }
+            let src = std.simd.f32x4.load_slice(oc.f, 4 * sq)
             for q in 0..n {
                 let c = umin(idxs[q], last)
-                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(cells[c].lat.color, k) + src * v4[q], mut cells[c].lat.color, k)
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(cells[c].lat.color.f, 4 * sq) + src * v4[q], mut cells[c].lat.color.f, 4 * sq)
             }
         }
-    } else if all_first {
-        let g = og
-        while g != 0 {
-            let k = umin(g.trailing_zeros(), 48)
-            g &= g - 1
-            let src = std.simd.f32x4.load_slice(lat.color, k)
+        return
+    }
+    if all_first {
+        for q in 0..n { cells[umin(idxs[q], last)].lat.mask = om }
+        for sq in 0..4 {
+            if 4 * sq >= om_n { break }
+            let src = std.simd.f32x4.load_slice(oc.f, 4 * sq)
             for q in 0..n {
                 let c = umin(idxs[q], last)
-                std.simd.f32x4.store_slice(src * v4[q], mut cells[c].lat.color, k)
+                std.simd.f32x4.store_slice(src * v4[q], mut cells[c].lat.color.f, 4 * sq)
             }
         }
-    } else {
-        let g = og
-        while g != 0 {
-            let k = umin(g.trailing_zeros(), 48)
-            g &= g - 1
-            let src = std.simd.f32x4.load_slice(lat.color, k)
-            for q in 0..n {
-                let c = umin(idxs[q], last)
-                if first[q] {
-                    std.simd.f32x4.store_slice(src * v4[q], mut cells[c].lat.color, k)
-                } else {
-                    std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(cells[c].lat.color, k) + src * v4[q], mut cells[c].lat.color, k)
-                }
-            }
+        return
+    }
+    for q in 0..n {
+        let c = umin(idxs[q], last)
+        if first[q] {
+            lat_color_set_scaled(mut cells[c].lat.color, mut cells[c].lat.mask, oc, om, moved[q])
+        } else {
+            lat_color_add_scaled(mut cells[c].lat.color, mut cells[c].lat.mask, oc, om, moved[q])
         }
     }
 }
@@ -154,14 +152,9 @@ priv fn Acc.settle_inv(mut a: Acc, inv: f32) {
 /// The same, divided rather than scaled, as Rust averages what a hair picks up.
 @overflow(wrap)
 priv fn Acc.average(mut a: Acc) {
-    let v = f4(a.vol)
-    let g = latent_groups(a.lat.mask)
-    while g != 0 {
-        let k = umin(g.trailing_zeros(), 48)
-        g &= g - 1
-        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(a.lat.color, k) / v, mut a.lat.color, k)
-    }
+    a.lat.divide_color(a.vol)
     a.lat.parts.divide(a.vol)
+    let v = f4(a.vol)
     a.hide = Props { a: a.hide.a / v, b: a.hide.b / v, c: a.hide.c / a.vol }
 }
 
@@ -620,7 +613,7 @@ priv fn exchange_gather_plain(
                 let amt = tk * g.px_area
                 match src {
                     .Pixel => got.gather(lat[i], hp, 0.0, 0.0, 0.0, amt)
-                    .Top => got.gather(lat[i].layers[lat[i].layers.len() - 1].lat, hp, 0.0, 0.0, 0.0, amt)
+                    .Top => got.gather_flat(lat[i].layers[lat[i].layers.len() - 1].lat, hp, 0.0, 0.0, 0.0, amt)
                     .Lifted => got.gather(lent, hp, 0.0, 0.0, 0.0, amt)
                 }
             }
@@ -692,9 +685,12 @@ priv fn exchange_gather_plain(
         if solvent > 0.0 { solv[i] = fmax(solvent - src_solv * out, 0.0) }
         let (hp, src) = px_take_ref(mut vol[i], mut lat[i], mut hide[i], mut empty_dry, mut below, i, g.drain, out, mut lent)
         match src {
-            .Pixel => gather_cells(mut cells, idxs, moved, cnt, lat[i], hp, 0.0, 0.0, src_solv)
-            .Top => gather_cells(mut cells, idxs, moved, cnt, lat[i].layers[lat[i].layers.len() - 1].lat, hp, 0.0, 0.0, src_solv)
-            .Lifted => gather_cells(mut cells, idxs, moved, cnt, lent, hp, 0.0, 0.0, src_solv)
+            .Pixel => gather_cells(mut cells, idxs, moved, cnt, lat[i].color, lat[i].mask, lat[i].parts, hp, 0.0, 0.0, src_solv)
+            .Top => {
+                let top = lat[i].layers[lat[i].layers.len() - 1].lat
+                gather_cells(mut cells, idxs, moved, cnt, top.color, top.mask, top.parts, hp, 0.0, 0.0, src_solv)
+            }
+            .Lifted => gather_cells(mut cells, idxs, moved, cnt, lent.color, lent.mask, lent.parts, hp, 0.0, 0.0, src_solv)
         }
     }
     let lim = umin(used_len, clen)
@@ -764,7 +760,7 @@ priv fn exchange_gather_fresh(
                 let amt = tk * g.px_area
                 match src {
                     .Pixel => got.gather(lat[i], hp, 0.0, 0.0, 0.0, amt)
-                    .Top => got.gather(lat[i].layers[lat[i].layers.len() - 1].lat, hp, 0.0, 0.0, 0.0, amt)
+                    .Top => got.gather_flat(lat[i].layers[lat[i].layers.len() - 1].lat, hp, 0.0, 0.0, 0.0, amt)
                     .Lifted => got.gather(lent, hp, 0.0, 0.0, 0.0, amt)
                 }
             }
@@ -835,9 +831,12 @@ priv fn exchange_gather_fresh(
         if solvent > 0.0 { solv[i] = fmax(solvent - src_solv * out, 0.0) }
         let (hp, src) = px_take_ref(mut vol[i], mut lat[i], mut hide[i], mut empty_dry, mut below, i, g.drain, out, mut lent)
         match src {
-            .Pixel => gather_cells(mut cells, idxs, moved, cnt, lat[i], hp, 0.0, 0.0, src_solv)
-            .Top => gather_cells(mut cells, idxs, moved, cnt, lat[i].layers[lat[i].layers.len() - 1].lat, hp, 0.0, 0.0, src_solv)
-            .Lifted => gather_cells(mut cells, idxs, moved, cnt, lent, hp, 0.0, 0.0, src_solv)
+            .Pixel => gather_cells(mut cells, idxs, moved, cnt, lat[i].color, lat[i].mask, lat[i].parts, hp, 0.0, 0.0, src_solv)
+            .Top => {
+                let top = lat[i].layers[lat[i].layers.len() - 1].lat
+                gather_cells(mut cells, idxs, moved, cnt, top.color, top.mask, top.parts, hp, 0.0, 0.0, src_solv)
+            }
+            .Lifted => gather_cells(mut cells, idxs, moved, cnt, lent.color, lent.mask, lent.parts, hp, 0.0, 0.0, src_solv)
         }
     }
     let lim = umin(used_len, clen)
@@ -903,7 +902,7 @@ priv fn exchange_gather_pass(
                 let amt = tk * g.px_area
                 match src {
                     .Pixel => got.gather(lat[i], hp, cure, 0.0, 0.0, amt)
-                    .Top => got.gather(lat[i].layers[lat[i].layers.len() - 1].lat, hp, cure, 0.0, 0.0, amt)
+                    .Top => got.gather_flat(lat[i].layers[lat[i].layers.len() - 1].lat, hp, cure, 0.0, 0.0, amt)
                     .Lifted => got.gather(lent, hp, cure, 0.0, 0.0, amt)
                 }
             }
@@ -983,9 +982,12 @@ priv fn exchange_gather_pass(
         slice_film_give(mut laid_buf, laid_id, g.film, i, out)
         let (hp, src) = px_take_ref(mut vol[i], mut lat[i], mut hide[i], mut dry, mut below, i, g.drain, out, mut lent)
         match src {
-            .Pixel => gather_cells(mut cells, idxs, moved, n, lat[i], hp, cure, src_cover, src_solv)
-            .Top => gather_cells(mut cells, idxs, moved, n, lat[i].layers[lat[i].layers.len() - 1].lat, hp, cure, src_cover, src_solv)
-            .Lifted => gather_cells(mut cells, idxs, moved, n, lent, hp, cure, src_cover, src_solv)
+            .Pixel => gather_cells(mut cells, idxs, moved, n, lat[i].color, lat[i].mask, lat[i].parts, hp, cure, src_cover, src_solv)
+            .Top => {
+                let top = lat[i].layers[lat[i].layers.len() - 1].lat
+                gather_cells(mut cells, idxs, moved, n, top.color, top.mask, top.parts, hp, cure, src_cover, src_solv)
+            }
+            .Lifted => gather_cells(mut cells, idxs, moved, n, lent.color, lent.mask, lent.parts, hp, cure, src_cover, src_solv)
         }
     }
     for idx in 0..used_len {
@@ -1056,7 +1058,7 @@ priv fn exchange_straight_pass(
                 let amt = tk * g.px_area
                 match src {
                     .Pixel => got.gather(lat[i], hp, cure, 0.0, 0.0, amt)
-                    .Top => got.gather(lat[i].layers[lat[i].layers.len() - 1].lat, hp, cure, 0.0, 0.0, amt)
+                    .Top => got.gather_flat(lat[i].layers[lat[i].layers.len() - 1].lat, hp, cure, 0.0, 0.0, amt)
                     .Lifted => got.gather(lent, hp, cure, 0.0, 0.0, amt)
                 }
             }
@@ -1170,7 +1172,7 @@ priv fn plough_straight_slices(
                     else { px_add(mut vol[j], mut lat[j], mut hide[j], mut dry, mut absorb, j, g.drain, mm, lent, hd, was) }
                 }
                 .Top => {
-                    lent.copy_from(lat[i].layers[lat[i].layers.len() - 1].lat)
+                    lent.copy_from_flat(lat[i].layers[lat[i].layers.len() - 1].lat)
                     if fresh { px_add_fresh(mut vol[j], mut lat[j], mut hide[j], g.drain, mm, lent, hd) }
                     else { px_add(mut vol[j], mut lat[j], mut hide[j], mut dry, mut absorb, j, g.drain, mm, lent, hd, was) }
                 }

@@ -317,14 +317,14 @@ pub fn Backing.over_filmed(b: Backing, film: Filmed, scatter: f32, coats: f32, c
 
 /// This backing under a wet film, layer by layer if it has layers.
 pub fn Backing.over_wet(b: Backing, m: Model, lat: Latent, scatter: f32, coats: f32, cover0: f32) -> Backing {
-    if lat.layers.len() == 0 { return b.over(m, mixer_normalized9(lat.color), scatter, coats, cover0) }
+    if lat.layers.len() == 0 { return b.over(m, mixer_normalized9(lat.to_array()), scatter, coats, cover0) }
     if coats <= 0.0 || scatter <= 0.0 || !(cover0 > 0.0) { return b }
     let cover = fmin(cover0, 1.0)
     let mean: f32 = 0.0
     for l in lat.layers { mean += l.share * l.hide[0] }
     let scale: f32 = if mean > 0.0 { scatter / mean } else { 1.0 }
     let out = b
-    for l in lat.layers { out = out.over(m, mixer_normalized9(l.lat.color), l.hide[0] * scale, fmin(coats * l.share / cover, 1e4), 1.0) }
+    for l in lat.layers { out = out.over(m, mixer_normalized9(l.lat.to_array()), l.hide[0] * scale, fmin(coats * l.share / cover, 1e4), 1.0) }
     if cover < 1.0 {
         for w in 0..38 { out.reflectance[w] = b.reflectance[w] + cover * (out.reflectance[w] - b.reflectance[w]) }
         for k in 0..3 {

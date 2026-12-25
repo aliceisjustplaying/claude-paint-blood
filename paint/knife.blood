@@ -52,10 +52,11 @@ priv fn Knife.take_up(mut k: Knife, v: f32, lat: Latent, hide: [f32; 10], cure: 
 /// The paint on the blade, if there is any, of a painting mixed by these tables.
 pub fn Knife.paint(k: Knife, m: Model) -> Option<Paint> {
     if k.vol <= 1e-9 { return .None }
-    let p = Paint.km(m.decode(k.lat.color), k.hide[0], fclamp(k.hide[1], 0.0, 1.0))
+    let col = k.lat.to_array()
+    let p = Paint.km(m.decode(col), k.hide[0], fclamp(k.hide[1], 0.0, 1.0))
     p.drying = k.hide[2]
     p.model = m
-    p.pigment_latent = .Some(k.lat.color)
+    p.pigment_latent = .Some(col)
     p.spectral_films = k.spectral_films
     p.parts = k.lat.parts.to_vec()
     p.solvent = k.hide[3]

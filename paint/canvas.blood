@@ -354,7 +354,7 @@ pub fn canvas_painted(f: Frame, paint: Paint, under: [[f32; 3]], coats: [f32]) -
         let p = paint.pigment()
         return canvas_each(f, { i => p.over(under[i], coats[i]) })
     }
-    let film = Filmed.new(paint.model, mixer_normalized9(paint.latent().color))
+    let film = Filmed.new(paint.model, mixer_normalized9(paint.latent().to_array()))
     let out: Vec<[f32; 3]> = Vec.filled(f.w * f.h, [0.0; 3])
     std.tasks.par_for_chunks_mut(mut out, f.w) { y, row =>
         // Neighbours mostly lie on the same colour.

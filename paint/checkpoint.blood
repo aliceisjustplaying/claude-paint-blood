@@ -112,7 +112,10 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     put_plane<E>(mut b, c.height, put)?
     put_plane<E>(mut b, c.film, put)?
     put_plane<E>(mut b, w.vol, put)?
-    put_each<E>(mut b, n, { b, i => for k in 0..width { b.push_u32_le(if painted { w.lat[i].color[k].to_bits() } else { 0 }) } }, put)?
+    put_each<E>(mut b, n, { b, i => {
+        let col: [f32; 52] = if painted { w.lat[i].to_array() } else { [0.0; 52] }
+        for k in 0..width { b.push_u32_le(col[k].to_bits()) }
+    } }, put)?
     put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.hide[i][0..5]) }, put)?
     put_each<E>(mut b, n, { b, i => b.push_u32_le(w.stroke[i]) }, put)?
     put_each<E>(mut b, n, { b, i => b.push_u32_le(w.touched[i]) }, put)?
@@ -144,7 +147,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
             b.push_u64_le(w.lat[i].layers.len())
             for l in w.lat[i].layers {
                 b.push_u32_le(l.share.to_bits())
-                put_f32s(mut b, l.lat.color[0..width])
+                put_f32s(mut b, l.lat.to_array()[0..width])
                 put_f32s(mut b, l.hide)
                 put_shares(mut b, l.lat.parts)
             }
@@ -466,7 +469,7 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
                 let v = r.f32s(width + 11, "films", more)?
                 let hide: [f32; 10] = [0.0; 10]
                 for k in 0..10 { hide[k] = v[width + 1 + k] }
-                let lat = Latent.from_color(color_at(v[1..width + 1]))
+                let lat = FlatLat.from_color(color_at(v[1..width + 1]))
                 lat.parts = r.shares(mut tubes, more)?
                 share += v[0]
                 if !(v[0] > 0.0) { fail damaged("films") }

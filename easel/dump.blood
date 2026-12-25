@@ -24,19 +24,21 @@ fn Dump.u32s(mut d: Dump, name: str, shape: [u64], v: [u32]) {
 }
 fn Dump.word(mut d: Dump, name: str, dtype: str, v: u64) { let b = std.bytes.Bytes.new(); b.push_u64_le(v); d.add(name, dtype, [1], b) }
 
-fn dump_shares(mut v: Vec<f32>, l: paint.Latent) {
-    let parts = l.parts.to_vec()
-    v.push(parts.len().to_f32())
-    for q in parts { v.push(q.i.to_f32()); v.push(q.f) }
+fn dump_shares_of(mut v: Vec<f32>, parts: paint.Shares) {
+    let ps = parts.to_vec()
+    v.push(ps.len().to_f32())
+    for q in ps { v.push(q.i.to_f32()); v.push(q.f) }
 }
+fn dump_shares(mut v: Vec<f32>, l: paint.Latent) { dump_shares_of(mut v, l.parts) }
 /// Each pixel's tubes and films, one after another.
 fn dump_films(mut v: Vec<f32>, films: [paint.Layer], width: u64) {
     v.push(films.len().to_f32())
     for f in films {
         v.push(f.share)
         for x in f.hide { v.push(x) }
-        for x in f.lat.color[0..width] { v.push(x) }
-        dump_shares(mut v, f.lat)
+        let col = f.lat.to_array()
+        for x in col[0..width] { v.push(x) }
+        dump_shares_of(mut v, f.lat.parts)
     }
 }
 
@@ -58,7 +60,10 @@ pub fn dump_state(q: Session, n: u64, dir: str) needs { std.tasks.Tasks, std.sys
         d.f32s("wet.hide", [c.f.h, c.f.w, 10], hide)
         let lat: Vec<f32> = []
         let width = c.on.model.width()
-        for p in c.wet.lat { for v in p.color[0..width] { lat.push(v) } }
+        for p in c.wet.lat {
+            let col = p.to_array()
+            for v in col[0..width] { lat.push(v) }
+        }
         d.f32s("wet.lat", [c.f.h, c.f.w, width], lat)
         let films: Vec<f32> = []
         for p in c.wet.lat { dump_shares(mut films, p); dump_films(mut films, p.layers, width) }
