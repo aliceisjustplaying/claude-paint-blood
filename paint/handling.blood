@@ -571,7 +571,7 @@ priv struct PipeTile {
     stroke_n: u32
     busy: bool
     active: Option<Rect>
-    open: Option<Rect>
+    open: Vec<Rect>
     rects: Vec<Option<Rect>>
     suffix: Vec<Option<Rect>>
     held: Option<Held>
@@ -589,7 +589,7 @@ priv struct PipeJob {
     id: u32
     rect: Option<Rect>
     rem: Option<Rect>
-    prev_open: Option<Rect>
+    prev_open: Vec<Rect>
     held: Held
 }
 priv enum PipePick { Work(PipeJob), Wait, Done }
@@ -599,7 +599,7 @@ priv fn pipe_ready(tiles: [PipeTile], k: u64, r_opt: Option<Rect>) -> bool {
         if j == k { continue }
         if tiles[j].active is .Some(a) { if r.overlaps(a) { return false } }
         if j < k {
-            if tiles[j].open is .Some(op) { if r.overlaps(op) { return false } }
+            for op in tiles[j].open { if r.overlaps(op) { return false } }
             if tiles[j].suffix[tiles[j].next] is .Some(suf) {
                 if r.overlaps(suf) {
                     for u in tiles[j].next..tiles[j].len {
@@ -613,14 +613,14 @@ priv fn pipe_ready(tiles: [PipeTile], k: u64, r_opt: Option<Rect>) -> bool {
 }
 priv fn pipe_wait(wake: std.sync.Channel<u64>) -> bool { try { let _ = wake.recv()?; true } catch { std.sync.ChannelClosed { .. } => false } }
 priv fn pipe_check_out(canvas: Mutex<Surf>, mut own: Surf, r: Rect) { canvas.with { whole => own.check_out(mut whole, r) } }
-priv fn pipe_check_in(canvas: Mutex<Surf>, mut own: Surf, skims: bool, prev_open: Option<Rect>, rem: Option<Rect>) {
+priv fn pipe_check_in(canvas: Mutex<Surf>, mut own: Surf, may_open: bool, prev_open: [Rect], rem: Option<Rect>) {
     canvas.with { whole =>
         own.check_in(mut whole)
-        if skims && prev_open is .Some(_) { whole.settle_outside(prev_open, rem) }
+        if may_open { for op in prev_open { whole.settle_outside(.Some(op), rem) } }
     }
 }
-priv fn pipe_settle_whole(canvas: Mutex<Surf>, prev_open: Option<Rect>, rem: Option<Rect>) {
-    canvas.with { whole => whole.settle_outside(prev_open, rem) }
+priv fn pipe_settle_whole(canvas: Mutex<Surf>, prev_open: [Rect], rem: Option<Rect>) {
+    canvas.with { whole => for op in prev_open { whole.settle_outside(.Some(op), rem) } }
 }
 /// Critical-path parallelism of the tile overlap DAG (`total_strokes / longest_chain_strokes`).
 /// Coarse wide-stroke grids under `sweep_down` form long serial chains (~1.1) even when `tiles_apart` is large.
@@ -663,9 +663,9 @@ priv fn pipe_claim(sched: Mutex<PipeSched>, wid: u64, me: WorkTiles, deadline: D
                 st.tiles[k].busy = true
                 st.tiles[k].active = r_opt
                 let rem = st.tiles[k].suffix[s + 1]
-                let prev_open = st.tiles[k].open
+                let prev_open = st.tiles[k].open.clone()
                 if std.mem.replace(mut st.tiles[k].held, .None) is .Some(held) {
-                    out = PipePick.Work(PipeJob { k, t, s, id, rect: r_opt, rem, prev_open, held: move held })
+                    out = PipePick.Work(PipeJob { k, t, s, id, rect: r_opt, rem, prev_open: move prev_open, held: move held })
                 } else {
                     out = PipePick.Done
                 }
@@ -677,13 +677,13 @@ priv fn pipe_claim(sched: Mutex<PipeSched>, wid: u64, me: WorkTiles, deadline: D
         out
     }
 }
-priv fn pipe_finish(sched: Mutex<PipeSched>, k: u64, move held: Held, new_open: Option<Rect>, deadline: Deadline) -> (Vec<u64>, bool) {
+priv fn pipe_finish(sched: Mutex<PipeSched>, k: u64, move held: Held, move new_open: Vec<Rect>, deadline: Deadline) -> (Vec<u64>, bool) {
     sched.with { st =>
         st.tiles[k].held = .Some(move held)
         st.tiles[k].next += 1
         st.tiles[k].busy = false
         st.tiles[k].active = .None
-        st.tiles[k].open = new_open
+        st.tiles[k].open = move new_open
         st.left -= 1
         if deadline.expired() { st.aborted = true }
         let to_wake: Vec<u64> = []
@@ -716,7 +716,11 @@ priv fn work_tiles_pipelined(
     let hd = me.hd
     let run = me.run
     if hd.blender { sf.skim = 0.0 }
-    let skims = sf.skim > 0.0
+    // `px_take_layers` can open existing stacked films (`FILMS_OPEN`) even when `sf.skim == 0.0` (e.g. `blend`).
+    let may_open = sf.skim > 0.0
+    if !may_open {
+        for l in sf.lat { if l.layers.len() > 0 { may_open = true; break } }
+    }
     let dry = sf.dry.len() > 0
     let absorb = sf.absorb.len() > 0
     let scale = sf.scale
@@ -746,7 +750,7 @@ priv fn work_tiles_pipelined(
         }
         total_strokes += len
         ptiles.push(PipeTile {
-            t: q.t, first: q.first, next: 0, len, stroke_n: 0, busy: false, active: .None, open: .None,
+            t: q.t, first: q.first, next: 0, len, stroke_n: 0, busy: false, active: .None, open: [],
             rects: move rects, suffix: move suffix, held: .Some(Held.new(run.tool, run.seed ^ 0x5EED ^ (q.t * 0x9E37_79B9))),
         })
     }
@@ -778,8 +782,8 @@ priv fn work_tiles_pipelined(
                         pipe_check_out(canvas, mut mine[0], r)
                         let raw = work_one_stroke(me, me.tiles[job.t][job.s], mut held, mut mine[0], un, job.id, mut dip, mut win)
                         changed = if raw is .Some(ch) { ch.meet(r) } else { .None }
-                        if skims { mine[0].settle_outside(changed, job.rem) }
-                        pipe_check_in(canvas, mut mine[0], skims, job.prev_open, job.rem)
+                        if may_open { mine[0].settle_outside(changed, job.rem) }
+                        pipe_check_in(canvas, mut mine[0], may_open, job.prev_open, job.rem)
                         mine[0].dirty = bounds_union(mine[0].dirty, changed)
                     } else {
                         mine[0].w = 0
@@ -787,14 +791,16 @@ priv fn work_tiles_pipelined(
                         mine[0].ox = 0
                         mine[0].oy = 0
                         let _ = work_one_stroke(me, me.tiles[job.t][job.s], mut held, mut mine[0], un, job.id, mut dip, mut win)
-                        if skims && job.prev_open is .Some(_) { pipe_settle_whole(canvas, job.prev_open, job.rem) }
+                        if may_open && job.prev_open.len() > 0 { pipe_settle_whole(canvas, job.prev_open, job.rem) }
                     }
-                    let new_open: Option<Rect> = if skims {
+                    let new_open: Vec<Rect> = []
+                    if may_open {
                         if job.rem is .Some(rem) {
-                            if bounds_union(job.prev_open, changed) is .Some(u) { u.meet(rem) } else { .None }
-                        } else { .None }
-                    } else { .None }
-                    let (to_wake, close_all) = pipe_finish(sched, job.k, move held, new_open, deadline)
+                            for op in job.prev_open { if op.meet(rem) is .Some(q) { new_open.push(q) } }
+                            if changed is .Some(ch) { if ch.meet(rem) is .Some(q) { new_open.push(q) } }
+                        }
+                    }
+                    let (to_wake, close_all) = pipe_finish(sched, job.k, move held, move new_open, deadline)
                     if close_all {
                         for w in 0..wakes.len() { wakes[w].close() }
                     } else {
@@ -808,7 +814,11 @@ priv fn work_tiles_pipelined(
     for ch in move wakes { std.sync.Channel.release(move ch) }
     let dirty: Option<Rect> = .None
     for s in blank { dirty = bounds_union(dirty, s.dirty) }
-    (Mutex.into_inner(move canvas), dirty, st.aborted)
+    let whole = Mutex.into_inner(move canvas)
+    if st.aborted && may_open {
+        for qt in st.tiles { for op in qt.open { whole.settle(.Some(op)) } }
+    }
+    (move whole, dirty, st.aborted)
 }
 /// Settles which strokes of a tile dip, and counts them. Returns how many the pass must number.
 priv fn work_dips(mut plans: Vec<WorkPlan>, mut tally: Tally, mut piles: Piles, hd: Handling, tool: Tool, mm_per_unit: f32) -> u32 {

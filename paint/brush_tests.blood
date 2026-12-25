@@ -129,6 +129,41 @@ test "stroke-pipelined broad work and blend match serial to the bit" {
         assert a == b
     }
 }
+test "stroke-pipelined blend over layered paint closes all FILMS_OPEN" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(200, 1.0, hex_rgb(0x282420), .None, Switches {})
+        c.set_linen(Linen.fine(7))
+        let all = Mask.full(c.f.whole())
+        let sty = Style.oil()
+        let h1 = Handling {
+            tool: Tool { bristles: 16, ..Tool.filbert(48.0) }, length: [120.0, 260.0], coverage: 2.0, clip: true,
+            color: .Const(hex_rgb(0x203860)), jitter: [0.0, 0.0], hiding: 0.85, stiff: 0.8, ..sty.broad()
+        }
+        let h2 = Handling {
+            tool: Tool { bristles: 16, ..Tool.filbert(38.0) }, length: [120.0, 260.0], coverage: 2.0, clip: true,
+            color: .Const(hex_rgb(0x904830)), jitter: [0.0, 0.0], hiding: 0.5, stiff: 0.6, ..sty.broad()
+        }
+        let h3 = Handling {
+            tool: Tool { bristles: 16, ..Tool.filbert(32.0) }, length: [120.0, 260.0], coverage: 2.0, clip: true,
+            color: .Const(hex_rgb(0x408050)), jitter: [0.0, 0.0], hiding: 0.5, stiff: 0.6, ..sty.broad()
+        }
+        let bl = Handling { tool: Tool { bristles: 20, push: 0.0, ..Tool.badger(30.0) }, length: [120.0, 240.0], coverage: 0.5, ..(sty.blend() ?? sty.broad()) }
+        let piles = Piles.new()
+        let dip = NoDip {}
+        c.work_with(mut piles, all, h1, 11, mut dip) { _ => {} }?
+        c.work_with(mut piles, all, h2, 22, mut dip) { _ => {} }?
+        c.work_with(mut piles, all, h3, 33, mut dip) { _ => {} }?
+        let layered: u64 = 0
+        for l in c.wet.lat { if l.layers.len() > 1 { layered += 1 } }
+        assert layered > 0
+        c.work_with(mut piles, all, bl, 44, mut dip) { _ => {} }?
+        let open_count: u64 = 0
+        for l in c.wet.lat { if (l.mask & FILMS_OPEN) != 0 { open_count += 1 } }
+        assert open_count == 0
+        c.hand_pass(60.0) { _ => {} }?
+        let _ = c.seen()
+    }
+}
 test "work_with_deadline stops immediately when deadline has passed" {
     provide { std.tasks.PoolTasks } {
         let c = test_canvas(120)
