@@ -39,5 +39,9 @@ test "a failed chunk puts tools, piles and the board back" {
         let paint = q.s.canvas.wet.vol.clone()
         assert refusal(mut q, "b:load(q, 1); b:stroke({{100, 100}, {900, 600}}); k:lay({{100, 300}, {800, 300}}); p:add{{\"vermilion\", 1}}; work(m, {pile=q, coverage=1}); palette{scrape={p}}; error('no')").contains("no")
         assert q.run(read)?.out == was && q.s.canvas.wet.vol == paint
+        q.limit_min = 0
+        assert refusal(mut q, "work(m, {pile=q, coverage=2})").contains("ran longer than")
+        assert refusal(mut q, "stipple(m, {pile=q, coverage=2})").contains("ran longer than")
+        assert q.s.canvas.wet.vol == paint
     }
 }

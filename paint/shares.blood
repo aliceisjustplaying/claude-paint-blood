@@ -9,12 +9,24 @@ pub struct Shares { f: [f32; 16], has: u64, order: [u64; 2], more: Vec<Share> }
 
 @inline(always) pub fn Shares.empty() -> Shares { Shares { f: [0.0; 16], has: 0, order: [0, 0], more: [] } }
 @inline(always) pub fn Shares.is_empty(s: Shares) -> bool { s.has == 0 && s.more.len() == 0 }
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn Shares.clear(mut s: Shares) {
-    s.f = [0.0; 16]
-    s.has = 0
-    s.order = [0, 0]
+    if s.has != 0 {
+        let z = std.simd.f32x4.splat(0.0)
+        let n = s.has.popcount()
+        for q in 0..4 {
+            if 4 * q >= n { break }
+            std.simd.f32x4.store_slice(z, mut s.f, 4 * q)
+        }
+        s.has = 0
+        s.order = [0, 0]
+    }
     if s.more.len() > 0 { s.more.clear() }
+}
+@inline(always)
+pub fn Shares.clone_fast(s: Shares) -> Shares {
+    if s.more.len() == 0 { Shares { f: s.f, has: s.has, order: s.order, more: [] } } else { s.clone() }
 }
 /// The lane of the tube whose bit is `bit`.
 @inline(always) @overflow(wrap) priv fn shares_lane(has: u64, bit: u64) -> u64 { (has & (bit - 1)).popcount() & 15 }
@@ -57,29 +69,102 @@ priv fn shares_copy_more(mut s: Shares, o: Shares) {
     for p in o.more { s.more.push(p) }
 }
 @inline
+@overflow(wrap)
 pub fn Shares.scale(mut s: Shares, w: f32) {
     if s.is_empty() { return }
-    for k in 0..16 { s.f[k] *= w }
+    let n = s.has.popcount()
+    let k = std.simd.f32x4.splat(w)
+    for q in 0..4 {
+        if 4 * q >= n { break }
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(s.f, 4 * q) * k, mut s.f, 4 * q)
+    }
     for i in 0..s.more.len() { s.more[i].f *= w }
 }
+@inline(always)
+@overflow(wrap)
+pub fn Shares.set_scaled(mut s: Shares, o: Shares, w: f32) {
+    if o.more.len() == 0 {
+        if s.more.len() > 0 { s.more.clear() }
+        let old_n = s.has.popcount()
+        let new_n = o.has.popcount()
+        s.has = o.has
+        s.order = o.order
+        let k = std.simd.f32x4.splat(w)
+        let lim = umax(old_n, new_n)
+        for q in 0..4 {
+            if 4 * q >= lim { break }
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(o.f, 4 * q) * k, mut s.f, 4 * q)
+        }
+        return
+    }
+    s.copy_from(o)
+    s.scale(w)
+}
+@overflow(wrap)
 pub fn Shares.divide(mut s: Shares, w: f32) {
     if s.is_empty() { return }
-    for k in 0..16 { s.f[k] /= w }
+    let n = s.has.popcount()
+    let k = std.simd.f32x4.splat(w)
+    for q in 0..4 {
+        if 4 * q >= n { break }
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(s.f, 4 * q) / k, mut s.f, 4 * q)
+    }
     for i in 0..s.more.len() { s.more[i].f /= w }
 }
 /// Adds `w` times `o`.
 @inline(always)
+@overflow(wrap)
 pub fn Shares.add(mut s: Shares, o: Shares, w: f32) {
     if o.is_empty() { return }
-    if s.has == o.has && s.more.len() + o.more.len() == 0 { shares_add_same(mut s.f, o.f, w) } else { shares_merge(mut s, o, w) }
+    if s.more.len() + o.more.len() == 0 {
+        if s.has == o.has {
+            shares_add_same(mut s.f, o.f, s.has, w)
+            return
+        }
+        if s.has == 0 {
+            s.has = o.has
+            s.order = o.order
+            let n = o.has.popcount()
+            let k = std.simd.f32x4.splat(w)
+            for q in 0..4 {
+                if 4 * q >= n { break }
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(o.f, 4 * q) * k, mut s.f, 4 * q)
+            }
+            return
+        }
+        if (o.has & ~s.has) == 0 {
+            let m = o.has
+            let k: u64 = 0
+            while m != 0 {
+                let at = shares_lane(s.has, m & (~m + 1))
+                s.f[at] += o.f[k & 15] * w
+                m &= m - 1
+                k += 1
+            }
+            return
+        }
+    }
+    shares_merge(mut s, o, w)
 }
-@inline
-priv fn shares_add_same(mut f: [f32; 16], o: [f32; 16], w: f32) { for k in 0..16 { f[k] += o[k] * w } }
+@inline(always)
+@overflow(wrap)
+priv fn shares_add_same(mut f: [f32; 16], o: [f32; 16], has: u64, w: f32) {
+    let n = has.popcount()
+    let k = std.simd.f32x4.splat(w)
+    for q in 0..4 {
+        if 4 * q >= n { break }
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(f, 4 * q) + std.simd.f32x4.load_slice(o, 4 * q) * k, mut f, 4 * q)
+    }
+}
 /// Moves a share `w` of the way to `o`, and forgets tubes that are no longer there.
 @inline(always)
 pub fn Shares.blend(mut s: Shares, o: Shares, w: f32) {
     if s.is_empty() && o.is_empty() { return }
-    if s.has == o.has && s.more.len() + o.more.len() == 0 { shares_blend_same(mut s, o, w) } else { shares_blend_apart(mut s, o, w) }
+    if s.more.len() + o.more.len() == 0 {
+        if s.has == o.has { shares_blend_same(mut s, o, w); return }
+        if (o.has & ~s.has) == 0 { shares_blend_subset(mut s, o, w); return }
+    }
+    shares_blend_apart(mut s, o, w)
 }
 @inline
 @overflow(wrap)
@@ -94,6 +179,31 @@ priv fn shares_blend_same(mut s: Shares, o: Shares, w: f32) {
         let v = std.simd.f32x4.load_slice(s.f, 4 * q) * left + std.simd.f32x4.load_slice(o.f, 4 * q) * k
         std.simd.f32x4.store_slice(v, mut s.f, 4 * q)
         live |= (v > zero).bitmask() << (4 * q).to_u32()
+    }
+    if live.to_u64() != (1 << n) - 1 { shares_drop_spent(mut s) }
+}
+@inline
+@overflow(wrap)
+priv fn shares_blend_subset(mut s: Shares, o: Shares, w: f32) {
+    let n = s.has.popcount()
+    let left = std.simd.f32x4.splat(1.0 - w)
+    for q in 0..4 {
+        if 4 * q >= n { break }
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(s.f, 4 * q) * left, mut s.f, 4 * q)
+    }
+    let m = o.has
+    let k: u64 = 0
+    while m != 0 {
+        let at = shares_lane(s.has, m & (~m + 1))
+        s.f[at] += o.f[k & 15] * w
+        m &= m - 1
+        k += 1
+    }
+    let zero = std.simd.f32x4.splat(0.0)
+    let live: u32 = 0
+    for q in 0..4 {
+        if 4 * q >= n { break }
+        live |= (std.simd.f32x4.load_slice(s.f, 4 * q) > zero).bitmask() << (4 * q).to_u32()
     }
     if live.to_u64() != (1 << n) - 1 { shares_drop_spent(mut s) }
 }
@@ -164,10 +274,18 @@ priv fn shares_put(mut all: Vec<Share>, p: Share) {
 }
 /// Forgets tubes that are no longer there.
 @inline
+@overflow(wrap)
 pub fn Shares.drop_spent(mut s: Shares) {
-    let live: u64 = 0
-    for k in 0..16 { if s.f[k] > 0.0 { live += 1 } }
-    if s.more.len() > 0 || live != s.has.popcount() { shares_drop_spent(mut s) }
+    if s.more.len() > 0 { shares_drop_spent(mut s); return }
+    let n = s.has.popcount()
+    if n == 0 { return }
+    let zero = std.simd.f32x4.splat(0.0)
+    let live: u32 = 0
+    for q in 0..4 {
+        if 4 * q >= n { break }
+        live |= (std.simd.f32x4.load_slice(s.f, 4 * q) > zero).bitmask() << (4 * q).to_u32()
+    }
+    if live.to_u64() != (1 << n) - 1 { shares_drop_spent(mut s) }
 }
 @inline(never)
 priv fn shares_drop_spent(mut s: Shares) {

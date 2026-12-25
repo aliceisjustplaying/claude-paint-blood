@@ -173,10 +173,15 @@ pub fn Canvas.work(mut c: Canvas, mask: Mask, hd: Handling, seed: u64) needs { s
 /// The same, dipping into `piles` for the tally, taking paint through `dip`, and showing `hook` the
 /// canvas after each slice of hand time.
 pub fn Canvas.work_with<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mask, hd: Handling, seed: u64, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    c.work_with_deadline(mut piles, mask, hd, seed, mut dip, Deadline {}, hook)?
+}
+/// The same, stopping cleanly if `deadline` expires mid-pass.
+pub fn Canvas.work_with_deadline<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mask, hd: Handling, seed: u64, mut dip: D, deadline: Deadline, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
     hd.validate()?
     c.check_mask(mask)?
     if hd.limit is .Some(l) { c.check_mask(l)? }
     if hd.coverage == 0.0 { return }
+    deadline.check()?
     let rng = Rng.new(seed)
     let gap = work_gap(hd)
     let plans = work_plan(c, mask, hd, gap, seed, mut rng)?
@@ -191,10 +196,10 @@ pub fn Canvas.work_with<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mask, 
     let slice = c.hand_slice_secs()
     // Time passes between slices, so some of what the pass lays may be dry when it's filled.
     let film0: Vec<f32> = if hd.fill && slice.is_some() { c.film.clone() } else { [] }
-    let run = WorkRun { tool: hd.tool, gap, ramps: hd.ramps, seed, slice }
+    let run = WorkRun { tool: hd.tool, gap, ramps: hd.ramps, seed, slice, deadline }
     c.work_run(move plans, run, hd, clip, mut rng, mut piles, mut dip, hook)?
-    if hd.fill { c.work_fill(mask, hd, before, film0, clip, seed, mut dip, hook)? }
-    if hd.cut_in is .Some(edge) { c.work_cut_in(mask, edge, hd, seed ^ 0xED6E, mut rng, mut piles, mut dip, hook)? }
+    if hd.fill { c.work_fill(mask, hd, before, film0, clip, seed, mut dip, deadline, hook)? }
+    if hd.cut_in is .Some(edge) { c.work_cut_in(mask, edge, hd, seed ^ 0xED6E, mut rng, mut piles, mut dip, deadline, hook)? }
     c.film_pass = .None
 }
 /// How far apart strokes start.
@@ -299,7 +304,8 @@ priv fn work_plan(c: Canvas, mask: Mask, hd: Handling, gap: f32, seed: u64, mut 
 
 /// Brings a pass back over the bare patches it left inside the mask.
 @overflow(wrap)
-priv fn Canvas.work_fill<D: Dipper>(mut c: Canvas, mask: Mask, hd: Handling, before: u32, film0: [f32], clip: Clip, seed: u64, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+priv fn Canvas.work_fill<D: Dipper>(mut c: Canvas, mask: Mask, hd: Handling, before: u32, film0: [f32], clip: Clip, seed: u64, mut dip: D, deadline: Deadline, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    deadline.check()?
     let f = c.f
     let w = fmax(hd.tool.width, 0.3)
     let cell = fmax(0.5 * w, 1.5 / f.scale)
@@ -358,7 +364,7 @@ priv fn Canvas.work_fill<D: Dipper>(mut c: Canvas, mask: Mask, hd: Handling, bef
     if plans.len() == 0 { return }
     let rng = Rng.new(seed ^ 0xF111)
     let piles = Piles.new()
-    let run = WorkRun { tool: hd.tool, gap: w * 2.0, ramps: hd.ramps, seed: seed ^ 0xF111, slice: .None, reach: if c.on.early_brush { work_fill_reach(hd, len)? } else { Option.None } }
+    let run = WorkRun { tool: hd.tool, gap: w * 2.0, ramps: hd.ramps, seed: seed ^ 0xF111, slice: .None, reach: if c.on.early_brush { work_fill_reach(hd, len)? } else { Option.None }, deadline }
     c.work_run(move plans, run, hd, clip, mut rng, mut piles, mut dip, hook)?
 }
 /// How far a filling stroke goes from its centre, going by one laid on a grid of units.
@@ -373,7 +379,8 @@ priv fn work_fill_reach(hd: Handling, len: f32) -> Option<f32> fails { PaintErro
 priv struct WorkBare { n: u32, x: f32, y: f32 }
 
 /// Draws round the mask's edge, just inside it, with the edge brush.
-priv fn Canvas.work_cut_in<D: Dipper>(mut c: Canvas, mask: Mask, tool: Tool, hd: Handling, seed: u64, mut rng: Rng, mut piles: Piles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+priv fn Canvas.work_cut_in<D: Dipper>(mut c: Canvas, mask: Mask, tool: Tool, hd: Handling, seed: u64, mut rng: Rng, mut piles: Piles, mut dip: D, deadline: Deadline, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    deadline.check()?
     let f = mask.f
     let lines = contours(mask, fmax(tool.width * 0.5, 1.0 / f.scale))
     let kmax: f32 = 1.0
@@ -405,7 +412,7 @@ priv fn Canvas.work_cut_in<D: Dipper>(mut c: Canvas, mask: Mask, tool: Tool, hd:
     }
     if plans.len() == 0 { return }
     let clip: Clip = if hd.limit is .Some(l) { Clip.Mask(l.data) } else { Clip.Open }
-    let run = WorkRun { tool, gap: tool.width * 4.0, ramps: [0.03, 0.08], seed, slice: .None }
+    let run = WorkRun { tool, gap: tool.width * 4.0, ramps: [0.03, 0.08], seed, slice: .None, deadline }
     c.work_run(move plans, run, hd, clip, mut rng, mut piles, mut dip, hook)?
 }
 /// Overlapping strokes along one run of the edge.
@@ -430,7 +437,7 @@ priv fn work_cut_run(f: Frame, on: Switches, hd: Handling, tool: Tool, run: [Pt]
 /// How a set of strokes is run.
 /// `reach` is how far strokes go from their centres, for early strokes whose plan says so.
 @derive(Copy)
-priv struct WorkRun { tool: Tool, gap: f32, ramps: [f32; 2], seed: u64, slice: Option<f64>, reach: Option<f32> = .None }
+priv struct WorkRun { tool: Tool, gap: f32, ramps: [f32; 2], seed: u64, slice: Option<f64>, reach: Option<f32> = .None, deadline: Deadline = Deadline {} }
 
 /// Cuts the strokes in tiles, counts them, and paints them.
 priv fn Canvas.work_run<D: Dipper>(
@@ -463,9 +470,11 @@ priv fn Canvas.work_run<D: Dipper>(
     // first part lay off the canvas.
     if hd.scale_at.is_some() { for t in 0..tiles.len() {
         let held = run.tool
-        for p in tiles[t] {
-            if p.fresh { held = p.tool ?? run.tool; continue }
-            rects[t] = bounds_union(rects[t], if c.on.early_brush { footprint_conservative(held, p.g.pts, hd.shake, f.scale, f.full_w, f.full_h)? } else { footprint_planned(held, p.g.pts, hd.shake, hd.orient, f.scale, f.full_w, f.full_h)? })
+        for i in 0..tiles[t].len() {
+            if tiles[t][i].fresh { held = tiles[t][i].tool ?? run.tool; continue }
+            let r2 = if c.on.early_brush { footprint_conservative(held, tiles[t][i].g.pts, hd.shake, f.scale, f.full_w, f.full_h)? } else { footprint_planned(held, tiles[t][i].g.pts, hd.shake, hd.orient, f.scale, f.full_w, f.full_h)? }
+            tiles[t][i].rect = bounds_union(tiles[t][i].rect, r2)
+            rects[t] = bounds_union(rects[t], r2)
         }
     } }
     let secs: Vec<f64> = Vec.with_capacity(tiles.len())
@@ -476,13 +485,322 @@ priv fn Canvas.work_run<D: Dipper>(
         secs.push(c.tally.secs - was)
     }
     let order = work_tile_order(hd.order ?? .Passages, tw, th, tile_x, tile_y, mut rng)
-    let pass = Pass { tw, th, order: move order, asked: hd.order.is_some(), rects: move rects, secs: move secs, ids: move ids, slice: run.slice }
+    let pass = Pass { tw, th, order: move order, asked: hd.order.is_some(), rects: move rects, secs: move secs, ids: move ids, slice: run.slice, deadline: run.deadline }
     if hd.blender && c.on.blend_feather { c.receptive = .Some(c.receptive_now(run.tool)) }
     c.work_paint(move pass, WorkTiles { tiles, hd, run, clip }, mut dip, hook)?
     c.receptive = .None
 }
 priv fn Canvas.work_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: WorkTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
-    c.paint_pass(move pass, dip.takes(), w, { sf, un, t, first, win => work_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
+    if dip.takes() || std.tasks.Tasks.width() < 2 {
+        c.paint_pass(move pass, dip.takes(), w, { sf, un, t, first, win => work_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
+        return
+    }
+    c.work_paint_batches(move pass, w, hook)?
+}
+@overflow(wrap)
+priv fn Canvas.work_paint_batches(mut c: Canvas, move pass: Pass, w: WorkTiles, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    let deadline = pass.deadline
+    let order = if pass.slice.is_some() && !pass.asked { sweep_down(pass.tw, pass.th) } else { std.mem.take(mut pass.order) }
+    let batches = work_pass_batches(order, pass.secs, pass.slice)
+    let firsts: Vec<u32> = Vec.filled(pass.ids.len(), 0)
+    let frame = c.f.rect()
+    let max_threads = std.tasks.Tasks.width()
+    for b in 0..batches.len() {
+        deadline.check()?
+        let todo = batches[b].order.clone()
+        todo.sort()
+        let n: u32 = 0
+        for t in todo { n += pass.ids[t] }
+        let id: u32 = if n > 0 { c.next_stroke_ids(n) } else { 0 }
+        for t in todo {
+            firsts[t] = id
+            id += pass.ids[t]
+        }
+        let tiles: Vec<Tile> = []
+        for t in batches[b].order {
+            if pass.rects[t] is .Some(r) { if r.meet(frame) is .Some(q) { tiles.push(Tile { t, r: q, first: firsts[t] }) } }
+        }
+        let sf = c.open_surf()
+        let win = std.mem.replace(mut c.win, Window.new())
+        let dirty: Option<Rect> = .None
+        let timed_out = false
+        let apart = tiles_apart(tiles)
+        let want = umin(max_threads, apart)
+        if want < 2 {
+            let dip = NoDip {}
+            for q in tiles {
+                if deadline.expired() { timed_out = true; break }
+                let ch = work_tile(w, mut sf, c.reads(), q.t, q.first, mut dip, mut win)
+                sf.settle(ch)
+                dirty = bounds_union(dirty, ch)
+            }
+        } else if tile_dag_par(tiles, w) >= want {
+            let (back, changed, expired) = tiles_run(tiles, want, move sf, c.reads(), w, deadline)
+            sf = move back
+            dirty = changed
+            timed_out = expired
+        } else {
+            let (back, changed, expired) = work_tiles_pipelined(tiles, want, move sf, c.reads(), w, frame, deadline)
+            sf = move back
+            dirty = changed
+            timed_out = expired
+        }
+        c.win = move win
+        c.close_surf(move sf, dirty)
+        if timed_out { deadline.check()? }
+        if b + 1 < batches.len() { c.hand_pass(batches[b].secs, hook)? }
+    }
+}
+priv struct WorkBatch { order: Vec<u64>, secs: f64 }
+priv fn work_pass_batches(order: [u64], secs: [f64], slice: Option<f64>) -> Vec<WorkBatch> {
+    let limit = slice ?? std.f64.INFINITY
+    if !(limit > 0.0) { limit = std.f64.INFINITY }
+    let out: Vec<WorkBatch> = [WorkBatch { order: [], secs: 0.0 }]
+    for t in order {
+        if out[out.len() - 1].secs >= limit { out.push(WorkBatch { order: [], secs: 0.0 }) }
+        let last = out.len() - 1
+        out[last].order.push(t)
+        out[last].secs += secs[t]
+    }
+    out
+}
+priv struct PipeTile {
+    t: u64
+    first: u32
+    next: u64
+    len: u64
+    stroke_n: u32
+    busy: bool
+    active: Option<Rect>
+    open: Option<Rect>
+    rects: Vec<Option<Rect>>
+    suffix: Vec<Option<Rect>>
+    held: Option<Held>
+}
+priv struct PipeSched {
+    tiles: Vec<PipeTile>
+    left: u64
+    sleeping: Vec<bool>
+    aborted: bool
+}
+priv struct PipeJob {
+    k: u64
+    t: u64
+    s: u64
+    id: u32
+    rect: Option<Rect>
+    rem: Option<Rect>
+    prev_open: Option<Rect>
+    held: Held
+}
+priv enum PipePick { Work(PipeJob), Wait, Done }
+priv fn pipe_ready(tiles: [PipeTile], k: u64, r_opt: Option<Rect>) -> bool {
+    let .Some(r) = r_opt else { return true }
+    for j in 0..tiles.len() {
+        if j == k { continue }
+        if tiles[j].active is .Some(a) { if r.overlaps(a) { return false } }
+        if j < k {
+            if tiles[j].open is .Some(op) { if r.overlaps(op) { return false } }
+            if tiles[j].suffix[tiles[j].next] is .Some(suf) {
+                if r.overlaps(suf) {
+                    for u in tiles[j].next..tiles[j].len {
+                        if tiles[j].rects[u] is .Some(sr) { if r.overlaps(sr) { return false } }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+priv fn pipe_wait(wake: std.sync.Channel<u64>) -> bool { try { let _ = wake.recv()?; true } catch { std.sync.ChannelClosed { .. } => false } }
+priv fn pipe_check_out(canvas: Mutex<Surf>, mut own: Surf, r: Rect) { canvas.with { whole => own.check_out(mut whole, r) } }
+priv fn pipe_check_in(canvas: Mutex<Surf>, mut own: Surf, skims: bool, prev_open: Option<Rect>, rem: Option<Rect>) {
+    canvas.with { whole =>
+        own.check_in(mut whole)
+        if skims && prev_open is .Some(_) { whole.settle_outside(prev_open, rem) }
+    }
+}
+priv fn pipe_settle_whole(canvas: Mutex<Surf>, prev_open: Option<Rect>, rem: Option<Rect>) {
+    canvas.with { whole => whole.settle_outside(prev_open, rem) }
+}
+/// Critical-path parallelism of the tile overlap DAG (`total_strokes / longest_chain_strokes`).
+/// Coarse wide-stroke grids under `sweep_down` form long serial chains (~1.1) even when `tiles_apart` is large.
+priv fn tile_dag_par(tiles: [Tile], me: WorkTiles) -> u64 {
+    let n = tiles.len()
+    if n < 2 { return n }
+    let depth: Vec<u64> = Vec.filled(n, 0)
+    let total: u64 = 0
+    let max_d: u64 = 1
+    for j in 0..n {
+        let w = umax(me.tiles[tiles[j].t].len(), 1)
+        total += w
+        let pre: u64 = 0
+        for i in 0..j {
+            if tiles[i].r.overlaps(tiles[j].r) && depth[i] > pre { pre = depth[i] }
+        }
+        depth[j] = pre + w
+        if depth[j] > max_d { max_d = depth[j] }
+    }
+    total / max_d
+}
+priv fn pipe_claim(sched: Mutex<PipeSched>, wid: u64, me: WorkTiles, deadline: Deadline) -> PipePick {
+    sched.with { st =>
+        let out = PipePick.Wait
+        if st.aborted || st.left == 0 {
+            out = PipePick.Done
+        } else if deadline.expired() {
+            st.aborted = true
+            out = PipePick.Done
+        } else {
+            let found = false
+            for k in 0..st.tiles.len() {
+                if st.tiles[k].busy || st.tiles[k].next >= st.tiles[k].len { continue }
+                let s = st.tiles[k].next
+                let r_opt = st.tiles[k].rects[s]
+                if !pipe_ready(st.tiles, k, r_opt) { continue }
+                let t = st.tiles[k].t
+                let id = me.tiles[t][s].id ?? (st.tiles[k].first + st.tiles[k].stroke_n)
+                if me.tiles[t][s].id.is_none() { st.tiles[k].stroke_n += 1 }
+                st.tiles[k].busy = true
+                st.tiles[k].active = r_opt
+                let rem = st.tiles[k].suffix[s + 1]
+                let prev_open = st.tiles[k].open
+                if std.mem.replace(mut st.tiles[k].held, .None) is .Some(held) {
+                    out = PipePick.Work(PipeJob { k, t, s, id, rect: r_opt, rem, prev_open, held: move held })
+                } else {
+                    out = PipePick.Done
+                }
+                found = true
+                break
+            }
+            if !found { st.sleeping[wid] = true }
+        }
+        out
+    }
+}
+priv fn pipe_finish(sched: Mutex<PipeSched>, k: u64, move held: Held, new_open: Option<Rect>, deadline: Deadline) -> (Vec<u64>, bool) {
+    sched.with { st =>
+        st.tiles[k].held = .Some(move held)
+        st.tiles[k].next += 1
+        st.tiles[k].busy = false
+        st.tiles[k].active = .None
+        st.tiles[k].open = new_open
+        st.left -= 1
+        if deadline.expired() { st.aborted = true }
+        let to_wake: Vec<u64> = []
+        let close_all = st.left == 0 || st.aborted
+        if !close_all {
+            let ready: u64 = 0
+            for j in 0..st.tiles.len() {
+                if !st.tiles[j].busy && st.tiles[j].next < st.tiles[j].len && pipe_ready(st.tiles, j, st.tiles[j].rects[st.tiles[j].next]) { ready += 1 }
+            }
+            // The finishing worker will claim one ready tile itself; only wake enough sleepers for the rest.
+            let need = ready.saturating_sub(1)
+            for w in 0..st.sleeping.len() {
+                if need == 0 { break }
+                if st.sleeping[w] {
+                    st.sleeping[w] = false
+                    to_wake.push(w)
+                    need -= 1
+                }
+            }
+        }
+        (move to_wake, close_all)
+    }
+}
+/// Runs strokes across overlapping tiles in parallel whenever individual strokes don't overlap, preserving
+/// exact per-pixel tile and stroke order (including per-tile `Surf.settle` boundaries).
+@overflow(wrap)
+priv fn work_tiles_pipelined(
+    tiles: [Tile], workers: u64, move sf: Surf, un: Under, me: WorkTiles, frame: Rect, deadline: Deadline,
+) -> (Surf, Option<Rect>, bool) needs { std.tasks.Tasks } {
+    let hd = me.hd
+    let run = me.run
+    if hd.blender { sf.skim = 0.0 }
+    let skims = sf.skim > 0.0
+    let dry = sf.dry.len() > 0
+    let absorb = sf.absorb.len() > 0
+    let ptiles: Vec<PipeTile> = Vec.with_capacity(tiles.len())
+    let total_strokes: u64 = 0
+    for q in tiles {
+        let len = me.tiles[q.t].len()
+        if len == 0 { continue }
+        let rects: Vec<Option<Rect>> = Vec.with_capacity(len)
+        for i in 0..len {
+            let r: Option<Rect> = if me.tiles[q.t][i].rect is .Some(pr) { pr.meet(frame) } else { .None }
+            rects.push(r)
+        }
+        let suffix: Vec<Option<Rect>> = Vec.filled(len + 1, .None)
+        let i = len
+        while i > 0 {
+            i -= 1
+            suffix[i] = bounds_union(rects[i], suffix[i + 1])
+        }
+        total_strokes += len
+        ptiles.push(PipeTile {
+            t: q.t, first: q.first, next: 0, len, stroke_n: 0, busy: false, active: .None, open: .None,
+            rects: move rects, suffix: move suffix, held: .Some(Held.new(run.tool, run.seed ^ 0x5EED ^ (q.t * 0x9E37_79B9))),
+        })
+    }
+    if total_strokes == 0 { return (sf, .None, false) }
+    let blank: Vec<Surf> = Vec.from_fn(workers) { _ => Surf.window_of(sf) }
+    let wakes: Vec<std.sync.Channel<u64>> = Vec.with_capacity(workers)
+    for _ in 0..workers { wakes.push(std.sync.Channel.new(1)) }
+    let sched = Mutex.new(PipeSched { tiles: move ptiles, left: total_strokes, sleeping: Vec.filled(workers, false), aborted: false })
+    let canvas = Mutex.new(move sf)
+    std.tasks.par_for_chunks_mut(mut blank, 1) { wid, mine =>
+        let win = Window.new()
+        let dip = NoDip {}
+        loop {
+            let pick = pipe_claim(sched, wid, me, deadline)
+            match move pick {
+                .Done => {
+                    for w in 0..wakes.len() { wakes[w].close() }
+                    break
+                }
+                .Wait => {
+                    if !pipe_wait(wakes[wid]) { break }
+                    continue
+                }
+                .Work(job) => {
+                    let held = move job.held
+                    let changed: Option<Rect> = .None
+                    if job.rect is .Some(r) {
+                        mine[0].set_rect(r, dry, absorb)
+                        pipe_check_out(canvas, mut mine[0], r)
+                        let raw = work_one_stroke(me, me.tiles[job.t][job.s], mut held, mut mine[0], un, job.id, mut dip, mut win)
+                        changed = if raw is .Some(ch) { ch.meet(r) } else { .None }
+                        if skims { mine[0].settle_outside(changed, job.rem) }
+                        pipe_check_in(canvas, mut mine[0], skims, job.prev_open, job.rem)
+                        mine[0].dirty = bounds_union(mine[0].dirty, changed)
+                    } else {
+                        mine[0].w = 0
+                        mine[0].h = 0
+                        mine[0].ox = 0
+                        mine[0].oy = 0
+                        let _ = work_one_stroke(me, me.tiles[job.t][job.s], mut held, mut mine[0], un, job.id, mut dip, mut win)
+                        if skims && job.prev_open is .Some(_) { pipe_settle_whole(canvas, job.prev_open, job.rem) }
+                    }
+                    let new_open: Option<Rect> = if skims {
+                        if job.rem is .Some(rem) {
+                            if bounds_union(job.prev_open, changed) is .Some(u) { u.meet(rem) } else { .None }
+                        } else { .None }
+                    } else { .None }
+                    let (to_wake, close_all) = pipe_finish(sched, job.k, move held, new_open, deadline)
+                    if close_all {
+                        for w in 0..wakes.len() { wakes[w].close() }
+                    } else {
+                        for w in to_wake { let _ = wakes[w].send(0) }
+                    }
+                }
+            }
+        }
+    }
+    let st = Mutex.into_inner(move sched)
+    for ch in move wakes { std.sync.Channel.release(move ch) }
+    let dirty: Option<Rect> = .None
+    for s in blank { dirty = bounds_union(dirty, s.dirty) }
+    (Mutex.into_inner(move canvas), dirty, st.aborted)
 }
 /// Settles which strokes of a tile dip, and counts them. Returns how many the pass must number.
 priv fn work_dips(mut plans: Vec<WorkPlan>, mut tally: Tally, mut piles: Piles, hd: Handling, tool: Tool, mm_per_unit: f32) -> u32 {
@@ -525,6 +843,42 @@ impl TilePainter for WorkTiles {
     }
 }
 @overflow(wrap)
+priv fn work_one_stroke<D: Dipper>(me: WorkTiles, p: WorkPlan, mut held: Held, mut sf: Surf, un: Under, id: u32, mut dip: D, mut win: Window) -> Option<Rect> {
+    let hd = me.hd
+    let run = me.run
+    let x = p.g.pts[0].x.to_bits().to_u64()
+    let y = p.g.pts[0].y.to_bits().to_u64()
+    if p.fresh { held = Held.new(p.tool ?? run.tool, run.seed ^ 0xF4E5 ^ (x << 20) ^ y) }
+    if p.dip is .Some(paint) {
+        if hd.blender {
+            held.wipe(0.9)
+        } else {
+            held.wipe(hd.wipe)
+            let part = Part { seed: (x << 21) ^ y ^ 0x57EA, ..hd.part }
+            if dip.takes() {
+                let got = dip.dip(held, p.sources, p.dip_seed)
+                held.load_part(got, p.load, part)
+            } else {
+                held.load_part(paint, p.load, part)
+            }
+            if p.dip2 is .Some(d2) && hd.second is .Some(s2) {
+                let part2 = Part { seed: (y << 19) ^ x ^ 0x5EC0, ..s2.part }
+                if dip.takes() {
+                    let from: u64 = if hd.piles_at is .Some(ps) { ps.len() + 1 } else { 1 }
+                    let got = dip.dip(held, [Share { i: from, f: 1.0 }], p.dip2_seed)
+                    held.load_part(got, d2.load, part2)
+                } else {
+                    held.load_part(d2.paint, d2.load, part2)
+                }
+            }
+        }
+    }
+    // Each stroke draws how far past a fence it runs.
+    let own = me.clip
+    if me.clip is .Fence { fence, limit, .. } { own = Clip.Fence { fence, u: Fence.stroke_draw(p.g.pts[0], run.seed), limit } }
+    drag_on(mut sf, un, mut held, p.g, own, id, mut win)
+}
+@overflow(wrap)
 priv fn work_tile<D: Dipper>(me: WorkTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut dip: D, mut win: Window) -> Option<Rect> {
     let hd = me.hd
     let run = me.run
@@ -533,39 +887,10 @@ priv fn work_tile<D: Dipper>(me: WorkTiles, mut sf: Surf, un: Under, t: u64, fir
     let changed: Option<Rect> = .None
     let n: u32 = 0
     for p in me.tiles[t] {
+        if run.deadline.expired() { break }
         let id = p.id ?? (first + n)
         if p.id.is_none() { n += 1 }
-        let x = p.g.pts[0].x.to_bits().to_u64()
-        let y = p.g.pts[0].y.to_bits().to_u64()
-        if p.fresh { held = Held.new(p.tool ?? run.tool, run.seed ^ 0xF4E5 ^ (x << 20) ^ y) }
-        if p.dip is .Some(paint) {
-            if hd.blender {
-                held.wipe(0.9)
-            } else {
-                held.wipe(hd.wipe)
-                let part = Part { seed: (x << 21) ^ y ^ 0x57EA, ..hd.part }
-                if dip.takes() {
-                    let got = dip.dip(held, p.sources, p.dip_seed)
-                    held.load_part(got, p.load, part)
-                } else {
-                    held.load_part(paint, p.load, part)
-                }
-                if p.dip2 is .Some(d2) && hd.second is .Some(s2) {
-                    let part2 = Part { seed: (y << 19) ^ x ^ 0x5EC0, ..s2.part }
-                    if dip.takes() {
-                        let from: u64 = if hd.piles_at is .Some(ps) { ps.len() + 1 } else { 1 }
-                        let got = dip.dip(held, [Share { i: from, f: 1.0 }], p.dip2_seed)
-                        held.load_part(got, d2.load, part2)
-                    } else {
-                        held.load_part(d2.paint, d2.load, part2)
-                    }
-                }
-            }
-        }
-        // Each stroke draws how far past a fence it runs.
-        let own = me.clip
-        if me.clip is .Fence { fence, limit, .. } { own = Clip.Fence { fence, u: Fence.stroke_draw(p.g.pts[0], run.seed), limit } }
-        changed = bounds_union(changed, drag_on(mut sf, un, mut held, p.g, own, id, mut win))
+        changed = bounds_union(changed, work_one_stroke(me, p, mut held, mut sf, un, id, mut dip, mut win))
     }
     changed
 }

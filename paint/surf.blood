@@ -74,23 +74,212 @@ pub fn lean_out(p: Props, drain: bool) -> (f32, Props) {
     (if solvent > 0.0 { 1.0 - fclamp(solvent, 0.0, 0.95) } else { 1.0 }, if drain { q.fluid() } else { q })
 }
 
+/// Lays `v` coats on one pixel, stirred through what is there.
+@inline
+@overflow(wrap)
+pub fn px_add(
+    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut absorb: [f32], i: u64, drain: bool,
+    v: f32, src_lat: Latent, src_hide: Props, cure: f32,
+) {
+    if v <= 0.0 { return }
+    let (keep, h) = lean_out(src_hide, drain)
+    px_add_prepared(mut vol, mut lat, mut hide, mut dry, mut absorb, i, drain, v * keep, src_lat, h, cure)
+}
+@inline
+@overflow(wrap)
+pub fn px_add_prepared(
+    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut absorb: [f32], i: u64, drain: bool,
+    v: f32, src_lat: Latent, src_hide: Props, cure: f32,
+) {
+    if v <= 0.0 { return }
+    if lat.mask == FILMS_OPEN { films_collapse(mut vol, mut lat, mut hide) }
+    let t = vol + v
+    let a = v / t
+    px_stir(mut lat, mut hide, src_lat, src_hide, a)
+    if dry.len() > 0 { px_cure(mut dry[i], t, cure, a) }
+    if absorb.len() > 0 { t = px_drink(mut lat, mut hide, mut absorb[i], v, t, drain) }
+    vol = t
+}
+/// Lays `v` coats on one pixel, stirring no deeper than the skim.
+@inline
+@overflow(wrap)
+pub fn px_lay_prepared(
+    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut absorb: [f32], mut below: Vec<Layer>,
+    i: u64, drain: bool, v: f32, keep: f32, src_lat: Latent, src_hide: Props, cure: f32, skim: f32,
+) {
+    if drain && v <= 0.0 { return }
+    if skim > 0.0 && vol > skim {
+        px_lay_layers(mut vol, mut lat, mut hide, mut dry, mut absorb, mut below, i, drain, v * keep, src_lat, src_hide, cure, skim)
+    } else {
+        px_add_prepared(mut vol, mut lat, mut hide, mut dry, mut absorb, i, drain, v * keep, src_lat, src_hide, cure)
+    }
+}
+@inline
+priv fn px_push_film(mut below: Vec<Layer>, vol: f32, lat: Latent, hide: [f32; 10]) {
+    if below.len() == below.cap() { films_widen(mut below) }
+    below.push(Layer { share: vol, lat: Latent { color: lat.color, parts: lat.parts.clone_fast(), layers: [], mask: lat.mask }, hide })
+}
+@inline
+priv fn px_lift_films(mut below: Vec<Layer>, vol: f32, mut lat: Latent, hide: [f32; 10]) {
+    if lat.layers.len() == 0 { px_push_film(mut below, vol, lat, hide); return }
+    std.mem.swap(mut below, mut lat.layers)
+    if lat.mask != FILMS_OPEN { films_open(mut below, vol, hide[0]) }
+}
+priv fn px_lower_films(mut below: Vec<Layer>, mut vol: f32, mut lat: Latent, mut hide: [f32; 10], new_vol: f32) {
+    let n = below.len()
+    if n > 1 {
+        vol = new_vol
+        lat.mask = FILMS_OPEN
+        std.mem.swap(mut lat.layers, mut below)
+        return
+    }
+    if n == 1 { vol = films_stir(below, mut lat, mut hide) } else {
+        vol = 0.0
+        lat = Latent.empty()
+        hide = [0.0; 10]
+    }
+    lat.layers.clear()
+    below.clear()
+}
+@inline(never)
+@overflow(wrap)
+priv fn px_lay_layers(
+    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut absorb: [f32], mut below: Vec<Layer>,
+    i: u64, drain: bool, v: f32, src_lat: Latent, src_hide: Props, cure: f32, skim: f32,
+) {
+    if v <= 0.0 { return }
+    let under = vol - skim
+    let n = lat.layers.len()
+    if n > 0 && lat.mask == FILMS_OPEN && lat.layers[n - 1].share > skim {
+        let k = n - 1
+        let top_share = lat.layers[k].share
+        let h = if drain { take_from(mut lat.layers[k].hide, top_share, skim) } else { lat.layers[k].hide }
+        lat.layers[k].share = top_share - skim
+        let top_lat = Latent { color: lat.layers[k].lat.color, parts: lat.layers[k].lat.parts.clone_fast(), layers: [], mask: lat.layers[k].lat.mask }
+        let t = skim + v
+        let a = v / t
+        px_stir(mut top_lat, mut h, src_lat, src_hide, a)
+        if dry.len() > 0 { px_cure(mut dry[i], t, cure, a) }
+        if absorb.len() > 0 { t = px_drink(mut top_lat, mut h, mut absorb[i], v, t, drain) }
+        films_push(mut lat.layers, Layer { share: t, lat: move top_lat, hide: h })
+        vol = under + t
+        return
+    }
+    if n == 0 {
+        let bot_hide = hide
+        let top_hide = if drain { take_from(mut bot_hide, vol, skim) } else { bot_hide }
+        let bot_lat = Latent { color: lat.color, parts: lat.parts.clone_fast(), layers: [], mask: lat.mask }
+        let top_lat = Latent { color: lat.color, parts: lat.parts.clone_fast(), layers: [], mask: lat.mask }
+        let t = skim + v
+        let a = v / t
+        px_stir(mut top_lat, mut top_hide, src_lat, src_hide, a)
+        if dry.len() > 0 { px_cure(mut dry[i], t, cure, a) }
+        if absorb.len() > 0 { t = px_drink(mut top_lat, mut top_hide, mut absorb[i], v, t, drain) }
+        if lat.layers.cap() < 2 { films_widen(mut lat.layers) }
+        lat.layers.push(Layer { share: under, lat: move bot_lat, hide: bot_hide })
+        lat.layers.push(Layer { share: t, lat: move top_lat, hide: top_hide })
+        vol = under + t
+        lat.mask = FILMS_OPEN
+        return
+    }
+    px_lift_films(mut below, vol, mut lat, hide)
+    vol = films_take(mut below, skim, drain, mut lat, mut hide)
+    px_add_prepared(mut vol, mut lat, mut hide, mut dry, mut absorb, i, drain, v, src_lat, src_hide, cure)
+    px_push_film(mut below, vol, lat, hide)
+    px_lower_films(mut below, mut vol, mut lat, mut hide, under + vol)
+}
+/// Where `px_take_ref` / `Surf.take_ref` left the pigment that was taken off pixel `i`.
+@derive(Copy, Eq)
+pub enum Taken { Pixel, Top, Lifted }
+/// Takes `v` coats off one pixel without copying an open top film into `lifted`.
+@inline(always)
+@overflow(wrap)
+pub fn px_take_ref(
+    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut below: Vec<Layer>,
+    i: u64, drain: bool, v: f32, mut lifted: Latent,
+) -> (Props, Taken) {
+    let n = lat.layers.len()
+    if n > 0 {
+        if lat.mask == FILMS_OPEN && n > 1 && v > 0.0 && v < lat.layers[n - 1].share {
+            let k = n - 1
+            let share = lat.layers[k].share
+            let got = if drain { take_props(mut lat.layers[k].hide, share, v) } else { props_of(lat.layers[k].hide) }
+            lat.layers[k].share = share - v
+            vol -= v
+            if dry.len() > 0 && vol < 1e-5 { dry[i].cure = 0.0 }
+            return (got, .Top)
+        }
+        return (px_take_layers(mut vol, mut lat, mut hide, mut dry, mut below, i, drain, v, mut lifted), .Lifted)
+    }
+    let got = if drain { take_props(mut hide, vol, v) } else { props_of(hide) }
+    vol -= v
+    if dry.len() > 0 && vol < 1e-5 { dry[i].cure = 0.0 }
+    (got, .Pixel)
+}
+@inline(never)
+@overflow(wrap)
+priv fn px_take_layers(
+    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut below: Vec<Layer>,
+    i: u64, drain: bool, v0: f32, mut lifted: Latent,
+) -> Props {
+    let n = lat.layers.len()
+    if lat.mask == FILMS_OPEN && n > 1 && v0 > 0.0 && v0 < lat.layers[n - 1].share {
+        let k = n - 1
+        let share = lat.layers[k].share
+        let h = if drain { take_from(mut lat.layers[k].hide, share, v0) } else { lat.layers[k].hide }
+        lifted.copy_from(lat.layers[k].lat)
+        lat.layers[k].share = share - v0
+        vol -= v0
+        if dry.len() > 0 && vol < 1e-5 { dry[i].cure = 0.0 }
+        return if drain { props_of(h).fluid() } else { props_of(h) }
+    }
+    px_lift_films(mut below, vol, mut lat, hide)
+    let got_hide: [f32; 10] = [0.0; 10]
+    let v = fmin(v0, vol)
+    let _ = films_take(mut below, v, drain, mut lifted, mut got_hide)
+    px_lower_films(mut below, mut vol, mut lat, mut hide, vol - v)
+    if dry.len() > 0 && vol < 1e-5 { dry[i].cure = 0.0 }
+    if drain { props_of(got_hide).fluid() } else { props_of(got_hide) }
+}
+@inline(always)
+pub fn slice_film_give(mut laid: [f32], laid_id: [u32], film: Option<FilmPass>, i: u64, coats: f32) {
+    if film is .Some(f) { if laid_id[i] >= f.from { laid[i] = fmax(laid[i] - coats, 0.0) } }
+}
+@inline
+pub fn slice_film_lay(mut laid: [f32], mut laid_id: [u32], k: u64, from: u32, cap: f32, id: u32, liquid: f32) -> f32 {
+    if laid_id[k] < from { laid[k] = 0.0 }
+    laid_id[k] = id
+    let room = fmax(cap - laid[k], 0.0)
+    let f: f32 = if liquid > room { room / liquid } else { 1.0 }
+    laid[k] += liquid * f
+    f
+}
+@inline
+pub fn slice_stroke_share(mut laid: [f32], mut laid_id: [u32], k: u64, cap: f32, id: u32, liquid: f32) -> f32 {
+    let used: f32 = if laid_id[k] == id { laid[k] } else { 0.0 }
+    let room = fmax(cap - used, 0.0)
+    let f: f32 = if liquid > room { room / liquid } else { 1.0 }
+    laid_id[k] = id
+    laid[k] = used + liquid * f
+    f
+}
+@inline(always)
+pub fn slice_stroke_lay(mut laid: [f32], mut laid_id: [u32], k: u64, cap: f32, id: u32, liquid: f32) -> f32 {
+    let used: f32 = if laid_id[k] == id { laid[k] } else { 0.0 }
+    let d = fmin(liquid, fmax(cap - used, 0.0))
+    laid_id[k] = id
+    laid[k] = used + d
+    d
+}
+
 /// Lays `v` coats, stirred through what is there.
 @inline
 pub fn Surf.add(mut s: Surf, i: u64, v: f32, lat: Latent, hide: Props, cure: f32) {
-    if v <= 0.0 { return }
-    let (keep, h) = lean_out(hide, s.drain)
-    s.add_prepared(i, v * keep, lat, h, cure)
+    px_add(mut s.vol[i], mut s.lat[i], mut s.hide[i], mut s.dry, mut s.absorb, i, s.drain, v, lat, hide, cure)
 }
 @inline
 pub fn Surf.add_prepared(mut s: Surf, i: u64, v: f32, lat: Latent, hide: Props, cure: f32) {
-    if v <= 0.0 { return }
-    if s.lat[i].mask == FILMS_OPEN { films_close(mut s.vol[i], mut s.lat[i], mut s.hide[i]) }
-    let t = s.vol[i] + v
-    let a = v / t
-    px_stir(mut s.lat[i], mut s.hide[i], lat, hide, a)
-    if s.dry.len() > 0 { px_cure(mut s.dry[i], t, cure, a) }
-    if s.absorb.len() > 0 { t = px_drink(mut s.lat[i], mut s.hide[i], mut s.absorb[i], v, t, s.drain) }
-    s.vol[i] = t
+    px_add_prepared(mut s.vol[i], mut s.lat[i], mut s.hide[i], mut s.dry, mut s.absorb, i, s.drain, v, lat, hide, cure)
 }
 /// Moves a pixel's paint a share `a` of the way to another.
 @inline(always)
@@ -113,44 +302,11 @@ pub fn px_drink(mut l: Latent, mut h: [f32; 10], mut cap: f32, v: f32, t: f32, d
 /// Lays `v` coats on top, stirring no deeper than the skim.
 @inline
 pub fn Surf.lay_prepared(mut s: Surf, i: u64, v: f32, keep: f32, lat: Latent, hide: Props, cure: f32, skim: f32) {
-    if s.drain && v <= 0.0 { return }
-    if skim > 0.0 && s.vol[i] > skim { surf_lay_layers(mut s, i, v * keep, lat, hide, cure, skim) } else { s.add_prepared(i, v * keep, lat, hide, cure) }
+    px_lay_prepared(mut s.vol[i], mut s.lat[i], mut s.hide[i], mut s.dry, mut s.absorb, mut s.below, i, s.drain, v, keep, lat, hide, cure, skim)
 }
 pub fn Surf.lay(mut s: Surf, i: u64, v: f32, lat: Latent, hide: [f32; 10], cure: f32, skim: f32) {
     let (keep, h) = lean_out(props_of(hide), s.drain)
     s.lay_prepared(i, v, keep, lat, h, cure, skim)
-}
-/// Copies pixel `i`'s paint onto the films in `below`.
-@inline
-priv fn Surf.push_film(mut s: Surf, i: u64) {
-    if s.below.len() == s.below.cap() { films_widen(mut s.below) }
-    s.below.push(Layer { share: s.vol[i], lat: Latent { color: s.lat[i].color, parts: s.lat[i].parts.clone(), layers: [], mask: s.lat[i].mask }, hide: s.hide[i] })
-}
-/// Moves pixel `i`'s films to `below`, each as thick as it lies.
-@inline
-priv fn Surf.lift_films(mut s: Surf, i: u64) {
-    if s.lat[i].layers.len() == 0 { s.push_film(i); return }
-    std.mem.swap(mut s.below, mut s.lat[i].layers)
-    if s.lat[i].mask != FILMS_OPEN { films_open(mut s.below, s.vol[i], s.hide[i][0]) }
-}
-/// Lays the films in `below` back on pixel `i`, `vol` coats in all, and leaves them open if there are several.
-priv fn Surf.lower_films(mut s: Surf, i: u64, vol: f32) {
-    let n = s.below.len()
-    if n > 1 {
-        s.vol[i] = vol
-        s.lat[i].mask = FILMS_OPEN
-        std.mem.swap(mut s.lat[i].layers, mut s.below)
-        return
-    }
-    if n == 1 { s.vol[i] = films_stir(s.below, mut s.lat[i], mut s.hide[i]) } else {
-        s.vol[i] = 0.0
-        s.lat[i] = Latent.empty()
-        s.hide[i] = [0.0; 10]
-    }
-    // Most pixels have several films for a moment only, and room for two is more than all else a pixel has: the next may
-    // have it.
-    s.lat[i].layers = []
-    if s.below.cap() > 2 { s.below = [] } else { s.below.clear() }
 }
 /// Closes the films that a stroke or a tile left open within `r`, in whole-canvas pixels. After each tile, so that the next
 /// one finds the same whichever thread it runs on.
@@ -162,36 +318,39 @@ pub fn Surf.settle(mut s: Surf, r: Option<Rect>) {
         for i in row + b.x0 - s.ox..row + b.x1 - s.ox { if s.lat[i].mask == FILMS_OPEN { films_close(mut s.vol[i], mut s.lat[i], mut s.hide[i]) } }
     }
 }
-@inline(never)
-priv fn surf_lay_layers(mut s: Surf, i: u64, v: f32, lat: Latent, hide: Props, cure: f32, skim: f32) {
-    if v <= 0.0 { return }
-    let under = s.vol[i] - skim
-    s.lift_films(i)
-    s.vol[i] = films_take(mut s.below, skim, s.drain, mut s.lat[i], mut s.hide[i])
-    s.add_prepared(i, v, lat, hide, cure)
-    s.push_film(i)
-    s.lower_films(i, under + s.vol[i])
+/// Closes open films inside `r` except those inside `keep` (which the same tile will still touch).
+pub fn Surf.settle_outside(mut s: Surf, r: Option<Rect>, keep: Option<Rect>) {
+    let .Some(q) = r else { return }
+    let .Some(b) = q.meet(s.rect()) else { return }
+    let .Some(k) = keep else {
+        s.settle(.Some(b))
+        return
+    }
+    let .Some(hit) = b.meet(k) else {
+        s.settle(.Some(b))
+        return
+    }
+    if b.y0 < hit.y0 { s.settle(.Some(Rect.of(b.x0, b.y0, b.x1, hit.y0))) }
+    if hit.y1 < b.y1 { s.settle(.Some(Rect.of(b.x0, hit.y1, b.x1, b.y1))) }
+    if b.x0 < hit.x0 { s.settle(.Some(Rect.of(b.x0, hit.y0, hit.x0, hit.y1))) }
+    if hit.x1 < b.x1 { s.settle(.Some(Rect.of(hit.x1, hit.y0, b.x1, hit.y1))) }
+}
+/// Takes `v` coats off the top without copying an open top film into `lifted`.
+@inline(always)
+pub fn Surf.take_ref(mut s: Surf, i: u64, v: f32, mut lifted: Latent) -> (Props, Taken) {
+    s.film_give(i, v)
+    px_take_ref(mut s.vol[i], mut s.lat[i], mut s.hide[i], mut s.dry, mut s.below, i, s.drain, v, mut lifted)
 }
 /// Takes `v` coats off the top: their properties, and whether their pigment differs from the
 /// pixel's own. If it does, it is put in `lifted`.
 @inline(always)
 pub fn Surf.take(mut s: Surf, i: u64, v: f32, mut lifted: Latent) -> (Props, bool) {
     s.film_give(i, v)
-    if s.lat[i].layers.len() > 0 { return (surf_take_layers(mut s, i, v, mut lifted), true) }
+    if s.lat[i].layers.len() > 0 { return (px_take_layers(mut s.vol[i], mut s.lat[i], mut s.hide[i], mut s.dry, mut s.below, i, s.drain, v, mut lifted), true) }
     let got = if s.drain { take_props(mut s.hide[i], s.vol[i], v) } else { props_of(s.hide[i]) }
     s.vol[i] -= v
     if s.dry.len() > 0 && s.vol[i] < 1e-5 { s.dry[i].cure = 0.0 }
     (got, false)
-}
-@inline(never)
-priv fn surf_take_layers(mut s: Surf, i: u64, v0: f32, mut lifted: Latent) -> Props {
-    s.lift_films(i)
-    let hide: [f32; 10] = [0.0; 10]
-    let v = fmin(v0, s.vol[i])
-    let _ = films_take(mut s.below, v, s.drain, mut lifted, mut hide)
-    s.lower_films(i, s.vol[i] - v)
-    if s.dry.len() > 0 && s.vol[i] < 1e-5 { s.dry[i].cure = 0.0 }
-    if s.drain { props_of(hide).fluid() } else { props_of(hide) }
 }
 
 /// Paint leaving a pixel frees that much of a capped pass's film.

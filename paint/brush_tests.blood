@@ -95,3 +95,51 @@ test "saved pixels are the kept part, dithered" {
         assert hi > lo && hi - lo <= 3
     }
 }
+priv fn test_pipelined_run(serial: bool) -> Vec<[f32; 3]> needs { std.tasks.Tasks } fails { PaintError } {
+    let c = Canvas.new(120, 1.0, hex_rgb(0x282420), .None, Switches {})
+    c.set_linen(Linen.fine(7))
+    let all = Mask.full(c.f.whole())
+    let sty = Style.oil()
+    let t1 = Tool { bristles: 20, ..Tool.filbert(48.0) }
+    let t2 = Tool { bristles: 20, ..Tool.filbert(38.0) }
+    let tb = Tool { bristles: 24, ..Tool.badger(42.0) }
+    let h1 = Handling {
+        tool: t1, length: [120.0, 260.0], coverage: 1.4, clip: true,
+        color: .Const(hex_rgb(0x203860)), jitter: [0.0, 0.0], hiding: 0.85, stiff: 0.8, ..sty.broad()
+    }
+    let h2 = Handling {
+        tool: t2, length: [120.0, 270.0], coverage: 1.5, clip: true,
+        color: .Const(hex_rgb(0x506890)), jitter: [0.0, 0.0], hiding: 0.85, stiff: 0.8, ..sty.broad()
+    }
+    let bl = Handling { tool: tb, coverage: 1.2, ..(sty.blend() ?? sty.broad()) }
+    let piles = Piles.new()
+    let dip = SamePaint { color: hex_rgb(0x203860), in_turn: serial }
+    c.work_with(mut piles, all, h1, 11, mut dip) { _ => {} }?
+    let dip2 = SamePaint { color: hex_rgb(0x506890), in_turn: serial }
+    c.work_with(mut piles, all, h2, 22, mut dip2) { _ => {} }?
+    let dip3 = SamePaint { color: hex_rgb(0x506890), in_turn: serial }
+    c.work_with(mut piles, all, bl, 33, mut dip3) { _ => {} }?
+    c.wet.trim(c.f.w)
+    c.seen()
+}
+test "stroke-pipelined broad work and blend match serial to the bit" {
+    provide { std.tasks.PoolTasks } {
+        let a = test_pipelined_run(true)?
+        let b = test_pipelined_run(false)?
+        assert a == b
+    }
+}
+test "work_with_deadline stops immediately when deadline has passed" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(120)
+        let all = Mask.full(c.f.whole())
+        let piles = Piles.new()
+        let dip = NoDip {}
+        let said = ""
+        try {
+            c.work_with_deadline(mut piles, all, test_work(c), 1, mut dip, Deadline { ns: 1, min: 10 }) { _ => {} }?
+        } catch { PaintError { msg } => { said = msg } }
+        assert said.contains("ran longer than 10 minutes")
+        assert c.wet_total() == 0.0
+    }
+}

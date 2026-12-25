@@ -36,6 +36,15 @@ pub fn sweep_down(tw: u64, th: u64) -> Vec<u64> {
     out
 }
 
+/// A wall-clock deadline (`ns` from `std.perf.now_ns()`, or `0` for none).
+@derive(Copy)
+pub struct Deadline { pub ns: u64 = 0, pub min: u64 = 0 }
+@inline
+pub fn Deadline.expired(d: Deadline) -> bool { d.ns > 0 && std.perf.now_ns() > d.ns }
+pub fn Deadline.check(d: Deadline) fails { PaintError } {
+    if d.expired() { fail PaintError { msg: "the chunk ran longer than ${d.min} minutes and was stopped; nothing it did was kept" } }
+}
+
 /// A pass laid out in tiles.
 pub struct Pass {
     pub tw: u64
@@ -49,6 +58,8 @@ pub struct Pass {
     pub ids: Vec<u32>
     /// Hand time between waits.
     pub slice: Option<f64>
+    /// Wall-clock deadline for long passes (0 = none).
+    pub deadline: Deadline = Deadline {}
 }
 priv struct PassBatch { order: Vec<u64>, secs: f64 }
 /// Tiles in order, cut each time the hand has worked a slice.
@@ -89,11 +100,13 @@ pub trait TilePainter { fn tile(me: Self, mut sf: Surf, un: Under, t: u64, first
 pub fn Canvas.paint_pass<P: TilePainter + std.Shareable>(
     mut c: Canvas, move pass: Pass, in_order: bool, apart: P, serial: (mut Surf, Under, u64, u32, mut Window) -> Option<Rect>, hook: (view Canvas) -> (),
 ) needs { std.tasks.Tasks } fails { PaintError } {
+    let deadline = pass.deadline
     let order = if pass.slice.is_some() && !pass.asked { sweep_down(pass.tw, pass.th) } else { std.mem.take(mut pass.order) }
     let batches = pass_batches(order, pass.secs, pass.slice)
     let firsts: Vec<u32> = Vec.filled(pass.ids.len(), 0)
     let frame = c.f.rect()
     for b in 0..batches.len() {
+        deadline.check()?
         // Strokes are numbered by tile, whatever order the tiles run in.
         let todo = batches[b].order.clone()
         todo.sort()
@@ -111,20 +124,24 @@ pub fn Canvas.paint_pass<P: TilePainter + std.Shareable>(
         let sf = c.open_surf()
         let win = std.mem.replace(mut c.win, Window.new())
         let dirty: Option<Rect> = .None
+        let timed_out = false
         let workers = if in_order { 1 } else { umin(std.tasks.Tasks.width(), tiles_apart(tiles)) }
         if workers < 2 {
             for q in tiles {
+                if deadline.expired() { timed_out = true; break }
                 let b = serial(mut sf, c.reads(), q.t, q.first, mut win)
                 sf.settle(b)
                 dirty = bounds_union(dirty, b)
             }
         } else {
-            let (back, changed) = tiles_run(tiles, workers, move sf, c.reads(), apart)
+            let (back, changed, expired) = tiles_run(tiles, workers, move sf, c.reads(), apart, deadline)
             sf = move back
             dirty = changed
+            timed_out = expired
         }
         c.win = move win
         c.close_surf(move sf, dirty)
+        if timed_out { deadline.check()? }
         if b + 1 < batches.len() { c.hand_pass(batches[b].secs, hook)? }
     }
 }
@@ -136,7 +153,7 @@ priv struct TileGraph { next: Vec<Vec<u64>>, pending: Vec<u64>, left: u64 }
 
 /// How many tiles lie clear of one another, so that they can be painted at once. More workers would only wait, each with a
 /// tile's window in memory.
-priv fn tiles_apart(tiles: [Tile]) -> u64 {
+pub fn tiles_apart(tiles: [Tile]) -> u64 {
     let clear: Vec<Rect> = []
     for q in tiles {
         let free = true
@@ -176,7 +193,7 @@ priv fn tile_check_out(canvas: Mutex<Surf>, mut own: Surf, r: Rect) { canvas.wit
 priv fn tile_check_in(canvas: Mutex<Surf>, mut own: Surf) { canvas.with { whole => own.check_in(mut whole) } }
 
 /// Paints overlapping tiles in order and the rest at once, each worker in a window of its own.
-priv fn tiles_run<P: TilePainter + std.Shareable>(tiles: [Tile], workers: u64, move sf: Surf, un: Under, painter: P) -> (Surf, Option<Rect>) needs { std.tasks.Tasks } {
+pub fn tiles_run<P: TilePainter + std.Shareable>(tiles: [Tile], workers: u64, move sf: Surf, un: Under, painter: P, deadline: Deadline) -> (Surf, Option<Rect>, bool) needs { std.tasks.Tasks } {
     let blank: Vec<Surf> = Vec.from_fn(workers) { _ => Surf.window_of(sf) }
     let g = tile_graph(tiles)
     let queue: std.sync.Channel<u64> = std.sync.Channel.new(tiles.len())
@@ -185,9 +202,15 @@ priv fn tiles_run<P: TilePainter + std.Shareable>(tiles: [Tile], workers: u64, m
     let dry = sf.dry.len() > 0
     let absorb = sf.absorb.len() > 0
     let canvas = Mutex.new(move sf)
+    let aborted = std.sync.Atomic.new<bool>(false)
     std.tasks.par_for_chunks_mut(mut blank, 1) { _, mine =>
         let win = Window.new()
         while tile_next(queue) is .Some(k) {
+            if aborted.load(.Acquire) || deadline.expired() {
+                aborted.store(true, .Release)
+                queue.close()
+                break
+            }
             let q = tiles[k]
             mine[0].set_rect(q.r, dry, absorb)
             tile_check_out(canvas, mut mine[0], q.r)
@@ -202,5 +225,5 @@ priv fn tiles_run<P: TilePainter + std.Shareable>(tiles: [Tile], workers: u64, m
     std.sync.Channel.release(move queue)
     let dirty: Option<Rect> = .None
     for s in blank { dirty = bounds_union(dirty, s.dirty) }
-    (Mutex.into_inner(move canvas), dirty)
+    (Mutex.into_inner(move canvas), dirty, aborted.load(.Acquire))
 }

@@ -159,9 +159,15 @@ priv fn count_up(n: u64) -> Vec<u64> { Vec.from_fn(n) { i => i } }
 /// The same, with what `work_with` takes besides.
 @overflow(wrap)
 pub fn Canvas.stipple_with<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mask, sp: Stipple, seed: u64, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    c.stipple_with_deadline(mut piles, mask, sp, seed, mut dip, Deadline {}, hook)?
+}
+/// The same, stopping cleanly if `deadline` expires mid-pass.
+@overflow(wrap)
+pub fn Canvas.stipple_with_deadline<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mask, sp: Stipple, seed: u64, mut dip: D, deadline: Deadline, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
     sp.tool.validate()?
     c.check_mask(mask)?
     if sp.limit is .Some(l) { c.check_mask(l)? }
+    deadline.check()?
     let f = mask.f
     let .Some(b) = stipple_bounds(mask) else { return }
     let inv = 1.0 / f.scale
@@ -207,9 +213,9 @@ pub fn Canvas.stipple_with<D: Dipper>(mut c: Canvas, mut piles: Piles, mask: Mas
         secs.push(c.tally.secs - was)
     }
     let turns = Rng.new(seed ^ 0xFA5E)
-    let pass = Pass { tw, th, order: checkerboard_order(tw, th, mut turns), asked: false, rects: move rects, secs: move secs, ids: move ids, slice: c.hand_slice_secs() }
+    let pass = Pass { tw, th, order: checkerboard_order(tw, th, mut turns), asked: false, rects: move rects, secs: move secs, ids: move ids, slice: c.hand_slice_secs(), deadline }
     let both = clip_product(mask, sp.limit, sp.clip)
-    c.stipple_paint(move pass, StippleTiles { tiles, sp, seed, clip: clip_of(mask, sp.limit, sp.clip, both) }, mut dip, hook)?
+    c.stipple_paint(move pass, StippleTiles { tiles, sp, seed, clip: clip_of(mask, sp.limit, sp.clip, both), deadline }, mut dip, hook)?
 }
 priv fn Canvas.stipple_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: StippleTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
     c.paint_pass(move pass, dip.takes(), w, { sf, un, t, first, win => stipple_paint_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
@@ -239,7 +245,7 @@ priv fn stipple_dip(mut p: StipplePlan, sp: Stipple, m: Model, mut prng: Rng) {
     }
 }
 
-priv struct StippleTiles { tiles: [Vec<StipplePlan>], sp: view Stipple, seed: u64, clip: Clip }
+priv struct StippleTiles { tiles: [Vec<StipplePlan>], sp: view Stipple, seed: u64, clip: Clip, deadline: Deadline }
 impl TilePainter for StippleTiles {
     fn tile(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> Option<Rect> {
         let dip = NoDip {}
@@ -252,6 +258,7 @@ priv fn stipple_paint_tile<D: Dipper>(me: StippleTiles, mut sf: Surf, un: Under,
     let changed: Option<Rect> = .None
     let id = first
     for p in me.tiles[t] {
+        if me.deadline.expired() { break }
         if p.dip is .Some(paint) {
             held.wipe(me.sp.wipe)
             if dip.takes() {

@@ -87,7 +87,7 @@ pub fn Latent.blend_color(mut l: Latent, other: Latent, a: f32) {
     let w = std.simd.f32x4.splat(a)
     let g = latent_groups(m)
     while g != 0 {
-        let k = g.trailing_zeros()
+        let k = umin(g.trailing_zeros(), 48)
         g &= g - 1
         let was = std.simd.f32x4.load_slice(l.color, k)
         std.simd.f32x4.store_slice(was + (std.simd.f32x4.load_slice(other.color, k) - was) * w, mut l.color, k)
@@ -100,10 +100,34 @@ pub fn Latent.add_scaled(mut l: Latent, other: Latent, w: f32) {
     let by = std.simd.f32x4.splat(w)
     let g = latent_groups(other.mask)
     while g != 0 {
-        let k = g.trailing_zeros()
+        let k = umin(g.trailing_zeros(), 48)
         g &= g - 1
         std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(l.color, k) + std.simd.f32x4.load_slice(other.color, k) * by, mut l.color, k)
     }
+}
+/// Overwrites this pigment and its tubes with `w` times `other` (without needing a prior reset).
+@inline(always)
+@overflow(wrap)
+pub fn Latent.set_scaled(mut l: Latent, other: Latent, w: f32) {
+    let og = latent_groups(other.mask)
+    let clr = latent_groups(l.mask) & ~og
+    if clr != 0 {
+        let z = std.simd.f32x4.splat(0.0)
+        while clr != 0 {
+            let k = umin(clr.trailing_zeros(), 48)
+            clr &= clr - 1
+            std.simd.f32x4.store_slice(z, mut l.color, k)
+        }
+    }
+    l.mask = other.mask
+    let by = std.simd.f32x4.splat(w)
+    let g = og
+    while g != 0 {
+        let k = umin(g.trailing_zeros(), 48)
+        g &= g - 1
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(other.color, k) * by, mut l.color, k)
+    }
+    l.parts.set_scaled(other.parts, w)
 }
 @inline
 @overflow(wrap)
@@ -111,7 +135,7 @@ pub fn Latent.scale_color(mut l: Latent, factor: f32) {
     let by = std.simd.f32x4.splat(factor)
     let g = latent_groups(l.mask)
     while g != 0 {
-        let k = g.trailing_zeros()
+        let k = umin(g.trailing_zeros(), 48)
         g &= g - 1
         std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(l.color, k) * by, mut l.color, k)
     }
@@ -127,11 +151,28 @@ pub fn Latent.copy_from(mut l: Latent, other: Latent) {
 }
 @inline pub fn Latent.add_parts(mut l: Latent, other: Latent, weight: f32) { l.parts.add(other.parts, weight) }
 @inline pub fn Latent.scale_parts(mut l: Latent, weight: f32) { l.parts.scale(weight) }
-/// The same for the tubes. What is stirred has no films any more.
+/// The same for the tubes. What is stirred has no films any more. Keeps the vector's buffer for reuse;
+/// `Wet.trim` releases empty buffers between passes.
 @inline(always)
 pub fn Latent.blend_parts(mut l: Latent, other: Latent, weight: f32) {
-    if l.layers.len() > 0 { l.layers = [] }
+    if l.layers.len() > 0 { l.layers.clear() }
     l.parts.blend(other.parts, weight)
+}
+/// Resets active pigment channels and tubes to zero.
+@inline(always)
+@overflow(wrap)
+pub fn Latent.zero_active(mut l: Latent) {
+    if l.mask != 0 {
+        let z = std.simd.f32x4.splat(0.0)
+        let g = latent_groups(l.mask)
+        while g != 0 {
+            let k = umin(g.trailing_zeros(), 48)
+            g &= g - 1
+            std.simd.f32x4.store_slice(z, mut l.color, k)
+        }
+        l.mask = 0
+    }
+    l.parts.clear()
 }
 /// Scales how much pigment a volume holds, in every film.
 pub fn Latent.concentrate(mut l: Latent, factor: f32) {
@@ -194,7 +235,7 @@ pub fn films_push(mut films: Vec<Layer>, move top: Layer) {
 @inline(never)
 fn films_widen(mut films: Vec<Layer>) {
     let n = films.len()
-    let wide: Vec<Layer> = Vec.with_capacity(n + umax(n / 2, 2))
+    let wide: Vec<Layer> = Vec.with_capacity(n + umax(n, 4))
     if n > 0 { for q in move std.mem.take(mut films) { wide.push(q) } }
     films = move wide
 }
@@ -218,6 +259,14 @@ pub fn films_close(mut vol: f32, mut l: Latent, mut hide: [f32; 10]) {
     let films = std.mem.take(mut l.layers)
     vol = films_stir(films, mut l, mut hide)
     for q in mut films { q.share /= vol }
+    l.layers = move films
+}
+/// Stirs a pixel's open films together and empties the stack while keeping its buffer for reuse.
+@inline(never)
+pub fn films_collapse(mut vol: f32, mut l: Latent, mut hide: [f32; 10]) {
+    let films = std.mem.take(mut l.layers)
+    vol = films_stir(films, mut l, mut hide)
+    films.clear()
     l.layers = move films
 }
 /// Takes `take` coats off the top of the films, stirred together into `lat` and `hide`. Returns how much there was.
