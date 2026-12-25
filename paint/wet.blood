@@ -212,6 +212,17 @@ pub fn mix_into(mut rv: f32, mut rl: Latent, mut rh: [f32; 10], v: f32, lat: Lat
     props_blend(mut rh, props_of(hide), a)
     rv = t
 }
+/// Stirs `v` of a paint into a flat `Latent` (one known to hold no nested layers), always inlined.
+@inline(always)
+pub fn mix_into_flat(mut rv: f32, mut rl: Latent, mut rh: [f32; 10], v: f32, lat: Latent, hide: [f32; 10]) {
+    if v <= 0.0 { return }
+    let t = rv + v
+    let a = v / t
+    rl.blend_color(lat, a)
+    rl.parts.blend(lat.parts, a)
+    props_blend(mut rh, props_of(hide), a)
+    rv = t
+}
 
 /// All the films stirred into one paint. Empties `layers`.
 pub fn layers_mix(mut layers: Vec<Layer>) -> Batch {
