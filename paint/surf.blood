@@ -85,7 +85,7 @@ pub fn px_add(
     let (keep, h) = lean_out(src_hide, drain)
     px_add_prepared(mut vol, mut lat, mut hide, mut dry, mut absorb, i, drain, v * keep, src_lat, h, cure)
 }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn px_add_prepared(
     mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut absorb: [f32], i: u64, drain: bool,
@@ -175,12 +175,39 @@ priv fn px_lay_top2_slice(
     if drain { fs[k].hide = take_props(mut fs[k].hide, top_share, top_share).list() }
     if got < skim {
         let h0 = if drain { take_props(mut fs[k - 1].hide, s0, need).list() } else { fs[k - 1].hide }
-        scratch.copy_from_flat(fs[k - 1].lat)
         fs[k - 1].share = s0 - need
         let t0 = got + need
         let a0 = need / t0
-        lat_color_blend(mut fs[k].lat.color, mut fs[k].lat.mask, scratch.color, scratch.mask, a0)
-        fs[k].lat.parts.blend(scratch.parts, a0)
+        let m0 = fs[k - 1].lat.mask
+        if fs[k].lat.mask == m0 && fs[k].lat.color.more.len() + fs[k - 1].lat.color.more.len() == 0 {
+            let cn = m0.popcount()
+            let w0 = std.simd.f32x4.splat(a0)
+            for q in 0..4 {
+                if 4 * q >= cn { break }
+                let ov = std.simd.f32x4.load_slice(fs[k - 1].lat.color.f, 4 * q)
+                let was = std.simd.f32x4.load_slice(fs[k].lat.color.f, 4 * q)
+                std.simd.f32x4.store_slice(was + (ov - was) * w0, mut fs[k].lat.color.f, 4 * q)
+            }
+        } else {
+            lat_color_copy_from(mut scratch.color, mut scratch.mask, fs[k - 1].lat.color, m0)
+            lat_color_blend(mut fs[k].lat.color, mut fs[k].lat.mask, scratch.color, scratch.mask, a0)
+        }
+        let ph0 = fs[k - 1].lat.parts.raw_has()
+        if fs[k].lat.parts.raw_has() == ph0 && fs[k].lat.parts.is_packed() && fs[k - 1].lat.parts.is_packed() {
+            let pn = ph0.popcount()
+            let w0 = std.simd.f32x4.splat(a0)
+            let left0 = std.simd.f32x4.splat(1.0 - a0)
+            let live: u32 = 0
+            for q in 0..4 {
+                if 4 * q >= pn { break }
+                let ov = fs[k - 1].lat.parts.load4(4 * q)
+                live |= fs[k].lat.parts.blend4_at(4 * q, ov, left0, w0)
+            }
+            fs[k].lat.parts.check_spent(pn, live)
+        } else {
+            scratch.parts.copy_from(fs[k - 1].lat.parts)
+            fs[k].lat.parts.blend(scratch.parts, a0)
+        }
         props_blend(mut fs[k].hide, props_of(h0), a0)
         got = t0
     }

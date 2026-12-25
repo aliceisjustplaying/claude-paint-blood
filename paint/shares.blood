@@ -5,9 +5,42 @@ namespace paint
 /// How much of each tube. `has` has a bit for each tube there is, and `f` their amounts from the lowest tube up, so two
 /// paints of the same tubes line up; lanes past the end are 0. `order` holds the tubes' numbers plus one, a byte each,
 /// in the order they came. When there are more than sixteen tubes they are all in `more`.
-pub struct Shares { f: [f32; 16], has: u64, order: [u64; 2], more: Vec<Share> }
+pub struct Shares { has: u64, f: [f32; 16], more: Vec<Share>, order: [u64; 2] }
 
-@inline(always) pub fn Shares.empty() -> Shares { Shares { f: [0.0; 16], has: 0, order: [0, 0], more: [] } }
+@inline(always) pub fn Shares.empty() -> Shares { Shares { has: 0, f: [0.0; 16], more: [], order: [0, 0] } }
+@inline(always) pub fn Shares.raw_has(s: Shares) -> u64 { s.has }
+@inline(always) pub fn Shares.is_packed(s: Shares) -> bool { s.more.len() == 0 }
+@inline(always) @overflow(wrap) pub fn Shares.load4(s: Shares, off: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(s.f, off) }
+@inline(always) @overflow(wrap) pub fn Shares.blend4_at(mut s: Shares, off: u64, ov: simd<f32, 4>, left: simd<f32, 4>, w: simd<f32, 4>) -> u32 {
+    let v = std.simd.f32x4.load_slice(s.f, off) * left + ov * w
+    std.simd.f32x4.store_slice(v, mut s.f, off)
+    (v > std.simd.f32x4.splat(0.0)).bitmask() << off.to_u32()
+}
+@inline(always) @overflow(wrap) pub fn Shares.check_spent(mut s: Shares, n: u64, live: u32) {
+    if n > 0 && live.to_u64() != (1 << n) - 1 { shares_drop_spent(mut s) }
+}
+/// Blends `o` pre-scaled by `inv` into `s` when both hold identical packed tube masks; returns `false` on fallback.
+@inline(always)
+@overflow(wrap)
+pub fn Shares.blend_same_scaled(mut s: Shares, o: Shares, inv: f32, w: f32) -> bool {
+    if s.more.len() + o.more.len() != 0 || s.has != o.has { return false }
+    let n = s.has.popcount()
+    if n == 0 { return true }
+    let inv4 = std.simd.f32x4.splat(inv)
+    let k = std.simd.f32x4.splat(w)
+    let left = std.simd.f32x4.splat(1.0 - w)
+    let zero = std.simd.f32x4.splat(0.0)
+    let live: u32 = 0
+    for q in 0..4 {
+        if 4 * q >= n { break }
+        let ov = std.simd.f32x4.load_slice(o.f, 4 * q) * inv4
+        let v = std.simd.f32x4.load_slice(s.f, 4 * q) * left + ov * k
+        std.simd.f32x4.store_slice(v, mut s.f, 4 * q)
+        live |= (v > zero).bitmask() << (4 * q).to_u32()
+    }
+    if live.to_u64() != (1 << n) - 1 { shares_drop_spent(mut s) }
+    true
+}
 @inline(always) pub fn Shares.is_empty(s: Shares) -> bool { s.has == 0 && s.more.len() == 0 }
 @inline(always)
 @overflow(wrap)

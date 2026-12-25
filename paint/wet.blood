@@ -15,24 +15,23 @@ pub struct LatColor {
     pub f: [f32; 16]
     pub more: Vec<f32>
 }
-/// A pigment without any stacked films: its packed channels, tube shares, and active-channel mask.
+/// A pigment without any stacked films: its active-channel mask, packed channels, and tube shares.
 /// Used inside `Layer` so stacks are non-recursive (256B instead of 400B) and drop without recursion.
 pub struct FlatLat {
+    pub mask: u64
     pub color: LatColor
     pub parts: Shares
-    pub mask: u64
 }
-/// Pigment in some paint: its latent, the tubes it came from, and any films stacked in it from
-/// the bottom up. `mask` has a bit for each latent channel that may not be zero, or `FILMS_OPEN`
-/// while `layers` holds open films.
+/// Pigment in some paint: its active-channel mask, film stack, packed channels, and tubes.
+/// Keeping `mask`, `layers`, and `color.f[0..8]` in the first 64-byte cache line cuts miss traffic.
 pub struct Latent {
+    pub mask: u64
+    pub layers: Vec<Layer>
     pub color: LatColor
     pub parts: Shares
-    pub layers: Vec<Layer>
-    pub mask: u64
 }
 /// One film of a stack; `share` is its part of the volume.
-pub struct Layer { pub share: f32, pub lat: FlatLat, pub hide: [f32; 10] }
+pub struct Layer { pub share: f32, pub hide: [f32; 10], pub lat: FlatLat }
 /// Volume, pigment and properties of some paint.
 pub struct Batch { pub vol: f32, pub lat: Latent, pub hide: [f32; 10] }
 

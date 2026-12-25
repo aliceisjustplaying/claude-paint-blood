@@ -21,12 +21,20 @@ impl keep.Keep for DryPx {
 pub const DRY_FRESH: DryPx = DryPx { cure: 0.0, lev: SET_TIME, seen: 0.0, sub: 1.0, srate: 0.0, th: 0.0 }
 
 /// How freely paint this cured still moves.
-@inline pub fn drying_fluid(cure: f32) -> f32 { 1.0 - smoothstep(0.0, GEL, cure) }
-@inline priv fn drying_set_tack(s: f32) -> f32 { if s >= 1.0 { 0.0 } else { 1.0 - smoothstep(GEL, 1.0, s) } }
+@inline(always)
+pub fn drying_fluid(cure: f32) -> f32 {
+    if cure <= 0.0 { return 1.0 }
+    if cure >= GEL { return 0.0 }
+    1.0 - smoothstep(0.0, GEL, cure)
+}
+@inline(always) priv fn drying_set_tack(s: f32) -> f32 { if s >= 1.0 { 0.0 } else { 1.0 - smoothstep(GEL, 1.0, s) } }
 /// Fluidity and tack under a hair.
-@inline pub fn drying_feel(vol: f32, cure: f32, sub: f32) -> (f32, f32) {
-    let own: f32 = if vol > 1e-3 { smoothstep(0.5 * GEL, GEL, cure) } else { 0.0 }
-    (drying_fluid(cure), fmax(own, drying_set_tack(sub)))
+@inline(always)
+pub fn drying_feel(vol: f32, cure: f32, sub: f32) -> (f32, f32) {
+    if cure <= 0.0 && sub >= 1.0 { return (1.0, 0.0) }
+    let fl = drying_fluid(cure)
+    let own: f32 = if vol > 1e-3 && cure > 0.5 * GEL { smoothstep(0.5 * GEL, GEL, cure) } else { 0.0 }
+    (fl, fmax(own, drying_set_tack(sub)))
 }
 /// Tacky paint grabs in patches.
 pub fn drying_stick(x: f32, y: f32, rb: f32, seed: u64, tack: f32) -> f32 {
