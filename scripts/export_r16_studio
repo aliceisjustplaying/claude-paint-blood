@@ -189,7 +189,7 @@ if [ -z "$box" ] && ! git -C "$repo" show "$branch:notes/easel_guide.md" | cmp -
 fi
 
 # nothing but those
-extra=$(cd "$dest" && find . -type f ! -path ./bin/easel ! -path ./bin/studio ! -path ./bin/box ! -path ./bin/width ! -path ./bin/THIRD_PARTY_NOTICES.md ! -path './notes/*' | sort)
+extra=$(cd "$dest" && find . -type f ! -path ./bin/easel ! -path ./bin/studio ! -path ./bin/box ! -path ./bin/width ! -path ./bin/physical ! -path ./bin/THIRD_PARTY_NOTICES.md ! -path './notes/*' | sort)
 [ -z "$extra" ] || { echo "unexpected files in $dest:" >&2; echo "$extra" >&2; exit 1; }
 
 # names of painters: none anywhere a painter can read in the blank studio
