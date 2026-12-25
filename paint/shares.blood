@@ -166,7 +166,7 @@ pub fn Shares.blend(mut s: Shares, o: Shares, w: f32) {
     }
     shares_blend_apart(mut s, o, w)
 }
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn shares_blend_same(mut s: Shares, o: Shares, w: f32) {
     let n = s.has.popcount()

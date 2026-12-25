@@ -104,12 +104,12 @@ pub fn px_add_prepared(
 @inline
 @overflow(wrap)
 pub fn px_lay_prepared(
-    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut absorb: [f32], mut below: Vec<Layer>,
+    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut absorb: [f32], mut below: Vec<Layer>, mut scratch: Latent,
     i: u64, drain: bool, v: f32, keep: f32, src_lat: Latent, src_hide: Props, cure: f32, skim: f32,
 ) {
     if drain && v <= 0.0 { return }
     if skim > 0.0 && vol > skim {
-        px_lay_layers(mut vol, mut lat, mut hide, mut dry, mut absorb, mut below, i, drain, v * keep, src_lat, src_hide, cure, skim)
+        px_lay_layers(mut vol, mut lat, mut hide, mut dry, mut absorb, mut below, mut scratch, i, drain, v * keep, src_lat, src_hide, cure, skim)
     } else {
         px_add_prepared(mut vol, mut lat, mut hide, mut dry, mut absorb, i, drain, v * keep, src_lat, src_hide, cure)
     }
@@ -144,40 +144,64 @@ priv fn px_lower_films(mut below: Vec<Layer>, mut vol: f32, mut lat: Latent, mut
 @inline(never)
 @overflow(wrap)
 priv fn px_lay_layers(
-    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut absorb: [f32], mut below: Vec<Layer>,
+    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut absorb: [f32], mut below: Vec<Layer>, mut scratch: Latent,
     i: u64, drain: bool, v: f32, src_lat: Latent, src_hide: Props, cure: f32, skim: f32,
 ) {
     if v <= 0.0 { return }
     let under = vol - skim
     let n = lat.layers.len()
-    if n > 0 && lat.mask == FILMS_OPEN && lat.layers[n - 1].share > skim {
+    if n > 0 && lat.mask == FILMS_OPEN {
         let k = n - 1
         let top_share = lat.layers[k].share
-        let h = if drain { take_from(mut lat.layers[k].hide, top_share, skim) } else { lat.layers[k].hide }
-        lat.layers[k].share = top_share - skim
-        let top_lat = Latent { color: lat.layers[k].lat.color, parts: lat.layers[k].lat.parts.clone_fast(), layers: [], mask: lat.layers[k].lat.mask }
-        let t = skim + v
-        let a = v / t
-        px_stir(mut top_lat, mut h, src_lat, src_hide, a)
-        if dry.len() > 0 { px_cure(mut dry[i], t, cure, a) }
-        if absorb.len() > 0 { t = px_drink(mut top_lat, mut h, mut absorb[i], v, t, drain) }
-        films_push(mut lat.layers, Layer { share: t, lat: move top_lat, hide: h })
-        vol = under + t
-        return
+        if top_share > skim {
+            let h = if drain { take_from(mut lat.layers[k].hide, top_share, skim) } else { lat.layers[k].hide }
+            lat.layers[k].share = top_share - skim
+            let top_lat = Latent { color: lat.layers[k].lat.color, parts: lat.layers[k].lat.parts.clone_fast(), layers: [], mask: lat.layers[k].lat.mask }
+            let t = skim + v
+            let a = v / t
+            px_stir(mut top_lat, mut h, src_lat, src_hide, a)
+            if dry.len() > 0 { px_cure(mut dry[i], t, cure, a) }
+            if absorb.len() > 0 { t = px_drink(mut top_lat, mut h, mut absorb[i], v, t, drain) }
+            films_push(mut lat.layers, Layer { share: t, lat: move top_lat, hide: h })
+            vol = under + t
+            return
+        }
+        if n >= 2 && top_share > 0.0 {
+            let need = skim - top_share
+            let s0 = lat.layers[k - 1].share
+            if need < s0 {
+                let got = top_share
+                if drain { lat.layers[k].hide = take_from(mut lat.layers[k].hide, top_share, top_share) }
+                if got < skim {
+                    let h0 = if drain { take_from(mut lat.layers[k - 1].hide, s0, need) } else { lat.layers[k - 1].hide }
+                    scratch.copy_from(lat.layers[k - 1].lat)
+                    lat.layers[k - 1].share = s0 - need
+                    mix_into(mut got, mut lat.layers[k].lat, mut lat.layers[k].hide, need, scratch, h0)
+                }
+                let t = got + v
+                let a = v / t
+                px_stir(mut lat.layers[k].lat, mut lat.layers[k].hide, src_lat, src_hide, a)
+                if dry.len() > 0 { px_cure(mut dry[i], t, cure, a) }
+                if absorb.len() > 0 { t = px_drink(mut lat.layers[k].lat, mut lat.layers[k].hide, mut absorb[i], v, t, drain) }
+                lat.layers[k].share = t
+                vol = under + t
+                return
+            }
+        }
     }
     if n == 0 {
         let bot_hide = hide
         let top_hide = if drain { take_from(mut bot_hide, vol, skim) } else { bot_hide }
-        let bot_lat = Latent { color: lat.color, parts: lat.parts.clone_fast(), layers: [], mask: lat.mask }
-        let top_lat = Latent { color: lat.color, parts: lat.parts.clone_fast(), layers: [], mask: lat.mask }
+        let films = std.mem.take(mut lat.layers)
+        if films.cap() < 2 { films_widen(mut films) }
+        films.push(Layer { share: under, lat: Latent { color: lat.color, parts: lat.parts.clone_fast(), layers: [], mask: lat.mask }, hide: bot_hide })
         let t = skim + v
         let a = v / t
-        px_stir(mut top_lat, mut top_hide, src_lat, src_hide, a)
+        px_stir(mut lat, mut top_hide, src_lat, src_hide, a)
         if dry.len() > 0 { px_cure(mut dry[i], t, cure, a) }
-        if absorb.len() > 0 { t = px_drink(mut top_lat, mut top_hide, mut absorb[i], v, t, drain) }
-        if lat.layers.cap() < 2 { films_widen(mut lat.layers) }
-        lat.layers.push(Layer { share: under, lat: move bot_lat, hide: bot_hide })
-        lat.layers.push(Layer { share: t, lat: move top_lat, hide: top_hide })
+        if absorb.len() > 0 { t = px_drink(mut lat, mut top_hide, mut absorb[i], v, t, drain) }
+        films.push(Layer { share: t, lat: Latent { color: lat.color, parts: std.mem.replace(mut lat.parts, Shares.empty()), layers: [], mask: lat.mask }, hide: top_hide })
+        lat.layers = move films
         vol = under + t
         lat.mask = FILMS_OPEN
         return
@@ -198,23 +222,58 @@ pub fn px_take_ref(
     mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut below: Vec<Layer>,
     i: u64, drain: bool, v: f32, mut lifted: Latent,
 ) -> (Props, Taken) {
-    let n = lat.layers.len()
-    if n > 0 {
-        if lat.mask == FILMS_OPEN && n > 1 && v > 0.0 && v < lat.layers[n - 1].share {
-            let k = n - 1
-            let share = lat.layers[k].share
-            let got = if drain { take_props(mut lat.layers[k].hide, share, v) } else { props_of(lat.layers[k].hide) }
-            lat.layers[k].share = share - v
-            vol -= v
-            if dry.len() > 0 && vol < 1e-5 { dry[i].cure = 0.0 }
-            return (got, .Top)
-        }
-        return (px_take_layers(mut vol, mut lat, mut hide, mut dry, mut below, i, drain, v, mut lifted), .Lifted)
-    }
+    if lat.layers.len() > 0 { return px_take_layered_ref(mut vol, mut lat, mut hide, mut dry, mut below, i, drain, v, mut lifted) }
     let got = if drain { take_props(mut hide, vol, v) } else { props_of(hide) }
     vol -= v
     if dry.len() > 0 && vol < 1e-5 { dry[i].cure = 0.0 }
     (got, .Pixel)
+}
+@inline(never)
+@overflow(wrap)
+priv fn px_take_layered_ref(
+    mut vol: f32, mut lat: Latent, mut hide: [f32; 10], mut dry: [DryPx], mut below: Vec<Layer>,
+    i: u64, drain: bool, v0: f32, mut lifted: Latent,
+) -> (Props, Taken) {
+    let n = lat.layers.len()
+    if lat.mask == FILMS_OPEN && n > 1 && v0 > 0.0 {
+        let k = n - 1
+        let share = lat.layers[k].share
+        if v0 < share {
+            let got = if drain { take_props(mut lat.layers[k].hide, share, v0) } else { props_of(lat.layers[k].hide) }
+            lat.layers[k].share = share - v0
+            vol -= v0
+            if dry.len() > 0 && vol < 1e-5 { dry[i].cure = 0.0 }
+            return (got, .Top)
+        }
+        let v = fmin(v0, vol)
+        let s0 = lat.layers[k - 1].share
+        if share > 0.0 && v >= share && (v - share) < s0 {
+            lifted.copy_from(lat.layers[k].lat)
+            let got_hide = if drain { take_from(mut lat.layers[k].hide, share, share) } else { lat.layers[k].hide }
+            let got = share
+            if got < v {
+                let need = v - share
+                let h0 = if drain { take_from(mut lat.layers[k - 1].hide, s0, need) } else { lat.layers[k - 1].hide }
+                mix_into(mut got, mut lifted, mut got_hide, need, lat.layers[k - 1].lat, h0)
+                lat.layers[k - 1].share = s0 - need
+            }
+            if k == 1 {
+                let films = std.mem.take(mut lat.layers)
+                let left_vol = films[0].share
+                lat.copy_from(films[0].lat)
+                hide = films[0].hide
+                vol = left_vol
+                films.clear()
+                lat.layers = move films
+            } else {
+                lat.layers.truncate(k)
+                vol -= v
+            }
+            if dry.len() > 0 && vol < 1e-5 { dry[i].cure = 0.0 }
+            return (if drain { props_of(got_hide).fluid() } else { props_of(got_hide) }, .Lifted)
+        }
+    }
+    (px_take_layers(mut vol, mut lat, mut hide, mut dry, mut below, i, drain, v0, mut lifted), .Lifted)
 }
 @inline(never)
 @overflow(wrap)
@@ -293,6 +352,7 @@ pub fn px_stir(mut l: Latent, mut h: [f32; 10], lat: Latent, hide: Props, a: f32
 /// The ground draws oil from `t` coats, `v` of them fresh. Returns what is left.
 @inline
 pub fn px_drink(mut l: Latent, mut h: [f32; 10], mut cap: f32, v: f32, t: f32, drain: bool) -> f32 {
+    if cap <= 0.0 { return t }
     let scatter = h[0]
     let left = if drain { ground_drain(mut cap, t, mut h) } else { ground_draw(mut cap, v, t, mut h) }
     if scatter > 0.0 && h[0] != scatter { l.concentrate(h[0] / scatter) }
@@ -302,7 +362,8 @@ pub fn px_drink(mut l: Latent, mut h: [f32; 10], mut cap: f32, v: f32, t: f32, d
 /// Lays `v` coats on top, stirring no deeper than the skim.
 @inline
 pub fn Surf.lay_prepared(mut s: Surf, i: u64, v: f32, keep: f32, lat: Latent, hide: Props, cure: f32, skim: f32) {
-    px_lay_prepared(mut s.vol[i], mut s.lat[i], mut s.hide[i], mut s.dry, mut s.absorb, mut s.below, i, s.drain, v, keep, lat, hide, cure, skim)
+    let scratch = Latent.empty()
+    px_lay_prepared(mut s.vol[i], mut s.lat[i], mut s.hide[i], mut s.dry, mut s.absorb, mut s.below, mut scratch, i, s.drain, v, keep, lat, hide, cure, skim)
 }
 pub fn Surf.lay(mut s: Surf, i: u64, v: f32, lat: Latent, hide: [f32; 10], cure: f32, skim: f32) {
     let (keep, h) = lean_out(props_of(hide), s.drain)

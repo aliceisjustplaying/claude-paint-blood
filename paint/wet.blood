@@ -140,12 +140,27 @@ pub fn Latent.scale_color(mut l: Latent, factor: f32) {
         std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(l.color, k) * by, mut l.color, k)
     }
 }
-/// Becomes a copy of `other`'s pigment without its layers.
+/// Becomes a copy of `other`'s pigment without its layers (copies only active SIMD groups).
 @inline
 @overflow(wrap)
 pub fn Latent.copy_from(mut l: Latent, other: Latent) {
+    let og = latent_groups(other.mask)
+    let clr = latent_groups(l.mask) & ~og
+    if clr != 0 {
+        let z = std.simd.f32x4.splat(0.0)
+        while clr != 0 {
+            let k = umin(clr.trailing_zeros(), 48)
+            clr &= clr - 1
+            std.simd.f32x4.store_slice(z, mut l.color, k)
+        }
+    }
     l.mask = other.mask
-    l.color = other.color
+    let g = og
+    while g != 0 {
+        let k = umin(g.trailing_zeros(), 48)
+        g &= g - 1
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(other.color, k), mut l.color, k)
+    }
     l.parts.copy_from(other.parts)
     if l.layers.len() > 0 { l.layers.clear() }
 }
@@ -235,7 +250,7 @@ pub fn films_push(mut films: Vec<Layer>, move top: Layer) {
 @inline(never)
 fn films_widen(mut films: Vec<Layer>) {
     let n = films.len()
-    let wide: Vec<Layer> = Vec.with_capacity(n + umax(n, 4))
+    let wide: Vec<Layer> = Vec.with_capacity(n + umax(n, 2))
     if n > 0 { for q in move std.mem.take(mut films) { wide.push(q) } }
     films = move wide
 }
