@@ -110,7 +110,7 @@ fn Studio.rag_wipe_command(mut s: Studio, l: lua.Lua, i: u64) needs { std.tasks.
             if full { s.say_rag_full(i, .None, "wipe") }
             s.verb_end(.Marks)?
         }
-        _ => fail bad("wipe: want a mask or points, got ${a.kind_name()}; use r:wipe(rect(100,100,200,200)) or r:wipe(o:mask()) for a closed outline; an open outline uses o:below(), o:above() or o:band(10)")
+        _ => if s.physical { fail bad("wipe: want points {{x, y}, ...} along the path, got ${a.kind_name()}") } else { fail bad("wipe: want a mask or points, got ${a.kind_name()}; use r:wipe(rect(100,100,200,200)) or r:wipe(o:mask()) for a closed outline; an open outline uses o:below(), o:above() or o:band(10)") }
     }
 }
 /// Tells the painter a full rag lifted nothing. `strokes`: how many of how many began on a full face.

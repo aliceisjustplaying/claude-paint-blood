@@ -88,8 +88,8 @@ fn starts_with_bytes(a: [u8], b: [u8]) -> bool {
 }
 
 /// Opens the session `name`: paints its log again, from the last checkpoint on, or begins a new painting. A scratch
-/// canvas takes its box, width and paper from the painting it is `like`.
-pub fn Worker.open(h: House, name: str, like: Option<(paint.Palette, u64, bool)>) -> Worker needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+/// canvas takes its box, width, paper and physical mode from the painting it is `like`.
+pub fn Worker.open(h: House, name: str, like: Option<(paint.Palette, u64, bool, bool)>) -> Worker needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     let p = h.log_path(name)
     if recover_publication(h, name)? is .Some(note) { log_line(note) }
     let text: Option<str> = .None
@@ -101,9 +101,14 @@ pub fn Worker.open(h: House, name: str, like: Option<(paint.Palette, u64, bool)>
     let tubes = if text is .None && like is .Some(l) { l.0.clone() } else { h.box_for(text.clone())? }
     let width = if text is .None && like is .Some(l) { l.1 } else { h.width_for(name, text.clone())? }
     let paper = if text is .Some(t) { logged_paper(t) } else if like is .Some(l) { l.2 } else { true }
+    let physical = if text is .Some(t) {
+        let lp = logged_physical(t)
+        if h.painter && h.configured_physical()? && !lp { fail trouble("this studio is physical-only, and the log wasn't painted in physical mode; nothing ran") }
+        lp
+    } else if like is .Some(l) { l.3 } else { h.configured_physical()? }
     let dir = h.session_dir(name)
     let w = Worker {
-        h: h.clone(), name: name.clone(), q: Session.new(width, move tubes, paper, dir)?
+        h: h.clone(), name: name.clone(), q: Session.new(width, move tubes, paper, physical, dir)?
         frames_on: like is .None && name != "scratch" && !name.ends_with("-scratch") && !name.starts_with("sketch")
         written: .None, replayed: 0, identity: Identity.new(h, "", 0)?, saved_done: 0, saved_at: std.perf.now_ns(), scratch: [], later: []
     }
@@ -315,7 +320,7 @@ fn Worker.mend_scratch(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.s
     w.scratch = []
     let _ = w.resume_scratch()
 }
-fn Worker.like(w: Worker) -> Option<(paint.Palette, u64, bool)> { .Some((w.q.s.tubes.clone(), w.q.s.width, w.q.s.paper)) }
+fn Worker.like(w: Worker) -> Option<(paint.Palette, u64, bool, bool)> { .Some((w.q.s.tubes.clone(), w.q.s.width, w.q.s.paper, w.q.s.physical)) }
 fn Worker.resume_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     let name = scratch_name(w.name)
     if !there(w.h.log_path(name)) && !there(w.h.witness_path(name)) { return "" }

@@ -44,12 +44,20 @@ const NO_CANVAS_CALL: str = "no canvas yet: call canvas{} first"
 
 /// Puts the drawing commands into a fresh Lua.
 pub fn Studio.install_dry(mut s: Studio, mut l: lua.Lua) fails { lua.LuaError } {
-    install_names(mut l, PENCIL_NAMES)?
+    if s.physical {
+        for n in PENCIL_NAMES { if n.name != "drawing_guide" { install_one(mut l, n)? } }
+    } else {
+        install_names(mut l, PENCIL_NAMES)?
+    }
     install_names(mut l, RAG_NAMES)?
     let methods = l.table(0, 10)
-    for m in PENCIL_METHODS { l.set_str(methods, m.name, .Native(m.id)) }
+    for m in PENCIL_METHODS { if !s.physical || m.name != "hatch" { l.set_str(methods, m.name, .Native(m.id)) } }
     if s.paper {
-        install_names(mut l, PASTEL_NAMES)?
+        if s.physical {
+            for n in PASTEL_NAMES { if n.name != "lay_sheet" && n.name != "lift_sheet" { install_one(mut l, n)? } }
+        } else {
+            install_names(mut l, PASTEL_NAMES)?
+        }
         for m in STICK_METHODS { l.set_str(methods, m.name, .Native(m.id)) }
     }
     let meta = l.table(0, 3)
@@ -75,6 +83,7 @@ fn Studio.pencils(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks
         }
         2 => s.erase_command(l)?
         3 => {
+            if s.physical && !(l.arg(0) is .Nil) { fail bad("fix: in physical studio mode, fix() fixes the whole canvas (no mask argument)") }
             let m: Option<paint.Mask> = if l.arg(0) is .Nil { .None } else { .Some(s.paint_mask_of(l.arg(0))?) }
             s.edit()?
             let on: Option<view paint.Mask> = if m is .Some(k) { .Some(k) } else { .None }
@@ -556,7 +565,7 @@ fn Studio.erase_command(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std.
             if pts.len() == 1 { pts.push(paint.pt(pts[0].x + 0.01, pts[0].y)) }
             paint.Mask.soft_line(s.canvas.f, pts, w, 0.12 * w)
         }
-        _ => fail bad("erase: want a mask or points, got ${a.kind_name()}")
+        _ => if s.physical { fail bad("erase: want points {{x, y}, ...}, got ${a.kind_name()}") } else { fail bad("erase: want a mask or points, got ${a.kind_name()}") }
     }
     s.edit()?
     s.canvas.erase(m, strength)?
@@ -605,13 +614,13 @@ fn Studio.smudge_command(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std
             let secs = s.canvas.rub_area(m, rub)?.secs
             s.dry_end(secs.to_f64() + 0.5)?
         }
-        _ => fail bad("smudge: a finger is drawn along a path or worked over an area, smudge(pts, {force=, pad=, speed=}) or smudge(mask, {force=, pad=, speed=, angle=, passes=, pattern=})")
+        _ => if s.physical { fail bad("smudge: want points {{x, y}, ...}, got ${a.kind_name()}") } else { fail bad("smudge: a finger is drawn along a path or worked over an area, smudge(pts, {force=, pad=, speed=}) or smudge(mask, {force=, pad=, speed=, angle=, passes=, pattern=})") }
     }
 }
 
 priv fn dry_test_session(first: str) -> Session needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let .Some(tubes) = paint.Palette.named_box(paint.DEFAULT_BOX) else { fail trouble("no box") }
-    let q = Session.new(160, move tubes, true, "/nonexistent")?
+    let q = Session.new(160, move tubes, true, false, "/nonexistent")?
     q.replay = true
     let _ = q.run(first)?
     q

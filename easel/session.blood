@@ -29,12 +29,13 @@ pub struct Ran { pub out: str, pub secs: f64 }
 pub fn chunk_limit(width: u64) -> u64 { if width > LIVE_WIDTH { 10 * paint.div_ceil(width * width, LIVE_WIDTH * LIVE_WIDTH) } else { 10 } }
 
 /// A session with an empty studio. `dir` is where it may put its canvas aside.
-pub fn Session.new(width: u64, move tubes: paint.Palette, paper: bool, dir: str) -> Session fails { Trouble } {
+pub fn Session.new(width: u64, move tubes: paint.Palette, paper: bool, physical: bool, dir: str) -> Session fails { Trouble } {
     let l = lua.Lua.new(lua.Limits { tick_every: 200000 })
     let s = Studio.new(width, move tubes, join(dir, "canvas.aside"))
     s.paper = paper
+    s.physical = physical
     try {
-        install(mut l)?
+        install(mut l, physical)?
         s.install_dry(mut l)?
     } catch { lua.LuaError { message, .. } => fail trouble(message) }
     let q = Session { l, s, log: [], replay: false, limit_min: chunk_limit(width), globals: [], own: [], chunks_before: 0, resting: .None, stale: false, hidden: [] }
@@ -61,7 +62,7 @@ fn Session.whole_lua(q: Session) -> lua.Lua {
 /// The log as text, which replays to this painting.
 pub fn Session.program(q: Session, name: str) -> str {
     let s = std.bytes.Bytes.new()
-    s.push_str(log_head(name, q.s.tubes, q.s.width, q.s.paper))
+    s.push_str(log_head(name, q.s.tubes, q.s.width, q.s.paper, q.s.physical))
     for i in 0..q.log.len() { s.push_str("\n$MARK ${i + 1}\n"); s.push_str(q.log[i].src); s.push_byte('\n') }
     s.to_str() ?? ""
 }
@@ -229,6 +230,7 @@ fn Session.painted_global(q: Session, name: str) -> Option<lua.Value> {
 }
 /// The mask a global holds, for a look through it.
 pub fn Session.global_mask(q: Session, name: str) -> paint.Mask fails { Trouble } {
+    if q.s.physical { fail trouble("look --mask: masks are not available in physical studio mode") }
     if q.painted_global(name) is .Some(v) { let r: Result<paint.Mask, lua.LuaError> = try q.s.mask_of(v); if r is .Ok(m) { return m.clone() } }
     fail trouble("look --mask $name: no global mask with that name")
 }

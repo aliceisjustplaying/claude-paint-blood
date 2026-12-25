@@ -89,6 +89,20 @@ pub fn House.width_for(h: House, name: str, log: Option<str>) -> u64 needs { std
     if name.starts_with("sketch") { SKETCH_WIDTH } else { h.configured_width()? }
 }
 
+/// Whether a new painting uses physical tools only (no masks, `work`, `blend`, `stipple`, `world` or `clip=`).
+pub fn House.configured_physical(h: House) -> bool needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let a: Option<bool> = if h.sibling("physical")? is .Some(f) { .Some(physical_flag(f.0, f.1, true)?) } else { .None }
+    let b: Option<bool> = if set_var("EASEL_PHYSICAL") is .Some(v) { .Some(physical_flag(v, "EASEL_PHYSICAL", false)?) } else { .None }
+    if a is .Some(x) { if b is .Some(y) { if x != y { fail trouble("the physical file and EASEL_PHYSICAL disagree: set one, or both the same") } } }
+    a ?? b ?? false
+}
+fn physical_flag(v: str, from: str, empty_means_on: bool) -> bool fails { Trouble } {
+    let t = v.trim()
+    if (empty_means_on && t.is_empty()) || t == "1" || t == "true" || t == "on" { return true }
+    if t == "0" || t == "false" || t == "off" { return false }
+    fail trouble("$from says ${quoted(t)}: want 1/0, true/false, or on/off")
+}
+
 /// The box the setup asks for, and who says so.
 fn House.configured_box(h: House) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
     if h.painter { return .Some((h.box_name.clone(), "the studio setting")) }
@@ -144,6 +158,7 @@ pub const ENGINE_MARK: str = "--@ engine"
 pub const WIDTH_MARK: str = "--@ width"
 pub const MATERIAL_MARK: str = "--@ material"
 pub const PAPER_MARK: str = "--@ paper"
+pub const PHYSICAL_MARK: str = "--@ physical"
 const SKETCH_MARK: str = "--@ sketch"
 /// Switches with a line of their own, in the order a log writes them.
 pub const FLAGS: [str; 15] = [
@@ -165,7 +180,7 @@ fn get_flag(p: paint.Palette, i: u64) -> bool {
     }
 }
 /// The head a painting's log starts with.
-pub fn log_head(name: str, t: paint.Palette, width: u64, paper: bool) -> str {
+pub fn log_head(name: str, t: paint.Palette, width: u64, paper: bool, physical: bool) -> str {
     let s = "-- easel session ${quoted(name)}: a painting replayed chunk by chunk.\n-- Each ${quoted(MARK)} line starts one chunk as it was run at the easel.\n"
     if t.name != paint.DEFAULT_BOX { s.push("$BOX_MARK ${t.name}\n") }
     s.push("$ENGINE_MARK ${t.model.engine()}\n")
@@ -174,6 +189,7 @@ pub fn log_head(name: str, t: paint.Palette, width: u64, paper: bool) -> str {
     if width == WIDTHS[1] { s.push("$WIDTH_MARK $width\n") }
     if t.drain { s.push("--@ drain\n") }
     if paper { s.push("$PAPER_MARK\n") }
+    if physical { s.push("$PHYSICAL_MARK\n") }
     if t.material != 0 { s.push("$MATERIAL_MARK ${t.material}\n") }
     s
 }
@@ -201,6 +217,7 @@ fn head_value(text: str, mark: str, dup: str) -> Option<(str, str)> fails { Trou
 }
 pub fn logged_sketch(text: str) -> bool { head_has(text, SKETCH_MARK) }
 pub fn logged_paper(text: str) -> bool { head_has(text, PAPER_MARK) }
+pub fn logged_physical(text: str) -> bool { head_has(text, PHYSICAL_MARK) }
 pub fn logged_box(text: str) -> Option<str> fails { Trouble } {
     let .Some(v) = head_value(text, BOX_MARK, "the log names its box twice ($BOX_MARK lines)")? else { return .None }
     if v.0.is_empty() { fail trouble("the log's line ${quoted(v.1)} names no box ($BOX_MARK <name>)") }
@@ -245,10 +262,11 @@ test "a log's head comes back as the box it was painted from" {
     provide { std.sys.Host } {
         let h = House { root: "/x", painter: false, box_name: "", exe: "/x/bin/easel", serving: false }
         let b = h.box_for(.None)?
-        let text = "${log_head("p", b, 600, true)}\n--@ chunk 1\nx = 1\n\n  --@ chunk 2\n\n--@ chunk 3\ny = 2  \n"
-        assert parse_program(text) == ["x = 1", "y = 2"] && logged_sketch(text) && logged_paper(text) && logged_width(text)? == 2400
+        let text = "${log_head("p", b, 600, true, false)}\n--@ chunk 1\nx = 1\n\n  --@ chunk 2\n\n--@ chunk 3\ny = 2  \n"
+        assert parse_program(text) == ["x = 1", "y = 2"] && logged_sketch(text) && logged_paper(text) && !logged_physical(text) && logged_width(text)? == 2400
         let back = h.box_for(.Some(text.clone()))?
-        assert log_head("p", back, 600, true) == log_head("p", b, 600, true)
+        assert log_head("p", back, 600, true, false) == log_head("p", b, 600, true, false)
+        assert logged_physical(log_head("p", b, 2400, true, true))
         let old = h.box_for(.Some(text.replace("--@ rag-lift\n", "")))?
         assert !old.rag_lift && old.knife_skim
         let r: Result<paint.Palette, Trouble> = try h.box_for(.Some("--@ engine 8\n--@ chunk 1\nx=1\n"))

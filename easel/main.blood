@@ -34,6 +34,11 @@ const USAGE_DEV: str = "  easel run <file.lua> [--out path.png] [--light az,el |
   else EASEL_WIDTH (2400 or 4800); a log
   painted at another width names it (a line \"--@ width <px>\"), and every replay uses it.
 
+  A file `physical` next to this executable (or EASEL_PHYSICAL=1) starts new paintings
+  in physical studio mode (direct brushes, knives, rags and dry drawing tools only, no
+  masks, clipping, `work`, `blend`, `stipple` or geometry helpers); its log records
+  \"--@ physical\" and every replay honors it.
+
   -s <name> (or EASEL_SESSION) picks the session; default: the last opened."
 
 fn usage(h: House) -> str {

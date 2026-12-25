@@ -275,7 +275,15 @@ fn Studio.operate(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.tasks.T
 }
 
 /// Puts the commands into a fresh Lua. A name with a dot goes into that table.
-pub fn install(mut l: lua.Lua) fails { lua.LuaError } {
+pub fn install(mut l: lua.Lua, physical: bool) fails { lua.LuaError } {
+    if physical {
+        for n in BASE_NAMES { if n.name != "uneven" { install_one(mut l, n)? } }
+        install_names(mut l, PILE_NAMES)?
+        install_names(mut l, TOOL_NAMES)?
+        // Finishing scripts still use varnish, cracks and relief; painter studios hide them.
+        for n in WORK_NAMES { if n.name == "varnish" || n.name == "cracks" || n.name == "relief" { install_one(mut l, n)? } }
+        return
+    }
     install_names(mut l, BASE_NAMES)?
     install_names(mut l, MASK_NAMES)?
     install_names(mut l, PILE_NAMES)?
@@ -287,14 +295,13 @@ pub fn install(mut l: lua.Lua) fails { lua.LuaError } {
     install_names(mut l, WORLD_NAMES)?
     install_names(mut l, OUTLINE_NAMES)?
 }
-fn install_names(mut l: lua.Lua, names: [Native]) fails { lua.LuaError } {
-    for n in names {
-        let dot = n.name.find(".") ?? 0
-        if dot == 0 { l.set_global(n.name, .Native(n.id)); continue }
-        let at = l.get_global(n.name[..dot])
-        l.set_str(at, n.name[dot + 1..], .Native(n.id))
-    }
+fn install_one(mut l: lua.Lua, n: Native) fails { lua.LuaError } {
+    let dot = n.name.find(".") ?? 0
+    if dot == 0 { l.set_global(n.name, .Native(n.id)); return }
+    let at = l.get_global(n.name[..dot])
+    l.set_str(at, n.name[dot + 1..], .Native(n.id))
 }
+fn install_names(mut l: lua.Lua, names: [Native]) fails { lua.LuaError } { for n in names { install_one(mut l, n)? } }
 
 // ---- arguments
 

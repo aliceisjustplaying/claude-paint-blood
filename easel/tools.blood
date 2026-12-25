@@ -49,7 +49,8 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
             let g = paint.Gesture.new(move pts)
             let clip: Option<paint.Mask> = .None
             if opt_table(l, 2)? is .Some(o) {
-                check_keys(l, o, ["pressure", "ramps", "orient", "shake", "swell", "clip"], "stroke")?
+                if s.physical && !(field(l, o, "clip") is .Nil) { fail bad("stroke: clip= is not available in physical studio mode — shape edges directly with brush or knife strokes") }
+                if s.physical { check_keys(l, o, ["pressure", "ramps", "orient", "shake", "swell"], "stroke")? } else { check_keys(l, o, ["pressure", "ramps", "orient", "shake", "swell", "clip"], "stroke")? }
                 if pair(l, o, "pressure")? is .Some(p) { g.p0 = p.0; g.p1 = p.1 }
                 if pair(l, o, "ramps")? is .Some(p) { g.attack = p.0; g.release = p.1 }
                 if orient_of(l, field(l, o, "orient"))? is .Some(a) { g.orient = a }
@@ -63,7 +64,8 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
             let t = paint.Touch { at: pt_args(l)? }
             let clip: Option<paint.Mask> = .None
             if opt_table(l, 3)? is .Some(o) {
-                check_keys(l, o, ["pressure", "drag", "twist", "angle", "clip"], "touch")?
+                if s.physical && !(field(l, o, "clip") is .Nil) { fail bad("touch: clip= is not available in physical studio mode — shape edges directly with brush or knife strokes") }
+                if s.physical { check_keys(l, o, ["pressure", "drag", "twist", "angle"], "touch")? } else { check_keys(l, o, ["pressure", "drag", "twist", "angle", "clip"], "touch")? }
                 if num(l, o, "pressure")? is .Some(p) { t.pressure = p }
                 if pair(l, o, "drag")? is .Some(d) { t.drag = paint.pt(d.0, d.1) }
                 if num(l, o, "twist")? is .Some(v) { t.twist = v }
@@ -80,7 +82,8 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
         28 => s.brush_gesture(l, i)?
         29 => {
             let o = arg_table(l, 1)?
-            check_keys(l, o, ["at", "toward", "spread", "force", "clip"], "spatter")?
+            if s.physical && !(field(l, o, "clip") is .Nil) { fail bad("spatter: clip= is not available in physical studio mode — shape edges directly with brush or knife strokes") }
+            if s.physical { check_keys(l, o, ["at", "toward", "spread", "force"], "spatter")? } else { check_keys(l, o, ["at", "toward", "spread", "force", "clip"], "spatter")? }
             let .Some(at) = pair(l, o, "at")? else { fail bad("spatter: at={x, y}, where the brush is flicked") }
             let .Some(to) = pair(l, o, "toward")? else { fail bad("spatter: toward={dx, dy}, the flick's direction and how far the paint carries (units)") }
             if !(at.0.is_finite() && at.1.is_finite() && to.0.is_finite() && to.1.is_finite()) { fail bad("spatter: at and toward are numbers (units), not {${rust_f32(at.0)}, ${rust_f32(at.1)}} and {${rust_f32(to.0)}, ${rust_f32(to.1)}}") }
@@ -105,7 +108,11 @@ fn Studio.count_wipe(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs, std.sys
     s.canvas.tally.wipe()
 }
 /// `clip=`: a mask, or nil for none.
-pub fn Studio.clip_mask(s: Studio, v: lua.Value) -> Option<paint.Mask> fails { lua.LuaError } { if v is .Nil { .None } else { .Some(s.paint_mask_of(v)?) } }
+pub fn Studio.clip_mask(s: Studio, v: lua.Value) -> Option<paint.Mask> fails { lua.LuaError } {
+    if v is .Nil { return .None }
+    if s.physical { fail bad("clip= is not available in physical studio mode — shape edges directly with brush or knife strokes") }
+    .Some(s.paint_mask_of(v)?)
+}
 pub fn clip_through(m: Option<paint.Mask>) -> paint.Clip { if m is .Some(q) { .Mask(q.data) } else { .Open } }
 fn Studio.drag_brush(mut s: Studio, i: u64, g: paint.Gesture, clip: Option<paint.Mask>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     s.verb_begin(.Marks)?
@@ -217,7 +224,8 @@ fn Studio.brush_gesture(mut s: Studio, l: lua.Lua, i: u64) needs { std.tasks.Tas
     let shake: Option<f32> = .None
     let clip: Option<paint.Mask> = .None
     if o is .Some(t) {
-        check_keys(l, t, ["wobble", "orient", "ramps", "shake", "clip"], "gesture")?
+        if s.physical && !(field(l, t, "clip") is .Nil) { fail bad("gesture: clip= is not available in physical studio mode — shape edges directly with brush or knife strokes") }
+        if s.physical { check_keys(l, t, ["wobble", "orient", "ramps", "shake"], "gesture")? } else { check_keys(l, t, ["wobble", "orient", "ramps", "shake", "clip"], "gesture")? }
         wobble = num_in(l, t, "wobble", 0.0, 0.0, 100.0, "gesture: wobble must be 0 to 100 units")?
         orient = orient_of(l, field(l, t, "orient"))?
         ramps = pair(l, t, "ramps")?

@@ -125,6 +125,8 @@ pub struct Studio {
     pub width: u64
     /// Paper and pastel are on.
     pub paper: bool
+    /// Physical tools only: no masks, `work`, `blend`, `stipple`, `world` or `clip=`.
+    pub physical: bool
     /// A painter is at the easel: not a replay.
     pub live: bool
     pub tubes: paint.Palette
@@ -180,7 +182,7 @@ pub fn no_canvas_yet() -> paint.Canvas { paint.Canvas.new(1, 1.0, [0.0; 3], .Non
 pub fn Studio.new(width: u64, move tubes: paint.Palette, aside: str) -> Studio {
     let board = Board { refuses_full: tubes.full_palette_refuses }
     Studio {
-        width, paper: false, live: false, style: paint.Style.oil_with(tubes.clone()), ground_cache: .None, tubes
+        width, paper: false, physical: false, live: false, style: paint.Style.oil_with(tubes.clone()), ground_cache: .None, tubes
         p: Painting {
             seed: 1, chunk: 0, calls: 0, rng: paint.Rng.new(1).state, clock: 0.0, clock0: 0.0, setup: .None, canvas_src: .None, recording_ground: 0
             piles: paint.Piles.new(), board, view: 0, pencil_meta: 0, tools: Tools { brushes: Arena.new(), knives: Arena.new(), rags: Arena.new() }

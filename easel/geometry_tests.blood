@@ -9,7 +9,7 @@ const TEST_READ: str = "local s = {id, w1.bodies, w1.horizon, v:what(a.x, a.y - 
 for i = 1, #s do s[i] = tostring(s[i]) end; print(table.concat(s, ' '))"
 
 fn test_session(live: bool, dir: str) -> Session needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
-    let q = Session.new(96, paint.Palette.cobalt_box(), false, dir)?
+    let q = Session.new(96, paint.Palette.cobalt_box(), false, false, dir)?
     q.replay = !live
     let _ = q.run(TEST_CANVAS)?
     q

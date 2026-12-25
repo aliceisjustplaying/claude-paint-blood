@@ -45,3 +45,50 @@ test "a failed chunk puts tools, piles and the board back" {
         assert q.s.canvas.wet.vol == paint
     }
 }
+test "physical studio mode allows physical tools and refuses non-physical helpers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = Session.new(96, paint.Palette.cobalt_box(), true, true, "/nonexistent")?
+        q.replay = true
+        let _ = q.run(TEST_CANVAS)?
+        let _ = q.run("
+            p = pile{{\"lead white\", 1}, {\"yellow ochre\", 0.3}}
+            q0 = pile{{\"cobalt blue\", 1}, medium=0.2}
+            q = mix{{p, 0.6}, {q0, 0.4}}
+            b = brush('filbert', 24)
+            b:load(p, 0.8); b:load(q, 0.4, {side=1, share=0.4})
+            b:stroke({{100, 200}, {800, 220}}, {pressure={0.8, 0.4}, orient='across'})
+            b:gesture({{120, 350, 0.7}, {480, 310, 0.9}, {860, 380, 0.1}}, {wobble=3})
+            b:touch(500, 500, {pressure=0.7})
+            b:spatter{at={300, 400}, toward={80, 30}, force=0.7}
+            k = knife{width=28}; k:load(q, 0.8); k:lay({{200, 600}, {700, 620}}, {pressure={0.5, 0.4}})
+            k:scrape({{300, 610}, {500, 615}}, {pressure=0.8})
+            r = rag{width=25}; r:dip(0.6); r:wipe({{150, 250}, {450, 250}}, {pressure=0.5}); r:blot(500, 500, {pressure=0.4}); r:refold()
+            c = pencil('2B'); c:line({{100, 100}, {300, 120}}); c:rule({100, 140}, {300, 140}); c:sketch({{100, 160}, {300, 170}}); c:sharpen()
+            erase({{100, 100}, {200, 110}})
+            fix()
+            local _ = rand() + randn() + lerp(0, 1, 0.5) + clamp(2, 0, 1) + smoothstep(0, 1, 0.5)
+            print(drying(300, 300), b:mark_width(0.5), b:pressure_for(12), b:fullness(), palette())
+            wait(10)
+        ")?
+        // Every non-physical helper is absent from globals.
+        for g in ["work", "blend", "stipple", "lose", "everywhere", "mask", "rect", "ellipse", "poly", "above", "below", "ribbon", "noise", "worley", "uneven", "world", "form", "terrain", "aerial", "body", "outline", "body_of", "drawing_guide", "lay_sheet", "lift_sheet"] {
+            let out = q.run("print($g == nil)")?.out
+            assert out == "true\n"
+        }
+        // Method and option refusals.
+        assert refusal(mut q, "b:stroke({{100, 100}, {200, 100}}, {clip=1})").contains("physical studio mode")
+        assert refusal(mut q, "b:gesture({{100, 100, 0.5}, {200, 100, 0.5}}, {clip=1})").contains("physical studio mode")
+        assert refusal(mut q, "b:touch(100, 100, {clip=1})").contains("physical studio mode")
+        assert refusal(mut q, "b:spatter{at={100, 100}, toward={50, 0}, clip=1}").contains("physical studio mode")
+        assert refusal(mut q, "r:wipe(1)").contains("want points")
+        assert refusal(mut q, "fix(1)").contains("physical studio mode")
+        assert refusal(mut q, "c:hatch(1)").contains("nil")
+        let gm: Result<paint.Mask, Trouble> = try q.global_mask("m")
+        if gm is .Err(e) { assert e.msg.contains("physical studio mode") } else { assert false }
+        // Log records --@ physical and replays identically.
+        let prog = q.program("phys")
+        assert logged_physical(prog)
+        // Finishing hooks remain available for non-painter finishing scripts.
+        assert q.run("print(varnish ~= nil and cracks ~= nil and relief ~= nil)")?.out == "true\n"
+    }
+}
