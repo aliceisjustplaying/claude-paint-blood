@@ -1,0 +1,12 @@
+{
+  "$schema": "https://api.capy.ai/schemas/setup.v1.json",
+  "format_version": 1,
+  "scripts": {
+    "initialize": "set -euo pipefail\nsudo DEBIAN_FRONTEND=noninteractive apt-get update -qq\nsudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server rsync patchelf\nmkdir -p /workspace/studios \"$HOME/.blood\"\nif ! command -v blood >/dev/null 2>&1; then\n  curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz | tar -xz -C \"$HOME/.blood\"\n  sudo ln -sf \"$HOME/.blood/blood\" /usr/local/bin/blood\nfi\nif [ -f /workspace/claude-paint-blood/scripts/build.sh ]; then\n  (cd /workspace/claude-paint-blood && ./scripts/build.sh out/easel)\n  sudo install -m 0755 /workspace/claude-paint-blood/out/easel /usr/local/bin/easel\nfi",
+    "refresh": "set -euo pipefail\nmkdir -p /workspace/studios\nif [ -f /workspace/claude-paint-blood/scripts/build.sh ]; then\n  (cd /workspace/claude-paint-blood && ./scripts/build.sh out/easel)\n  sudo install -m 0755 /workspace/claude-paint-blood/out/easel /usr/local/bin/easel\nfi"
+  },
+  "timeouts": {
+    "initialize": 900,
+    "refresh": 600
+  }
+}

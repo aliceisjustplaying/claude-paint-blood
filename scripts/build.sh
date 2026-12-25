@@ -18,5 +18,9 @@ blood build easel.main --lto=full --pgo generate -o "$t/easel"
 export T="$t"
 printf '%s\0' easel/cases/paint/*.lua | xargs -0 -P 4 -n 1 sh -c 'd="$T/$(basename "$1" .lua)"; mkdir "$d"
     LLVM_PROFILE_FILE="$d.profraw" XDG_CACHE_HOME="$d" BLOOD_THREADS=2 "$T/easel" run "$1" --width 240 --out "$d/o.png" >"$d/said" 2>&1 || { tail -3 "$d/said" >&2; exit 1; }' sh
-xcrun llvm-profdata merge -o "$t/all.profdata" "$t"/*.profraw
+if command -v xcrun >/dev/null 2>&1; then
+  xcrun llvm-profdata merge -o "$t/all.profdata" "$t"/*.profraw
+else
+  llvm-profdata merge -o "$t/all.profdata" "$t"/*.profraw
+fi
 blood build easel.main --lto=full --pgo "use=$t/all.profdata" -o "$out"
