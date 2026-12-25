@@ -14,7 +14,7 @@ pub const RUNNER_CRITIC_TOOLS: str = CANONICAL_TOOLS
 
 pub const RUNNER_CONTINUE_MSG: str = "Carry on where you left off."
 
-pub const RUNNER_PAINTER_MSG: str = PAINTER_MSG_V6B
+pub const RUNNER_PAINTER_MSG: str = PAINTER_MSG_V6A
 pub const RUNNER_SITTING_MSG: str = SITTING_MSG_V6A
 pub const RUNNER_FINISHING_MSG: str = FINISHING_MSG_V6A
 pub const RUNNER_FINISHING_COUNCIL_MSG: str = FINISHING_MSG_COUNCIL_V6A
@@ -1413,7 +1413,7 @@ pub fn run_painting_loop(cfg0: RunnerConfig, check_only: bool) -> u8 needs { std
     if check_only {
         let first_msg = build_sitting_message(
             1u64, 0u64, false, die_roll_opening.clone(), .None, .None, .None,
-            PAINTER_MSG_V6B, SITTING_MSG_V6A, FINISHING_MSG_V6A, FINISHING_MSG_COUNCIL_V6A, FINISHING_MSG_SELF_V6A,
+            PAINTER_MSG_V6A, SITTING_MSG_V6A, FINISHING_MSG_V6A, FINISHING_MSG_COUNCIL_V6A, FINISHING_MSG_SELF_V6A,
         )?
         let first_cmd = build_pi_painter_argv(cfg, first_msg, .None)?
         let report = rn_CheckReport {
@@ -1599,7 +1599,7 @@ pub fn run_painting_loop(cfg0: RunnerConfig, check_only: bool) -> u8 needs { std
 
         let msg = build_sitting_message(
             k, before_chunks, is_cont, die_roll_opening.clone(), prev_opt, .None, .None,
-            PAINTER_MSG_V6B, SITTING_MSG_V6A, FINISHING_MSG_V6A, FINISHING_MSG_COUNCIL_V6A, FINISHING_MSG_SELF_V6A,
+            PAINTER_MSG_V6A, SITTING_MSG_V6A, FINISHING_MSG_V6A, FINISHING_MSG_COUNCIL_V6A, FINISHING_MSG_SELF_V6A,
         )?
         let argv = build_pi_painter_argv(cfg, msg, cont_session.clone())?
 
