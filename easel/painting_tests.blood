@@ -109,7 +109,8 @@ test "b:rule matches b:stroke with ruler=true and k:reload wipes before loading"
         let _ = a.run("br:rule({120, 240}, {840, 240}, {pressure={0.8, 0.6}, orient='across'})")?
         let _ = b.run("br:stroke({{120, 240}, {840, 240}}, {pressure={0.8, 0.6}, orient='across', ruler=true})")?
         assert a.s.canvas.wet.vol == b.s.canvas.wet.vol && a.s.canvas.seen() == b.s.canvas.seen()
-        let _ = a.run("q = pile{{\"lead white\", 1}}; k = knife{width=24}; k:load(p, 0.9); k:reload(q, 0.5); print(string.format('%.2f', k:fullness()))")?
-        assert a.s.out == "0.50\n"
+        let _ = a.run("q = pile{{\"lead white\", 1}}; k = knife{width=24}; k:load(p, 0.9); k:reload(q, 0.5); k:lay({{120, 420}, {500, 420}}, {pressure=0.4}); print(string.format('%.2f', k:fullness()))")?
+        let _ = b.run("q = pile{{\"lead white\", 1}}; k = knife{width=24}; k:load(p, 0.9); k:wipe(); k:load(q, 0.5); k:lay({{120, 420}, {500, 420}}, {pressure=0.4}); print(string.format('%.2f', k:fullness()))")?
+        assert a.s.canvas.wet.vol == b.s.canvas.wet.vol && a.s.canvas.seen() == b.s.canvas.seen()
     }
 }

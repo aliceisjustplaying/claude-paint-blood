@@ -2109,10 +2109,10 @@ priv fn mc_dispatch_tool(cfg: McpConfig, name: str, params: std.json.Value) -> V
         let st = mc_load_sitting_state(studio_root)?
         if st.complete { return mc_completion_reply(cfg, studio_root)? }
         if mc_painting_count(studio_root, st) > st.painting_before {
-            fail err("finish_painting: you painted in this sitting; call end_sitting so you can return with fresh eyes (and let any critic visit), then take a whole-canvas look in normal color and call finish_painting")
+            fail err("finish_painting: you painted in this sitting; call end_sitting so you can return with fresh eyes (and let any critic visit), then take a whole-canvas look with no mode and call finish_painting")
         }
         if !st.whole {
-            fail err("finish_painting: take a whole-canvas look in normal color since your last marks before finishing")
+            fail err("finish_painting: take a whole-canvas look with no mode since your last marks before finishing")
         }
         st.complete = true
         mc_save_sitting_state(studio_root, st)?
@@ -2247,7 +2247,11 @@ priv fn mc_dispatch_tool(cfg: McpConfig, name: str, params: std.json.Value) -> V
             let hold = !(mc_obj_str(params, "hold") ?? "").is_empty()
             let mode = mc_obj_str(params, "mode") ?? ""
             let light_arg = !(mc_obj_str(params, "light") ?? "").is_empty()
-            if !pal && !surv && !hold && !light_arg && (mode.is_empty() || mode == "normal" || mode == "color" || mode == "gallery") {
+            let compare_arg = !(mc_obj_str(params, "compare") ?? "").is_empty()
+            let ref_arg = !(mc_obj_str(params, "ref") ?? "").is_empty()
+            let mask_arg = !(mc_obj_str(params, "mask") ?? "").is_empty()
+            let grid_on = (mc_obj_bool(params, "grid") ?? false) || mc_obj_f64(params, "grid").is_some()
+            if !pal && !surv && !hold && !light_arg && !compare_arg && !ref_arg && !mask_arg && !grid_on && (mode.is_empty() || mode == "normal" || mode == "color" || mode == "gallery") {
                 let st = mc_load_sitting_state(studio_root)?
                 if !(mc_obj_str(params, "crop") ?? "").is_empty() {
                     st.detail = true

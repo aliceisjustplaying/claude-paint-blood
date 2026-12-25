@@ -37,7 +37,7 @@ const label = (scratch?: boolean) => (scratch ? "[scratch canvas]" : "[painting]
 const tag = (p: { scratch?: boolean }, t: string) => `${label(p.scratch)}\n${t}`;
 
 export const FINISH_PAINTING_DESCRIPTION =
-	"Finish the painting and end work on it. Can only be called in a fresh sitting in which you have made no marks on the painting, after taking a whole-canvas look in normal color. " +
+	"Finish the painting and end work on it. Can only be called in a fresh sitting in which you have made no marks on the painting, after taking a whole-canvas look with no mode (no crop, grid, compare, ref, mask, or alternate mode). " +
 	"If you painted in this sitting, end the sitting first so you can return with fresh eyes (and let any critic visit). " +
 	"After calling finish_painting, give the painting's title (if you give it one) and a few sentences about the picture in your final reply.";
 
@@ -155,10 +155,10 @@ export function registerEaselTools(
 					return text("The painting is finished. Give the painting's title (if you give it one) and a few sentences about the picture in your final reply.");
 				}
 				if (paintedInSitting) {
-					throw new Error("finish_painting: you painted in this sitting; end this sitting so you can return with fresh eyes (and let any critic visit), then take a whole-canvas look in normal color and call finish_painting");
+					throw new Error("finish_painting: you painted in this sitting; end this sitting so you can return with fresh eyes (and let any critic visit), then take a whole-canvas look with no mode and call finish_painting");
 				}
 				if (!wholeLook) {
-					throw new Error("finish_painting: take a whole-canvas look in normal color since your last marks before finishing");
+					throw new Error("finish_painting: take a whole-canvas look with no mode since your last marks before finishing");
 				}
 				markFinished(studio);
 				return text("The painting is finished. Give the painting's title (if you give it one) and a few sentences about the picture in your final reply.");
@@ -336,7 +336,7 @@ export function registerLook(pi: ExtensionAPI, studio: string, limits: PruneLimi
 			const reads = [];
 			for (const path of paths) reads.push(await read.execute(id, { path: critic ? critic.resolve(path) : path }, signal, onUpdate, ctx));
 			const images = reads.flatMap((r) => r.content.filter((c) => c.type === "image"));
-			if (!onScratch && !p.crop && !p.palette && !p.hold && !p.survey && !p.light && (!p.mode || p.mode === "normal" || p.mode === "color" || p.mode === "gallery") && images.length > 0) {
+			if (!onScratch && !p.crop && !p.palette && !p.hold && !p.survey && !p.light && !p.grid && !p.compare && !p.ref && !p.mask && (!p.mode || p.mode === "normal" || p.mode === "color" || p.mode === "gallery") && images.length > 0) {
 				onWholeLook?.();
 			}
 			if (p.survey) return { ...reads[0], ...surveyReply(said, paths, images, limits) };

@@ -288,7 +288,7 @@ b:wipe(0.85)                             -- remove 85% of the paint onto the rag
 b:fullness()                             -- paint left, 0..1
 b:stroke({{120, 640}, {260, 470}, {430, 420}},
   {pressure={0.9, 0.3}, ramps={0.05, 0.4}, orient="across", shake=1, swell={1, 1.3, 0.8}, ruler=false, clip=m})
-b:rule({120, 400}, {820, 400}, {pressure=0.8, orient="across"}) -- straight along a mahlstick/straightedge
+b:rule({120, 400}, {460, 400}, {pressure=0.8, orient="across"}) -- straight along a mahlstick/straightedge
 b:touch(400, 300, {pressure=0.6, drag={1, 0}, twist=0.2, angle=0.3, clip=m})
 b:mark_width(0.4)                        -- the width of a mark at this pressure (units)
 b:pressure_for(0.5)                      -- the pressure for a 0.5-unit line
@@ -301,10 +301,11 @@ to 1 (fully pressed); a stroke's `pressure` takes a number for constant
 pressure or `{start, end}`. A touch's `pressure` takes a number.
 `ramps` gives the press-down and lift-off fractions, `swell` pressure factors
 along the stroke, `orient` `"across"`, `"along"` or a fixed angle, and
-`ruler=true` steadies the hand along a straightedge (`shake=0`, crisp
-`ramps={0.02, 0.02}` unless given). `b:rule(a, b, {pressure=, ramps=, orient=, swell=})`
-is shorthand for a ruled straight brush stroke between two points `{x, y}`
-against a mahlstick or straightedge.
+`ruler=true` steadies the supplied path (`shake=0`, crisp `ramps={0.02, 0.02}`
+unless given; multipoint paths keep their bends). `b:rule(a, b, {pressure=, ramps=, orient=, swell=})`
+pulls a ruled straight brush stroke between two points `{x, y}` against a
+mahlstick or straightedge; reload between long sweeps with a narrow brush so
+the stroke doesn't run dry.
 
 Brushes are blunt unless given a `point` (0 blunt, 1 a full point). A
 pointed round or rigger lays a hairline at light pressure and spreads to
@@ -873,7 +874,9 @@ top of it.
 
 `look` shows you the canvas as it is now, lit in gallery light (115°, 55°,
 as the picture hangs on a wall so impasto, ridges, gloss and wet sheen show
-clearly), with wet paint as laid. A whole
+clearly), with wet paint as laid. Wet darks shine in this light and read
+lighter than they will dry; `mode: "flat"` or `probe`'s `color` line shows
+the paint itself. A whole
 view shows all of it, scaled down, like stepping back. A crop shows the
 canvas at its full detail, 2.4 pixels to a canvas unit, when it fits within
 1200 pixels a side; a wider crop is scaled down to fit, and `size` sets a

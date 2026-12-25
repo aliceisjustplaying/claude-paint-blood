@@ -136,6 +136,7 @@ cp "$built" "$dest/bin/easel"
 printf 'painter %s\n' "${box:-none}" > "$dest/bin/studio"
 [ -z "$box" ] || echo "$box" > "$dest/bin/box"
 [ -z "$width" ] || echo "$width" > "$dest/bin/width"
+[ "${STUDIO_PHYSICAL:-0}" = 1 ] && : > "$dest/bin/physical"
 notes=(notes/easel_guide.md notes/research/oil_paint_physics.md)
 # Older rounds may not have the techniques handbook.
 ! git -C "$repo" cat-file -e "$branch:notes/techniques.md" 2>/dev/null || notes+=(notes/techniques.md)
@@ -149,6 +150,10 @@ if [ "$profile" = cezanne ]; then
   git -C "$repo" archive --format=tar "$branch" -- notes/cezanne_techniques.md notes/research/cezanne_oil_paint_physics.md | tar -x -C "$dest"
   mv "$dest/notes/cezanne_techniques.md" "$dest/notes/techniques.md"
   mv "$dest/notes/research/cezanne_oil_paint_physics.md" "$dest/notes/research/oil_paint_physics.md"
+fi
+if [ "${STUDIO_PHYSICAL:-0}" = 1 ] && git -C "$repo" cat-file -e "$branch:notes/techniques_physical.md" 2>/dev/null; then
+  git -C "$repo" archive --format=tar "$branch" -- notes/techniques_physical.md | tar -x -C "$dest"
+  mv "$dest/notes/techniques_physical.md" "$dest/notes/techniques.md"
 fi
 git -C "$repo" archive --format=tar "$branch" -- THIRD_PARTY_NOTICES.md | tar -x -C "$dest/bin"
 [ -s "$dest/bin/THIRD_PARTY_NOTICES.md" ] || { echo "no bin/THIRD_PARTY_NOTICES.md in $dest" >&2; exit 1; }

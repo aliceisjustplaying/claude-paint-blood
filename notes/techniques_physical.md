@@ -15,6 +15,10 @@ each tool does; this says how to use them. What you paint is yours to choose.
   shows it as big masses of light and dark, useful when tone carries it. A
   picture that rests on hue, line, pattern or surface is better judged in
   the normal view.
+- **Check placement early when it matters.** When placement carries the
+  picture, a few light pencil lines or thin paint marks help judge the main
+  angles, eye level and proportions before opaque paint goes on; `mode: "mirror"`
+  gives a fresh look at them.
 - **Coordinates.** A look's pixels are not canvas units. Use `grid: true` (or
   a crop with `grid: 10`) to read positions off a look before aiming a
   stroke or knife pass at something you saw.
@@ -163,6 +167,9 @@ The sections on [broken color](#broken-color), [impasto](#impasto),
   picture. Judge a shadow's value and temperature against what casts it and
   what surrounds it. Several neighboring piles laid in separate strokes vary
   it.
+- **Many like things** (stones, logs, shingles, leaves) read as one mass
+  first. Paint the light and dark across the whole group, then pick out a few
+  individuals.
 - **Space** can come from overlap, scale, placement, color, value or edges,
   and a picture can be deep, shallow or flat. Strong contrast and similar
   intensity throughout bring everything toward the surface; closer values

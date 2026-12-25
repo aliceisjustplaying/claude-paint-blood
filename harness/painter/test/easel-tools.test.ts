@@ -101,16 +101,17 @@ esac
 		await continuedSitting.look.execute("id", {});
 		await assert.rejects(continuedSitting.finish_painting.execute("id", {}), /you painted in this sitting/);
 
-		// A fresh sitting requires a whole-canvas normal-color look, allows scratch and zero-mark queries, then finishes
+		// A fresh sitting requires a clean whole-canvas look with no mode, allows scratch and zero-mark queries, then finishes
 		const freshSitting = makeTools();
-		await assert.rejects(freshSitting.finish_painting.execute("id", {}), /whole-canvas look in normal color/);
+		await assert.rejects(freshSitting.finish_painting.execute("id", {}), /whole-canvas look with no mode/);
 		await freshSitting.look.execute("id", { crop: "0,0,10,10" });
 		await freshSitting.look.execute("id", { mode: "value" });
 		await freshSitting.look.execute("id", { mode: "flat" });
 		await freshSitting.look.execute("id", { light: "135,25" });
+		await freshSitting.look.execute("id", { grid: true });
 		await freshSitting.look.execute("id", { scratch: true });
 		await freshSitting.paint.execute("id", { lua: "b:stroke({{0,0},{10,10}})", scratch: true });
-		await assert.rejects(freshSitting.finish_painting.execute("id", {}), /whole-canvas look in normal color/);
+		await assert.rejects(freshSitting.finish_painting.execute("id", {}), /whole-canvas look with no mode/);
 		await freshSitting.look.execute("id", {});
 
 		// A non-marking Lua query confirmed by painting-effects.json does not block finishing
