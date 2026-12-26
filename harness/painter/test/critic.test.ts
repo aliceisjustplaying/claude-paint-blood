@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { alreadyReviewed, askCritic, criticArgs, criticFromEnv, criticReadable, parseVerdicts, passagesToTakeUp, sessionReply, sittingCritique, visit, visitMessage, visitReport } from "../visit.ts";
+import { alreadyReviewed, askCritic, criticArgs, criticFromEnv, criticReadable, diagnosticMessage, formatDiagnosticReply, parseVerdicts, passagesToTakeUp, sessionReply, sittingCritique, usesDiagnosticMode, visit, visitMessage, visitReport } from "../visit.ts";
 
 const HERE = join(import.meta.dirname, "..");
 
@@ -43,6 +43,74 @@ test("a visit's message says what there is to read and where the notes go", () =
 	const args = criticArgs(s, { args: ["--model", "m"], dir: "/c" }, "asked", "/c/sessions/v", "/h");
 	assert.deepEqual(args.slice(0, 12), ["--print", "--no-extensions", "-e", "/h/critic.ts", "--system-prompt", "/h/critic_system_prompt.md", "--tools", "look,read", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-approve"]);
 	assert.deepEqual(args.slice(-4, -1), ["/c/sessions/v", "--model", "m"]);
+});
+
+test("Astra and Fable use the decoupled Severity 0-3 diagnostic rubric while Opus keeps binary Verdict", async () => {
+	const s = studio();
+	assert.equal(usesDiagnosticMode(["--model", "claude-opus-5-6"]), false);
+	assert.equal(usesDiagnosticMode(["--model", "gpt-6.3-astra"]), true);
+	assert.equal(usesDiagnosticMode(["--model", "claude-fable-5-2"]), true);
+	assert.equal(usesDiagnosticMode(["--model", "claude-opus-5-6"], "diagnostic"), true);
+	assert.equal(usesDiagnosticMode(["--model", "gpt-6.3-astra"], "verdict"), false);
+
+	const astraArgs = criticArgs(s, { args: ["--model", "gpt-6.3-astra"], dir: "/c" }, "sitting", "/c/s", "/h");
+	assert.equal(astraArgs[5], "/h/critic_diagnostic_prompt.md");
+	assert.doesNotMatch(diagnosticMessage(s, "sitting"), /Verdict:\s*(finished|not finished)/i);
+	assert.match(diagnosticMessage(s, "sitting"), /Severity:\s*<0\|1\|2\|3>/);
+
+	const opusArgs = criticArgs(s, { args: ["--model", "claude-opus-5-6"], dir: "/c" }, "sitting", "/c/s", "/h");
+	assert.equal(opusArgs[5], "/h/critic_system_prompt.md");
+
+	assert.deepEqual(
+		formatDiagnosticReply("Severity: 0\n\nDefects:\nnone observed\n\nHold:\nThe whole picture holds."),
+		{ reply: "Verdict: finished\n\nThe whole picture holds.", severity: 0 },
+	);
+	assert.deepEqual(
+		formatDiagnosticReply("**Severity:** 1\n\n**Defects:**\nMinor brush roughness at left.\n\n**Hold:**\nProtect the calm sky."),
+		{ reply: "Verdict: finished\n\nProtect the calm sky.", severity: 1 },
+	);
+	assert.deepEqual(
+		formatDiagnosticReply("Severity: 2\n\nDefects:\nThe upper-right pipe is a pasted cutout.\n\nHold:\nProtect the hanging sheets."),
+		{ reply: "Verdict: not finished\n\nThe upper-right pipe is a pasted cutout.\n\nProtect the hanging sheets.", severity: 2 },
+	);
+	assert.deepEqual(
+		formatDiagnosticReply("Verdict: finished\n\nFallback holds."),
+		{ reply: "Verdict: finished\n\nFallback holds." },
+	);
+
+	// End-to-end council run: Astra/Fable output Severity 0-3; painter receives clean Verdict reports with zero Severity leakage.
+	const dir = scratch("diag-council-");
+	const pi = join(dir, "pi");
+	writeFileSync(join(s, "out/easel/painting/committed.lua"), "unchanged");
+	writeFileSync(pi, `#!/bin/sh
+case "$*" in
+  *gpt-6.3-astra*)
+    echo "$*" | grep -q "critic_diagnostic_prompt.md" || exit 9
+    printf 'Severity: 2\\n\\nDefects:\\nThe neck is missing at right.\\n\\nHold:\\nProtect the red cloak.\\n'
+    ;;
+  *claude-fable-5-2*)
+    echo "$*" | grep -q "critic_diagnostic_prompt.md" || exit 9
+    printf 'Severity: 1\\n\\nDefects:\\nMinor corner dab.\\n\\nHold:\\nThe boat and hull hold cleanly.\\n'
+    ;;
+  *)
+    echo "$*" | grep -q "critic_system_prompt.md" || exit 9
+    printf 'Verdict: finished\\n\\nEverything reads well.\\n'
+    ;;
+esac
+`, { mode: 0o755 });
+	const council = [
+		{ label: "Opus 5.6", args: ["--model", "claude-opus-5-6"] },
+		{ label: "Astra 6.3", args: ["--model", "gpt-6.3-astra"] },
+		{ label: "Fable 5.2", args: ["--model", "claude-fable-5-2"] },
+	];
+	const { notes, labels, verdicts } = await visitReport(s, { dir, args: [], council }, "sitting", undefined, pi);
+	assert.doesNotMatch(notes, /Severity:|Defects:|Hold:|Minor corner dab/);
+	assert.match(notes, /The neck is missing at right\./);
+	assert.match(notes, /The boat and hull hold cleanly\./);
+	assert.deepEqual(verdicts, labels!.map((l) => l === "Astra 6.3" ? "not finished" : "finished"));
+	const log = readFileSync(join(dir, "visits.log"), "utf8");
+	assert.match(log, /Astra 6\.3: diagnostic sev=2 -> not finished/);
+	assert.match(log, /Fable 5\.2: diagnostic sev=1 -> finished/);
 });
 
 test("the critic gets a first look without the painter's conclusions, then checks the handoff and full survey", () => {

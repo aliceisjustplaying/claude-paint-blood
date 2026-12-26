@@ -83,12 +83,13 @@ function recordReview(studio: string, critic: Critic, occasion: Occasion, at: st
 	return verdicts;
 }
 
-interface Member { label: string; args: string[]; host?: "claude-code" }
+interface Member { label: string; args: string[]; host?: "claude-code"; mode?: "verdict" | "diagnostic" }
 
 export interface Critic {
 	council?: Member[];
 	args: string[];
 	dir: string;
+	mode?: "verdict" | "diagnostic";
 }
 
 /** "sitting": at the end of a sitting; "asked": the painter called ask_critic. */
@@ -109,11 +110,12 @@ export function criticFromEnv(env: Record<string, string | undefined> = process.
 		if (!Array.isArray(c.council) || c.council.length < 2 || c.council.length > 26 ||
 			c.council.some((m: Member) => !m || typeof m.label !== "string" || !m.label.trim() ||
 				(m.host !== undefined && m.host !== "claude-code") ||
+				(m.mode !== undefined && m.mode !== "verdict" && m.mode !== "diagnostic") ||
 				!Array.isArray(m.args) || !m.args.every(a => typeof a === "string")) ||
 			new Set(c.council.map((m: Member) => m.label.trim())).size !== c.council.length) throw new Error("Expected 2 to 26 distinct critics");
-		return { args: c.args, dir: c.dir, council: c.council };
+		return { args: c.args, dir: c.dir, council: c.council, ...(c.mode ? { mode: c.mode } : {}) };
 	}
-	return { args: c.args, dir: c.dir };
+	return { args: c.args, dir: c.dir, ...(c.mode ? { mode: c.mode } : {}) };
 }
 
 /** What the critic may read: the journal, the painter's note to it and the easel's looks; the file, or undefined. */
@@ -160,11 +162,80 @@ export function visitMessage(studio: string, occasion: Occasion, visitNumber = 1
 	].join("\n\n");
 }
 
+/** True when this critic should use the decoupled Severity 0-3 diagnostic rubric instead of binary Verdict. */
+export function usesDiagnosticMode(args: string[], mode?: "verdict" | "diagnostic"): boolean {
+	if (mode === "diagnostic") return true;
+	if (mode === "verdict") return false;
+	const i = args.indexOf("--model");
+	const model = i >= 0 && i + 1 < args.length ? args[i + 1] : "";
+	return /astra|fable/i.test(model);
+}
+
+/** The message that opens a decoupled Severity 0-3 diagnostic visit (zero binary finished/not-finished phrasing). */
+export function diagnosticMessage(studio: string, occasion: Occasion, visitNumber = 1): string {
+	const why = occasion === "sitting"
+		? "The painter has just ended a sitting at the easel, and you've come to diagnose the painting."
+		: "The painter has asked you to inspect the painting while it works.";
+	const revisit = visitNumber >= 4
+		? ` This is visit ${visitNumber} on this painting. After settling your severity score from the canvas, check the journal so you do not reopen a choice the painter weighed and defended unless a visible structural break remains.`
+		: "";
+	const read = existsSync(join(studio, TO_CRITIC))
+		? `read the painter's journal, ${JOURNAL}, and its note to you, ${TO_CRITIC}.`
+		: `read the painter's journal, ${JOURNAL}. The painter hasn't left you a note.`;
+	return [
+		why + revisit,
+		"First use `look` on the whole canvas, inspect the entire painting at full detail with `look` and `survey: true` (plus `mode: \"mirror\"` where figures, architecture, or depth matter), and settle your structural severity score (0-3) privately. Only then " + read +
+			" Read through the last page of the journal for context without letting its tone shift your severity score.",
+		"Reply in the exact three-part format (`Severity: <0|1|2|3>`, `Defects:`, `Hold:`). " +
+			"Do not issue a finished or unfinished verdict. " +
+			"Rate `0` (sound), `1` (minor polish or intentional economy only), `2` (clear structural break visible at viewing distance), or `3` (severe break or incomplete). " +
+			"In `Defects:`, write one concise paragraph naming at most 1 or 2 concrete picture-scale observations with exact locations and whole-picture effect (never a third concern, never micro-nits, never lists; write `none observed` if 0). " +
+			"In `Hold:`, write one short paragraph (2-4 sentences) on what genuinely holds together and what to protect, with zero caveats or optional tweaks. " +
+			"Leave your report unsigned and omit model names. Your last message is your report.",
+	].join("\n\n");
+}
+
+/** Deterministically maps a Severity 0-3 diagnostic reply into a clean painter-facing Verdict report. */
+export function formatDiagnosticReply(raw: string): { reply: string; severity?: number } {
+	const text = raw.trim();
+	const sevMatch = text.match(/^[ \t]*[*_`]*severity[*_`]*\s*:\s*[*_`]*\s*([0-3])\b/im);
+	if (!sevMatch) return { reply: text };
+	const severity = Number(sevMatch[1]);
+	const afterSev = text.slice((sevMatch.index ?? 0) + sevMatch[0].length);
+	const defMatch = afterSev.match(/^[ \t]*[*_`]*defects?[*_`]*\s*:[*_`]*[ \t]*/im);
+	const holdMatch = afterSev.match(/^[ \t]*[*_`]*hold[*_`]*\s*:[*_`]*[ \t]*/im);
+	let defects = "";
+	let hold = "";
+	if (defMatch && holdMatch && (defMatch.index ?? 0) < (holdMatch.index ?? 0)) {
+		defects = afterSev.slice((defMatch.index ?? 0) + defMatch[0].length, holdMatch.index).trim();
+		hold = afterSev.slice((holdMatch.index ?? 0) + holdMatch[0].length).trim();
+	} else if (holdMatch && defMatch && (holdMatch.index ?? 0) < (defMatch.index ?? 0)) {
+		hold = afterSev.slice((holdMatch.index ?? 0) + holdMatch[0].length, defMatch.index).trim();
+		defects = afterSev.slice((defMatch.index ?? 0) + defMatch[0].length).trim();
+	} else if (holdMatch) {
+		hold = afterSev.slice((holdMatch.index ?? 0) + holdMatch[0].length).trim();
+	} else if (defMatch) {
+		defects = afterSev.slice((defMatch.index ?? 0) + defMatch[0].length).trim();
+	} else {
+		hold = afterSev.trim();
+	}
+	if (severity <= 1) {
+		const body = hold || "The painting holds together across the whole canvas.";
+		return { reply: `Verdict: finished\n\n${body}`, severity };
+	}
+	const cleanDefects = /^none(\s+observed)?\.?$/i.test(defects) ? "" : defects;
+	const parts = [cleanDefects, hold].filter(Boolean);
+	return { reply: `Verdict: not finished\n\n${parts.join("\n\n") || afterSev.trim()}`, severity };
+}
+
 /** pi's arguments for a visit; sessions is the visit's own session folder, here is this folder. */
 export function criticArgs(studio: string, critic: Critic, occasion: Occasion, sessions: string, here = import.meta.dirname, visitNumber = 1): string[] {
-	return ["--print", "--no-extensions", "-e", join(here, "critic.ts"), "--system-prompt", join(here, "critic_system_prompt.md"),
+	const diag = usesDiagnosticMode(critic.args, critic.mode);
+	const prompt = diag ? "critic_diagnostic_prompt.md" : "critic_system_prompt.md";
+	const message = diag ? diagnosticMessage(studio, occasion, visitNumber) : visitMessage(studio, occasion, visitNumber);
+	return ["--print", "--no-extensions", "-e", join(here, "critic.ts"), "--system-prompt", join(here, prompt),
 		"--tools", "look,read", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-approve", "--no-mcp",
-		"--session-dir", sessions, ...critic.args, visitMessage(studio, occasion, visitNumber)];
+		"--session-dir", sessions, ...critic.args, message];
 }
 
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
@@ -272,10 +343,11 @@ async function review(studio: string, critic: Critic, occasion: Occasion, signal
 
 async function runReview(studio: string, critic: Critic, occasion: Occasion, signal: AbortSignal | undefined, pi: string, sessions: string, visitNumber: number, host?: Member["host"]) {
 	if (signal?.aborted) throw new Error("Operation aborted");
+	const diag = usesDiagnosticMode(critic.args, critic.mode);
 	let timedOut = false;
-	const { code, out, err, reply } = await new Promise<{ code: number | null; out: string; err: string }>((done, fail) => {
+	const { code, out, err, reply: rawReply } = await new Promise<{ code: number | null; out: string; err: string }>((done, fail) => {
 		const command = host === "claude-code"
-			? ["claude", ...critic.args, visitMessage(studio, occasion, visitNumber)]
+			? ["claude", ...critic.args, diag ? diagnosticMessage(studio, occasion, visitNumber) : visitMessage(studio, occasion, visitNumber)]
 			: [pi, ...criticArgs(studio, critic, occasion, sessions, import.meta.dirname, visitNumber)];
 		const p = spawn("node", [join(import.meta.dirname, "visit-process.ts"), ...command],
 			{ cwd: studio, stdio: ["pipe", "pipe", "pipe"], detached: true });
@@ -302,7 +374,7 @@ async function runReview(studio: string, critic: Critic, occasion: Occasion, sig
 	}));
 	const failure = signal?.aborted ? "Operation aborted"
 		: timedOut ? "critic timed out after 20 minutes and was stopped"
-		: code !== 0 || !reply
+		: code !== 0 || !rawReply
 			? `the critic couldn't visit: ${(code !== 0 ? sessionError(sessions) : undefined) || err.trim().split("\n").at(-1) || (code !== 0 ? out.trim().split("\n").at(-1) : "") || `exit ${code}`}`
 			: undefined;
 	if (failure) {
@@ -311,7 +383,12 @@ async function runReview(studio: string, critic: Critic, occasion: Occasion, sig
 		error.stdout = out;
 		throw error;
 	}
-	return { reply, err, chars: out.trim().length };
+	const formatted = diag ? formatDiagnosticReply(rawReply) : { reply: rawReply, severity: undefined };
+	const diagNote = formatted.severity !== undefined
+		? `diagnostic sev=${formatted.severity} -> ${formatted.severity >= 2 ? "not finished" : "finished"}`
+		: undefined;
+	const logNote = [err.trim(), diagNote].filter(Boolean).join(" | ");
+	return { reply: formatted.reply, err: logNote, chars: out.trim().length };
 }
 
 function countWord(n: number, capital = false): string {
@@ -332,7 +409,7 @@ async function reports(studio: string, critic: Critic, occasion: Occasion, signa
 		[members[i], members[j]] = [members[j], members[i]];
 	}
 	const results = await Promise.allSettled(members.map((member, i) =>
-		review(studio, {args: member.args, dir: critic.dir}, occasion, signal, pi, join(sessions, String(i + 1)), visitNumber, member.host, limitWait, member.label)));
+		review(studio, {args: member.args, dir: critic.dir, mode: member.mode}, occasion, signal, pi, join(sessions, String(i + 1)), visitNumber, member.host, limitWait, member.label)));
 	if (signal?.aborted) throw new Error("Operation aborted");
 	if (!before.equals(readFileSync(canvas))) throw new Error("Canvas changed during review. Ask again on the current painting.");
 	const err = results.map((r, i) => members[i].label + ": " + (r.status === "fulfilled" ? r.value.err || "ok" : String(r.reason))).join("\n");
