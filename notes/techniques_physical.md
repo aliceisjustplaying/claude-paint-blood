@@ -166,14 +166,18 @@ The sections on [broken color](#broken-color), [impasto](#impasto),
   the surfaces nearby, so they differ from picture to picture and within one
   picture. Judge a shadow's value and temperature against what casts it and
   what surrounds it. Several neighboring piles laid in separate strokes vary
-  it.
+  it. Chromatic darks built from complementary or earth mixtures keep shadow
+  forms alive, whereas pure black or hard dark outlines cut a form out of its
+  surroundings unless you want a graphic contour.
 - **Many like things** (stones, logs, shingles, leaves) read as one mass
   first. Paint the light and dark across the whole group, then pick out a few
   individuals.
 - **Space** can come from overlap, scale, placement, color, value or edges,
   and a picture can be deep, shallow or flat. Strong contrast and similar
   intensity throughout bring everything toward the surface; closer values
-  and colors in one area set it apart from the rest.
+  and colors in one area set it apart from the rest. Keeping secondary
+  backgrounds — siding, masonry, foliage, open sky — closer in value and
+  softer in edge lets the main form hold the eye without competing.
 
 ## The palette
 
