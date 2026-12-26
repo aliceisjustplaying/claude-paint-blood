@@ -129,6 +129,23 @@ priv fn Canvas.ensure_dry(mut c: Canvas) {
     let n = c.f.w * c.f.h
     if c.wet.dry.len() != n { c.wet.dry = Vec.filled(n, DRY_FRESH) }
 }
+/// Power-of-two grid step (in minutes) from peak mobility per pixel^2 and minimum evaporation tau:
+/// keeps step <= 0.25 * tau_min (<=0.26% Strang splitting error on every canvas scale),
+/// stays within spread's CFL substep budget, and steps up toward CFL 0.2 as solvent evaporates.
+priv fn wait_grid_step(rate: f64, tau_min: f64) -> f64 {
+    if !(rate > 0.0) { return 64.0 }
+    let max_dt = 0.2 * (FLOW_MAX_SUBSTEPS / 2).to_f64() / rate
+    let evap_cap = dmax(0.25 * tau_min, 0.25)
+    let cap: f64 = if rate * 0.25 >= 0.05 { 0.25 } else { dmin(evap_cap, 64.0) }
+    let limit = dmin(cap, max_dt)
+    let step = 1.0 / FLOW_TICKS.to_f64()
+    if limit <= step { return step }
+    while step * 2.0 <= limit && (step < 0.25 || rate * (step * 2.0) <= 0.2) {
+        step *= 2.0
+    }
+    step
+}
+
 /// A wait while solvent is about, in steps that fall on fixed marks of the clock, so that waits
 /// split differently come out alike.
 priv fn Canvas.wait_on_grid(mut c: Canvas, mut k: DryScratch, dt: f32) needs { std.tasks.Tasks } {
@@ -143,30 +160,65 @@ priv fn Canvas.wait_on_grid(mut c: Canvas, mut k: DryScratch, dt: f32) needs { s
     let aged = start
     let px2 = sq(c.px_mm())
     let solvent: Vec<u64> = []
-    for i in 0..c.wet.solv.len() { if c.wet.solv[i] > 0.0 { solvent.push(i) } }
+    if c.wet_box() is .Some(b) {
+        let w = c.f.w
+        for y in b.y0..b.y1 {
+            for i in y * w + b.x0..y * w + b.x1 {
+                if c.wet.solv[i] > 0.0 { solvent.push(i) }
+            }
+        }
+    } else {
+        for i in 0..c.wet.solv.len() { if c.wet.solv[i] > 0.0 { solvent.push(i) } }
+    }
     while t < end {
-        let ticks: f64 = if c.peak_mobility(solvent) * 0.25 / px2 <= 0.0025 { 4.0 } else { FLOW_TICKS.to_f64() }
-        let next = dmin(((t * ticks).floor() + 1.0) / ticks, end)
-        c.evaporate_indices((next - t).to_f32(), mut solvent)
-        if next == dmin(aged.floor() + 1.0, end) {
+        let (peak, tau_min, tau_max) = c.peak_mobility_and_tau(solvent)
+        let rate = (peak / px2).to_f64()
+        if rate <= 0.0 || rate * dmin(end - t, tau_max) <= 1e-4 {
+            c.evaporate_indices((end - t).to_f32(), mut solvent)
+            if end > aged {
+                c.age_from(mut k, (end - aged).to_f32(), true, end)
+                aged = end
+            }
+            break
+        }
+        let step = wait_grid_step(rate, tau_min)
+        let next = dmin(((t / step).floor() + 1.0) * step, end)
+        if next <= t { next = dmin(t + step, end) }
+        let span = next - t
+        let half = (0.5 * span).to_f32()
+        c.evaporate_indices(half, mut solvent)
+        if solvent.len() > 0 {
+            c.spread(mut k.flow, span.to_f32(), mut solvent)
+        }
+        if solvent.len() > 0 {
+            c.evaporate_indices(half, mut solvent)
+        }
+        t = next
+        c.wet.now = t
+        let next_age = dmin(((aged / 60.0).floor() + 1.0) * 60.0, end)
+        if next >= next_age {
             c.age_from(mut k, (next - aged).to_f32(), true, next)
             aged = next
         }
-        c.spread(mut k.flow, (next - t).to_f32(), mut solvent)
-        t = next
-        c.wet.now = t
         if solvent.len() == 0 {
-            if end > aged { c.age_from(mut k, (end - aged).to_f32(), true, end) }
+            if end > aged {
+                c.age_from(mut k, (end - aged).to_f32(), true, end)
+                aged = end
+            }
             break
         }
     }
+    if end > aged { c.age_from(mut k, (end - aged).to_f32(), true, end) }
     c.wet.now = end
     c.skin_advance(start, end)
 }
 priv fn Canvas.wait_out_solvent(mut c: Canvas, mut k: DryScratch) needs { std.tasks.Tasks } {
+    let step: f32 = 1.0
     while c.wet.has_solvent(c.f.w) {
-        let step = (c.wet.now.floor() + 1.0 - c.wet.now).to_f32()
-        c.wait_on_grid(mut k, if step > 0.0 { step } else { 1.0 })
+        let align = (c.wet.now.floor() + 1.0 - c.wet.now).to_f32()
+        let dt = if step == 1.0 && align > 0.0 { align } else { step }
+        c.wait_on_grid(mut k, dt)
+        step = fmin(step * 2.0, 1440.0)
     }
 }
 

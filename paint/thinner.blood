@@ -13,7 +13,7 @@ pub const SOLVENT_FLOOR: f32 = 1e-8
 const FLOW_MAX_SUBSTEPS: u64 = 64
 const FLOW_MAX_OUT: f32 = 0.5
 const FLOW_PAR_MIN: u64 = 24_576
-const FLOW_BAND: u64 = 65_536
+const FLOW_BAND: u64 = 262_144
 const FLOW_SLOTS: u64 = 1_000_000
 
 /// The most liquid one stroke of paint thinned this far leaves, in um.
@@ -50,25 +50,79 @@ priv fn flow_mobility(v: f32, s: f32, cure: f32, timed: bool) -> f32 {
 
 /// The fastest any of these pixels could spread.
 pub fn Canvas.peak_mobility(c: Canvas, solvent: [u64]) -> f32 needs { std.tasks.Tasks } {
+    c.peak_mobility_and_tau(solvent).0
+}
+/// Peak mobility, minimum evaporation tau among mobile pixels, and maximum tau across all solvent pixels.
+pub fn Canvas.peak_mobility_and_tau(c: Canvas, solvent: [u64]) -> (f32, f64, f64) needs { std.tasks.Tasks } {
+    if solvent.len() == 0 { return (0.0, TAU_MIN, TAU_MIN) }
     let timed = c.wet.dry.len() > 0
     let step: u64 = if solvent.len() < FLOW_PAR_MIN { umax(solvent.len(), 1) } else { 4096 }
-    let tops: Vec<f32> = Vec.filled(div_ceil(solvent.len(), step), 0.0)
+    let tops: Vec<(f32, f64, f64)> = Vec.filled(div_ceil(solvent.len(), step), (0.0, std.f64.INFINITY, TAU_MIN))
     std.tasks.par_for_chunks_mut(mut tops, 1) { q, top =>
+        let m_hi: f32 = 0.0
+        let t_lo: f64 = std.f64.INFINITY
+        let t_hi: f64 = TAU_MIN
         for i in solvent[q * step..umin((q + 1) * step, solvent.len())] {
             let h = c.wet.vol[i] * COAT_UM
             let s = c.wet.solv[i]
             if s <= 0.0 || h + s <= 0.0 { continue }
+            let tau = evaporation_tau_min(h)
+            if tau > t_hi { t_hi = tau }
             let fl: f32 = if timed { drying_fluid(c.wet.dry[i].cure) } else { 1.0 }
-            top[0] = fmax(top[0], spread_mm2_min(s / (h + s)) * fl * thin_film(h + s))
+            let m = spread_mm2_min(s / (h + s)) * fl * thin_film(h + s)
+            if m > 0.0 {
+                if m > m_hi { m_hi = m }
+                if tau < t_lo { t_lo = tau }
+            }
         }
+        top[0] = (m_hi, t_lo, t_hi)
     }
     let m: f32 = 0.0
-    for t in tops { m = fmax(m, t) }
-    m
+    let tau_min: f64 = std.f64.INFINITY
+    let tau_max: f64 = TAU_MIN
+    for t in tops {
+        m = fmax(m, t.0)
+        if t.1 < tau_min { tau_min = t.1 }
+        if t.2 > tau_max { tau_max = t.2 }
+    }
+    if !tau_min.is_finite() { tau_min = TAU_MIN }
+    (m, tau_min, tau_max)
 }
 /// Lets solvent leave the listed pixels for `dt` minutes. Those that are out of it leave the list.
-pub fn Canvas.evaporate_indices(mut c: Canvas, dt: f32, mut solvent: Vec<u64>) {
+pub fn Canvas.evaporate_indices(mut c: Canvas, dt: f32, mut solvent: Vec<u64>) needs { std.tasks.Tasks } {
     let t = dt.to_f64()
+    if solvent.len() >= FLOW_PAR_MIN {
+        let out_s: Vec<f32> = Vec.filled(solvent.len(), 0.0)
+        let vol: [f32] = c.wet.vol
+        let solv: [f32] = c.wet.solv
+        let idx: [u64] = solvent
+        let chunk: u64 = 4096
+        std.tasks.par_for_chunks_mut(mut out_s, chunk) { q, part =>
+            let base = q * chunk
+            for j in 0..part.len() {
+                let i = idx[base + j]
+                let s = solv[i]
+                if s > 0.0 {
+                    let h = vol[i] * COAT_UM
+                    s = (s.to_f64() * (-t / evaporation_tau_min(h)).exp()).to_f32()
+                    if s < fmax(SOLVENT_FLOOR, 1e-5 * (h + THIN_FILM_UM)) { s = 0.0 }
+                    part[j] = s
+                }
+            }
+        }
+        let kept: u64 = 0
+        for at in 0..solvent.len() {
+            let i = solvent[at]
+            let s = out_s[at]
+            c.wet.solv[i] = s
+            if s > 0.0 {
+                solvent[kept] = i
+                kept += 1
+            }
+        }
+        solvent.truncate(kept)
+        return
+    }
     let kept: u64 = 0
     for at in 0..solvent.len() {
         let i = solvent[at]
@@ -134,10 +188,25 @@ priv fn FlowCells.at(g: FlowCells, x: u64, y: u64) -> Option<u64> {
 
 /// What cell `k` gives its neighbours left, right, above and below.
 priv fn FlowCells.outflow(g: FlowCells, c: Canvas, k: u64) -> [f32; 4] {
-    let i = g.index(k)
     let q: [f32; 4] = [0.0; 4]
+    let bw = g.b.w()
+    let x: u64 = 0
+    let y: u64 = 0
+    let i: u64 = 0
+    if g.sparse {
+        i = g.indices[k]
+        if c.wet.solv[i] <= 0.0 { return q }
+        x = i % g.w
+        y = i / g.w
+    } else {
+        let dy = k / bw
+        let dx = k - dy * bw
+        x = g.b.x0 + dx
+        y = g.b.y0 + dy
+        i = y * g.w + x
+        if c.wet.solv[i] <= 0.0 { return q }
+    }
     let s = c.wet.solv[i] / COAT_UM
-    if s <= 0.0 { return q }
     let v = c.wet.vol[i]
     let l = v + s
     let pk = g.packed(c, i)
@@ -145,8 +214,6 @@ priv fn FlowCells.outflow(g: FlowCells, c: Canvas, k: u64) -> [f32; 4] {
     let lm = l - v * pk
     if m <= 0.0 || l <= 0.0 || lm <= 0.0 { return q }
     let z = c.height[i] + l * COAT_UM
-    let x = i % g.w
-    let y = i / g.w
     let near: [bool; 4] = [x > g.b.x0, x + 1 < g.b.x1, y > g.b.y0, y + 1 < g.b.y1]
     let sum: f32 = 0.0
     for d in 0..4 {
@@ -174,33 +241,56 @@ priv fn FlowNext.take_latent(mut cell: FlowNext, from: Latent) {
 }
 /// Cell `k` after giving `out` and taking its neighbours' share.
 priv fn FlowCells.gather(g: FlowCells, c: Canvas, out: [[f32; 4]], k: u64, mut cell: FlowNext) {
-    let i = g.index(k)
-    let x = i % g.w
-    let y = i / g.w
-    let v = c.wet.vol[i]
-    let s = c.wet.solv[i] / COAT_UM
-    let l = v + s
-    let gone = out[k][0] + out[k][1] + out[k][2] + out[k][3]
-    // A neighbour gives to this side: the left one to its right, and so on.
-    let near: [bool; 4] = [x > g.b.x0, x + 1 < g.b.x1, y > g.b.y0, y + 1 < g.b.y1]
+    let bw = g.b.w()
+    let bh = g.b.h()
+    let x: u64 = 0
+    let y: u64 = 0
+    let i: u64 = 0
     let gives: [f32; 4] = [0.0; 4]
     let any_in = false
-    for d in 0..4 {
-        if !near[d] { continue }
-        let at = if d == 0 { g.at(x - 1, y) } else if d == 1 { g.at(x + 1, y) } else if d == 2 { g.at(x, y - 1) } else { g.at(x, y + 1) }
-        if at is .Some(n) {
-            gives[d] = out[n][d ^ 1]
-            any_in = any_in || gives[d] > 0.0
+    if g.sparse {
+        i = g.indices[k]
+        x = i % g.w
+        y = i / g.w
+        let near: [bool; 4] = [x > g.b.x0, x + 1 < g.b.x1, y > g.b.y0, y + 1 < g.b.y1]
+        for d in 0..4 {
+            if !near[d] { continue }
+            let at = if d == 0 { g.at(x - 1, y) } else if d == 1 { g.at(x + 1, y) } else if d == 2 { g.at(x, y - 1) } else { g.at(x, y + 1) }
+            if at is .Some(n) {
+                gives[d] = out[n][d ^ 1]
+                any_in = any_in || gives[d] > 0.0
+            }
         }
+    } else {
+        let dy = k / bw
+        let dx = k - dy * bw
+        x = g.b.x0 + dx
+        y = g.b.y0 + dy
+        i = y * g.w + x
+        if dx > 0 { gives[0] = out[k - 1][1]; if gives[0] > 0.0 { any_in = true } }
+        if dx + 1 < bw { gives[1] = out[k + 1][0]; if gives[1] > 0.0 { any_in = true } }
+        if dy > 0 { gives[2] = out[k - bw][3]; if gives[2] > 0.0 { any_in = true } }
+        if dy + 1 < bh { gives[3] = out[k + bw][2]; if gives[3] > 0.0 { any_in = true } }
     }
+    let o = out[k]
+    let gone = o[0] + o[1] + o[2] + o[3]
     cell.lat_dirty = false
-    let hide = c.wet.hide[i]
-    let cure = g.cure(c, i)
+    let s = c.wet.solv[i] / COAT_UM
     if gone <= 0.0 && !any_in {
         cell.changed = false
-        cell.mob = flow_mobility(if g.drain { v * (1.0 - fclamp(hide[7], 0.0, 1.0)) } else { v }, s, cure, g.timed)
+        if s <= 0.0 {
+            cell.mob = 0.0
+            return
+        }
+        let v = c.wet.vol[i]
+        let pk = g.packed(c, i)
+        cell.mob = flow_mobility(v * (1.0 - pk), s, g.cure(c, i), g.timed)
         return
     }
+    let v = c.wet.vol[i]
+    let l = v + s
+    let hide = c.wet.hide[i]
+    let cure = g.cure(c, i)
     let keep: f32 = if l > 0.0 { fmax((l - gone) / l, 0.0) } else { 0.0 }
     let pv = v * keep
     let ps = s * keep
@@ -280,17 +370,27 @@ pub fn Canvas.spread_banded(mut c: Canvas, mut z: FlowScratch, dt: f32, mut solv
     let band = umax(band0, w)
     z.active.clear()
     let m_max: f32 = 0.0
-    let live: Option<Rect> = .None
+    let lx0 = w
+    let ly0 = h
+    let lx1: u64 = 0
+    let ly1: u64 = 0
     for i in solvent {
+        if c.wet.solv[i] <= 0.0 { continue }
         let pk: f32 = if drain { fclamp(c.wet.hide[i][7], 0.0, 1.0) } else { 0.0 }
         let m = flow_mobility(c.wet.vol[i] * (1.0 - pk), c.wet.solv[i] / COAT_UM, if timed { c.wet.dry[i].cure } else { 0.0 }, timed)
         if m > 0.0 {
             z.active.push(i)
             m_max = fmax(m_max, m)
-            bounds_grow(mut live, Rect.of(i % w, i / w, i % w + 1, i / w + 1))
+            let x = i % w
+            let y = i / w
+            if x < lx0 { lx0 = x }
+            if y < ly0 { ly0 = y }
+            if x + 1 > lx1 { lx1 = x + 1 }
+            if y + 1 > ly1 { ly1 = y + 1 }
         }
     }
-    let .Some(b) = live else { return }
+    if lx1 == 0 { return }
+    let b = Rect.of(lx0, ly0, lx1, ly1)
     let moved: Option<Rect> = .None
     let original = solvent.len()
     let left = dt
@@ -299,7 +399,9 @@ pub fn Canvas.spread_banded(mut c: Canvas, mut z: FlowScratch, dt: f32, mut solv
         let need = fmax(((m_max * left / px2) / 0.2).ceil(), 1.0)
         let sub = if need > (FLOW_MAX_SUBSTEPS - used).to_f32() { 0.2 * px2 / m_max } else { left / need }
         b = Rect.of(b.x0.saturating_sub(1), b.y0.saturating_sub(1), umin(b.x1 + 1, w), umin(b.y1 + 1, h))
-        let area = b.w() * b.h()
+        let bw = b.w()
+        let bh = b.h()
+        let area = bw * bh
         let sparse = z.active.len() < area / 8
         let slots = sparse && area <= FLOW_SLOTS
         z.indices.clear()
@@ -328,35 +430,129 @@ pub fn Canvas.spread_banded(mut c: Canvas, mut z: FlowScratch, dt: f32, mut solv
             left -= sub
             m_max = 0.0
             z.active.clear()
-            // Cells read neighbours up to a row away, so the last row of a band is written back
-            // only once the next band has gathered from it.
-            let pending: u64 = 0
-            let start: u64 = 0
-            while start < len {
-                let end = umin(len, start + band)
-                let count = pending + end - start
-                while next.len() < count { next.push(FlowNext.new()) }
-                let g = FlowCells { b, w, k: sub / px2, sparse, slots, epoch: z.epoch, drain, soaks, timed, indices, slot: z.slot, stamp: z.stamp }
-                std.tasks.par_for_chunks_mut(mut next[pending..count], step) { q, part =>
-                    for j in 0..part.len() { g.gather(c, out, start + q * step + j, mut part[j]) }
-                }
-                let hold: u64 = if end == len { 0 } else { w }
-                for k in 0..count - hold {
-                    let i = g.index(start - pending + k)
-                    if next[k].mob > 0.0 {
-                        m_max = fmax(m_max, next[k].mob)
-                        z.active.push(i)
+            let mx0 = w
+            let my0 = h
+            let mx1: u64 = 0
+            let my1: u64 = 0
+            if !sparse {
+                // Row-aligned bands so writeback of heavy Pigment/hide arrays runs in parallel per row.
+                let band_rows = umax(band / umax(bw, 1), 2)
+                let pending_rows: u64 = 0
+                let row: u64 = 0
+                while row < bh {
+                    let row_end = umin(bh, row + band_rows)
+                    let start = row * bw
+                    let end = row_end * bw
+                    let pending = pending_rows * bw
+                    let count = pending + (end - start)
+                    while next.len() < count { next.push(FlowNext.new()) }
+                    {
+                        let g = FlowCells { b, w, k: sub / px2, sparse: false, slots: false, epoch: z.epoch, drain, soaks, timed, indices, slot: z.slot, stamp: z.stamp }
+                        std.tasks.par_for_chunks_mut(mut next[pending..count], step) { q, part =>
+                            for j in 0..part.len() { g.gather(c, out, start + q * step + j, mut part[j]) }
+                        }
                     }
-                    if next[k].changed {
-                        bounds_grow(mut moved, Rect.of(i % w, i / w, i % w + 1, i / w + 1))
-                        if next[k].ps > 0.0 && c.wet.solv[i] <= 0.0 { solvent.push(i) }
-                        c.flow_store(i, next[k], soaks, timed)
+                    let hold_rows: u64 = if row_end == bh { 0 } else { 1 }
+                    let write_rows = pending_rows + (row_end - row) - hold_rows
+                    if write_rows > 0 {
+                        let wy0 = b.y0 + row - pending_rows
+                        let wy1 = wy0 + write_rows
+                        let bx0 = b.x0
+                        let next_view: [FlowNext] = next
+                        let row_step = if write_rows * bw >= FLOW_PAR_MIN { w } else { write_rows * w }
+                        std.tasks.par_for_chunks_mut(mut c.wet.lat[wy0 * w..wy1 * w], row_step) { q, part =>
+                            let base_row = q * (row_step / w)
+                            for r in 0..part.len() / w {
+                                let k0 = (base_row + r) * bw
+                                let r0 = r * w + bx0
+                                for dx in 0..bw {
+                                    let cell = next_view[k0 + dx]
+                                    if !cell.changed { continue }
+                                    if cell.lat_dirty {
+                                        part[r0 + dx].copy_from(cell.lat)
+                                    } else if part[r0 + dx].layers.len() > 0 {
+                                        part[r0 + dx].layers.clear()
+                                    }
+                                }
+                            }
+                        }
+                        std.tasks.par_for_chunks_mut(mut c.wet.hide[wy0 * w..wy1 * w], row_step) { q, part =>
+                            let base_row = q * (row_step / w)
+                            for r in 0..part.len() / w {
+                                let k0 = (base_row + r) * bw
+                                let r0 = r * w + bx0
+                                for dx in 0..bw {
+                                    if next_view[k0 + dx].changed {
+                                        part[r0 + dx] = next_view[k0 + dx].hide
+                                    }
+                                }
+                            }
+                        }
+                        for r in 0..write_rows {
+                            let y = wy0 + r
+                            let row_i = y * w + bx0
+                            let k0 = r * bw
+                            for dx in 0..bw {
+                                let cell = next[k0 + dx]
+                                let i = row_i + dx
+                                if cell.mob > 0.0 {
+                                    m_max = fmax(m_max, cell.mob)
+                                    z.active.push(i)
+                                }
+                                if cell.changed {
+                                    let x = bx0 + dx
+                                    if x < mx0 { mx0 = x }
+                                    if y < my0 { my0 = y }
+                                    if x + 1 > mx1 { mx1 = x + 1 }
+                                    if y + 1 > my1 { my1 = y + 1 }
+                                    if cell.ps > 0.0 && c.wet.solv[i] <= 0.0 { solvent.push(i) }
+                                    c.flow_store_scalars(i, cell, soaks, timed)
+                                }
+                            }
+                        }
                     }
+                    let hold = hold_rows * bw
+                    for k in 0..hold { if count - hold + k != k { next.swap(k, count - hold + k) } }
+                    pending_rows = hold_rows
+                    row = row_end
                 }
-                for k in 0..hold { if count - hold + k != k { next.swap(k, count - hold + k) } }
-                pending = hold
-                start = end
+            } else {
+                // Cells read neighbours up to a row away, so the last row of a band is written back
+                // only once the next band has gathered from it.
+                let pending: u64 = 0
+                let start: u64 = 0
+                while start < len {
+                    let end = umin(len, start + band)
+                    let count = pending + end - start
+                    while next.len() < count { next.push(FlowNext.new()) }
+                    let g = FlowCells { b, w, k: sub / px2, sparse, slots, epoch: z.epoch, drain, soaks, timed, indices, slot: z.slot, stamp: z.stamp }
+                    std.tasks.par_for_chunks_mut(mut next[pending..count], step) { q, part =>
+                        for j in 0..part.len() { g.gather(c, out, start + q * step + j, mut part[j]) }
+                    }
+                    let hold: u64 = if end == len { 0 } else { umin(w, count) }
+                    for k in 0..count - hold {
+                        let i = g.index(start - pending + k)
+                        if next[k].mob > 0.0 {
+                            m_max = fmax(m_max, next[k].mob)
+                            z.active.push(i)
+                        }
+                        if next[k].changed {
+                            let x = i % w
+                            let y = i / w
+                            if x < mx0 { mx0 = x }
+                            if y < my0 { my0 = y }
+                            if x + 1 > mx1 { mx1 = x + 1 }
+                            if y + 1 > my1 { my1 = y + 1 }
+                            if next[k].ps > 0.0 && c.wet.solv[i] <= 0.0 { solvent.push(i) }
+                            c.flow_store(i, next[k], soaks, timed)
+                        }
+                    }
+                    for k in 0..hold { if count - hold + k != k { next.swap(k, count - hold + k) } }
+                    pending = hold
+                    start = end
+                }
             }
+            if mx1 > 0 { bounds_grow(mut moved, Rect.of(mx0, my0, mx1, my1)) }
         }
         z.out = move out
         z.next = move next
@@ -403,12 +599,10 @@ priv fn flow_list(mut z: FlowScratch, b: Rect, w: u64, h: u64, slots: bool) {
         z.slot[at] = k.to_u32()
     }
 }
-priv fn Canvas.flow_store(mut c: Canvas, i: u64, cell: FlowNext, soaks: bool, timed: bool) {
+priv fn Canvas.flow_store_scalars(mut c: Canvas, i: u64, cell: FlowNext, soaks: bool, timed: bool) {
     let bare = c.wet.vol[i] < 1e-5
     c.wet.vol[i] = cell.pv
     c.wet.solv[i] = cell.ps * COAT_UM
-    if cell.lat_dirty { c.wet.lat[i].copy_from(cell.lat) } else if c.wet.lat[i].layers.len() > 0 { c.wet.lat[i].layers.clear() }
-    c.wet.hide[i] = cell.hide
     if soaks { c.absorb[i] = cell.cap }
     if bare && cell.pv >= 1e-5 { c.wet.cover[i] = 1.0 }
     if !timed { return }
@@ -422,6 +616,11 @@ priv fn Canvas.flow_store(mut c: Canvas, i: u64, cell: FlowNext, soaks: bool, ti
         }
     }
     c.wet.dry[i] = p
+}
+priv fn Canvas.flow_store(mut c: Canvas, i: u64, cell: FlowNext, soaks: bool, timed: bool) {
+    if cell.lat_dirty { c.wet.lat[i].copy_from(cell.lat) } else if c.wet.lat[i].layers.len() > 0 { c.wet.lat[i].layers.clear() }
+    c.wet.hide[i] = cell.hide
+    c.flow_store_scalars(i, cell, soaks, timed)
 }
 
 pub fn Canvas.wet_um(c: Canvas, x: f32, y: f32) -> f32 { c.wet.vol[c.f.index(x, y)] * COAT_UM }
