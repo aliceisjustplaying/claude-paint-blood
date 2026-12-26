@@ -334,7 +334,7 @@
     "id": "oil-ground",
     "title": "Oil ground handling at the easel",
     "source": "notes/techniques.md",
-    "sha256": "56ed7310597104e2b4d3bc0bde43f2834138b7fba8308767ff4c87eca4c56994",
+    "sha256": "f7a14875162e679531cb565a25055029b584410e35f29cf7fea08ffc62f704a4",
     "lines": [
       [
         62,
@@ -353,7 +353,7 @@
     "id": "oil-spatter",
     "title": "Oil spatter at the easel",
     "source": "notes/techniques.md",
-    "sha256": "56ed7310597104e2b4d3bc0bde43f2834138b7fba8308767ff4c87eca4c56994",
+    "sha256": "f7a14875162e679531cb565a25055029b584410e35f29cf7fea08ffc62f704a4",
     "lines": [
       [
         123,
@@ -370,7 +370,7 @@
     "id": "oil-loading",
     "title": "Uneven paint loading at the easel",
     "source": "notes/techniques.md",
-    "sha256": "56ed7310597104e2b4d3bc0bde43f2834138b7fba8308767ff4c87eca4c56994",
+    "sha256": "f7a14875162e679531cb565a25055029b584410e35f29cf7fea08ffc62f704a4",
     "lines": [
       [
         174,
@@ -389,7 +389,7 @@
     "id": "oil-impasto",
     "title": "Impasto handling at the easel",
     "source": "notes/techniques.md",
-    "sha256": "56ed7310597104e2b4d3bc0bde43f2834138b7fba8308767ff4c87eca4c56994",
+    "sha256": "f7a14875162e679531cb565a25055029b584410e35f29cf7fea08ffc62f704a4",
     "lines": [
       [
         199,
@@ -407,7 +407,7 @@
     "id": "oil-knife",
     "title": "Knife handling at the easel",
     "source": "notes/techniques.md",
-    "sha256": "56ed7310597104e2b4d3bc0bde43f2834138b7fba8308767ff4c87eca4c56994",
+    "sha256": "f7a14875162e679531cb565a25055029b584410e35f29cf7fea08ffc62f704a4",
     "lines": [
       [
         212,
@@ -425,7 +425,7 @@
     "id": "oil-blending",
     "title": "Blending at the easel",
     "source": "notes/techniques.md",
-    "sha256": "56ed7310597104e2b4d3bc0bde43f2834138b7fba8308767ff4c87eca4c56994",
+    "sha256": "f7a14875162e679531cb565a25055029b584410e35f29cf7fea08ffc62f704a4",
     "lines": [
       [
         223,
@@ -444,7 +444,7 @@
     "id": "oil-glazes",
     "title": "Glazing and scumbling at the easel",
     "source": "notes/techniques.md",
-    "sha256": "56ed7310597104e2b4d3bc0bde43f2834138b7fba8308767ff4c87eca4c56994",
+    "sha256": "f7a14875162e679531cb565a25055029b584410e35f29cf7fea08ffc62f704a4",
     "lines": [
       [
         237,
@@ -465,11 +465,11 @@
     "id": "oil-rag-time",
     "title": "Rag handling and drying time at the easel",
     "source": "notes/techniques.md",
-    "sha256": "56ed7310597104e2b4d3bc0bde43f2834138b7fba8308767ff4c87eca4c56994",
+    "sha256": "f7a14875162e679531cb565a25055029b584410e35f29cf7fea08ffc62f704a4",
     "lines": [
       [
-        283,
-        329
+        285,
+        331
       ]
     ],
     "keywords": [
