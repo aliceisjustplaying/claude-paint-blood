@@ -127,10 +127,11 @@ fn part_of<T: keep.Keep>(mut p: Pack, i: u64) -> T fails { Trouble } {
     let shares = std.mem.take(mut p.parts[i])
     keep.from_shares(move shares) catch { keep.Bad { .. } => fail trouble("the file holds a state this easel doesn't have") }
 }
-/// The canvas a file holds, which must be of this width.
-fn canvas_of(mut p: Pack, i: u64, width: u64) -> paint.Canvas fails { Trouble } {
+/// The canvas a file holds, which must fit this session's size limit.
+fn canvas_of(mut p: Pack, i: u64, width: u64, long_edge: bool) -> paint.Canvas fails { Trouble } {
     let c: paint.Canvas = part_of(mut p, i)?
-    if c.f.full_w != width || !c.fits() { fail trouble("the file holds a canvas whose parts don't fit together") }
+    let got = if long_edge { paint.umax(c.f.full_w, c.f.full_h) } else { c.f.full_w }
+    if got != width || !c.fits() { fail trouble("the file holds a canvas whose parts don't fit together") }
     c
 }
 /// Which layout of the painting's state `SaveFacts` goes with: count it up when a kept type changes.
@@ -143,7 +144,7 @@ struct SaveFacts { kind: str, layout: u64, head: str, log_fnv: u64, chunks: u64,
 
 /// The painting's state, written beside `path`. There must be a canvas.
 pub fn Session.staged_state(q: Session, program: str, path: str) -> std.sys.AtomicFile needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
-    let facts = SaveFacts { kind: "save", layout: STATE_LAYOUT, head: log_head("save", q.s.tubes, q.s.width, q.s.paper, q.s.physical), log_fnv: fnv1a(std.bytes.of_str(program)), chunks: q.log.len(), width: q.s.width }
+    let facts = SaveFacts { kind: "save", layout: STATE_LAYOUT, head: log_head("save", q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge), log_fnv: fnv1a(std.bytes.of_str(program)), chunks: q.log.len(), width: q.s.width }
     (Pack { facts: keep.bytes(facts), parts: [keep.shares(q.s.p, 1), keep.shares(q.s.canvas, SHARES)] }).staged(path)?
 }
 /// Writes the canvas as the Rust easel does, which can open it: compressed if the path ends in .zst or .gz.
@@ -164,6 +165,7 @@ fn canvas_head(q: Session, program: str) -> str {
     if q.s.tubes.drain { h.push("drain=1\n") }
     if q.s.paper { h.push("paper=1\n") }
     if q.s.physical { h.push("physical=1\n") }
+    if q.s.long_edge { h.push("long_edge=1\n") }
     h.push("width=${q.s.width}\nseed=${p.seed}\nchunk=${p.chunk}\ncalls=${p.calls}\nclock=${hex_pad(p.clock.to_bits(), 16)}\nclock0=${hex_pad(p.clock0.to_bits(), 16)}\n")
     if p.setup is .Some(t) { h.push("setup=${t.replace("\n", " ")}\n") }
     let piles: Vec<str> = []
@@ -182,10 +184,11 @@ fn restore_save(h: House, move p: Pack) -> Restored needs { std.tasks.Tasks, std
     if f.kind != "save" { fail trouble("not an easel save (it is a ${f.kind})") }
     if f.layout != STATE_LAYOUT { fail trouble("the save was made by an easel that keeps its state differently: open it with that easel, or replay its log") }
     if f.width < 16 || f.width > paint.WIDTH_MAX { fail trouble("the save's width is ${f.width}") }
-    let q = Session.new(f.width, h.box_for(.Some(f.head.clone()))?, logged_paper(f.head), logged_physical(f.head), "/nonexistent")?
+    let long_edge = logged_long_edge(f.head)
+    let q = Session.new(f.width, h.box_for(.Some(f.head.clone()))?, logged_paper(f.head), logged_physical(f.head), long_edge, "/nonexistent")?
     q.replay = true
     q.s.p = part_of(mut p, 0)?
-    q.s.canvas = canvas_of(mut p, 1, f.width)?
+    q.s.canvas = canvas_of(mut p, 1, f.width, long_edge)?
     q.s.has_canvas = true
     // Its tools and piles were Lua's, and Lua is gone.
     q.s.p.tools = Studio.new(16, q.s.tubes.clone(), "").p.tools
@@ -205,8 +208,10 @@ fn restore_canvas(h: House, move c: paint.Canvas, head: str, tubes: u64) -> Rest
     if head_word(kv, "engine")? != "${on.model.engine()}" { fail trouble("the save's header and its canvas disagree on the engine") }
     if head_flag(kv, "drain", "1")? != on.drain { fail trouble("the save's header and its canvas disagree on the drain switch") }
     if on.drain { logged.push("--@ drain\n") }
-    if head_number(kv, "width", paint.WIDTH_MAX)? != c.f.full_w { fail trouble("the save's header and its canvas disagree on the width") }
-    let q = Session.new(c.f.full_w, h.box_for(.Some(move logged))?, head_flag(kv, "paper", "1")?, head_flag(kv, "physical", "1")?, "/nonexistent")?
+    let long_edge = head_flag(kv, "long_edge", "1")?
+    let expected = if long_edge { paint.umax(c.f.full_w, c.f.full_h) } else { c.f.full_w }
+    if head_number(kv, "width", paint.WIDTH_MAX)? != expected { fail trouble("the save's header and its canvas disagree on the width") }
+    let q = Session.new(expected, h.box_for(.Some(move logged))?, head_flag(kv, "paper", "1")?, head_flag(kv, "physical", "1")?, long_edge, "/nonexistent")?
     if tubes >> q.s.tubes.tubes.len() != 0 { fail trouble("the save has paint of a tube its box doesn't have") }
     q.replay = true
     q.s.p.seed = head_number(kv, "seed", std.u64.MAX)?
@@ -332,7 +337,7 @@ fn Session.resume_inner(mut q: Session, move p: Pack, chunks: [str], accept: (Id
     q.s.p = part_of(mut p, 1)?
     q.s.held = part_of(mut p, 2)?
     q.s.has_canvas = f.has_canvas
-    if f.has_canvas { q.s.canvas = canvas_of(mut p, 3, q.s.width)? }
+    if f.has_canvas { q.s.canvas = canvas_of(mut p, 3, q.s.width, q.s.long_edge)? }
     q.s.optics = []
     q.log = []
     for i in 0..f.done { q.log.push(Chunk { src: chunks[i].clone(), mark_effects: f.effects[i] }) }

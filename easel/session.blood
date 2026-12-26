@@ -29,11 +29,12 @@ pub struct Ran { pub out: str, pub secs: f64 }
 pub fn chunk_limit(width: u64) -> u64 { if width > LIVE_WIDTH { 10 * paint.div_ceil(width * width, LIVE_WIDTH * LIVE_WIDTH) } else { 10 } }
 
 /// A session with an empty studio. `dir` is where it may put its canvas aside.
-pub fn Session.new(width: u64, move tubes: paint.Palette, paper: bool, physical: bool, dir: str) -> Session fails { Trouble } {
+pub fn Session.new(width: u64, move tubes: paint.Palette, paper: bool, physical: bool, long_edge: bool, dir: str) -> Session fails { Trouble } {
     let l = lua.Lua.new(lua.Limits { tick_every: 200000 })
     let s = Studio.new(width, move tubes, join(dir, "canvas.aside"))
     s.paper = paper
     s.physical = physical
+    s.long_edge = long_edge
     try {
         install(mut l, physical)?
         s.install_dry(mut l)?
@@ -62,7 +63,7 @@ fn Session.whole_lua(q: Session) -> lua.Lua {
 /// The log as text, which replays to this painting.
 pub fn Session.program(q: Session, name: str) -> str {
     let s = std.bytes.Bytes.new()
-    s.push_str(log_head(name, q.s.tubes, q.s.width, q.s.paper, q.s.physical))
+    s.push_str(log_head(name, q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge))
     for i in 0..q.log.len() { s.push_str("\n$MARK ${i + 1}\n"); s.push_str(q.log[i].src); s.push_byte('\n') }
     s.to_str() ?? ""
 }

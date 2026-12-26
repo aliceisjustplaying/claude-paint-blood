@@ -27,7 +27,7 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
         sty.raw = tone
         sty.ground = if g is .Nil { [] } else { s.ground_of(l, g)? }
         support = "paper=${plain_num(p.grammage)} g/m²"
-        sty.prepare_paper(s.width, aspect, seed, p, .None)?
+        sty.prepare_paper_fit(s.width, aspect, s.long_edge, seed, p, .None)?
     } else {
         let .Some(threads) = pair(l, o, "linen")? else { fail bad("canvas: linen= (threads per cm: one number, or {warp, weft})${if s.paper { ", or paper= (a sheet of paper)" } else { "" }}\n$CANVAS_HELP") }
         if !(threads.0 >= 4.0 && threads.0 <= 60.0 && threads.1 >= 4.0 && threads.1 <= 60.0) { fail bad("canvas: linen threads per cm, 4 to 60") }
@@ -39,7 +39,7 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
             sty.ground = []
             sty.raw = cloth.color
             support.push(", raw=${quoted(cloth.name)}")
-            let c = sty.prepare(s.width, aspect, seed, .None)?
+            let c = sty.prepare_fit(s.width, aspect, s.long_edge, seed, .None)?
             c.raw_canvas(cloth.clone(), seed)?
             c
         } else {
@@ -68,10 +68,10 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
 }
 /// A primed linen canvas. A brushed ground takes a while, so it is kept for the next painting that asks for the same.
 fn Studio.prepare_ground(s: Studio, sty: paint.Style, aspect: f32, seed: u64) -> paint.Canvas needs { std.tasks.Tasks, std.sys.Fs } fails { paint.PaintError } {
-    let key = sty.ground_key(s.width, aspect, seed)
+    let key = sty.ground_key_fit(s.width, aspect, s.long_edge, seed)
     let path = ""
     if s.ground_cache is .Some(at) { if key is .Some(k) { path = "${at.0}/${at.1}/${std.text.to_hex(sha(k))}.ground" } }
-    if path.is_empty() { return sty.prepare(s.width, aspect, seed, .None)? }
+    if path.is_empty() { return sty.prepare_fit(s.width, aspect, s.long_edge, seed, .None)? }
     // The last 32 bytes are a sum of the rest. A file that can't be read or written only costs time.
     let kept: Vec<u8> = std.sys.Fs.read(path) ?? []
     if kept.len() > 32 {
@@ -82,7 +82,7 @@ fn Studio.prepare_ground(s: Studio, sty: paint.Style, aspect: f32, seed: u64) ->
             match move c { .Ok(canvas) => { canvas.on = sty.palette.switches(); return canvas }, .Err(_) => {} }
         }
     }
-    let c = sty.prepare(s.width, aspect, seed, .None)?
+    let c = sty.prepare_fit(s.width, aspect, s.long_edge, seed, .None)?
     let body = keep.bytes(c)
     body.push_bytes(sha(body))
     let _: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(folder_of(path))?; std.sys.Fs.write_atomic(path, body)? }

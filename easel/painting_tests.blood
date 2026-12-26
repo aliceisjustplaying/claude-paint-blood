@@ -47,7 +47,7 @@ test "a failed chunk puts tools, piles and the board back" {
 }
 test "physical studio mode allows physical tools and refuses non-physical helpers" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let q = Session.new(96, paint.Palette.cobalt_box(), true, true, "/nonexistent")?
+        let q = Session.new(96, paint.Palette.cobalt_box(), true, true, true, "/nonexistent")?
         q.replay = true
         let _ = q.run(TEST_CANVAS)?
         let _ = q.run("
@@ -99,8 +99,8 @@ test "physical studio mode allows physical tools and refuses non-physical helper
 }
 test "b:rule matches b:stroke with ruler=true and k:reload wipes before loading" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let a = Session.new(96, paint.Palette.cobalt_box(), true, true, "/nonexistent")?
-        let b = Session.new(96, paint.Palette.cobalt_box(), true, true, "/nonexistent")?
+        let a = Session.new(96, paint.Palette.cobalt_box(), true, true, true, "/nonexistent")?
+        let b = Session.new(96, paint.Palette.cobalt_box(), true, true, true, "/nonexistent")?
         a.replay = true
         b.replay = true
         let setup = "$TEST_CANVAS; p = pile{{\"cobalt blue\", 1}}; br = brush('flat', 16); br:load(p, 0.9)"
@@ -112,5 +112,45 @@ test "b:rule matches b:stroke with ruler=true and k:reload wipes before loading"
         let _ = a.run("q = pile{{\"lead white\", 1}}; k = knife{width=24}; k:load(p, 0.9); k:reload(q, 0.5); k:lay({{120, 420}, {500, 420}}, {pressure=0.4}); print(string.format('%.2f', k:fullness()))")?
         let _ = b.run("q = pile{{\"lead white\", 1}}; k = knife{width=24}; k:load(p, 0.9); k:wipe(); k:load(q, 0.5); k:lay({{120, 420}, {500, 420}}, {pressure=0.4}); print(string.format('%.2f', k:fullness()))")?
         assert a.s.canvas.wet.vol == b.s.canvas.wet.vol && a.s.canvas.seen() == b.s.canvas.seen()
+    }
+}
+test "long_edge caps portrait height at the width limit while keeping Lua W=1000 and legacy replay intact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("long-edge")?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = House { root: t.path(), painter: false, box_name: "", exe: "/x/bin/easel", serving: false }
+        let box0 = h.box_for(.None)?
+        let portrait = "canvas{size=400, aspect=2/3, linen=15, seed=7, ground={{pile={{\"lead white\",1}}, um=120, apply=\"knife\"}}}"
+        let q = Session.new(120, box0.clone(), true, true, true, "/nonexistent")?
+        q.replay = true
+        let _ = q.run("$portrait; print(W, math.floor(H + 0.5))")?
+        assert q.s.canvas.f.w == 80 && q.s.canvas.f.h == 120 && q.s.canvas.f.full_w == 80 && q.s.canvas.f.full_h == 120
+        let _ = q.run("p = pile{{\"cobalt blue\", 1}}; k = knife{width=20}; k:load(p, 0.8); k:lay({{100, 200}, {800, 1300}})")?
+        let prog = q.program("port")
+        assert logged_long_edge(prog)
+        // Save and restore both .ckpt (Own) and .save (Canvas) formats on portrait long-edge canvas.
+        let save_p = join(t.path(), "port.save")
+        q.save_canvas(prog, save_p)?
+        let r1 = read_save(h, save_p)?
+        assert r1.q.s.long_edge && r1.q.s.width == 120 && r1.q.s.canvas.f.w == 80 && r1.q.s.canvas.f.h == 120
+        let own_p = join(t.path(), "port.own")
+        let st = q.staged_state(prog, own_p)?
+        publish(move st, own_p)?
+        let r2 = read_save(h, own_p)?
+        assert r2.q.s.long_edge && r2.q.s.width == 120 && r2.q.s.canvas.f.w == 80 && r2.q.s.canvas.f.h == 120
+        // Odd aspect (0.714) still caps exact long edge at 120 with zero off-by-one.
+        let qodd = Session.new(120, box0.clone(), true, true, true, "/nonexistent")?
+        qodd.replay = true
+        let _ = qodd.run("canvas{size=400, aspect=0.714, linen=15, seed=7, ground={{pile={{\"lead white\",1}}, um=120, apply=\"knife\"}}}")?
+        assert paint.umax(qodd.s.canvas.f.w, qodd.s.canvas.f.h) == 120 && qodd.s.canvas.f.h == 120
+        // Landscape is unchanged (width=120, height=96) and legacy (long_edge=false) keeps old portrait sizing (120x180).
+        let qland = Session.new(120, box0.clone(), true, true, true, "/nonexistent")?
+        qland.replay = true
+        let _ = qland.run(TEST_CANVAS)?
+        assert qland.s.canvas.f.w == 120 && qland.s.canvas.f.h == 96
+        let qold = Session.new(120, box0, true, true, false, "/nonexistent")?
+        qold.replay = true
+        let _ = qold.run(portrait)?
+        assert qold.s.canvas.f.w == 120 && qold.s.canvas.f.h == 180 && !logged_long_edge(qold.program("old"))
     }
 }

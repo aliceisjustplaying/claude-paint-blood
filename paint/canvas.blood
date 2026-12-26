@@ -112,9 +112,16 @@ pub struct Canvas {
 }
 
 pub fn canvas_layout(width_px: u64, aspect: f32, crop: Option<Crop>) -> (Frame, Rect) {
-    let h = (width_px.to_f32() / aspect).round().to_u64()
-    let whole = Frame.new(width_px, h, width_px.to_f32() / 1000.0)
-    let .Some(c) = crop else { return (whole, Rect.of(0, 0, width_px, h)) }
+    canvas_layout_fit(width_px, aspect, false, crop)
+}
+pub fn canvas_layout_fit(max_px: u64, aspect: f32, long_edge: bool, crop: Option<Crop>) -> (Frame, Rect) {
+    let (w, h) = if long_edge && aspect < 1.0 {
+        (umax((max_px.to_f32() * aspect).round().to_u64(), 1), max_px)
+    } else {
+        (max_px, umax((max_px.to_f32() / aspect).round().to_u64(), 1))
+    }
+    let whole = Frame.new(w, h, w.to_f32() / 1000.0)
+    let .Some(c) = crop else { return (whole, Rect.of(0, 0, w, h)) }
     let s = whole.scale
     let m = fmax(c.margin, 0.0)
     let x0 = fmin(c.x0, c.x1)
@@ -127,7 +134,10 @@ pub fn canvas_layout(width_px: u64, aspect: f32, crop: Option<Crop>) -> (Frame, 
 }
 
 pub fn Canvas.new(width_px: u64, aspect: f32, ground: [f32; 3], crop: Option<Crop>, on: Switches) -> Canvas {
-    let (f, keep) = canvas_layout(width_px, aspect, crop)
+    Canvas.new_fit(width_px, aspect, false, ground, crop, on)
+}
+pub fn Canvas.new_fit(max_px: u64, aspect: f32, long_edge: bool, ground: [f32; 3], crop: Option<Crop>, on: Switches) -> Canvas {
+    let (f, keep) = canvas_layout_fit(max_px, aspect, long_edge, crop)
     let n = f.w * f.h
     Canvas {
         f, keep, px: Vec.filled(n, ground), backing: [], height: Vec.filled(n, 0.0), film: Vec.filled(n, 0.0), gloss: Vec.filled(n, OIL_GROUND_GLOSS),

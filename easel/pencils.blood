@@ -620,7 +620,7 @@ fn Studio.smudge_command(mut s: Studio, l: lua.Lua) needs { std.tasks.Tasks, std
 
 priv fn dry_test_session(first: str) -> Session needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let .Some(tubes) = paint.Palette.named_box(paint.DEFAULT_BOX) else { fail trouble("no box") }
-    let q = Session.new(160, move tubes, true, false, "/nonexistent")?
+    let q = Session.new(160, move tubes, true, false, false, "/nonexistent")?
     q.replay = true
     let _ = q.run(first)?
     q

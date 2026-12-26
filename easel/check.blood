@@ -79,7 +79,7 @@ pub fn check_log(h: House, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.s
     remove_quiet(path)
     let chunks = parse_program(want.log)
     let r: Result<bool, Trouble> = try {
-        let q = Session.new(h.width_for("", .Some(want.log.clone()))?, h.box_for(.Some(want.log.clone()))?, logged_paper(want.log), logged_physical(want.log), "/nonexistent")?
+        let q = Session.new(h.width_for("", .Some(want.log.clone()))?, h.box_for(.Some(want.log.clone()))?, logged_paper(want.log), logged_physical(want.log), logged_long_edge(want.log), "/nonexistent")?
         q.replay = true
         for i in 0..chunks.len() { let _ = q.run(chunks[i]) catch { Trouble { msg } => fail trouble("replay failed at chunk ${i + 1}: $msg") } }
         if want.has_canvas != q.s.has_canvas { false } else if !want.has_canvas { true } else { canvases_match(want.seen, want.height, q.s.canvas.seen(), q.s.canvas.height) }

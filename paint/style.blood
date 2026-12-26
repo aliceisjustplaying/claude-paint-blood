@@ -60,7 +60,10 @@ const STYLE_GROUND_SWITCHES: Switches = Switches {
 
 /// A primed linen canvas with the palette's switches, `drain` among them.
 pub fn Style.prepare(st: Style, width_px: u64, aspect: f32, seed: u64, crop: Option<Crop>) -> Canvas needs { std.tasks.Tasks } fails { PaintError } {
-    let c = Canvas.new(width_px, aspect, st.raw, crop, STYLE_GROUND_SWITCHES)
+    st.prepare_fit(width_px, aspect, false, seed, crop)?
+}
+pub fn Style.prepare_fit(st: Style, max_px: u64, aspect: f32, long_edge: bool, seed: u64, crop: Option<Crop>) -> Canvas needs { std.tasks.Tasks } fails { PaintError } {
+    let c = Canvas.new_fit(max_px, aspect, long_edge, st.raw, crop, STYLE_GROUND_SWITCHES)
     c.set_size_mm(st.width_mm)
     c.set_linen(Linen { seed, ..st.linen })
     st.ground_on(mut c, seed)?
@@ -68,7 +71,10 @@ pub fn Style.prepare(st: Style, width_px: u64, aspect: f32, seed: u64, crop: Opt
 }
 /// A sheet of paper, primed if the style has a ground.
 pub fn Style.prepare_paper(st: Style, width_px: u64, aspect: f32, seed: u64, paper: Paper, crop: Option<Crop>) -> Canvas needs { std.tasks.Tasks } fails { PaintError } {
-    let c = Canvas.new(width_px, aspect, st.raw, crop, STYLE_GROUND_SWITCHES)
+    st.prepare_paper_fit(width_px, aspect, false, seed, paper, crop)?
+}
+pub fn Style.prepare_paper_fit(st: Style, max_px: u64, aspect: f32, long_edge: bool, seed: u64, paper: Paper, crop: Option<Crop>) -> Canvas needs { std.tasks.Tasks } fails { PaintError } {
+    let c = Canvas.new_fit(max_px, aspect, long_edge, st.raw, crop, STYLE_GROUND_SWITCHES)
     c.set_size_mm(st.width_mm)
     c.set_paper(paper)
     st.ground_on(mut c, seed)?
@@ -134,10 +140,13 @@ priv fn ground_brush(mut c: Canvas, g: Ground, s: u64) needs { std.tasks.Tasks }
 /// What a canvas prepared with these depends on, if that takes long enough to be worth keeping: some of its ground is
 /// brushed on.
 pub fn Style.ground_key(st: Style, width_px: u64, aspect: f32, seed: u64) -> Option<Vec<u8>> {
+    st.ground_key_fit(width_px, aspect, false, seed)
+}
+pub fn Style.ground_key_fit(st: Style, max_px: u64, aspect: f32, long_edge: bool, seed: u64) -> Option<Vec<u8>> {
     let brushed = false
     for g in st.ground { brushed = brushed || (g.um > 0.0 && g.apply is .Brush) }
     if !brushed { return .None }
-    let (f, inside) = canvas_layout(width_px, aspect, .None)
+    let (f, inside) = canvas_layout_fit(max_px, aspect, long_edge, .None)
     let key = std.bytes.of_str("${st.palette.name}\n")
     for part in [keep.bytes(f), keep.bytes(inside), keep.bytes(Linen { seed, ..st.linen }), keep.bytes(st.ground), keep.bytes(st.width_mm), keep.bytes(st.raw)] { key.push_bytes(part) }
     .Some(move key)
