@@ -47,13 +47,15 @@ pub fn Studio.answer(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) needs { std.ta
         .Op(op) => s.operate(mut l, op)?
         .Name => if l.arg(0) is .User { kind, .. } { let v = l.str(KINDS[kind.to_u64()]); l.ret(v) } else { l.decline() }
         .Tick(line) => {
-            s.check_deadline()?
+            s.check_tick()?
             if s.live { s.report_line(line) }
         }
     }
 }
 
 fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.native_calls += 1
+    if (s.native_calls & 255) == 0 { s.check_deadline()? }
     try {
         match id >> 8 {
             0 => s.base(mut l, id)?
@@ -79,7 +81,11 @@ fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks
             }
             fail lua.LuaError { value, message, traceback, kind }
         }
-        paint.PaintError { msg } => { s.dry = false; fail bad(msg) }
+        paint.PaintError { msg } => {
+            s.dry = false
+            s.check_deadline()?
+            fail bad(msg)
+        }
     }
 }
 

@@ -121,6 +121,11 @@ pub struct Painting {
     pub tools: Tools
 }
 
+/// Default cap on main-chunk Lua tick callbacks (`200,000` jumps/calls each → 500M ops) in live mode.
+pub const MAX_MAIN_TICKS: u64 = 2500
+/// Default cap on separate mark verbs in a single live chunk (bulk `work`/`stipple` count as one).
+pub const MAX_CHUNK_MARKS: u64 = 50000
+
 pub struct Studio {
     pub width: u64
     /// Paper and pastel are on.
@@ -157,6 +162,11 @@ pub struct Studio {
     pub deadline: u64
     pub limit_min: u64
     pub in_callback: u64
+    /// Live runaway-loop guards (reset each chunk; bypassed during replay).
+    pub native_calls: u64
+    pub main_ticks: u64
+    pub max_main_ticks: u64
+    pub max_chunk_marks: u64
     /// Bytes of masks, forms and views made since the last collection.
     pub fresh_bytes: u64
     /// Where this chunk's own things begin, if it can be put back.
@@ -191,7 +201,7 @@ pub fn Studio.new(width: u64, move tubes: paint.Palette, aside: str) -> Studio {
         }
         held: Things { piles: Arena.new(), masks: Arena.new(), noises: Arena.new(), worleys: Arena.new(), solids: Arena.new(), forms: Arena.new(), fields: Arena.new(), worlds: Arena.new(), spots: Arena.new(), views: Arena.new(), outlines: Arena.new() }
         has_canvas: false, canvas: no_canvas_yet(), optics: [], rollback: .Idle, next_trim: 0, trimmed_bare: true, aside: aside.clone(), frames: [], progress: Progress {}, out: "", mark_effects: 0, feedback: Feedback {}
-        deadline: 0, limit_min: 0, in_callback: 0, fresh_bytes: 0, since: 0, field_secs: 0.0, dry: false
+        deadline: 0, limit_min: 0, in_callback: 0, native_calls: 0, main_ticks: 0, max_main_ticks: MAX_MAIN_TICKS, max_chunk_marks: MAX_CHUNK_MARKS, fresh_bytes: 0, since: 0, field_secs: 0.0, dry: false
     }
 }
 /// Starts chunk `n`.
@@ -203,6 +213,8 @@ pub fn Studio.begin(mut s: Studio, n: u64) {
     s.out = ""
     s.feedback = Feedback {}
     s.in_callback = 0
+    s.native_calls = 0
+    s.main_ticks = 0
     s.field_secs = 0.0
     s.dry = false
 }
@@ -319,13 +331,32 @@ pub fn Studio.make_room(mut s: Studio, mut l: lua.Lua, bytes: u64) {
 
 /// An error for the painter's script, which `pcall` can catch.
 pub fn bad(msg: str) -> lua.LuaError { lua.LuaError.new(msg) }
+/// An uncatchable chunk stop (timeout or runaway loop): `pcall` and `xpcall` cannot swallow it.
+pub fn stopped(msg: str) -> lua.LuaError { lua.LuaError { value: .Nil, message: msg.clone(), traceback: "", kind: .Stopped } }
 /// Anything else that went wrong, in words for whoever ran the easel.
 pub struct Trouble { pub msg: str }
 pub fn trouble(msg: str) -> Trouble { Trouble { msg: msg.clone() } }
 
 /// Fails once the chunk has run too long. Long loops outside Lua call it now and then.
 pub fn Studio.check_deadline(s: Studio) fails { lua.LuaError } {
-    if s.deadline > 0 && std.perf.now_ns() > s.deadline { fail bad("the chunk ran longer than ${s.limit_min} minutes and was stopped; nothing it did was kept") }
+    if s.deadline > 0 && std.perf.now_ns() > s.deadline { fail stopped("the chunk ran longer than ${s.limit_min} minutes and was stopped; nothing it did was kept") }
+}
+/// Called on every Lua VM tick (`200,000` jumps/calls): enforces both the wall-clock deadline
+/// and, outside per-pixel callbacks in live mode, a step cap so infinite Lua loops stop promptly.
+pub fn Studio.check_tick(mut s: Studio) fails { lua.LuaError } {
+    s.check_deadline()?
+    if s.live && s.in_callback == 0 && s.max_main_ticks > 0 {
+        s.main_ticks += 1
+        if s.main_ticks > s.max_main_ticks {
+            fail stopped("the chunk ran too many Lua loop steps and looks like an infinite loop; nothing it did was kept")
+        }
+    }
+}
+/// Fails if a live chunk issues far more separate mark calls than any normal painting chunk.
+pub fn Studio.check_mark_limit(s: Studio) fails { lua.LuaError } {
+    if s.live && s.max_chunk_marks > 0 && s.mark_effects >= s.max_chunk_marks {
+        fail stopped("the chunk made too many separate mark calls and looks like an infinite loop; nothing it did was kept")
+    }
 }
 /// Whole-canvas work has no place in a function called for every pixel.
 pub fn Studio.forbid_in_callback(s: Studio, op: str) fails { lua.LuaError } {

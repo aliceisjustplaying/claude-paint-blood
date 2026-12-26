@@ -120,7 +120,7 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
 fn Session.run_inside(mut q: Session, src: str, n: u64) -> Vec<Global> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let f = q.l.load(std.bytes.of_str(src), "chunk $n") catch { lua.LuaError { message, .. } => fail trouble("syntax error: $message") }
     let r: Result<(), lua.LuaError> = try q.s.run_chunk(mut q.l, f)
-    if r is .Err(e) { fail trouble(if e.kind is .Memory { "memory error: ${e.message}" } else if e.kind is .Plain { located(e.message, e.traceback) ?? e.message.clone() } else { clean_error(e.message, e.traceback) }) }
+    if r is .Err(e) { fail trouble(if e.kind is .Memory { "memory error: ${e.message}" } else if e.kind is .Stopped { e.message.clone() } else if e.kind is .Plain { located(e.message, e.traceback) ?? e.message.clone() } else { clean_error(e.message, e.traceback) }) }
     if q.s.has_canvas { if q.s.canvas.sheet is .Some(_) { fail trouble("runtime error: the chunk ended with a sheet laid on the picture: lift it (lift_sheet()) in the chunk that laid it") } }
     q.s.flush(true) catch { lua.LuaError { message, .. } => fail trouble("runtime error: $message") }
     q.next_globals(n)

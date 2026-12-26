@@ -112,11 +112,16 @@ pub fn Canvas.clock(c: Canvas) -> f64 { c.wet.now }
 
 /// Lets `minutes` pass: solvent leaves and spreads, films level, cure and set.
 pub fn Canvas.wait(mut c: Canvas, minutes: f32) needs { std.tasks.Tasks } fails { PaintError } {
+    c.wait_with_deadline(minutes, Deadline {})?
+}
+/// The same, stopping cleanly if `deadline` expires mid-wait.
+pub fn Canvas.wait_with_deadline(mut c: Canvas, minutes: f32, deadline: Deadline) needs { std.tasks.Tasks } fails { PaintError } {
     let dt = fmax(minutes, 0.0)
     if !dt.is_finite() { fail PaintError { msg: "Canvas::wait: minutes must be finite (got inf); use dry() to wait until touch-dry" } }
+    deadline.check()?
     let k = DryScratch.new()
     if c.wet.has_solvent(c.f.w) {
-        c.wait_on_grid(mut k, dt)
+        c.wait_on_grid(mut k, dt, deadline)?
         return
     }
     let start = c.wet.now
@@ -148,7 +153,7 @@ priv fn wait_grid_step(rate: f64, tau_min: f64) -> f64 {
 
 /// A wait while solvent is about, in steps that fall on fixed marks of the clock, so that waits
 /// split differently come out alike.
-priv fn Canvas.wait_on_grid(mut c: Canvas, mut k: DryScratch, dt: f32) needs { std.tasks.Tasks } {
+priv fn Canvas.wait_on_grid(mut c: Canvas, mut k: DryScratch, dt: f32, deadline: Deadline) needs { std.tasks.Tasks } fails { PaintError } {
     if dt > 0.0 {
         c.ensure_dry()
         c.absorb_with(mut k, true)
@@ -171,6 +176,7 @@ priv fn Canvas.wait_on_grid(mut c: Canvas, mut k: DryScratch, dt: f32) needs { s
         for i in 0..c.wet.solv.len() { if c.wet.solv[i] > 0.0 { solvent.push(i) } }
     }
     while t < end {
+        deadline.check()?
         let (peak, tau_min, tau_max) = c.peak_mobility_and_tau(solvent)
         let rate = (peak / px2).to_f64()
         if rate <= 0.0 || rate * dmin(end - t, tau_max) <= 1e-4 {
@@ -217,7 +223,7 @@ priv fn Canvas.wait_out_solvent(mut c: Canvas, mut k: DryScratch) needs { std.ta
     while c.wet.has_solvent(c.f.w) {
         let align = (c.wet.now.floor() + 1.0 - c.wet.now).to_f32()
         let dt = if step == 1.0 && align > 0.0 { align } else { step }
-        c.wait_on_grid(mut k, dt)
+        let _: Result<(), PaintError> = try c.wait_on_grid(mut k, dt, Deadline {})
         step = fmin(step * 2.0, 1440.0)
     }
 }

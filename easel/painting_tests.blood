@@ -154,3 +154,38 @@ test "long_edge caps portrait height at the width limit while keeping Lua W=1000
         assert qold.s.canvas.f.w == 120 && qold.s.canvas.f.h == 180 && !logged_long_edge(qold.program("old"))
     }
 }
+test "infinite-loop and deadline guards stop native, wait, pure-Lua and mark loops even inside pcall" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("loop-guard")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("$TEST_TOOLS; b:load(p); k:load(q, 0.5)")?
+        let paint0 = q.s.canvas.wet.vol.clone()
+
+        // 1. Pure-Lua infinite loop stops promptly on max_main_ticks (even with a 10-min deadline and pcall).
+        q.s.max_main_ticks = 3
+        assert refusal(mut q, "while true do end").contains("infinite loop")
+        assert refusal(mut q, "while true do pcall(function() while true do end end) end").contains("infinite loop")
+        q.s.max_main_ticks = MAX_MAIN_TICKS
+
+        // 2. Runaway separate-mark loop (like a stuck knife/stroke while loop) stops on max_chunk_marks and rolls back.
+        q.s.max_chunk_marks = 8
+        assert refusal(mut q, "for i = 1, 50 do pcall(function() k:scrape({{100, 300}, {500, 300}}) end) end").contains("too many separate mark calls")
+        assert q.s.canvas.wet.vol == paint0
+        q.s.max_chunk_marks = MAX_CHUNK_MARKS
+
+        // 3. Wall-clock deadline stops native marks, wait, and bulk passes even inside pcall.
+        q.limit_min = 0
+        assert refusal(mut q, "while true do pcall(function() k:scrape({{100, 300}, {500, 300}}) end) end").contains("ran longer than")
+        assert refusal(mut q, "while true do pcall(function() wait(10) end) end").contains("ran longer than")
+        assert refusal(mut q, "while true do pcall(function() work(m, {pile=q, coverage=1}) end) end").contains("ran longer than")
+        assert q.s.canvas.wet.vol == paint0
+
+        // 4. Replay bypasses live loop/mark caps so historical logs always replay.
+        q.replay = true
+        q.limit_min = 10
+        q.s.max_chunk_marks = 3
+        let _ = q.run("for i = 1, 5 do k:scrape({{100, 300}, {500, 300}}) end")?
+        assert q.s.mark_effects == 5
+    }
+}

@@ -31,6 +31,8 @@ pub enum Verb {
 
 /// A tool a laid sheet is modelled for sets `s.dry` first; other marks refuse while one lies on the picture.
 pub fn Studio.verb_begin(mut s: Studio, kind: Verb) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.check_deadline()?
+    if kind is .Marks { s.check_mark_limit()? }
     if kind is .Query | .Wait { s.flush(true)? }
     if kind is .Marks | .Pass {
         if !s.dry && s.has_canvas && s.canvas.sheet is .Some(_) {
