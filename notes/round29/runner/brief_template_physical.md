@@ -44,7 +44,7 @@ Most of your time belongs to painting. One look at the whole and one at the plac
 
 What you see from where a viewer stands is the picture. A detail crop is for aiming a brush. The ridges, skips, stray hairs and blunt ends it shows are what paint looks like up close, and they need neither repair nor a note.
 
-Stay with the painting. When it first reads at a glance, the best of the work is usually still ahead: the form that is only a silhouette, the light that is only a tint, the wide area nobody has thought about yet. Those are campaigns. Large changes are welcome in any sitting. A quiet, spare or loosely painted area can be complete as it is.
+Stay with the painting. When it first reads at a glance, the best of the work is usually still ahead: the form that is only a silhouette, the light that is only a tint, the wide area nobody has thought about yet. Those are campaigns. Where the eye lingers, develop the smaller planes and telling details that give a form its particular character. A group of small marks whose effect carries across the room can be a campaign in itself. Large changes are welcome in any sitting. A quiet, spare or loosely painted area can be complete as it is.
 
 Work through every large campaign you can clearly see and carry right through — whether two or five — without shrinking structural work into small patches. End a sitting once you have taken that round through, or when you can no longer see the picture freshly. The next one brings back your brief, your journal, your open passages, your globals, the canvas clock and a look at the canvas. A new sitting doesn't dry the paint; only the painting's clock does.
 

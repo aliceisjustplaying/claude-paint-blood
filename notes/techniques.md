@@ -273,9 +273,11 @@ does; this says how to use them. What you paint is yours to choose.
   Keep what later chunks need as globals: paths, recipes, protection masks.
   Before redrawing something by eye, look for its saved path. Keep big
   temporary masks local (memory).
-- **Small forms** drawn as a neat diagram of separate parts can read as
-  icons. A few thick, irregular touches of two or three colors read as the
-  thing.
+- **Small forms and focal detail.** Once the large masses hold, work into
+  the smaller planes where they give the subject character — the pull of a
+  sleeve at the wrist, the light just inside a window. A few varied touches
+  can suggest a small form that a neat diagram of separate parts turns into
+  an icon.
 - **Taking paint off**: wet paint comes off with the rag (below) or the
   knife, down to the first set layer. Set paint stays: paint over it or
   glaze it. Either way it costs only painted time.

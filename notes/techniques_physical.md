@@ -297,8 +297,11 @@ either can come at any point where the paint beneath is dry.
 - **Save key coordinates in Lua globals** (horizon y, perspective vanishing
   points, landmark positions) so later chunks align naturally without
   re-measuring.
-- **Small forms** drawn as a neat diagram of separate parts can read as
-  icons; a few irregular touches or gestures can suggest the thing instead.
+- **Small forms and focal detail.** Once the large masses hold, work into
+  the smaller planes where they give the subject character — the pull of a
+  sleeve at the wrist, the light just inside a window. A few varied touches
+  can suggest a small form that a neat diagram of separate parts turns into
+  an icon.
 - **Taking paint off**: wet paint comes off with the rag (below) or the
   knife, down to the first set layer. Set paint stays: paint over it or
   glaze it. Either way it costs only painted time.
