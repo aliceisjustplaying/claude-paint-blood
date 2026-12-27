@@ -1,0 +1,41 @@
+namespace easel
+
+test "the Lua heap must fit when a chunk commits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("guard-ceiling")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        q.l.limits.max_bytes = 32 * 1024 * 1024
+        let _ = q.run("a=string.rep('a',18*1024*1024)")?
+        let before = q.log.len()
+        let attempt: Result<Ran, Trouble> = try q.run("b=string.rep('b',8*1024*1024); c=string.rep('c',8*1024*1024)")
+        assert q.l.used() <= q.l.limits.max_bytes
+        assert attempt is .Err(_) && q.log.len() == before
+        let _ = q.run("assert(#a==18*1024*1024 and b==nil and c==nil)")?
+    }
+}
+
+test "covering passes count toward the same live limit as strokes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("guard-pass")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("p=pile{{'lead white',1},{'yellow ochre',0.3}}; m=rect(300,300,200,150)")?
+        let before = q.log.len()
+        q.s.max_chunk_marks = 2
+        let attempt: Result<Ran, Trouble> = try q.run("for i=1,3 do work(m,{tool='flat 40',pile=p,coverage=.1,seed=i}) end")
+        assert attempt is .Err(_) && q.log.len() == before
+        assert q.s.canvas.tally.strokes == 0
+    }
+}
+
+test "a caught canvas setup error leaves a valid retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("guard-canvas")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = Session.new(96, paint.Palette.cobalt_box(), false, false, true, t.path())?
+        let _ = q.run("local o={size=400,aspect=1,linen=15,ground={{pile={{'lead white',1}},um=120,apply='knife'}}}; o[1]=function() end; assert(not pcall(canvas,o))")?
+        assert !q.s.has_canvas && q.s.p.canvas_src.is_none() && q.s.p.setup.is_none()
+        let _ = q.run("canvas{size=400,aspect=1,linen=15,ground={{pile={{'lead white',1}},um=120,apply='knife'}}}; assert(W==1000 and H==1000)")?
+    }
+}

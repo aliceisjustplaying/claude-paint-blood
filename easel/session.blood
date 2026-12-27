@@ -90,7 +90,8 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     let r: Result<Vec<Global>, Trouble> = try {
         let g = q.run_inside(src, n)?
         // Even if the script caught it.
-        if q.l.capped() { fail trouble("the chunk asked for more memory than a painting may hold (2 GiB), so nothing it did was kept") }
+        if q.l.used() > q.l.limits.max_bytes { q.l.gc() }
+        if q.l.capped() || q.l.used() > q.l.limits.max_bytes { fail trouble("the chunk asked for more memory than a painting may hold (2 GiB), so nothing it did was kept") }
         if q.s.deadline > 0 && std.perf.now_ns() > q.s.deadline { fail trouble("the chunk ran longer than ${q.s.limit_min} minutes and was stopped; nothing it did was kept") }
         g
     }

@@ -47,6 +47,7 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
             s.prepare_ground(sty, aspect, seed)?
         }
     }
+    let source = "canvas${lua_text(l, o)?}"
     let h = c.f.height()
     s.p.seed = seed
     s.p.clock0 = c.clock()
@@ -59,7 +60,7 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
     s.has_canvas = true
     s.optics = []
     s.frames_begin()
-    s.p.canvas_src = .Some("canvas${lua_text(l, o)?}")
+    s.p.canvas_src = .Some(source)
     s.p.setup = .Some("size=${plain_num(mm)}, aspect=${rust_f32(aspect)}, $support, seed=$seed")
     let tall: lua.Value = if h == h.floor() { .Int(h.to_i64()) } else { .Num(h.to_f64()) }
     l.set_global("W", .Int(1000))
