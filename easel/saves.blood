@@ -188,7 +188,7 @@ struct SaveFacts { kind: str, layout: u64, head: str, log_fnv: u64, chunks: u64,
 
 /// The painting's state, written beside `path`. There must be a canvas.
 pub fn Session.staged_state(q: Session, program: str, path: str) -> std.sys.AtomicFile needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
-    let facts = SaveFacts { kind: "save", layout: STATE_LAYOUT, head: log_head("save", q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge), log_fnv: fnv1a(std.bytes.of_str(program)), chunks: q.log.len(), width: q.s.width }
+    let facts = SaveFacts { kind: "save", layout: STATE_LAYOUT, head: log_head("save", q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge), log_fnv: fnv1a(program), chunks: q.log.len(), width: q.s.width }
     q.stage_pack(path, keep.bytes(facts), false)?
 }
 /// Writes the canvas as the Rust easel does, which can open it: compressed if the path ends in .zst or .gz.
@@ -204,7 +204,7 @@ const HEAD_FLAGS: [(str, str, u64); 6] = [("carried_paint", "1", 1), ("limbs", "
 const OIL_RELIEF: str = "3d75c28f,3bc49ba6"
 fn canvas_head(q: Session, program: str) -> str {
     let p = q.s.p
-    let h = "easel save 1\nlog_fnv=${hex_pad(fnv1a(std.bytes.of_str(program)), 16)}\nchunks=${q.log.len()}\nbox=${q.s.tubes.name}\nengine=${q.s.tubes.model.engine()}\n"
+    let h = "easel save 1\nlog_fnv=${hex_pad(fnv1a(program), 16)}\nchunks=${q.log.len()}\nbox=${q.s.tubes.name}\nengine=${q.s.tubes.model.engine()}\n"
     for f in HEAD_FLAGS { if get_flag(q.s.tubes, f.2) { h.push("${f.0}=${f.1}\n") } }
     if q.s.tubes.drain { h.push("drain=1\n") }
     if q.s.paper { h.push("paper=1\n") }
@@ -325,17 +325,18 @@ pub fn Identity.new(h: House, source: str, width: u64) -> Identity needs { std.s
         if name.starts_with("PAINT_") || name == "EASEL_BOX" || name == "EASEL_WIDTH" || name == "EASEL_PHYSICAL" { env.push([std.bytes.of_str(name), e.value.view_of().to_vec()]) }
     }
     env.sort_by { a, b => std.Ord.cmp(a[0], b[0]) }
-    Identity { build: sha(read_file(h.exe)?), source: sha(std.bytes.of_str(source)), width, environment: env }
+    Identity { build: sha(read_file(h.exe)?), source: sha(source), width, environment: env }
 }
 /// The same program and settings with this log.
-pub fn Identity.of(id: Identity, source: str, width: u64) -> Identity { Identity { build: id.build.clone(), source: sha(std.bytes.of_str(source)), width, environment: id.environment.clone() } }
+pub fn Identity.of(id: Identity, source: str, width: u64) -> Identity { Identity { build: id.build.clone(), source: sha(source), width, environment: id.environment.clone() } }
 
 /// The log as it was after `done` chunks.
 pub fn source_prefix(source: str, done: u64) -> str fails { Trouble } {
     let chunks = parse_program(source)
     if done == 0 || done > chunks.len() { fail trouble("replay checkpoint: invalid chunk cursor") }
     let head = std.bytes.Bytes.new()
-    for l in source.lines() { if l.trim_start().starts_with(MARK) { break }; head.push_str(l); head.push_byte('\n') }
+    let at: u64 = 0
+    while next_line(source, mut at) is .Some(l) { if l.trim_start().starts_with(MARK) { break }; head.push_str(l); head.push_byte('\n') }
     let out = std.bytes.Bytes.new()
     out.push_str((head.to_str() ?? "").trim_end())
     out.push_byte('\n')

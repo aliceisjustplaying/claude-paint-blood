@@ -197,9 +197,17 @@ pub fn log_head(name: str, t: paint.Palette, width: u64, paper: bool, physical: 
     if t.material != 0 { s.push("$MATERIAL_MARK ${t.material}\n") }
     s
 }
+/// Scan logs and requests without building a vector of every line.
+fn next_line(text: str, mut at: u64) -> Option<view str> {
+    if at >= text.len() { return .None }
+    let from = at
+    let to = std.bytes.next_line(text, mut at)
+    .Some(text[from..to])
+}
 fn head_lines(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    for l in text.lines() {
+    let at: u64 = 0
+    while next_line(text, mut at) is .Some(l) {
         let t = l.trim()
         if t.starts_with(MARK) { break }
         out.push(t)
@@ -251,7 +259,8 @@ pub fn parse_program(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let cur = std.bytes.Bytes.new()
     let on = false
-    for l in text.lines() {
+    let at: u64 = 0
+    while next_line(text, mut at) is .Some(l) {
         if l.trim_start().starts_with(MARK) {
             if on { push_chunk(mut out, cur) }
             cur.clear()

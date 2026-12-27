@@ -656,7 +656,7 @@ pub fn Lua.to_host(mut l: Lua, e: LuaError, host: (mut Lua, Ask) -> Result<(), L
         let from: u64 = 0
         while from < rest.len() && ch_space(rest.byte(from)) { from += 1 }
         if rest[from..].starts_with("stack traceback:") { from = umin(from + 17, rest.len()) }
-        return LuaError { value: e.value, message: diagnostic_text(std.bytes.of_str(o.message)), traceback: rest[from..].trim(), kind: if e.kind == .Stopped { .Stopped } else { o.kind } }
+        return LuaError { value: e.value, message: diagnostic_text(o.message), traceback: rest[from..].trim(), kind: if e.kind == .Stopped { .Stopped } else { o.kind } }
     }
     let trace = l.trace(true)
     if e.value is .Nil { return LuaError { value: .Nil, message: "<no error object>", traceback: trace[17..].clone(), kind: e.kind } }

@@ -219,7 +219,7 @@ pub fn run(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
 fn right(s: str, n: u64) -> str { let t = s.clone(); while t.len() < n { t = " $t" }; t }
 /// One line that tells two replays of a chunk apart.
 fn state_digest(q: Session, n: u64, secs: f64) -> str needs { std.tasks.Tasks } {
-    let t = q.s.p.tools.clone()
+    let t = q.s.p.tools
     let small = q.s.p.clone()
     small.tools = Studio.new(16, q.s.tubes.clone(), "").p.tools
     let h: u64 = if q.s.has_canvas { FNV } else { 0 }
@@ -238,7 +238,7 @@ fn verified_save(h: House, cmd: str, save: str, out: str, log: Option<str>) -> R
     if log is .Some(l) {
         let text = read_file_text(l)?
         let n = parse_program(text).len()
-        if fnv1a(std.bytes.of_str(text)) != r.log_fnv || n != r.chunks { fail trouble("$save is not a save of $l (${r.chunks} chunks in the save, $n in the log, or the text differs)") }
+        if fnv1a(text) != r.log_fnv || n != r.chunks { fail trouble("$save is not a save of $l (${r.chunks} chunks in the save, $n in the log, or the text differs)") }
     }
     r
 }

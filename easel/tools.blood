@@ -380,7 +380,10 @@ fn words_of(s: str) -> Vec<str> {
     let from: u64 = 0
     for i in 0..=s.len() {
         if i < s.len() && s.byte(i) != ' ' && (s.byte(i) < 9 || s.byte(i) > 13) { continue }
-        if i > from { out.push(s[from..i].clone()) }
+        if i > from {
+            out.push(s[from..i].clone())
+            if out.len() == 2 { break }
+        }
         from = i + 1
     }
     out

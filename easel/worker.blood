@@ -48,7 +48,7 @@ pub fn validate_log(h: House, name: str, want: u64) needs { std.sys.Fs } fails {
         if hash != want { fail trouble("session integrity: $p differs from the log the session wrote. $NOT_OURS") }
     }
 }
-pub fn Worker.log_hash(w: Worker) -> u64 { if w.written is .Some(t) { fnv1a(std.bytes.of_str(t)) } else { fnv1a([]) } }
+pub fn Worker.log_hash(w: Worker) -> u64 { if w.written is .Some(t) { fnv1a(t) } else { fnv1a([]) } }
 fn Worker.ready(w: Worker) needs { std.sys.Fs } fails { Trouble } {
     let .Some(t) = w.written else { fail trouble("session integrity: uninitialized log") }
     validate_log(w.h, w.name, w.log_hash())?
@@ -107,7 +107,7 @@ pub fn Worker.open(h: House, name: str, like: Option<(paint.Palette, u64, bool, 
     let text: Option<str> = .None
     if there(p) || there(h.witness_path(name)) {
         let t = read_file_text(p) catch { Trouble { msg } => fail trouble("session integrity: $msg") }
-        validate_log(h, name, fnv1a(std.bytes.of_str(t)))?
+        validate_log(h, name, fnv1a(t))?
         text = .Some(t)
     }
     let tubes = if text is .None && like is .Some(l) { l.0.clone() } else { h.box_for(text.clone())? }
@@ -195,10 +195,10 @@ fn Worker.save_log(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.S
     make_dirs(w.dir())?
     let grown = false
     let r: Result<(), std.sys.IoError> = try {
-        write_synced(pending, .Truncate, std.bytes.of_str(text))?
+        write_synced(pending, .Truncate, text)?
         if first { let fd = std.sys.Fs.open(p, .CreateNew)?; std.sys.Fs.close_quiet(move fd) }
         grown = true
-        write_synced(p, .Append, std.bytes.of_str(text[prior..]))?
+        write_synced(p, .Append, text[prior..])?
         std.sys.Fs.rename(pending, wp)?
     }
     if r is .Err(e) {
@@ -233,9 +233,9 @@ fn write_synced(path: str, how: std.sys.OpenHow, data: [u8]) needs { std.sys.Fs 
 fn Worker.save_effects(w: Worker) needs { std.sys.Fs, std.sys.Stdio } {
     let list: Vec<str> = []
     for c in w.q.log { list.push("${c.mark_effects}") }
-    let digest = if w.written is .Some(t) { sha(std.bytes.of_str(t)) } else { sha([]) }
+    let digest = if w.written is .Some(t) { sha(t) } else { sha([]) }
     let text = "{\"mark_effects\":[${std.text.join(list, ",")}],\"source_sha256\":\"${hex_bytes(digest)}\"}"
-    write_atomic("${w.dir()}/painting-effects.json", std.bytes.of_str(text)) catch { Trouble { msg } => log_line("warning: painting effects: $msg") }
+    write_atomic("${w.dir()}/painting-effects.json", text) catch { Trouble { msg } => log_line("warning: painting effects: $msg") }
 }
 
 /// The painting as seen and as it hangs, worked out once for the frames, looks and probes until it changes.
