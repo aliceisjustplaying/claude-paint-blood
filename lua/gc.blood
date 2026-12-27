@@ -2,7 +2,7 @@
 namespace lua
 
 @inline(always)
-pub fn Lua.maybe_gc(mut l: Lua) fails { LuaError } { if l.used + l.ss.made > l.gc_at { l.gc_now()? } }
+pub fn Lua.maybe_gc(mut l: Lua) fails { LuaError } { if l.used + l.ss.made > l.gc_at || l.used() > l.limits.max_bytes { l.gc_now()? } }
 @cold
 priv fn Lua.gc_now(mut l: Lua) fails { LuaError } {
     l.gc()
@@ -20,7 +20,10 @@ pub fn Lua.out_of_memory(mut l: Lua) fails { LuaError } {
     fail LuaError { value: .Str(l.ss.intern("not enough memory")), message: "", traceback: "", kind: .Memory }
 }
 /// Refuses `n` more bytes if they would pass the limit.
-pub fn Lua.can_use(mut l: Lua, n: u64) fails { LuaError } { if l.used + n.to_i64() > l.limits.max_bytes.to_i64() { l.out_of_memory()? } }
+pub fn Lua.can_use(mut l: Lua, n: u64) fails { LuaError } {
+    let have = l.used()
+    if have > l.limits.max_bytes || n > l.limits.max_bytes - have { l.out_of_memory()? }
+}
 
 priv struct Marks { strs: Vec<bool>, tabs: Vec<bool>, fns: Vec<bool>, ups: Vec<bool>, protos: Vec<bool>, errs: Vec<bool>, todo: Vec<Value>, users: Set<u64>, live: Vec<Value> }
 @inline

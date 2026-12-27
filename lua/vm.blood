@@ -37,7 +37,7 @@ priv fn Lua.tick(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) fails
     }
 }
 @inline(always)
-priv fn Lua.spend(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+fn Lua.spend(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
     l.budget -= 1
     if l.budget < 0 { l.tick(host)? }
 }

@@ -304,3 +304,51 @@ test "GC roots - proxy sort keeps an item until both partition writes finish" {
     "#)
     assert result == "1,2,3,4,5,6,7"
 }
+
+test "table movement yields to the host" {
+    let l = test_lua(Limits { tick_every: 100 })
+    let h = TestHost.new()
+    h.stop = true
+    let result = eval(mut l, mut h, "table.move({},1,20000,1) return 'finished'")
+    assert result == "too long" && h.ticks > 0
+}
+test "concat refuses as soon as the result exceeds the budget" {
+    let l = test_lua(Limits { max_bytes: 1048576 })
+    let h = TestHost.new()
+    let r = try eval_in(mut l, mut h, "local pad=string.rep('x',65536) reads=0 local t=setmetatable({}, {__index=function() reads=reads+1 return pad end}) return table.concat(t,'',1,128)")
+    assert r is .Err(_) && l.capped()
+    let n: i64 = if l.get_global("reads") is .Int(x) { x } else { -1 }
+    assert n > 0 && n <= 17
+}
+test "direct concat honors a small heap before allocating a large result" {
+    let l = test_lua(Limits { max_bytes: 1048576 })
+    let h = TestHost.new()
+    let r = try eval_in(mut l, mut h, "local p=string.rep('x',131072) return p..p..p..p..p..p..p..p..p..p..p..p..p..p..p..p")
+    assert r is .Err(_) && l.capped()
+    assert l.buf.cap() < 1048576
+}
+test "substitution stops before reading every large replacement" {
+    let l = test_lua(Limits { max_bytes: 1048576 })
+    let h = TestHost.new()
+    let r = try eval_in(mut l, mut h, "local pad=string.rep('x',65536) reads=0 return string.gsub(string.rep('i',128),'i',function() reads=reads+1 return pad end)")
+    assert r is .Err(_) && l.capped()
+    let n: i64 = if l.get_global("reads") is .Int(x) { x } else { -1 }
+    assert n > 0 && n <= 17
+}
+
+test "the heap includes rounded hash storage and native array slots before table.create" {
+    for src in ["return table.create(70000)", "return table.create(0,17000)"] {
+        let l = test_lua(Limits { max_bytes: 1048576 })
+        let h = TestHost.new()
+        assert eval(mut l, mut h, src) == "not enough memory"
+        assert l.capped()
+    }
+}
+test "a string built in pieces fits as a whole, including pending strings" {
+    for expr in ["string.format('%s%s%s%s',p,p,p,p)", "string.format('%q%q',p,p)", "string.pack('zzzz',p,p,p,p)", "string.pack('c500000c500000','','')", "string.gsub('aaaa','a',p)"] {
+        let l = test_lua(Limits { max_bytes: 1048576 })
+        let h = TestHost.new()
+        assert eval(mut l, mut h, "local p=string.rep(string.char(10),262144) return $expr") == "not enough memory"
+        assert l.capped()
+    }
+}

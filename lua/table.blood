@@ -24,13 +24,12 @@ pub struct Table {
 
 pub fn Table.new(serial: u64) -> Table { Table { arr: [], nodes: [], meta: NONE, hint: 0, last_free: 0, absent: 63, serial } }
 
-/// Bytes as Lua counts them.
-pub fn Table.bytes(t: Table) -> i64 { 72 + table_part_bytes(t.arr.len(), t.nodes.len()) }
-priv fn table_part_bytes(a: u64, n: u64) -> i64 {
-    let x: u64 = if a > 0 { a * 9 + 20 } else { 0 }
-    let y: u64 = if n > 0 { n * 24 + if n >= 8 { 24 } else { 16 } } else { 0 }
-    (x + y).to_i64()
+/// Count Blood's actual slots, including the empty ones. Hash sizes round up.
+pub fn Table.bytes(t: Table) -> i64 { table_bytes(t.arr.cap(), t.nodes.cap()).to_i64() }
+fn table_bytes(a: u64, n: u64) -> u64 {
+    std.mem.size_of<Table>() + a * std.mem.size_of<Value>() + n * std.mem.size_of<Node>()
 }
+fn hash_slots(n: u32) -> u64 { if n == 0 { 0 } else { 1u64 << ceil_log2(n) } }
 
 /// The integer a float key stands for, if it is one.
 @inline
@@ -200,10 +199,10 @@ priv fn Table.set_node(mut t: Table, ss: Strings, n: u64, k: Value, v: Value) ->
     }
     if v is .Nil { return 0 }
     if t.insert(ss, k, v) { return 0 }
-    let before = table_part_bytes(t.arr.len(), t.nodes.len())
+    let before = t.bytes()
     t.grow_for(ss, k)
     t.put_fresh(ss, k, v)
-    table_part_bytes(t.arr.len(), t.nodes.len()) - before
+    t.bytes() - before
 }
 
 priv fn Table.free_pos(mut t: Table) -> u64 {
@@ -310,7 +309,7 @@ priv fn Table.grow_for(mut t: Table, ss: Strings, extra: Value) {
 /// Gives the array part `asize` places and the hash part at least `hsize`.
 pub fn Table.resize(mut t: Table, ss: Strings, asize: u32, hsize: u32) {
     let nodes: Vec<Node> = []
-    if hsize > 0 { nodes = Vec.filled(1u64 << ceil_log2(hsize), Node { key: .Nil, val: .Nil, next: 0 }) }
+    if hsize > 0 { nodes = Vec.filled(hash_slots(hsize), Node { key: .Nil, val: .Nil, next: 0 }) }
     t.last_free = nodes.len().to_u32()
     let old = std.mem.replace(mut t.nodes, move nodes)
     let had = t.arr.len()
@@ -331,9 +330,9 @@ pub fn Table.resize(mut t: Table, ss: Strings, asize: u32, hsize: u32) {
 }
 /// `resize` for the array part alone; gives the change in bytes.
 pub fn Table.resize_array(mut t: Table, ss: Strings, asize: u32) -> i64 {
-    let before = table_part_bytes(t.arr.len(), t.nodes.len())
+    let before = t.bytes()
     t.resize(ss, asize, t.nodes.len().to_u32())
-    table_part_bytes(t.arr.len(), t.nodes.len()) - before
+    t.bytes() - before
 }
 
 @inline(always)
