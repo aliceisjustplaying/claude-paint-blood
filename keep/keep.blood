@@ -135,7 +135,8 @@ fn In.close(move r: In) {
 pub fn shares<T: Keep>(x: T, n: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } { shares_as(x, 0, n, n, false) }
 /// Shares `from..to` of `n`, not compressed: quicker, for what is soon read back or thrown away.
 pub fn plain_shares<T: Keep>(x: T, from: u64, to: u64, n: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } { shares_as(x, from, to, n, true) }
-fn shares_as<T: Keep>(x: T, from: u64, to: u64, n: u64, plain: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+/// A bounded batch of a larger set of shares, in the same file format.
+pub fn shares_as<T: Keep>(x: T, from: u64, to: u64, n: u64, plain: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
     let each: Vec<u64> = Vec.from_fn(to - from) { i => from + i }
     std.tasks.par_map_dynamic(each, 1) { i => {
         let o = Out.new(i, n)

@@ -204,3 +204,37 @@ test "after trimming, sparse mappings still leave room for a small correction" {
     m.rss = 100 * MIB
     assert m.room(384 * MIB) == 188 * MIB
 }
+
+test "a batched save has the original bytes and a failed replacement leaves them intact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("save-parts")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = join(t.path(), "live.ckpt")
+        let data: Vec<u64> = Vec.from_fn(20000) { i => i + 1 }
+        let facts = std.bytes.of_str("check")
+        let old = keep.shares(data, SHARES)
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes(PACK_MAGIC)
+        expected.push_u64_le(facts.len())
+        expected.push_bytes(facts)
+        expected.push_u32_le(1)
+        expected.push_u32_le(SHARES.to_u32())
+        for s in old { expected.push_u64_le(s.len()) }
+        for s in old { expected.push_bytes(s) }
+        let digest = sha(expected)
+        expected.push_bytes(digest)
+        for batch in [1u64, 3, 4] {
+            let f = stage_parts(path, facts, [SHARES]) { fd, sizes => try stage_part(fd, mut sizes, data, SHARES, batch) }?
+            publish(move f, path)?
+            assert std.slice.eq(read_file(path)?, expected.view_of())
+        }
+        let r: Result<(), Trouble> = try {
+            let f = stage_parts(path, facts, [SHARES]) { fd, sizes => try {
+                fd.write_all(b"partial painting")?
+                fail std.sys.io(.Invalid, path)
+            } }?
+            publish(move f, path)?
+        }
+        assert r is .Err(_) && std.slice.eq(read_file(path)?, expected.view_of())
+    }
+}

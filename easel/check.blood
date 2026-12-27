@@ -10,7 +10,9 @@ fn Worker.check_input(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sy
     for sc in mut w.scratch { sc.q.rest()? }
     w.q.wake()?
     let c = CheckInput { log: w.q.program(w.name), seen: if w.q.s.has_canvas { w.q.s.canvas.seen() } else { [] }, height: if w.q.s.has_canvas { w.q.s.canvas.height.clone() } else { [] }, has_canvas: w.q.s.has_canvas }
-    (Pack { facts: std.bytes.of_str("check"), parts: [keep.shares(c, SHARES)] }).write("${w.dir()}/check.input")?
+    let path = "${w.dir()}/check.input"
+    let staged = stage_parts(path, std.bytes.of_str("check"), [SHARES]) { f, sizes => try stage_part(f, mut sizes, c, SHARES, 4) }?
+    publish(move staged, path)?
     // Avoid holding two full canvases while the check process paints the log.
     w.q.rest()?
 }

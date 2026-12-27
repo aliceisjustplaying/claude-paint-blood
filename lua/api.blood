@@ -269,7 +269,7 @@ pub fn Lua.clear_capped(mut l: Lua) { l.capped = false }
 pub fn Lua.to_bytes(l: Lua) -> Vec<u8> {
     let out = std.buf.new<u8>()
     l.pack(mut out)
-    out.view_of().to_vec()
+    Vec { items: move out }
 }
 pub fn Lua.from_bytes(data: [u8]) -> Option<Lua> {
     try {
