@@ -378,3 +378,21 @@ test "dropping a large brush under pressure still permits rollback" {
         let _ = q.run("assert(kept:area()>0); cached:load(pile{{'yellow ochre',1}},1); cached:touch(500,500)")?
     }
 }
+
+test "extreme outline samples and Lua point copies respect their budgets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("outline-budget")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; o=outline{{20,30},{60,40},{20,50},open=true}; len=o:length()")?
+        let log = q.program("test")
+        for src in ["outline{{0,0},{1000000000,1},open=true}", "o:offset(1e9)"] {
+            let why = refusal(mut q, "marker=1; pcall(function() $src end)")
+            assert why.contains("outline needs too much memory") && q.program("test") == log
+        }
+        let _ = q.run("assert(marker==7 and len==o:length()); p=outline{{0,0},{16000,1},open=true}")?
+        q.l.limits.max_bytes = q.l.used() + MIB
+        assert refusal(mut q, "marker=3; pcall(function() pts=p:path() end)").contains("memory")
+        let _ = q.run("assert(marker==7 and pts==nil and #o:path()>1)")?
+    }
+}

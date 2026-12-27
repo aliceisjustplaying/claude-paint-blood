@@ -219,7 +219,7 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
         }
         26 => {
             let line = s.held.world(id)?.line(points(l, l.arg(1))?)
-            let v = pts_table(mut l, line)
+            let v = pts_table(mut l, line)?
             l.ret(v)
         }
         27 => {
