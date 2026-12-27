@@ -21,5 +21,13 @@ behind one another, and where gaps interrupt the rhythm. Simply
 jittering the angles of the same small fork leaves the underlying
 mechanical pattern intact.
 
+Paint wood and foliage in the same light as the rest of the picture, not
+as flat dark lines over a backdrop. Even slender trunks and boughs turn
+from shadow to a lit side, and a tree rarely shows its whole skeleton at
+once: in leaf, layered clusters sit in front of limbs as well as behind
+them so branches disappear and re-emerge; bare or dead, limbs still
+interrupt one another, drop into shadow, and soften at the outer twigs
+rather than printing every fork at equal contrast.
+
 In a group of trees or a wood, let overlapping forms and shifting
 intervals suggest depth continuing beyond the individual trees you draw.
