@@ -248,6 +248,15 @@ pub fn Lua.unpin(mut l: Lua, v: Value) { if l.pins.find_index({ p => value_same(
 /// The `User` values the last `gc` reached.
 pub fn Lua.live_users(l: Lua) -> [Value] from { l } { l.live }
 pub fn Lua.used(l: Lua) -> u64 { (l.used + l.ss.made).to_u64() }
+/// A snapshot also duplicates vacant arena slots and uncollected string bytes.
+pub fn Lua.copy_bytes(l: Lua) -> u64 {
+    let n = l.used() + l.ss.dead + l.buf.len() + l.fbuf.len()
+    n += l.free_tabs.len() * (std.mem.size_of<Table>() + 4)
+    n += l.free_fns.len() * (std.mem.size_of<Closure>() + 4)
+    n += l.ss.free.len() * (std.mem.size_of<StrObj>() + 4)
+    n += l.free_ups.len() * (std.mem.size_of<UpVal>() + 4)
+    n + l.protos.len() * std.mem.size_of<Proto>() + l.code.len() * 3
+}
 /// Whether the last failure was the memory limit; cleared by `clear_capped`.
 pub fn Lua.capped(l: Lua) -> bool { l.capped }
 pub fn Lua.clear_capped(mut l: Lua) { l.capped = false }

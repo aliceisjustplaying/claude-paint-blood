@@ -88,6 +88,7 @@ fn Studio.worlds(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks,
         }
     } else if n < 80 { s.view_reading(mut l, n)? }
     else {
+        s.mask_room(mut l, 2)?
         let m = if n < 100 { s.view_mask(mut l, n)? } else { s.depth_mask(mut l, n)? }
         let v = s.give_mask(mut l, move m)
         l.ret(v)
@@ -199,6 +200,7 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
                 }
             } else { ws = Vec.filled(65, only_f32(wv)?) }
             let shape = s.held.world(id)?.ribbon(pts, { t => ws[paint.umin((paint.fclamp(t, 0.0, 1.0) * 64.0).round().to_u64(), 64)] })
+            s.mask_room(mut l, 2)?
             let m = paint.Mask.from_shape(s.frame()?, move shape)
             let v = s.give_mask(mut l, move m)
             l.ret(v)
@@ -213,14 +215,17 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
             let step = list_arg(l, 2)?
             let k = arg_whole(l, 3, "usize")?
             if start.len() < 2 || step.len() < 2 { fail bad("recede({X, Z}, {dX, dZ}, n)") }
-            let t = l.table(0, 0)
+            l.can_use(k.saturating_mul(std.mem.size_of<lua.Value>()))?
+            let stride = std.mem.size_of<paint.Spot>() + 2 * std.mem.size_of<Slot<paint.Spot>>() + std.mem.size_of<lua.Value>()
+            s.allocate(mut l, k * stride, "a row of world positions")?
+            let t = l.table(k, 0)
             let all = s.held.world(id)?.recede(paint.pt(start[0], start[1]), paint.pt(step[0], step[1]), k)
             for i in 0..all.len() { let v = s.give_spot(mut l, all[i]); l.set_int(t, i.to_i64() + 1, v) }
             l.ret(t)
         }
         28 => {
             let f = s.frame()?
-            s.make_room(mut l, f.w * f.h * 40)
+            s.allocate(mut l, f.w * f.h * 40, "a view")?
             let w = s.held.world(id)?.to_owned()
             let v = s.held.views.give(mut l, VIEW, (move w).view(f))
             if v is .User { id: made, .. } { s.p.view = made }

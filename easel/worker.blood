@@ -113,6 +113,7 @@ pub fn Worker.open(h: House, name: str, like: Option<(paint.Palette, u64, bool, 
         frames_on: like is .None && name != "scratch" && !name.ends_with("-scratch") && !name.starts_with("sketch")
         written: .None, replayed: 0, identity: Identity.new(h, "", 0)?, saved_done: 0, saved_at: std.perf.now_ns(), scratch: [], later: []
     }
+    w.q.s.worker_bytes = h.worker_bytes
     w.q.s.ground_cache = h.ground_cache()
     // Finishing is for the studio's scripts, after the painter is done.
     if h.painter && h.serving { w.q.hide(["varnish", "cracks", "relief"]) }

@@ -19,7 +19,8 @@ fn Studio.sample(mut s: Studio, mut l: lua.Lua, f: lua.Value, b: [f32; 4], angle
     let nx = paint.umax(((b[2] - b[0]) / FIELD_STEP).ceil().to_u64() + 1, 2)
     let ny = paint.umax(((b[3] - b[1]) / FIELD_STEP).ceil().to_u64() + 1, 2)
     let n: u64 = if angle { 2 } else { 1 }
-    let g = paint.FieldGrid { x0: b[0], y0: b[1], step: FIELD_STEP, nx, ny, n, v: Vec.with_capacity(nx * ny * n) }
+    s.require_room(nx * ny * (n + 1) * 4, "a sampled field")?
+    let g = paint.FieldGrid { x0: b[0], y0: b[1], step: FIELD_STEP, nx, ny, n, v: if angle { Vec.with_capacity(nx * ny * n) } else { [] } }
     s.in_callback += 1
     let r: Result<(), lua.LuaError> = try s.fill_grid(mut l, f, b, angle, what, mut g)
     s.in_callback -= 1

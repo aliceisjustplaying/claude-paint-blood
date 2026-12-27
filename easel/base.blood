@@ -71,7 +71,11 @@ fn Studio.base(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, 
         }
         6 | 7 | 8 => { let _ = s.work_out(mut l, .Call(id))? }
         9 => {
-            let v = paint.uneven(arg_whole(l, 0, "usize")?, arg_f32(l, 1)?, arg_f32(l, 2)?, opt_f32(l, 3)? ?? 0.6, opt_f32(l, 4)? ?? 0.3, (if l.arg(5) is .Nil { 1 } else { arg_whole(l, 5, "u32")? }).to_u32())
+            let n = arg_whole(l, 0, "usize")?
+            let table = n.saturating_mul(std.mem.size_of<lua.Value>())
+            l.can_use(table)?
+            s.require_room(table + n * 8, "uneven samples")?
+            let v = paint.uneven(n, arg_f32(l, 1)?, arg_f32(l, 2)?, opt_f32(l, 3)? ?? 0.6, opt_f32(l, 4)? ?? 0.3, (if l.arg(5) is .Nil { 1 } else { arg_whole(l, 5, "u32")? }).to_u32())
             ret_f32s(mut l, v)
         }
         10 => {

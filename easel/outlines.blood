@@ -55,6 +55,7 @@ fn Studio.outlines(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Task
     }
     let id = self_id(l, OUTLINE)?
     if n < 30 {
+        s.mask_room(mut l, 2)?
         let m = s.outline_mask(l, id, n)?
         let v = s.give_mask(mut l, move m)
         l.ret(v)

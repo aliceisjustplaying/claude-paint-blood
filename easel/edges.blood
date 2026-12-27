@@ -27,7 +27,7 @@ fn Studio.lose(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.F
     if !(o is .Nil) { check_keys(l, o, ["pile", "where", "tool", "reach", "load", "pressure", "angle", "every", "seed"], "lose")? }
     s.need_canvas()?
     let tv = field(l, o, "tool")
-    let tool = if tv is .Nil { paint.Tool.filbert(4.0) } else { s.tool_of(l, tv)? }
+    let tool = if tv is .Nil { paint.Tool.filbert(4.0) } else { s.tool_of(mut l, tv)? }
     tool.validate()?
     let w = tool.width
     let seed = s.seed_of(l, o)?

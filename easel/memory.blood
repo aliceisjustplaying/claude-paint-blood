@@ -1,0 +1,85 @@
+/// One process holds the painting, scratch, the undo state and every Lua copy.
+namespace easel
+
+const MIB: u64 = 1024 * 1024
+
+/// The host may be much bigger than the worker's cgroup. A limit can be set
+/// on an ancestor even if this group's memory.max says "max".
+fn linux_memory() -> u64 needs { std.sys.Fs } {
+    let n = std.u64.MAX
+    for line in (read_file_text("/proc/meminfo") ?? "").lines() {
+        if line.starts_with("MemTotal:") {
+            for field in line.split(" ") {
+                let kb = std.num.parse_u64(field) ?? 0
+                if kb > 0 && kb <= std.u64.MAX / 1024 { n = kb * 1024; break }
+            }
+        }
+    }
+    let path = "/"
+    for line in (read_file_text("/proc/self/cgroup") ?? "").lines() {
+        if line.starts_with("0::/") { path = line[3..].clone() }
+    }
+    loop {
+        let v = read_file_text("/sys/fs/cgroup$path/memory.max") ?? ""
+        n = paint.umin(n, std.num.parse_u64(v.trim()) ?? std.u64.MAX)
+        if path == "/" { break }
+        path = folder_of(path)
+    }
+    let v1 = read_file_text("/sys/fs/cgroup/memory/memory.limit_in_bytes") ?? ""
+    paint.umin(n, std.num.parse_u64(v1.trim()) ?? std.u64.MAX)
+}
+
+fn memory_setting(total: u64, setting: Option<str>) -> u64 fails { Trouble } {
+    let n = if total == std.u64.MAX { 8192 * MIB } else { total / 4 * 3 }
+    if setting is .Some(value) {
+        let mb = std.num.parse_u64(value) ?? 0
+        if mb < 64 || mb > std.u64.MAX / MIB { fail trouble("EASEL_MEMORY_MIB must be a whole number of MiB, at least 64") }
+        n = paint.umin(n, mb * MIB)
+    }
+    if n < 64 * MIB { fail trouble("too little memory to start the easel worker") }
+    n
+}
+
+fn worker_budget() -> u64 needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let total = if std.os.linux() { linux_memory() } else { std.u64.MAX }
+    memory_setting(total, set_var("EASEL_MEMORY_MIB"))?
+}
+
+/// Leave a quarter for collection, unwinding, the canvas snapshot and writing
+/// the log. RSS includes the other session and any in-flight native allocations.
+fn Studio.room(s: Studio) -> u64 {
+    if s.worker_bytes == 0 { return std.u64.MAX }
+    (s.worker_bytes - s.worker_bytes / 4).saturating_sub(std.perf.rss_bytes() ?? 0)
+}
+fn Studio.fits(mut s: Studio, bytes: u64) -> bool {
+    if bytes <= s.room() { return true }
+    // Drop regenerable data and return idle allocator pages before refusing.
+    s.optics = []
+    let _ = std.mem.trim_heap()
+    bytes <= s.room()
+}
+fn Studio.memory_error(s: Studio, what: str) -> str {
+    "the easel needs more memory for $what than the ${s.worker_bytes / MIB} MiB worker can spare. Try a smaller operation or keep fewer objects. Nothing this chunk did was kept."
+}
+fn Studio.refuse(mut s: Studio, why: str) -> lua.LuaError {
+    if s.refusal == "" { s.refusal = why.clone() }
+    stopped(s.refusal)
+}
+fn Studio.require_room(mut s: Studio, bytes: u64, what: str) fails { lua.LuaError } {
+    if s.refusal != "" { fail stopped(s.refusal) }
+    if !s.fits(bytes) { fail s.refuse(s.memory_error(what)) }
+}
+
+/// A growing string can coexist with both old and new storage as it is interned.
+/// Tighten the Lua ceiling only for this chunk. It never goes into a checkpoint.
+fn Studio.bound_lua(s: Studio, mut l: lua.Lua) {
+    if s.worker_bytes > 0 { l.limits.max_bytes = paint.umin(l.limits.max_bytes, l.used() + s.room() / 4) }
+}
+fn Session.undo_bytes(q: Session) -> u64 {
+    let n = q.l.copy_bytes()
+    let tools = q.s.p.tools
+    n += tools.brushes.at.len() * std.mem.size_of<Slot<paint.Held>>()
+    for b in tools.brushes.at { n += b.v.bristles.len() * std.mem.size_of<paint.Bristle>() }
+    n += tools.knives.at.len() * std.mem.size_of<Slot<paint.Knife>>()
+    n + tools.rags.at.len() * std.mem.size_of<Slot<paint.Rag>>()
+}

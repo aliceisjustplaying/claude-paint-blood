@@ -11,7 +11,7 @@ fn Studio.stipple(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, o: lua.Value
 /// The same, where `mask` is what depth leaves of `whole`, and paint may not leave `limit0`.
 fn Studio.stipple_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: paint.Mask, move limit0: Option<paint.Mask>, o: lua.Value) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     let tv = field(l, o, "tool")
-    let tool = if tv is .Nil { paint.Tool.stippler(num_or(l, o, "width", 2.0)?) } else { s.tool_of(l, tv)? }
+    let tool = if tv is .Nil { paint.Tool.stippler(num_or(l, o, "width", 2.0)?) } else { s.tool_of(mut l, tv)? }
     let (b, bounds) = support(mask, tool.width * 2.0 + 4.0)
     let pile = s.pass_pile(field(l, o, "pile"), "stipple")?
     let tubes = s.tubes.clone()

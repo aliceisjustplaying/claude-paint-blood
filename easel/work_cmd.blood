@@ -220,7 +220,7 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
         if hand == "glaze" { h.film = .Some(paint.Style.GLAZE_FILM) } else if hand == "scumble" { h.film = .Some(paint.Style.SCUMBLE_FILM) }
     }
     let tv = field(l, o, "tool")
-    if !(tv is .Nil) { h.tool = s.tool_of(l, tv)? }
+    if !(tv is .Nil) { h.tool = s.tool_of(mut l, tv)? }
     let longest = paint.fmax(h.length[1], h.length[0])
     if pair(l, o, "length")? is .Some(p) { h.length = [p.0, p.1] }
     let (b, bounds) = support(mask, paint.fmax(h.length[1], longest) + h.tool.width * 2.0)
@@ -262,7 +262,7 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
     let sv = field(l, o, "scale_at")
     if !(sv is .Nil) { h.scale_at = .Some(s.scalar_field(mut l, sv, b, "scale_at")?) }
     let cv = field(l, o, "cut_in")
-    if !(cv is .Nil) { h.cut_in = .Some(s.tool_of(l, cv)?) }
+    if !(cv is .Nil) { h.cut_in = .Some(s.tool_of(mut l, cv)?) }
     if pair(l, o, "pressure")? is .Some(p) { h.pressure = [p.0, p.1] }
     if orient_of(l, field(l, o, "orient"))? is .Some(a) { h.orient = a }
     if dips_of(l, o, h.dip_every, h.load, h.wipe)? is .Some(d) { h.set_dips(d.0, d.1, d.2) }

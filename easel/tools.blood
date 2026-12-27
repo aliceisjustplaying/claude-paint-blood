@@ -27,7 +27,8 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
     if n == 0 {
         let w = opt_f32(l, 1)?
         let a = l.arg(0)
-        let t = if a is .Str(_) && w is .Some(v) { tool_named(l.text_of(a), v)? } else { s.tool_of(l, a)? }
+        let t = if a is .Str(_) && w is .Some(v) { tool_named(l.text_of(a), v)? } else { s.read_tool(l, a)? }
+        s.brush_room(mut l, t)?
         let seed = s.auto_seed()
         let v = s.p.tools.brushes.give(mut l, BRUSH, paint.Held.new(t, seed))
         l.ret(v)
@@ -385,7 +386,17 @@ fn words_of(s: str) -> Vec<str> {
     out
 }
 /// A tool as painters name one: a brush, "filbert 8", or a table.
-pub fn Studio.tool_of(s: Studio, l: lua.Lua, v: lua.Value) -> paint.Tool fails { lua.LuaError } {
+pub fn Studio.tool_of(mut s: Studio, mut l: lua.Lua, v: lua.Value) -> paint.Tool fails { lua.LuaError } {
+    let t = s.read_tool(l, v)?
+    s.brush_room(mut l, t)?
+    t
+}
+fn Studio.brush_room(mut s: Studio, mut l: lua.Lua, t: paint.Tool) fails { lua.LuaError } {
+    let bytes = t.bristles.saturating_mul(std.mem.size_of<paint.Bristle>())
+    if bytes > 2048 * MIB { fail s.refuse("one brush would take over 2 GiB of memory. Use fewer bristles. Nothing this chunk did was kept.") }
+    s.allocate(mut l, bytes, "brush bristles")?
+}
+fn Studio.read_tool(s: Studio, l: lua.Lua, v: lua.Value) -> paint.Tool fails { lua.LuaError } {
     match v {
         .User { kind, id } => {
             if kind != BRUSH { fail plain("userdata is not expected type") }

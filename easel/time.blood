@@ -35,6 +35,9 @@ pub fn Studio.verb_begin(mut s: Studio, kind: Verb) needs { std.tasks.Tasks, std
     if kind is .Query | .Wait { s.flush(true)? }
     if kind is .Marks | .Pass {
         s.check_mark_limit()?
+        if !s.dry && s.has_canvas && s.canvas.wet.lat.is_empty() {
+            s.require_room(s.canvas.px.len() * std.mem.size_of<paint.Latent>(), "the first layer of wet paint")?
+        }
         if !s.dry && s.has_canvas && s.canvas.sheet is .Some(_) {
             fail bad("a sheet of paper lies on the picture: only pastel, the finger, a dry brush (b:dust), a puff (blow), a tap (tap), the eraser and fixative are modeled with one down; lift it first (lift_sheet())")
         }

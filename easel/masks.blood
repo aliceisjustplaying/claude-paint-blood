@@ -77,9 +77,14 @@ fn MaskBox.pack(mut b: MaskBox) {
     b.store = .Packed { blocks, pixels }
 }
 
+/// A transform can have its inputs and its dense result resident together.
+fn Studio.mask_room(mut s: Studio, mut l: lua.Lua, planes: u64) fails { lua.LuaError } {
+    let bytes = s.canvas.px.len() * 4
+    s.make_room(mut l, bytes)
+    s.require_room(planes * bytes, "a mask")?
+}
 /// Gives a mask to Lua: `l.ret(s.give_mask(mut l, m))`.
 pub fn Studio.give_mask(mut s: Studio, mut l: lua.Lua, move m: paint.Mask) -> lua.Value {
-    s.make_room(mut l, m.data.len() * 4)
     let v = s.held.masks.give(mut l, MASK, MaskBox.new(move m))
     s.cool_masks(HOT_BYTES)
     v
@@ -165,7 +170,8 @@ pub const WORLEY_METHODS: [Native; 1] = [Native { name: "at", id: MASKS + 70 }]
 fn Studio.masks(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     match n {
         1 => {
-            let v = s.held.noises.give(mut l, NOISE, noise_of(l, opt_table(l, 0)?)?)
+            let noise = s.noise_of(mut l, opt_table(l, 0)?)?
+            let v = s.held.noises.give(mut l, NOISE, move noise)
             l.ret(v)
         }
         2 => {
@@ -188,6 +194,7 @@ fn Studio.masks(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
             l.ret(.Num(a))
         }
         _ => {
+            s.mask_room(mut l, if n < 20 { 1 } else { 3 })?
             let m = if n < 20 { s.shape_mask(mut l, n)? } else { s.changed_mask(mut l, n)? }
             let v = s.give_mask(mut l, move m)
             l.ret(v)
@@ -381,7 +388,7 @@ pub fn Studio.curve_of(mut s: Studio, mut l: lua.Lua, v: lua.Value, w: f32) -> V
     out
 }
 @overflow(wrap)
-fn noise_of(l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource fails { lua.LuaError } {
+fn Studio.noise_of(mut s: Studio, mut l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource fails { lua.LuaError } {
     let .Some(o) = t else { return .Fbm { n: paint.Fbm.new(1, 4, 200.0) } }
     check_keys(l, o, ["seed", "octaves", "period", "persistence", "kind", "warp", "stretch"], "noise")?
     let seed = (opt_whole(l, o, "seed", "u32")? ?? 1).to_u32()
@@ -407,6 +414,9 @@ fn noise_of(l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource fails { lua.L
         if keep is .Some(p) { n.set_persistence(p) }
         return .Fbm { n, warp, stretch }
     }
+    let bytes = octaves.saturating_mul(std.mem.size_of<paint.Perlin>())
+    if bytes > 2048 * MIB { fail s.refuse("the noise tables would take over 2 GiB of memory. Use fewer octaves. Nothing this chunk did was kept.") }
+    s.allocate(mut l, bytes, "noise octaves")?
     let n = paint.Octaves.new(seed, octaves, period, if kind == "ridged" { .Ridged } else if kind == "billow" { .Billow } else { .Plain })
     if keep is .Some(p) { n.persistence = p.to_f32() }
     .Octaves { n, warp, stretch }
@@ -416,6 +426,7 @@ fn Studio.mask_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) fails { lua.LuaErro
     let (name, meta) = match op { .Add => ("mask + mask", "__add"), .Mul => ("mask * mask", "__mul"), .Sub => ("mask - mask", "__sub"), .Unm => ("-mask", "__unm"), _ => { l.decline(); return } }
     left_is(l, MASK, meta)?
     s.forbid_in_callback(name)?
+    s.mask_room(mut l, 3)?
     let a = s.mask_of(l.arg(0))?
     let m = if op is .Unm { a.invert() } else {
         let b = s.mask_of(l.arg(1))?

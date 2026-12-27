@@ -18,6 +18,8 @@ pub struct House {
     pub exe: str
     /// This process runs a session a painter talks to.
     pub serving: bool
+    /// Process budget shared by the painting and its scratch sessions.
+    pub worker_bytes: u64 = 0
 }
 
 /// Reads the setting beside the program (`studio`: "developer" or "painter <box>").

@@ -95,6 +95,7 @@ fn Studio.pencils(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks
         }
         4 => {
             s.need_canvas_call()?
+            s.mask_room(mut l, 2)?
             let v = s.give_mask(mut l, s.canvas.drawing_guide())
             l.ret(v)
         }

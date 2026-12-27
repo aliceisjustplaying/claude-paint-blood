@@ -11,6 +11,9 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
     let mm = check_range(mm0, 50.0, 5000.0, "canvas: size is the canvas width in mm, 50 to 5000")?
     let .Some(aspect0) = num(l, o, "aspect")? else { fail bad("canvas: aspect= (width / height)\n$CANVAS_HELP") }
     let aspect = check_range(aspect0, 0.2, 5.0, "canvas: aspect is width / height, between 0.2 and 5")?
+    let (frame, _) = paint.canvas_layout_fit(s.width, aspect, s.long_edge, .None)
+    // The base channels take 100 bytes per pixel. Ground preparation also needs scratch.
+    s.require_room(frame.w * frame.h * 160, "the canvas and ground")?
     let seed = opt_whole(l, o, "seed", "u64")? ?? 1
     let sty = s.style.clone()
     sty.name = "oil"

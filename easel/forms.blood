@@ -155,6 +155,7 @@ fn SampleTable.fill(q: SampleTable, mut l: lua.Lua, s: paint.Sample, z: f32) fai
 
 fn Studio.forms(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     if n >= 60 {
+        s.mask_room(mut l, 2)?
         let m = s.form_mask(mut l, n)?
         let v = s.give_mask(mut l, move m)
         l.ret(v)
@@ -242,6 +243,7 @@ fn Studio.terrain(mut s: Studio, mut l: lua.Lua) -> paint.Relief needs { std.tas
     let nx = ((area[2] - area[0]) / step).ceil().to_u64().saturating_add(1)
     let ny = ((area[3] - area[1]) / step).ceil().to_u64().saturating_add(1)
     if nx.saturating_mul(ny) > 4001 * 4001 { fail bad("terrain: at most 4001 x 4001 samples (a larger step or a smaller area)") }
+    s.allocate(mut l, nx * ny * 4, "terrain heights")?
     let z: Vec<f32> = Vec.with_capacity(nx * ny)
     for j in 0..ny {
         for i in 0..nx {
@@ -258,7 +260,7 @@ fn Studio.form_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } 
         if k is .Int(_) { continue }
         if !(k is .Str(_)) || l.text_of(k) != "light" { fail bad("form{}: a list of {solid, dist=} entries and light={...}") }
     }
-    s.make_room(mut l, f.w * f.h * 28)
+    s.allocate(mut l, f.w * f.h * 28, "a form")?
     let form = paint.Form.new(f)
     let i: i64 = 1
     while !(l.get_int(o, i) is .Nil) {

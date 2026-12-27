@@ -49,6 +49,7 @@ pub fn Studio.answer(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) needs { std.ta
         .Name => if l.arg(0) is .User { kind, .. } { let v = l.str(KINDS[kind.to_u64()]); l.ret(v) } else { l.decline() }
         .Tick(line) => {
             s.check_tick()?
+            s.require_room(1, "the running script")?
             if s.live { s.report_line(line) }
         }
     }
@@ -57,7 +58,11 @@ pub fn Studio.answer(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) needs { std.ta
 
 fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     s.native_calls += 1
-    if (s.native_calls & 255) == 0 { s.check_deadline()? }
+    if (s.native_calls & 255) == 0 {
+        s.check_deadline()?
+        s.require_room(1, "the running script")?
+        s.bound_lua(mut l)
+    }
     try {
         match id >> 8 {
             0 => s.base(mut l, id)?
@@ -133,31 +138,42 @@ fn Studio.work_out(s: Studio, mut l: lua.Lua, ask: lua.Ask) -> bool fails { lua.
     }
     true
 }
+/// The joined result and the individual bands coexist. Each band also needs
+/// its own interpreter and a little space to run. One band means run in place.
+fn callback_bands(room: u64, copy: u64, n: u64, threads: u64) -> (u64, u64) {
+    let free = room.saturating_sub(n.saturating_mul(2 * std.mem.size_of<f32>()))
+    let width = paint.umin(threads, free / (copy + MIB))
+    if width < 2 { return (1, 0) }
+    (width, (free / width - copy) / 4)
+}
 /// Calls `f` `n` times, with the first `count` of what `args` gives, on every thread at once. None if a call may change
 /// anything, fails or gives no number: nothing has happened then, and they are to be made in order.
 fn Studio.call_apart(s: Studio, l: lua.Lua, f: lua.Value, n: u64, count: u64, args: u64 -> [lua.Value; 2] from {}) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
-    let width = std.tasks.Tasks.width()
-    if width < 2 || n < 4096 { return .None }
+    let threads = std.tasks.Tasks.width()
+    if threads < 2 || n < 4096 { return .None }
+    let (width, growth) = callback_bands(s.room(), l.copy_bytes(), n, threads)
+    if width < 2 { return .None }
     let out: Vec<f32> = Vec.with_capacity(n)
     let failed = std.sync.Atomic.new<bool>(false)
     scope {
         let bands = Vec.new_linear()
-        for k in 0..width { bands.push_linear(fork { call_band(s, l, f, n * k / width, n * (k + 1) / width, count, args, failed) }) }
+        for k in 0..width { bands.push_linear(fork { call_band(s, l, f, n * k / width, n * (k + 1) / width, count, args, failed, growth) }) }
         bands.drain_with({ move t => out.append_copy(std.tasks.Task.join_ok(move t)) })
     }
     if out.len() == n { .Some(move out) } else { .None }
 }
 /// One thread's share of the calls; none if one failed here or, by `failed`, on another thread. A call may loop until an
 /// earlier one has set something, so the others must stop too.
-fn call_band(s: Studio, l: lua.Lua, f: lua.Value, from: u64, to: u64, count: u64, args: u64 -> [lua.Value; 2] from {}, failed: std.sync.Atomic<bool>) -> Vec<f32> {
+fn call_band(s: Studio, l: lua.Lua, f: lua.Value, from: u64, to: u64, count: u64, args: u64 -> [lua.Value; 2] from {}, failed: std.sync.Atomic<bool>, growth: u64) -> Vec<f32> {
     let k = l.apart()
+    k.limits.max_bytes = paint.umin(k.limits.max_bytes, k.used() + growth)
     let out: Vec<f32> = Vec.with_capacity(to - from)
     for i in from..to {
         let a = args(i)
         let v: Result<lua.Value, lua.LuaError> = try k.call(f, a[0..count]) { q, ask => try { if (ask is .Tick(_) && failed.load(.Relaxed)) || !s.work_out(mut q, ask)? { fail bad("not in a call apart") } } }
         match v { .Ok(.Num(x)) => out.push(x.to_f32()), .Ok(.Int(x)) => out.push(x.to_f64().to_f32()), _ => { failed.store(true, .Relaxed); return [] } }
     }
-    if k.serial == l.serial { out } else { [] }
+    if k.serial == l.serial && !k.capped() { out } else { [] }
 }
 
 /// The command a kind of thing runs for a method's name.

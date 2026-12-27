@@ -54,3 +54,66 @@ test "print refuses one huge value or many small ones without committing partial
         assert ran.out == "7\tok\n"
     }
 }
+
+test "native collection keeps a reachable brush across collection and rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("local b=brush('flat',8); getb=function() return b end")?
+        q.s.fresh_bytes = HOT_BYTES - 1
+        let _ = q.run("local a=brush('flat',9); assert(getb().width==8 and a.width==9)")?
+        assert q.s.fresh_bytes < HOT_BYTES / 2 && q.s.p.tools.brushes.at.len() == 1
+        q.s.fresh_bytes = HOT_BYTES - 1
+        let attempt: Result<Ran, Trouble> = try q.run("getb=nil; brush('round',11); error('undo')")
+        assert attempt is .Err(_)
+        let _ = q.run("assert(getb().width==8)")?
+        assert q.s.p.tools.brushes.at.len() == 1
+    }
+}
+
+test "the configured worker budget respects smaller machines and rejects malformed sizes" {
+    assert memory_setting(16 * 1024 * MIB, .None)? == 12 * 1024 * MIB
+    assert memory_setting(512 * MIB, .Some("900"))? == 384 * MIB
+    assert memory_setting(512 * MIB, .Some("256"))? == 256 * MIB
+    for v in ["0", "7", "-1", "18446744073709551615", "12 GB"] {
+        let r: Result<u64, Trouble> = try memory_setting(512 * MIB, .Some(v.clone()))
+        assert r is .Err(_)
+    }
+}
+test "parallel callback copies and both output buffers share the available bytes" {
+    assert callback_bands(64 * MIB, 16 * MIB, MIB, 8).0 == 3
+    assert callback_bands(40 * MIB, 16 * MIB, MIB, 8).0 == 1
+    assert callback_bands(128 * MIB, 1 * MIB, MIB, 4).0 == 4
+    assert callback_bands(MIB, MIB, std.u64.MAX, 8).0 == 1
+}
+test "oversized native requests inside pcall still undo the chunk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("marker=3; w=world{horizon=300}")?
+        let before = q.log.len()
+        for src in ["uneven(1e18,0,1)", "brush{width=3,bristles=1e18}", "w:recede({0,1},{0,1},1e18)", "noise{kind='plain',octaves=1e18}"] {
+            let r: Result<Ran, Trouble> = try q.run("marker=7; pcall(function() $src end)")
+            assert r is .Err(e) && e.msg.contains("memory")
+            assert q.log.len() == before && !q.stale
+        }
+        let _ = q.run("assert(marker==3 and #uneven(5,0,1)==5)")?
+    }
+}
+
+test "a budget refusal after painting puts back pixels, tools, globals and the log" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("brush-undo")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=31; b=brush('flat',10); b:load(pile{{'yellow ochre',1}},1); start=b:fullness()")?
+        let before = keep.bytes(q.s.canvas)
+        let log = q.program("test")
+        let ceiling = q.l.limits.max_bytes
+        q.s.worker_bytes = ((std.perf.rss_bytes() ?? 0) + 64 * MIB) * 4 / 3
+        let why = refusal(mut q, "marker=0; b:touch(310,420); pcall(brush,{width=3,bristles=1000000})")
+        assert why.contains("brush bristles") && !q.stale
+        assert before == keep.bytes(q.s.canvas) && log == q.program("test")
+        assert q.l.limits.max_bytes == ceiling
+        let _ = q.run("assert(marker==31 and b:fullness()==start); b:touch(310,420)")?
+        assert before != keep.bytes(q.s.canvas) && q.l.limits.max_bytes == ceiling
+    }
+}

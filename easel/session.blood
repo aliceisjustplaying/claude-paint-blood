@@ -76,6 +76,8 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     if src.trim() == "" { fail trouble("empty chunk") }
     q.wake() catch { Trouble { msg } => fail trouble("the canvas couldn't be brought back: $msg") }
     let had_canvas = q.s.has_canvas
+    let undo = if q.replay || q.s.worker_bytes == 0 { 0 } else { q.undo_bytes() }
+    if !q.s.fits(undo + src.len() * 4) { fail trouble(q.s.memory_error("the script and its undo state")) }
     // What a failure puts back. A replay that fails is over.
     let before: Vec<(Before, lua.Lua)> = if q.replay { [] } else { [(q.s.before(mut q.l), q.l.clone())] }
     let n = q.chunks_before + q.log.len() + 1
@@ -87,14 +89,26 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     q.s.deadline = if q.replay { 0 } else { from + q.limit_min * 60_000_000_000 }
     if q.s.live && had_canvas { q.s.rollback = .Armed }
     q.l.clear_capped()
+    let ceiling = q.l.limits.max_bytes
+    q.s.bound_lua(mut q.l)
     let r: Result<Vec<Global>, Trouble> = try {
         let g = q.run_inside(src, n)?
         // Even if the script caught it.
-        if q.l.used() > q.l.limits.max_bytes { q.l.gc() }
-        if q.l.capped() || q.l.used() > q.l.limits.max_bytes { fail trouble("the chunk asked for more memory than a painting may hold (2 GiB), so nothing it did was kept") }
+        q.l.gc()
+        if q.l.capped() || q.l.used() > q.l.limits.max_bytes {
+            let size = if ceiling == 2147483648 { "2 GiB" } else { "${ceiling / MIB} MiB" }
+            fail trouble("the chunk asked for more memory than a painting may hold ($size), so nothing it did was kept")
+        }
+        // Releasing this snapshot must leave room to take the next one.
+        if q.s.worker_bytes > 0 {
+            let extra = if q.replay { 0 } else { q.undo_bytes().saturating_sub(undo) }
+            if !q.s.fits(extra + 1) { fail trouble(q.s.memory_error("the painting and its undo state")) }
+        }
         if q.s.deadline > 0 && std.perf.now_ns() > q.s.deadline { fail trouble("the chunk ran longer than ${q.s.limit_min} minutes and was stopped; nothing it did was kept") }
         g
     }
+    if q.l.limits.max_bytes < ceiling && q.l.capped() { r = .Err(trouble(q.s.memory_error("Lua values"))) }
+    q.l.limits.max_bytes = ceiling
     q.s.deadline = 0
     let secs = elapsed(from)
     q.s.finish_feedback()
@@ -114,8 +128,8 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
         fail trouble("$out$why")
     }
     if std.mem.replace(mut q.s.rollback, Rollback.Idle) is .Saved(snap) { remove_quiet(snap.path) }
-    if r is .Ok(g) { q.globals = g.clone() }
-    q.collect()
+    if move r is .Ok(g) { q.globals = move g }
+    q.s.sweep(q.l.live_users(), 0)
     q.log.push(Chunk { src, mark_effects: q.s.mark_effects + if !had_canvas && q.s.has_canvas { 1 } else { 0 } })
     Ran { out: std.mem.take(mut q.s.out), secs }
 }
@@ -141,6 +155,7 @@ pub fn Session.rest(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys
     q.resting = .Some(CanvasSnapshot.take(q.s.canvas, q.s.aside)?)
     q.s.canvas = no_canvas_yet()
     q.s.optics = []
+    let _ = std.mem.trim_heap()
 }
 pub fn Session.wake(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let was = std.mem.replace(mut q.resting, Option<CanvasSnapshot>.None)

@@ -65,7 +65,7 @@ fn take_session(h: House, mut args: Vec<str>) -> Option<str> needs { std.sys.Env
     name
 }
 
-fn dispatch() needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys } fails { Trouble } {
+fn dispatch() needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, LimitSys } fails { Trouble } {
     let h = House.load()?
     let args = std.os.args()
     let who = take_session(h, mut args)?
@@ -89,7 +89,7 @@ fn dispatch() needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.FsSys,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, LimitSys } {
         try { dispatch()? } catch { Trouble { msg } => { log_line(msg); return 1 } }
     }
     0

@@ -321,10 +321,14 @@ fn request_head(req: [u8]) -> Vec<str> {
 // ---- the worker's side
 
 /// `easel session <name>`: the process that paints. It reads requests on its standard input until that closes.
-pub fn work(h0: House, name: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys } fails { Trouble } {
+pub fn work(h0: House, name: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys, LimitSys } fails { Trouble } {
     let h = h0.clone()
     h.serving = true
-    let r: Result<Worker, Trouble> = try Worker.open(h, name, .None)
+    let r: Result<Worker, Trouble> = try {
+        h.worker_bytes = limit_worker(worker_budget()?)?
+        log_line("session memory limit: ${h.worker_bytes / MIB} MiB including scratch and recovery")
+        Worker.open(h, name, .None)?
+    }
     match move r {
         .Err(e) => { send_reply(false, "${e.msg}\n"); return }
         .Ok(w) => {

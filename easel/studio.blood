@@ -136,6 +136,8 @@ pub struct Studio {
     pub long_edge: bool
     /// A painter is at the easel: not a replay.
     pub live: bool
+    /// Zero outside a supervised session.
+    pub worker_bytes: u64 = 0
     pub tubes: paint.Palette
     /// How this studio paints when a pass doesn't say: `s.style.body()`, `s.style.mix_jitter`.
     pub style: paint.Style
@@ -320,14 +322,20 @@ pub fn Studio.sweep(mut s: Studio, live: [lua.Value], since: u32) {
     s.held.outlines.sweep(ids, since)
 }
 
-/// Call before making something of this many bytes: lets go of what is out of reach once much has been made.
+/// Only collect at a boundary where no native arena indices are held.
 pub fn Studio.make_room(mut s: Studio, mut l: lua.Lua, bytes: u64) {
-    s.fresh_bytes += bytes
-    if s.fresh_bytes <= HOT_BYTES { return }
+    s.fresh_bytes = s.fresh_bytes.saturating_add(bytes)
+    let threshold = if s.worker_bytes == 0 { HOT_BYTES } else { paint.umin(HOT_BYTES, s.worker_bytes / 16) }
+    if s.fresh_bytes <= threshold && bytes <= s.room() { return }
     s.fresh_bytes = 0
     l.gc()
-    let live = l.live_users().to_vec()
-    s.sweep(live, s.since)
+    s.sweep(l.live_users(), s.since)
+}
+
+fn Studio.allocate(mut s: Studio, mut l: lua.Lua, bytes: u64, what: str) fails { lua.LuaError } {
+    s.make_room(mut l, bytes)
+    s.require_room(bytes, what)?
+    if bytes >= MIB { s.bound_lua(mut l) }
 }
 
 // ---- errors
