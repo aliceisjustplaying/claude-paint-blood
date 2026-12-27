@@ -122,13 +122,15 @@ pub fn In.new(move shares: Vec<Vec<u8>>) -> In {
 }
 /// Fails unless every byte was read.
 pub fn In.finish(move r: In) fails { Bad } {
-    defer In.close(move r)
-    for s in r.streams { if s.at != s.end || s.pos != s.raw.len() { fail Bad { at: s.at } } }
+    let incomplete: Option<u64> = .None
+    for s in r.streams { if s.at != s.end || s.pos != s.raw.len() { incomplete = .Some(s.at); break } }
+    In.close(move r)?
+    if incomplete is .Some(at) { fail Bad { at } }
 }
 
-fn In.close(move r: In) {
+fn In.close(move r: In) fails { Bad } {
     let In { file, .. } = move r
-    if move file is .Some(map) { let _: Result<(), std.os.Errno> = try std.ReadMap.close(move map) }
+    if move file is .Some(map) { std.ReadMap.close(move map) catch { _ => fail Bad { at: 0 } } }
 }
 
 /// The shares of a value, one a task.
@@ -155,16 +157,16 @@ pub fn from_file<T: Keep>(move map: std.ReadMap, sizes: [u64]) -> T fails { Bad 
     let r = In { streams: [], cur: 0, depth: 0, file: .Some(move map) }
     let at: u64 = 0
     for n in sizes {
-        if n > bytes - at { In.close(move r); fail Bad { at } }
+        if n > bytes - at { In.close(move r)?; fail Bad { at } }
         r.streams.push(Stream { data: [], at, end: at + n, raw: [], pos: 0 })
         at += n
     }
-    if at != bytes { In.close(move r); fail Bad { at } }
+    if at != bytes { In.close(move r)?; fail Bad { at } }
     read_streams(move r)?
 }
 fn read_streams<T: Keep>(move r: In) -> T fails { Bad } {
-    if r.streams.is_empty() { In.close(move r); fail Bad { at: 0 } }
-    let x: T = Keep.load(mut r) catch { Bad { at } => { In.close(move r); fail Bad { at } } }
+    if r.streams.is_empty() { In.close(move r)?; fail Bad { at: 0 } }
+    let x: T = Keep.load(mut r) catch { Bad { at } => { In.close(move r)?; fail Bad { at } } }
     In.finish(move r)?
     x
 }

@@ -141,6 +141,7 @@ impl Dipper for NoDip {
 
 /// What a pass does in a tile when many are painted at once: paints tile `t`, whose strokes are
 /// numbered from `first`, on a surface that holds its rectangle, and says what changed.
+@derive(Copy)
 pub struct TileResult { pub changed: Option<Rect>, pub stopped: bool = false }
 pub trait TilePainter { fn tile(me: Self, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> TileResult; }
 

@@ -55,6 +55,7 @@ fn status_bytes(text: str, name: str) -> u64 {
 }
 /// Linux charges writable mappings, including reserved thread stacks, to
 /// RLIMIT_DATA before their pages are resident.
+@derive(Copy)
 struct MemoryUse { rss: u64, data: u64 }
 fn memory_in_use() -> MemoryUse needs { std.sys.Fs } {
     if std.os.linux() {

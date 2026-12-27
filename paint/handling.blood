@@ -441,7 +441,6 @@ priv fn work_cut_run(f: Frame, on: Switches, hd: Handling, tool: Tool, run: [Pt]
 
 /// How a set of strokes is run.
 /// `reach` is how far strokes go from their centres, for early strokes whose plan says so.
-@derive(Copy)
 priv struct WorkRun { tool: Tool, gap: f32, ramps: [f32; 2], seed: u64, slice: Option<f64>, reach: Option<f32> = .None, deadline: Deadline = Deadline {} }
 
 /// Cuts the strokes in tiles, counts them, and paints them.
@@ -879,7 +878,7 @@ priv fn work_dips(mut plans: Vec<WorkPlan>, tile: [u64], mut tally: Tally, mut p
     }
     n
 }
-priv struct WorkTiles { plans: [WorkPlan], tiles: [Vec<u64>], hd: view Handling, run: WorkRun, clip: Clip, model: Model }
+priv struct WorkTiles { plans: [WorkPlan], tiles: [Vec<u64>], hd: view Handling, run: view WorkRun, clip: Clip, model: Model }
 impl TilePainter for WorkTiles {
     fn tile(me: WorkTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> TileResult {
         let dip = NoDip {}

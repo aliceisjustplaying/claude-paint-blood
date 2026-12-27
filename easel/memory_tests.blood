@@ -229,7 +229,7 @@ test "a batched save has the original bytes and a failed replacement leaves them
             assert std.slice.eq(read_file(path)?, expected.view_of())
         }
         let r: Result<(), Trouble> = try {
-            let f = stage_parts(path, facts, [SHARES]) { fd, sizes => try {
+            let f = stage_parts(path, facts, [SHARES]) { fd, _ => try {
                 fd.write_all(b"partial painting")?
                 fail std.sys.io(.Invalid, path)
             } }?

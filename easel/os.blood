@@ -51,6 +51,7 @@ fn link_count(path: str) -> u64 needs { std.sys.FsSys } fails { Trouble } {
     std.sys.stat_nlink(st)
 }
 
+@derive(Copy)
 @repr(C)
 struct ResourceLimit { cur: u64, max: u64 }
 extern service LimitSys {

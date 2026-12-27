@@ -38,8 +38,9 @@ fn CheckJob.start(h: House, name: str, conn: i32) -> Option<CheckJob> needs { st
     }
 }
 /// Reap a cancelled check before the worker brings its own canvas back.
-fn CheckJob.cancel(j: CheckJob) needs { std.sys.Process, std.sys.ProcSys } {
-    let _: Result<(), std.os.Errno> = try std.sys.Process.kill(j.pid.to_u64(), 9)
+fn CheckJob.cancel(j: CheckJob) needs { std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    let sent: Result<(), std.os.Errno> = try std.sys.Process.kill(j.pid.to_u64(), 9)
+    if sent is .Err(e) && e.code != std.os.ESRCH { log_line("couldn't stop replay check ${j.pid} (OS error ${e.code})") }
     let st = std.sys.SpawnStatus { value: 0 }
     loop {
         let r: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(j.pid.to_i32(), mut st, 0)

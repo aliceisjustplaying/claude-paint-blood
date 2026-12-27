@@ -153,11 +153,11 @@ fn reply_to(conn: i32, ok: bool, text: str) needs { std.sys.Stdio, std.os.Libc }
 fn answer_client(conn: i32, reply: [u8]) needs { std.sys.Stdio, std.os.Libc } { write_within(conn, reply, REPLY_NS) catch { e => log_line("a client didn't take its answer: ${os_text(e)}") } }
 
 /// The first trap in the server's log from `from` on: what stopped the worker.
-fn last_words(path: str, from: u64) -> str needs { std.sys.Fs } {
+fn last_words(path: str, from: u64) -> str needs { std.sys.Fs, std.sys.Stdio } {
     let end = log_size(path)
     let start = paint.umax(from, end.saturating_sub(65536))
     if start >= end { return "" }
-    let fd = std.sys.Fs.open(path, .Read) catch { _ => return "" }
+    let fd = std.sys.Fs.open(path, .Read) catch { e => { log_line("couldn't read the worker log: ${os_text(e)}"); return "" } }
     let b: Vec<u8> = std.sys.Fs.read_exact_at(fd, start, end - start) ?? []
     std.sys.Fs.close_quiet(move fd)
     let t = std.text.from_utf8_lossy(b)
