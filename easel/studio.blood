@@ -323,16 +323,16 @@ pub fn Studio.sweep(mut s: Studio, live: [lua.Value], since: u32) {
 }
 
 /// Only collect at a boundary where no native arena indices are held.
-pub fn Studio.make_room(mut s: Studio, mut l: lua.Lua, bytes: u64) {
+pub fn Studio.make_room(mut s: Studio, mut l: lua.Lua, bytes: u64) needs { std.sys.Fs } {
     s.fresh_bytes = s.fresh_bytes.saturating_add(bytes)
     let threshold = if s.worker_bytes == 0 { HOT_BYTES } else { paint.umin(HOT_BYTES, s.worker_bytes / 16) }
-    if s.fresh_bytes <= threshold && bytes <= s.room() { return }
+    if s.fresh_bytes <= threshold && (bytes < MIB || bytes <= s.room()) { return }
     s.fresh_bytes = 0
     l.gc()
     s.sweep(l.live_users(), s.since)
 }
 
-fn Studio.allocate(mut s: Studio, mut l: lua.Lua, bytes: u64, what: str) fails { lua.LuaError } {
+fn Studio.allocate(mut s: Studio, mut l: lua.Lua, bytes: u64, what: str) needs { std.sys.Fs } fails { lua.LuaError } {
     s.make_room(mut l, bytes)
     s.require_room(bytes, what)?
     if bytes >= MIB { s.bound_lua(mut l, bytes) }

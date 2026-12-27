@@ -45,17 +45,38 @@ fn worker_budget() -> u64 needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
     memory_setting(total, set_var("EASEL_MEMORY_MIB"))?
 }
 
-/// Leave a quarter for collection, unwinding, the canvas snapshot and writing
-/// the log. RSS includes the other session and any in-flight native allocations.
-fn Studio.room(s: Studio) -> u64 {
-    if s.worker_bytes == 0 { return std.u64.MAX }
-    (s.worker_bytes - s.worker_bytes / 4).saturating_sub(std.perf.rss_bytes() ?? 0)
+fn status_bytes(text: str, name: str) -> u64 {
+    let at = text.find(name) ?? return 0
+    let from = at + name.len()
+    let end = from + (text[from..].find("\n") ?? (text.len() - from))
+    let field = text[from..end].trim()
+    if !field.ends_with(" kB") { return 0 }
+    (std.num.parse_u64(field[..field.len() - 3]) ?? 0).saturating_mul(1024)
 }
-fn Studio.fits(mut s: Studio, bytes: u64) -> bool {
-    if bytes <= s.room() { return true }
-    // Drop regenerable data and return idle allocator pages before refusing.
+/// Linux charges writable mappings, including reserved thread stacks, to
+/// RLIMIT_DATA before their pages are resident. Check both measures.
+fn memory_in_use() -> u64 needs { std.sys.Fs } {
+    if std.os.linux() {
+        let text = read_file_text("/proc/self/status") ?? ""
+        let bytes = paint.umax(status_bytes(text, "\nVmRSS:"), status_bytes(text, "\nVmData:"))
+        if bytes > 0 { return bytes }
+    }
+    std.perf.rss_bytes() ?? 0
+}
+
+/// Leave a quarter for collection, unwinding, the canvas snapshot and writing
+/// the log. The count includes the other session and native allocations.
+fn Studio.room(s: Studio) -> u64 needs { std.sys.Fs } {
+    if s.worker_bytes == 0 { return std.u64.MAX }
+    (s.worker_bytes - s.worker_bytes / 4).saturating_sub(memory_in_use())
+}
+fn Studio.release_idle(mut s: Studio) {
     s.optics = []
     let _ = std.mem.trim_heap()
+}
+fn Studio.fits(mut s: Studio, bytes: u64) -> bool needs { std.sys.Fs } {
+    if bytes <= s.room() { return true }
+    s.release_idle()
     bytes <= s.room()
 }
 fn Studio.memory_error(s: Studio, what: str) -> str {
@@ -65,17 +86,20 @@ fn Studio.refuse(mut s: Studio, why: str) -> lua.LuaError {
     if s.refusal == "" { s.refusal = why.clone() }
     stopped(s.refusal)
 }
-fn Studio.require_room(mut s: Studio, bytes: u64, what: str) fails { lua.LuaError } {
+fn Studio.require_room(mut s: Studio, bytes: u64, what: str) needs { std.sys.Fs } fails { lua.LuaError } {
     if s.refusal != "" { fail stopped(s.refusal) }
     if !s.fits(bytes) { fail s.refuse(s.memory_error(what)) }
 }
 
 /// A growing string can coexist with both old and new storage as it is interned.
 /// Tighten the Lua ceiling only for this chunk. It never goes into a checkpoint.
-fn Studio.bound_lua(s: Studio, mut l: lua.Lua, pending: u64) {
+fn Studio.bound_lua(s: Studio, mut l: lua.Lua, pending: u64) needs { std.sys.Fs } {
     if s.worker_bytes > 0 {
         let available = s.room().saturating_sub(pending)
-        l.limits.max_bytes = paint.umin(l.limits.max_bytes, l.used() + available / 4)
+        // Count live values against the soft limit. Their old and new backing
+        // buffers may also temporarily use the space set aside for recovery.
+        let growth = paint.umin(available, (available + s.worker_bytes / 4) / 4)
+        l.limits.max_bytes = paint.umin(l.limits.max_bytes, l.used() + growth)
     }
 }
 fn Session.undo_bytes(q: Session) -> u64 {

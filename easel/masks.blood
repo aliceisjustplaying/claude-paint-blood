@@ -78,7 +78,7 @@ fn MaskBox.pack(mut b: MaskBox) {
 }
 
 /// A transform can have its inputs and its dense result resident together.
-fn Studio.mask_room(mut s: Studio, mut l: lua.Lua, planes: u64) fails { lua.LuaError } {
+fn Studio.mask_room(mut s: Studio, mut l: lua.Lua, planes: u64) needs { std.sys.Fs } fails { lua.LuaError } {
     let bytes = s.canvas.px.len() * 4
     s.make_room(mut l, bytes)
     s.require_room(planes * bytes, "a mask")?
@@ -391,7 +391,7 @@ pub fn Studio.curve_of(mut s: Studio, mut l: lua.Lua, v: lua.Value, w: f32) -> V
     out
 }
 @overflow(wrap)
-fn Studio.noise_of(mut s: Studio, mut l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource fails { lua.LuaError } {
+fn Studio.noise_of(mut s: Studio, mut l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource needs { std.sys.Fs } fails { lua.LuaError } {
     let .Some(o) = t else {
         s.allocate(mut l, 4 * std.mem.size_of<paint.Perlin>(), "noise octaves")?
         return .Fbm { n: paint.Fbm.new(1, 4, 200.0) }
@@ -429,7 +429,7 @@ fn Studio.noise_of(mut s: Studio, mut l: lua.Lua, t: Option<lua.Value>) -> paint
     .Octaves { n, warp, stretch }
 }
 /// `mask + mask`, `mask * mask`, `mask - mask`, `-mask`.
-fn Studio.mask_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) fails { lua.LuaError } {
+fn Studio.mask_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.sys.Fs } fails { lua.LuaError } {
     let (name, meta) = match op { .Add => ("mask + mask", "__add"), .Mul => ("mask * mask", "__mul"), .Sub => ("mask - mask", "__sub"), .Unm => ("-mask", "__unm"), _ => { l.decline(); return } }
     left_is(l, MASK, meta)?
     s.forbid_in_callback(name)?

@@ -386,12 +386,12 @@ fn words_of(s: str) -> Vec<str> {
     out
 }
 /// A tool as painters name one: a brush, "filbert 8", or a table.
-pub fn Studio.tool_of(mut s: Studio, mut l: lua.Lua, v: lua.Value) -> paint.Tool fails { lua.LuaError } {
+pub fn Studio.tool_of(mut s: Studio, mut l: lua.Lua, v: lua.Value) -> paint.Tool needs { std.sys.Fs } fails { lua.LuaError } {
     let t = s.read_tool(l, v)?
     s.brush_room(mut l, t)?
     t
 }
-fn Studio.brush_room(mut s: Studio, mut l: lua.Lua, t: paint.Tool) fails { lua.LuaError } {
+fn Studio.brush_room(mut s: Studio, mut l: lua.Lua, t: paint.Tool) needs { std.sys.Fs } fails { lua.LuaError } {
     let bytes = t.bristles.saturating_mul(std.mem.size_of<paint.Bristle>())
     if bytes > 2048 * MIB { fail s.refuse("one brush would take over 2 GiB of memory. Use fewer bristles. Nothing this chunk did was kept.") }
     s.allocate(mut l, bytes, "brush bristles")?

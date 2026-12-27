@@ -300,7 +300,7 @@ fn bodies_in(l: lua.Lua, v: lua.Value, n: u64) -> Vec<u64> fails { lua.LuaError 
     }
 }
 
-fn Studio.view_reading(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.view_reading(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let id = self_id(l, VIEW)?
     if n == 64 {
         let b = arg_whole(l, 1, "usize")?.saturating_sub(1)

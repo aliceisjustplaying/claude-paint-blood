@@ -182,7 +182,7 @@ pub fn Studio.edge_quality(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: p
     }
 }
 /// Planning precedes the first wet stroke, so its storage isn't in RSS yet.
-fn Studio.plan_bytes(s: Studio) -> u64 {
+fn Studio.plan_bytes(s: Studio) -> u64 needs { std.sys.Fs } {
     if s.worker_bytes == 0 { return paint.DEFAULT_PLAN_BYTES }
     let wet = if s.canvas.wet.lat.is_empty() { s.canvas.px.len() * std.mem.size_of<paint.Latent>() } else { 0 }
     s.room().saturating_sub(wet)

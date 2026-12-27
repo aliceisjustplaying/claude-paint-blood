@@ -58,6 +58,8 @@ extern service LimitSys {
     fn setrlimit(resource: i32, limit: ResourceLimit) -> i32 fails { std.os.Errno } = "setrlimit"
 }
 
+const LINUX_RLIMIT_DATA: i32 = 2
+const LINUX_RLIMIT_AS: i32 = 9
 /// Last resort in the disposable worker only. Linux counts writable heap mappings
 /// against RLIMIT_DATA. Address space includes large, untouched allocator reservations.
 fn limit_worker(requested: u64) -> u64 needs { LimitSys } fails { Trouble } {
@@ -65,10 +67,10 @@ fn limit_worker(requested: u64) -> u64 needs { LimitSys } fails { Trouble } {
     let data = ResourceLimit { cur: 0, max: 0 }
     let space = ResourceLimit { cur: 0, max: 0 }
     try {
-        let _ = LimitSys.getrlimit(2, mut data)?
-        let _ = LimitSys.getrlimit(9, mut space)?
+        let _ = LimitSys.getrlimit(LINUX_RLIMIT_DATA, mut data)?
+        let _ = LimitSys.getrlimit(LINUX_RLIMIT_AS, mut space)?
         data.cur = paint.umin(data.cur, paint.umin(space.cur, requested))
-        let _ = LimitSys.setrlimit(2, data)?
+        let _ = LimitSys.setrlimit(LINUX_RLIMIT_DATA, data)?
     } catch { std.os.Errno { code } => fail trouble("cannot set the easel worker memory limit (OS error $code)") }
     data.cur
 }

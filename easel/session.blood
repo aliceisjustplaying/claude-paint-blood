@@ -84,6 +84,8 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     q.wake() catch { Trouble { msg } => fail trouble("the canvas couldn't be brought back: $msg") }
     let had_canvas = q.s.has_canvas
     let undo = if q.replay || q.s.worker_bytes == 0 { 0 } else { q.undo_bytes() }
+    // Give the script room to grow before fixing its temporary Lua ceiling.
+    if q.s.worker_bytes > 0 && q.s.room() < undo + q.s.worker_bytes / 4 { q.s.release_idle() }
     if !q.s.fits(undo + src.len() * 16) { fail trouble(q.s.memory_error("the script and its undo state")) }
     // What a failure puts back. A replay that fails is over.
     let before: Vec<(Before, lua.Lua)> = if q.replay { [] } else { [(q.s.before(mut q.l), q.l.clone())] }
@@ -132,6 +134,7 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
             } }
         }
         q.collect()
+        if q.s.worker_bytes > 0 && (q.s.refusal != "" || q.s.room() < q.s.worker_bytes / 4) { q.s.release_idle() }
         fail trouble("$out$why")
     }
     if std.mem.replace(mut q.s.rollback, Rollback.Idle) is .Saved(snap) { remove_quiet(snap.path) }

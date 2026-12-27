@@ -150,7 +150,7 @@ fn callback_bands(room: u64, copy: u64, n: u64, threads: u64) -> (u64, u64) {
 }
 /// Calls `f` `n` times, with the first `count` of what `args` gives, on every thread at once. None if a call may change
 /// anything, fails or gives no number: nothing has happened then, and they are to be made in order.
-fn Studio.call_apart(s: Studio, l: lua.Lua, f: lua.Value, n: u64, count: u64, args: u64 -> [lua.Value; 2] from {}) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
+fn Studio.call_apart(s: Studio, l: lua.Lua, f: lua.Value, n: u64, count: u64, args: u64 -> [lua.Value; 2] from {}) -> Option<Vec<f32>> needs { std.tasks.Tasks, std.sys.Fs } {
     let threads = std.tasks.Tasks.width()
     if threads < 2 || n < 4096 { return .None }
     let (width, growth) = callback_bands(s.room(), l.copy_bytes(), n, threads)
@@ -290,7 +290,7 @@ pub fn Studio.describe_user(s: Studio, kind: u32, id: u32) -> str fails { lua.Lu
         _ => ""
     }
 }
-fn Studio.operate(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.operate(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let mine: u32 = if l.arg(0) is .User { kind, .. } { kind } else if l.arg(1) is .User { kind, .. } { kind } else { 0 }
     match mine {
         MASK => s.mask_op(mut l, op)?

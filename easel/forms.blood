@@ -108,7 +108,7 @@ fn Things.solid_bytes(t: Things, v: lua.Value) -> u64 fails { lua.LuaError } {
     }
     0
 }
-fn Studio.body_room(mut s: Studio, mut l: lua.Lua, n: u32) fails { lua.LuaError } {
+fn Studio.body_room(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.sys.Fs } fails { lua.LuaError } {
     let bytes = std.mem.size_of<paint.Sdf>()
     if n >= 20 { bytes += s.held.solid_bytes(l.arg(0))? }
     if n == 21 { bytes += 2 * std.mem.size_of<paint.Sdf>() }
@@ -255,7 +255,7 @@ fn Studio.changed_body(s: Studio, l: lua.Lua, n: u32) -> paint.Sdf fails { lua.L
     }
 }
 /// `body + body` and `body - body`.
-fn Studio.solid_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) fails { lua.LuaError } {
+fn Studio.solid_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.sys.Fs } fails { lua.LuaError } {
     if !(op is .Add | .Sub) { l.decline(); return }
     left_is(l, SOLID, if op is .Add { "__add" } else { "__sub" })?
     s.body_room(mut l, 24)?
@@ -289,7 +289,7 @@ fn Studio.terrain(mut s: Studio, mut l: lua.Lua) -> paint.Relief needs { std.tas
     }
     paint.Relief { area, step, nx: paint.umax(nx, 2), ny: paint.umax(ny, 2), z, facet: (opt_whole(l, o, "facet", "u16")? ?? 0).to_u32() }
 }
-fn Studio.form_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.form_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let o = arg_table(l, 0)?
     let f = s.frame()?
     for k in l.keys(o) {

@@ -108,7 +108,7 @@ pub fn Things.layer_depth(t: Things, l: lua.Lua, w: paint.World, v: lua.Value) -
     .At(t.meters(l, w, v)?)
 }
 /// Makes a view's depths ready and says where the view is.
-fn Studio.deep_view(mut s: Studio, id: u32) -> u64 needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.deep_view(mut s: Studio, id: u32) -> u64 needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let i = s.held.views.find(id)?
     if s.held.views.at[i].v.depths is .Some(_) { return i }
     s.require_room(s.held.views.at[i].v.depth_bytes(), "the view's depth map")?
@@ -118,7 +118,7 @@ fn Studio.deep_view(mut s: Studio, id: u32) -> u64 needs { std.tasks.Tasks } fai
     i
 }
 
-fn Studio.depth_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.depth_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let id = self_id(l, VIEW)?
     let given: Option<lua.Value> = if n >= 105 { opt_table(l, 1)? } else { .None }
     let name = match n { 100 => "visible", 101 => "front", 102 => "behind", 103 => "at_depth", 104 => "between", 105 => "cast_shadow", _ => "contact_shadow" }
@@ -152,7 +152,7 @@ fn Studio.depth_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask needs 
     }
 }
 /// `v:seen(x, y)`: everything a line of sight meets.
-fn Studio.view_seen(mut s: Studio, mut l: lua.Lua, id: u32, at: paint.Pt) needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.view_seen(mut s: Studio, mut l: lua.Lua, id: u32, at: paint.Pt) needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let i = s.deep_view(id)?
     let v = s.held.views.at[i].v
     let all = depths_of(v)?.seen_at(at.x, at.y)
@@ -173,7 +173,7 @@ fn Studio.view_seen(mut s: Studio, mut l: lua.Lua, id: u32, at: paint.Pt) needs 
 }
 
 /// What a pass may cover, by its `visible=`, `behind=`, `at=` and `view=`: 0 to 1. `None` without any of them.
-pub fn Studio.restriction(mut s: Studio, l: lua.Lua, o: lua.Value) -> Option<paint.Mask> needs { std.tasks.Tasks } fails { lua.LuaError } {
+pub fn Studio.restriction(mut s: Studio, l: lua.Lua, o: lua.Value) -> Option<paint.Mask> needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let vis = field(l, o, "visible")
     let beh = field(l, o, "behind")
     let at = field(l, o, "at")
@@ -196,7 +196,7 @@ pub fn Studio.restriction(mut s: Studio, l: lua.Lua, o: lua.Value) -> Option<pai
 }
 /// Those options for a pass over `m`: the mask cut down to what they leave, and what they leave, which paint may
 /// not go beyond. Nothing without any of them.
-pub fn Studio.restrict_mask(mut s: Studio, mut l: lua.Lua, o: lua.Value, m: paint.Mask) -> (Option<paint.Mask>, Option<paint.Mask>) needs { std.tasks.Tasks } fails { lua.LuaError } {
+pub fn Studio.restrict_mask(mut s: Studio, mut l: lua.Lua, o: lua.Value, m: paint.Mask) -> (Option<paint.Mask>, Option<paint.Mask>) needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let .Some(open) = s.restriction(l, o)? else { return (.None, .None) }
     let cut = m.clone().mul(open)
     (.Some(move cut), .Some(move open))
