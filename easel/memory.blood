@@ -54,21 +54,28 @@ fn status_bytes(text: str, name: str) -> u64 {
     (std.num.parse_u64(field[..field.len() - 3]) ?? 0).saturating_mul(1024)
 }
 /// Linux charges writable mappings, including reserved thread stacks, to
-/// RLIMIT_DATA before their pages are resident. Check both measures.
-fn memory_in_use() -> u64 needs { std.sys.Fs } {
+/// RLIMIT_DATA before their pages are resident.
+struct MemoryUse { rss: u64, data: u64 }
+fn memory_in_use() -> MemoryUse needs { std.sys.Fs } {
     if std.os.linux() {
         let text = read_file_text("/proc/self/status") ?? ""
-        let bytes = paint.umax(status_bytes(text, "\nVmRSS:"), status_bytes(text, "\nVmData:"))
-        if bytes > 0 { return bytes }
+        let rss = status_bytes(text, "\nVmRSS:")
+        if rss > 0 { return MemoryUse { rss, data: status_bytes(text, "\nVmData:") } }
     }
-    std.perf.rss_bytes() ?? 0
+    MemoryUse { rss: std.perf.rss_bytes() ?? 0, data: 0 }
 }
-
-/// Leave a quarter for collection, unwinding, the canvas snapshot and writing
-/// the log. The count includes the other session and native allocations.
+/// Leave a quarter of RAM for undo and saving. After a rollback, the allocator
+/// may return pages to the OS yet keep their addresses. Small chunks may use
+/// up to a quarter of the remaining writable space in that case. They still
+/// have to fit under the same resident limit.
+fn MemoryUse.room(m: MemoryUse, limit: u64) -> u64 {
+    let soft = limit - limit / 4
+    let writable = paint.umax(soft.saturating_sub(m.data), limit.saturating_sub(m.data) / 4)
+    paint.umin(soft.saturating_sub(m.rss), writable)
+}
 fn Studio.room(s: Studio) -> u64 needs { std.sys.Fs } {
     if s.worker_bytes == 0 { return std.u64.MAX }
-    (s.worker_bytes - s.worker_bytes / 4).saturating_sub(memory_in_use())
+    memory_in_use().room(s.worker_bytes)
 }
 /// The paint package can sample resident bytes without filesystem access.
 /// Translate remaining allocation headroom into a threshold for this pass.

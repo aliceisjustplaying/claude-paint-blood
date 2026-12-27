@@ -108,7 +108,8 @@ test "a budget refusal after painting puts back pixels, tools, globals and the l
         let before = keep.bytes(q.s.canvas)
         let log = q.program("test")
         let ceiling = q.l.limits.max_bytes
-        q.s.worker_bytes = (memory_in_use() + 64 * MIB) * 4 / 3
+        let used = memory_in_use()
+        q.s.worker_bytes = (paint.umax(used.rss, used.data) + 64 * MIB) * 4 / 3
         let why = refusal(mut q, "marker=0; b:touch(310,420); pcall(brush,{width=3,bristles=1000000})")
         assert why.contains("brush bristles") && !q.stale
         assert before == keep.bytes(q.s.canvas) && log == q.program("test")
@@ -146,7 +147,8 @@ test "repeatedly doubling a body refuses the copy and keeps the previous solids"
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let q = test_session(true, "/nonexistent")?
         let _ = q.run("original=body.ellipsoid({1,1,1},{1,1,1}); marker=5")?
-        q.s.worker_bytes = (memory_in_use() + 32 * MIB) * 4 / 3
+        let used = memory_in_use()
+        q.s.worker_bytes = (paint.umax(used.rss, used.data) + 32 * MIB) * 4 / 3
         let log = q.program("test")
         for op in ["b+b", "b:subtract(b)"] {
             let why = refusal(mut q, "marker=1; local b=original; pcall(function() for i=1,24 do b=$op end end)")
@@ -189,4 +191,16 @@ test "the Linux data limit includes writable mappings even before they are resid
     assert status_bytes(report, "\nVmData:") == 100000 * 1024
     assert status_bytes(report, "\nVmSwap:") == 0
     assert status_bytes("\nVmData:\tmax", "\nVmData:") == 0
+}
+
+test "after trimming, sparse mappings still leave room for a small correction" {
+    let m = MemoryUse { rss: 224 * MIB, data: 340 * MIB }
+    assert m.room(384 * MIB) == 11 * MIB
+    assert m.room(340 * MIB) == 0
+    m.rss = 288 * MIB
+    assert m.room(384 * MIB) == 0
+    m.data = 0
+    assert m.room(384 * MIB) == 0
+    m.rss = 100 * MIB
+    assert m.room(384 * MIB) == 188 * MIB
 }
