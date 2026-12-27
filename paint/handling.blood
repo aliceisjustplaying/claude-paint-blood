@@ -107,17 +107,15 @@ priv fn Handling.validate(h: Handling) fails { PaintError } {
     if h.film is .Some(c) { if !(c.is_finite() && c > 0.0) { fail PaintError { msg: "Handling::film must be finite and > 0, got $c" } } }
 }
 
-/// A second dip.
-priv struct WorkDip { paint: Paint, load: f32, want: [f32; 3] }
-/// One planned stroke.
+/// One planned stroke. Keep the random draw for each dip and mix it only when the brush needs it.
 priv struct WorkPlan {
     at: Pt
     rect: Option<Rect>
     g: Gesture
-    sources: Vec<Share>
+    dips: bool = true
     dip_seed: u64 = 0
-    dip2_seed: u64 = 0
-    dip: Option<Paint>
+    color: [f32; 3] = [0.0; 3]
+    second_load: f32 = 0.0
     load: f32
     /// The passage it belongs to; the brush is dipped again in a new one.
     passage: u32 = 0
@@ -125,10 +123,8 @@ priv struct WorkPlan {
     fresh: bool = false
     id: Option<u32> = .None
     want: [f32; 3]
-    dip2: Option<WorkDip> = .None
     tool: Option<Tool> = .None
     sized: bool = false
-    pickup: Option<[f32; 3]> = .None
 }
 
 @inline priv fn work_in_frame(f: Frame, p: Pt) -> bool { p.x >= 0.0 && p.y >= 0.0 && p.x < f.width() && p.y < f.height() }
@@ -289,10 +285,7 @@ priv fn work_plan(c: Canvas, mask: Mask, hd: Handling, gap: f32, seed: u64, mut 
                 p.sized = true
                 p.fresh = piece == 0
             }
-            if piece > 0 {
-                p.dip = .None
-                p.dip2 = .None
-            }
+            if piece > 0 { p.dips = false }
             p.passage = s.passage
             p.load *= fclamp(len0 / fmax(hd.length[0], 1e-3), 0.25, 1.0)
             if hd.swell > 0.0 { for _ in 0..knots { p.g.swell.push(fclamp(1.0 + rng.normal() * hd.swell, 0.35, 1.6)) } }
@@ -456,24 +449,26 @@ priv fn Canvas.work_run<D: Dipper>(
     let tile_y = fmax(2.0 * ey + margin, run.gap * 2.0)
     let tw = umax((f.width() / tile_x).ceil().to_u64(), 1)
     let th = umax((f.height() / tile_y).ceil().to_u64(), 1)
-    let tiles: Vec<Vec<WorkPlan>> = Vec.from_fn(tw * th) { _ => [] }
+    // Keep each plan in its original slot. Tiles need only the stroke indices, in order.
+    let tiles: Vec<Vec<u64>> = Vec.from_fn(tw * th) { _ => [] }
     let rects: Vec<Option<Rect>> = Vec.filled(tw * th, .None)
-    for p in move plans {
-        let .Some(r) = p.rect else { continue }
-        let t = umin((p.at.y / tile_y).to_u64(), th - 1) * tw + umin((p.at.x / tile_x).to_u64(), tw - 1)
+    for i in 0..plans.len() {
+        let .Some(r) = plans[i].rect else { continue }
+        let center = plans[i].at
+        let t = umin((center.y / tile_y).to_u64(), th - 1) * tw + umin((center.x / tile_x).to_u64(), tw - 1)
         bounds_grow(mut rects[t], r)
-        p.g.attack = run.ramps[0]
-        p.g.release = run.ramps[1]
-        tiles[t].push(move p)
+        plans[i].g.attack = run.ramps[0]
+        plans[i].g.release = run.ramps[1]
+        tiles[t].push(i)
     }
     // The rest of a broken stroke is painted with the brush in hand. That is one of another size where the stroke's own
     // first part lay off the canvas.
     if hd.scale_at.is_some() { for t in 0..tiles.len() {
         let held = run.tool
-        for i in 0..tiles[t].len() {
-            if tiles[t][i].fresh { held = tiles[t][i].tool ?? run.tool; continue }
-            let r2 = if c.on.early_brush { footprint_conservative(held, tiles[t][i].g.pts, hd.shake, f.scale, f.full_w, f.full_h)? } else { footprint_planned(held, tiles[t][i].g.pts, hd.shake, hd.orient, f.scale, f.full_w, f.full_h)? }
-            tiles[t][i].rect = bounds_union(tiles[t][i].rect, r2)
+        for i in tiles[t] {
+            if plans[i].fresh { held = plans[i].tool ?? run.tool; continue }
+            let r2 = if c.on.early_brush { footprint_conservative(held, plans[i].g.pts, hd.shake, f.scale, f.full_w, f.full_h)? } else { footprint_planned(held, plans[i].g.pts, hd.shake, hd.orient, f.scale, f.full_w, f.full_h)? }
+            plans[i].rect = bounds_union(plans[i].rect, r2)
             rects[t] = bounds_union(rects[t], r2)
         }
     } }
@@ -481,13 +476,14 @@ priv fn Canvas.work_run<D: Dipper>(
     let ids: Vec<u32> = Vec.with_capacity(tiles.len())
     for t in 0..tiles.len() {
         let was = c.tally.secs
-        ids.push(work_dips(mut tiles[t], mut c.tally, mut piles, hd, run.tool, c.mm_per_unit))
+        ids.push(work_dips(mut plans, tiles[t], mut c.tally, mut piles, hd, run.tool, c.mm_per_unit))
         secs.push(c.tally.secs - was)
     }
     let order = work_tile_order(hd.order ?? .Passages, tw, th, tile_x, tile_y, mut rng)
     let pass = Pass { tw, th, order: move order, asked: hd.order.is_some(), rects: move rects, secs: move secs, ids: move ids, slice: run.slice, deadline: run.deadline }
     if hd.blender && c.on.blend_feather { c.receptive = .Some(c.receptive_now(run.tool)) }
-    c.work_paint(move pass, WorkTiles { tiles, hd, run, clip }, mut dip, hook)?
+    let model = c.on.model
+    c.work_paint(move pass, WorkTiles { plans, tiles, hd, run, clip, model }, mut dip, hook)?
     c.receptive = .None
 }
 priv fn Canvas.work_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: WorkTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
@@ -658,8 +654,9 @@ priv fn pipe_claim(sched: Mutex<PipeSched>, wid: u64, me: WorkTiles, deadline: D
                 let r_opt = st.tiles[k].rects[s]
                 if !pipe_ready(st.tiles, k, r_opt) { continue }
                 let t = st.tiles[k].t
-                let id = me.tiles[t][s].id ?? (st.tiles[k].first + st.tiles[k].stroke_n)
-                if me.tiles[t][s].id.is_none() { st.tiles[k].stroke_n += 1 }
+                let planned = me.plans[me.tiles[t][s]].id
+                let id = planned ?? (st.tiles[k].first + st.tiles[k].stroke_n)
+                if planned.is_none() { st.tiles[k].stroke_n += 1 }
                 st.tiles[k].busy = true
                 st.tiles[k].active = r_opt
                 let rem = st.tiles[k].suffix[s + 1]
@@ -735,9 +732,10 @@ priv fn work_tiles_pipelined(
         let rects: Vec<Option<Rect>> = Vec.with_capacity(len)
         let tool = run.tool
         for i in 0..len {
-            if me.tiles[q.t][i].fresh { tool = me.tiles[q.t][i].tool ?? run.tool }
-            let r: Option<Rect> = if me.tiles[q.t][i].rect is .Some(pr) {
-                let tight: Option<Rect> = if early { .Some(pr) } else { footprint_gesture(tool, me.tiles[q.t][i].g, scale, fw, fh, pr) }
+            let index = me.tiles[q.t][i]
+            if me.plans[index].fresh { tool = me.plans[index].tool ?? run.tool }
+            let r: Option<Rect> = if me.plans[index].rect is .Some(pr) {
+                let tight: Option<Rect> = if early { .Some(pr) } else { footprint_gesture(tool, me.plans[index].g, scale, fw, fh, pr) }
                 if tight is .Some(tr) { tr.meet(frame) } else { .None }
             } else { .None }
             rects.push(r)
@@ -780,7 +778,7 @@ priv fn work_tiles_pipelined(
                     if job.rect is .Some(r) {
                         mine[0].set_rect(r, dry, absorb)
                         pipe_check_out(canvas, mut mine[0], r)
-                        let raw = work_one_stroke(me, me.tiles[job.t][job.s], mut held, mut mine[0], un, job.id, mut dip, mut win)
+                        let raw = work_one_stroke(me, me.plans[me.tiles[job.t][job.s]], mut held, mut mine[0], un, job.id, mut dip, mut win)
                         changed = if raw is .Some(ch) { ch.meet(r) } else { .None }
                         if may_open { mine[0].settle_outside(changed, job.rem) }
                         pipe_check_in(canvas, mut mine[0], may_open, job.prev_open, job.rem)
@@ -790,7 +788,7 @@ priv fn work_tiles_pipelined(
                         mine[0].h = 0
                         mine[0].ox = 0
                         mine[0].oy = 0
-                        let _ = work_one_stroke(me, me.tiles[job.t][job.s], mut held, mut mine[0], un, job.id, mut dip, mut win)
+                        let _ = work_one_stroke(me, me.plans[me.tiles[job.t][job.s]], mut held, mut mine[0], un, job.id, mut dip, mut win)
                         if may_open && job.prev_open.len() > 0 { pipe_settle_whole(canvas, job.prev_open, job.rem) }
                     }
                     let new_open: Vec<Rect> = []
@@ -821,43 +819,92 @@ priv fn work_tiles_pipelined(
     (move whole, dirty, st.aborted)
 }
 /// Settles which strokes of a tile dip, and counts them. Returns how many the pass must number.
-priv fn work_dips(mut plans: Vec<WorkPlan>, mut tally: Tally, mut piles: Piles, hd: Handling, tool: Tool, mm_per_unit: f32) -> u32 {
+priv fn work_dips(mut plans: Vec<WorkPlan>, tile: [u64], mut tally: Tally, mut piles: Piles, hd: Handling, tool: Tool, mm_per_unit: f32) -> u32 {
     let since: u64 = 0
     let last: Option<u32> = .None
     let n: u32 = 0
-    for i in 0..plans.len() {
+    for i in tile {
         let moved = last != Option.Some(plans[i].passage)
         last = .Some(plans[i].passage)
         if since % hd.dip_every != 0 && !moved && !plans[i].sized {
-            plans[i].dip = .None
-            plans[i].dip2 = .None
+            plans[i].dips = false
             since += 1
         } else {
             since = 1
         }
         if plans[i].id.is_none() { n += 1 }
         tally.stroke(plans[i].tool ?? tool, plans[i].g.pts, mm_per_unit)
-        if plans[i].dip.is_none() { continue }
+        if !plans[i].dips { continue }
+        let want = plans[i].want
+        let pickup: Option<[f32; 3]> = .None
+        if hd.pile is .Some(piled) && hd.piles_at is .Some(ps) {
+            if work_graded(piled.palette, ps, plans[i].at) is .Some(m) {
+                want = m.main
+                pickup = m.next
+            }
+        }
         if hd.blender {
             tally.wipe()
         } else if plans[i].fresh && !plans[i].sized {
             let dabs: f64 = 1.0
-            if plans[i].dip2.is_some() { dabs += 1.0 }
-            if plans[i].pickup.is_some() { dabs += 1.0 }
+            if hd.pile.is_some() && hd.second.is_some() { dabs += 1.0 }
+            if pickup.is_some() { dabs += 1.0 }
             tally.reload(dabs / PACE_DABS_PER_RELOAD)
         } else {
-            piles.trip(mut tally, plans[i].want)
-            if plans[i].dip2 is .Some(d) { piles.trip(mut tally, d.want) }
-            if plans[i].pickup is .Some(w) { piles.trip(mut tally, w) }
+            piles.trip(mut tally, want)
+            if hd.pile.is_some() && hd.second is .Some(d) { piles.trip(mut tally, d.pile.color) }
+            if pickup is .Some(w) { piles.trip(mut tally, w) }
         }
     }
     n
 }
-priv struct WorkTiles { tiles: [Vec<WorkPlan>], hd: view Handling, run: WorkRun, clip: Clip }
+priv struct WorkTiles { plans: [WorkPlan], tiles: [Vec<u64>], hd: view Handling, run: WorkRun, clip: Clip, model: Model }
 impl TilePainter for WorkTiles {
     fn tile(me: WorkTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> Option<Rect> {
         let dip = NoDip {}
         work_tile(me, mut sf, un, t, first, mut dip, mut win)
+    }
+}
+/// The tally and the actual dip can be far apart. Only the seed and inputs
+/// travel with the stroke, so there is no paint record for an unused dip.
+@overflow(wrap)
+priv fn work_reload<D: Dipper>(me: WorkTiles, p: WorkPlan, part: Part, x: u64, y: u64, mut held: Held, mut dip: D) {
+    let hd = me.hd
+    if hd.pile is .Some(piled) {
+        let prng = Rng.new(p.dip_seed)
+        let graded: Option<WorkMix> = .None
+        if hd.piles_at is .Some(ps) { graded = work_graded(piled.palette, ps, p.at) }
+        let own: u64 = if hd.piles_at is .Some(ps) { ps.len() } else { 0 }
+        let thinner = hd.thinner
+        // The first mix advances this local generator before the second seed is drawn.
+        let paint = if graded is .Some(m) {
+            thinner = m.thinner
+            piled.palette.remix(m.mix, hd.mix_jitter, mut prng).laid(m.medium)
+        } else {
+            piled.palette.remix(piled.pile, hd.mix_jitter, mut prng).laid(piled.medium)
+        }
+        if dip.takes() {
+            let got = if graded is .Some(m) {
+                dip.dip(held, m.sources, p.dip_seed)
+            } else { dip.dip(held, [Share { i: own, f: 1.0 }], p.dip_seed) }
+            held.load_part(got, p.load, part)
+        } else {
+            held.load_part(if thinner > 0.0 { paint.with_thinner(thinner) } else { paint }, p.load, part)
+        }
+        if hd.second is .Some(s2) {
+            let part2 = Part { seed: (y << 19) ^ x ^ 0x5EC0, ..s2.part }
+            let seed2 = prng.next_u64() ^ 0x2D1F
+            let paint2 = if dip.takes() {
+                dip.dip(held, [Share { i: own + 1, f: 1.0 }], seed2)
+            } else {
+                let rng2 = Rng.new(seed2)
+                s2.palette.remix(s2.pile, hd.mix_jitter, mut rng2).laid(s2.medium).with_thinner(s2.thinner)
+            }
+            held.load_part(paint2, p.second_load, part2)
+        }
+    } else {
+        let paint = if dip.takes() { dip.dip(held, [], 0) } else { Paint.new(p.color, hd.hiding, hd.stiff).with_model(me.model) }
+        held.load_part(paint, p.load, part)
     }
 }
 @overflow(wrap)
@@ -867,28 +914,13 @@ priv fn work_one_stroke<D: Dipper>(me: WorkTiles, p: WorkPlan, mut held: Held, m
     let x = p.g.pts[0].x.to_bits().to_u64()
     let y = p.g.pts[0].y.to_bits().to_u64()
     if p.fresh { held = Held.new(p.tool ?? run.tool, run.seed ^ 0xF4E5 ^ (x << 20) ^ y) }
-    if p.dip is .Some(paint) {
+    if p.dips {
         if hd.blender {
             held.wipe(0.9)
         } else {
             held.wipe(hd.wipe)
             let part = Part { seed: (x << 21) ^ y ^ 0x57EA, ..hd.part }
-            if dip.takes() {
-                let got = dip.dip(held, p.sources, p.dip_seed)
-                held.load_part(got, p.load, part)
-            } else {
-                held.load_part(paint, p.load, part)
-            }
-            if p.dip2 is .Some(d2) && hd.second is .Some(s2) {
-                let part2 = Part { seed: (y << 19) ^ x ^ 0x5EC0, ..s2.part }
-                if dip.takes() {
-                    let from: u64 = if hd.piles_at is .Some(ps) { ps.len() + 1 } else { 1 }
-                    let got = dip.dip(held, [Share { i: from, f: 1.0 }], p.dip2_seed)
-                    held.load_part(got, d2.load, part2)
-                } else {
-                    held.load_part(d2.paint, d2.load, part2)
-                }
-            }
+            work_reload(me, p, part, x, y, mut held, mut dip)
         }
     }
     // Each stroke draws how far past a fence it runs.
@@ -904,11 +936,11 @@ priv fn work_tile<D: Dipper>(me: WorkTiles, mut sf: Surf, un: Under, t: u64, fir
     let held = Held.new(run.tool, run.seed ^ 0x5EED ^ (t * 0x9E37_79B9))
     let changed: Option<Rect> = .None
     let n: u32 = 0
-    for p in me.tiles[t] {
+    for i in me.tiles[t] {
         if run.deadline.expired() { break }
-        let id = p.id ?? (first + n)
-        if p.id.is_none() { n += 1 }
-        changed = bounds_union(changed, work_one_stroke(me, p, mut held, mut sf, un, id, mut dip, mut win))
+        let id = me.plans[i].id ?? (first + n)
+        if me.plans[i].id.is_none() { n += 1 }
+        changed = bounds_union(changed, work_one_stroke(me, me.plans[i], mut held, mut sf, un, id, mut dip, mut win))
     }
     changed
 }
@@ -994,32 +1026,10 @@ priv fn work_finish(f: Frame, on: Switches, hd: Handling, tool: Tool, at: Pt, mo
         lab[0] += rng.normal() * hd.jitter[0]
         lab[1] += rng.normal() * hd.jitter[1]
         lab[2] += rng.normal() * hd.jitter[1]
-        return WorkPlan { at, rect, g: move g, sources: [], dip: .Some(Paint.new(from_oklab(lab), hd.hiding, hd.stiff).with_model(on.model)), load, want }
+        return WorkPlan { at, rect, g: move g, color: from_oklab(lab), load, want }
     }
-    let graded: Option<WorkMix> = .None
-    if hd.piles_at is .Some(ps) { graded = work_graded(piled.palette, ps, at) }
-    let own: u64 = if hd.piles_at is .Some(ps) { ps.len() } else { 0 }
-    let seed = rng.next_u64()
-    let prng = Rng.new(seed)
-    let p = WorkPlan { at, rect, g: move g, sources: [], dip_seed: seed, dip: .None, load, want: piled.pile.color }
-    let thinner = hd.thinner
-    let paint = if graded is .Some(m) {
-        thinner = m.thinner
-        p.want = m.main
-        p.pickup = m.next
-        p.sources = m.sources.clone()
-        piled.palette.remix(m.mix, hd.mix_jitter, mut prng).laid(m.medium)
-    } else {
-        p.sources.push(Share { i: own, f: 1.0 })
-        piled.palette.remix(piled.pile, hd.mix_jitter, mut prng).laid(piled.medium)
-    }
-    p.dip = .Some(if thinner > 0.0 { paint.with_thinner(thinner) } else { paint })
-    if hd.second is .Some(s2) {
-        p.dip2_seed = prng.next_u64() ^ 0x2D1F
-        let rng2 = Rng.new(p.dip2_seed)
-        let paint2 = s2.palette.remix(s2.pile, hd.mix_jitter, mut rng2).laid(s2.medium).with_thinner(s2.thinner)
-        p.dip2 = .Some(WorkDip { paint: move paint2, load: s2.load * more, want: s2.pile.color })
-    }
+    let p = WorkPlan { at, rect, g: move g, dip_seed: rng.next_u64(), load, want: piled.pile.color }
+    if hd.second is .Some(s2) { p.second_load = s2.load * more }
     p
 }
 
