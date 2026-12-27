@@ -84,7 +84,7 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     q.wake() catch { Trouble { msg } => fail trouble("the canvas couldn't be brought back: $msg") }
     let had_canvas = q.s.has_canvas
     let undo = if q.replay || q.s.worker_bytes == 0 { 0 } else { q.undo_bytes() }
-    if !q.s.fits(undo + src.len() * 4) { fail trouble(q.s.memory_error("the script and its undo state")) }
+    if !q.s.fits(undo + src.len() * 16) { fail trouble(q.s.memory_error("the script and its undo state")) }
     // What a failure puts back. A replay that fails is over.
     let before: Vec<(Before, lua.Lua)> = if q.replay { [] } else { [(q.s.before(mut q.l), q.l.clone())] }
     let n = q.chunks_before + q.log.len() + 1

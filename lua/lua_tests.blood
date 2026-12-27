@@ -385,3 +385,21 @@ test "next charges its cached key list once and releases it with its table" {
     l.gc()
     assert l.used() < initial
 }
+
+test "load bounds the accumulated source before asking the reader for more" {
+    let l = test_lua(Limits { max_bytes: 1048576 })
+    let h = TestHost.new()
+    let r = try eval_in(mut l, mut h, "local pad=string.rep(' ',65536); reads=0; return load(function() reads=reads+1; if reads<65 then return pad end end)")
+    assert r is .Err(_) && l.capped()
+    let n: i64 = if l.get_global("reads") is .Int(x) { x } else { -1 }
+    assert n > 0 && n <= 17
+}
+test "load keeps the generated source name across collection in a reader" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    l.set_global("collect", .Native(7))
+    let _ = eval(mut l, mut h, "local first=true; f=assert(load(function() collect(); if first then first=false; return 'return 16' end end))")
+    let info = l.function_info(l.get_global("f"))
+    assert info is .Some(i) && i.0 == "=(load)"
+    assert eval(mut l, mut h, "return f()") == "16"
+}

@@ -593,12 +593,16 @@ pub fn Lua.base_load(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -
     let name: u32 = 0
     if chunk is .Str(_) | .Int(_) | .Num(_) {
         let s = l.arg_str(1, host)?
+        l.can_use(l.ss.len_of(s))?
         src.push_bytes(l.ss.get(s))
         name = if l.a(2) is .Nil { s } else { l.arg_str(2, host)? }
     } else {
         name = if l.a(2) is .Nil { l.ss.intern("=(load)") } else { l.arg_str(2, host)? }
         if !(chunk is .Fn(_) | .Native(_)) { fail l.arg_type_error(1, "function", host) }
+        // The default name may have no other reference when the reader collects.
+        l.push(.Str(name))
         while true {
+            l.spend(host)?
             let at = l.top
             l.push(chunk)
             let r = l.guarded(at, 1, .Nil, host)
@@ -618,14 +622,19 @@ pub fn Lua.base_load(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -
                 return 2
             }
             let n = src.len()
-            let _ = l.append_text(mut src, v)
+            let _ = l.append_checked(mut src, v)?
             if src.len() == n { break }
         }
+        l.top -= 1
     }
     let r: Result<Value, str> = .Err("")
     if src.len() > 0 && src[0] == 27 { r = .Err("attempt to load a binary chunk (mode is '$shown')") }
     else if !text { r = .Err("attempt to load a text chunk (mode is '$shown')") }
-    else { r = l.compile_value(src, name) }
+    else {
+        // The compiler holds source, instructions and debug records together.
+        l.can_use(src.len().saturating_mul(16))?
+        r = l.compile_value(src, name)
+    }
     match move r {
         .Ok(f) => {
             if l.argc() >= 4 && f is .Fn(c) {
