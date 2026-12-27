@@ -352,3 +352,36 @@ test "a string built in pieces fits as a whole, including pending strings" {
         assert l.capped()
     }
 }
+
+test "collection keeps charging live pairs iterators and host error text" {
+    for src in [
+        "local t={} for i=1,4096 do t[i]=i end; local a={} for i=1,40 do a[i]=pairs(t); collect() end",
+        "local text=string.rep('p',65536); local a={} for i=1,40 do local ok,e=pcall(fail,text); a[i]=e; collect() end"
+    ] {
+        let l = test_lua(Limits { max_bytes: 1048576 })
+        let h = TestHost.new()
+        l.set_global("collect", .Native(7))
+        assert eval(mut l, mut h, src) == "not enough memory"
+        assert l.capped()
+        l.clear_capped()
+        l.gc()
+        assert l.used() < 128 * 1024
+        assert eval(mut l, mut h, "return 43") == "43"
+    }
+}
+
+test "next charges its cached key list once and releases it with its table" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    let _ = eval(mut l, mut h, "a={}; for i=1,4096 do a[i]=i end")
+    l.gc()
+    let initial = l.used()
+    let _ = eval(mut l, mut h, "for i=1,32 do next(a) end")
+    let keys = 4096 * std.mem.size_of<Value>()
+    assert l.used() < initial + 2 * keys
+    l.gc()
+    assert l.used() >= initial + keys
+    let _ = eval(mut l, mut h, "a=nil")
+    l.gc()
+    assert l.used() < initial
+}

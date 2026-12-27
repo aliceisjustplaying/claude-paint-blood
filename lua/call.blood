@@ -16,7 +16,10 @@ priv fn Lua.grow_stack(mut l: Lua, n: u64) fails { LuaError } {
     let want = l.top + n + 8
     if want > MAX_STACK {
         // some room is left for handling the error
-        if l.stack.len() < MAX_STACK + 1000 { l.stack_to(MAX_STACK + 1000) }
+        if l.stack.len() < MAX_STACK + 1000 {
+            l.can_use((MAX_STACK + 1000 - l.stack.len()) * std.mem.size_of<Value>())?
+            l.stack_to(MAX_STACK + 1000)
+        }
         if want > MAX_STACK + 1000 { fail thrown(.Str(l.ss.intern("error in error handling"))) }
         if !l.overflowing {
             l.overflowing = true
@@ -24,10 +27,13 @@ priv fn Lua.grow_stack(mut l: Lua, n: u64) fails { LuaError } {
         }
         return
     }
-    l.stack_to(umax(want, umin(l.stack.len() * 3 / 2, MAX_STACK)))
+    let size = umax(want, umin(l.stack.len() * 3 / 2, MAX_STACK))
+    l.can_use((size - l.stack.len()) * std.mem.size_of<Value>())?
+    l.stack_to(size)
 }
 priv fn Lua.stack_to(mut l: Lua, n: u64) {
     let more = n - l.stack.len()
+    l.used += (more * std.mem.size_of<Value>()).to_i64()
     l.stack.reserve(more)
     for _ in 0..more { l.stack.push(.Nil) }
 }
@@ -593,12 +599,18 @@ pub fn Lua.host_error(mut l: Lua, e: LuaError) -> LuaError {
     if e.value is .User { kind, id } && kind == ERROR_KIND && id < l.errs.len() { o = l.errs[id].clone() }
     o.traces.push(move trace)
     if e.kind == .Memory { return LuaError { value: .Str(l.ss.intern("not enough memory")), message: "", traceback: "", kind: .Memory } }
+    l.used += o.bytes()
     let at = l.errs.len().to_u32()
     if l.free_errs.try_pop() is .Some(i) {
         l.errs[i] = move o
         at = i
     } else { l.errs.push(move o) }
     LuaError { kind: if e.kind == .Stopped { .Stopped } else { .Runtime }, ..thrown(.User { kind: ERROR_KIND, id: at }) }
+}
+fn ErrObj.bytes(o: ErrObj) -> i64 {
+    let total = std.mem.size_of<ErrObj>() + o.message.len() + o.inner.len() + o.traces.cap() * std.mem.size_of<str>()
+    for trace in o.traces { total += trace.len() }
+    total.to_i64()
 }
 priv fn err_prefix(k: ErrKind) -> str { match k { .Runtime | .Stopped => "runtime error: ", .Syntax => "syntax error: ", .Memory => "memory error: ", .Plain => "" } }
 /// The text `tostring` gives for a host's error, as mlua writes it.

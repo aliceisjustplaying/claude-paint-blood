@@ -143,6 +143,7 @@ priv fn set_args(mut st: [Value], f: Value, args: [Value]) {
 /// Runs a chunk of a painting, as the easel's prelude does: also fails if a metatable holds `__gc`
 /// or `__mode` afterwards.
 pub fn Lua.run_chunk(mut l: Lua, f: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    for w in l.walks { l.used -= w.bytes() }
     l.walks.clear()
     let was = l.in_chunk
     l.in_chunk = true
@@ -255,7 +256,11 @@ pub fn Lua.copy_bytes(l: Lua) -> u64 {
     n += l.free_fns.len() * (std.mem.size_of<Closure>() + 4)
     n += l.ss.free.len() * (std.mem.size_of<StrObj>() + 4)
     n += l.free_ups.len() * (std.mem.size_of<UpVal>() + 4)
-    n + l.protos.len() * std.mem.size_of<Proto>() + l.code.len() * 3
+    n += l.free_iters.len() * (std.mem.size_of<Iter>() + 4)
+    n += l.free_errs.len() * (std.mem.size_of<ErrObj>() + 4)
+    n += (l.live.len() + l.pins.len() + l.temps.len()) * std.mem.size_of<Value>()
+    n += l.frames.len() * std.mem.size_of<Frame>()
+    n + (l.open.len() + l.tbc.len() + l.metas.len() + l.ss.tab.len()) * 4
 }
 /// Whether the last failure was the memory limit; cleared by `clear_capped`.
 pub fn Lua.capped(l: Lua) -> bool { l.capped }
