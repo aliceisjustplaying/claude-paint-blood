@@ -616,10 +616,14 @@ priv fn err_prefix(k: ErrKind) -> str { match k { .Runtime | .Stopped => "runtim
 /// The text `tostring` gives for a host's error, as mlua writes it.
 pub fn ErrObj.text(o: ErrObj) -> str {
     let s = "${err_prefix(o.kind)}${o.message}"
+    o.append_trace(mut s)
+    s
+}
+fn ErrObj.append_trace(o: ErrObj, mut s: str) {
     if o.inner.len() > 0 { s.push("\n${o.inner}") }
     s.push("\n")
     let n = o.traces.len()
-    if n == 0 { return s }
+    if n == 0 { return }
     let full = o.traces[0].trim()
     if n > 1 {
         let last = o.traces[n - 1].trim()
@@ -630,12 +634,11 @@ pub fn ErrObj.text(o: ErrObj) -> str {
             s.push(">")
             s.push(full[at..])
             s.push("\n")
-            return s
+            return
         }
     }
     s.push(full)
     s.push("\n")
-    s
 }
 /// The whole text of an error that reached the host: kind, message and traceback, as mlua writes it.
 pub fn LuaError.text(e: LuaError) -> str {
@@ -648,13 +651,12 @@ pub fn LuaError.text(e: LuaError) -> str {
 pub fn Lua.to_host(mut l: Lua, e: LuaError, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
     if e.value is .User { kind, id } && kind == ERROR_KIND {
         let o = l.errs[id]
-        let t = o.text()
-        let head = umin(err_prefix(o.kind).len() + o.message.len(), t.len())
-        let rest: view str = t[head..]
+        let rest = ""
+        o.append_trace(mut rest)
         let from: u64 = 0
         while from < rest.len() && ch_space(rest.byte(from)) { from += 1 }
         if rest[from..].starts_with("stack traceback:") { from = umin(from + 17, rest.len()) }
-        return LuaError { value: e.value, message: o.message.clone(), traceback: rest[from..].trim(), kind: if e.kind == .Stopped { .Stopped } else { o.kind } }
+        return LuaError { value: e.value, message: diagnostic_text(std.bytes.of_str(o.message)), traceback: rest[from..].trim(), kind: if e.kind == .Stopped { .Stopped } else { o.kind } }
     }
     let trace = l.trace(true)
     if e.value is .Nil { return LuaError { value: .Nil, message: "<no error object>", traceback: trace[17..].clone(), kind: e.kind } }
@@ -667,6 +669,9 @@ pub fn Lua.to_host(mut l: Lua, e: LuaError, host: (mut Lua, Ask) -> Result<(), L
 
 /// Bound text crossing the host boundary. Lua still sees the original error value.
 fn Lua.diagnostic(l: Lua, id: u32) -> str {
-    if l.ss.len_of(id) <= 65536 { return l.lossy(id) }
-    "${std.text.from_utf8_lossy(l.ss.get(id)[..65536])}... (error message truncated)"
+    diagnostic_text(l.ss.get(id))
+}
+fn diagnostic_text(bytes: [u8]) -> str {
+    if bytes.len() <= 65536 { return std.text.from_utf8_lossy(bytes) }
+    "${std.text.from_utf8_lossy(bytes[..65536])}... (error message truncated)"
 }

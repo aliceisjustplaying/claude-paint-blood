@@ -403,3 +403,11 @@ test "load keeps the generated source name across collection in a reader" {
     assert info is .Some(i) && i.0 == "=(load)"
     assert eval(mut l, mut h, "return f()") == "16"
 }
+
+test "large native errors stay intact inside Lua and cross the host boundary once, bounded" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    let message = eval(mut l, mut h, "local text=string.rep('x',100000); local ok,e=pcall(fail,text); assert(not ok and tostring(e):find(text,1,true)); error(e)")
+    assert message.len() < 66000 && message.ends_with("(error message truncated)")
+    assert eval(mut l, mut h, "return 43") == "43"
+}
