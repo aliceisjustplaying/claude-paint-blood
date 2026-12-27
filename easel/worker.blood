@@ -137,7 +137,7 @@ pub fn Worker.open(h: House, name: str, like: Option<(paint.Palette, u64, bool, 
         w.replay_log(t)?
     } else {
         w.start_frames(.None)?
-        w.save_log()?
+        w.save_log(false)?
     }
     w
 }
@@ -182,7 +182,7 @@ fn Worker.replay_log(mut w: Worker, text: str) needs { std.tasks.Tasks, std.sys.
 }
 
 /// Adds the last chunk to the log on disk. If that fails, the chunk is taken back and the session is stale.
-fn Worker.save_log(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+fn Worker.save_log(mut w: Worker, submitted: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     let text = w.q.program(w.name)
     let first = w.written is .None
     let prior = if w.written is .Some(t) {
@@ -196,6 +196,10 @@ fn Worker.save_log(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.S
     let pending = with_ext(wp, "pending")
     ensure_parent(p)?
     make_dirs(w.dir())?
+    // Give the supervisor the proposed hash before the first write. A
+    // worker can die after the rename but before the success notification.
+    let hash = if submitted { hex_of(fnv1a(text)) } else { "" }
+    if submitted { tell_supervisor("saving\t$hash") }
     let grown = false
     let r: Result<(), std.sys.IoError> = try {
         write_synced(pending, .Truncate, text)?
@@ -224,6 +228,7 @@ fn Worker.save_log(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.S
         fail trouble("the chunk ran, but the easel couldn't write it to the log ($why), so it isn't kept: the painting goes on from the chunk before it; the easel rebuilds the painting from its log now; status reports the rebuild's progress and other commands must retry after it")
     }
     w.written = .Some(move text)
+    if submitted { tell_supervisor("kept\t${w.q.log.len()}\t$hash") }
     if changed { w.record_commit() }
     w.save_effects()
 }
@@ -253,7 +258,6 @@ fn PreparedOptics_with(move o: paint.PreparedOptics) -> paint.PreparedOptics nee
 /// After a chunk is in the log: its frame, the hand-time frame and, now and then, a checkpoint.
 fn Worker.record_commit(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let n = w.q.log.len()
-    tell_supervisor("kept\t$n\t${hex_of(w.log_hash())}")
     let picture: Option<Picture> = .None
     if w.q.s.has_canvas {
         w.q.s.prepare(true)
@@ -405,7 +409,7 @@ fn Worker.new_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs,
     let sc = Worker.open(w.h, name, w.like())?
     sc.ready()?
     let _ = sc.run_chunk(src)?
-    sc.save_log()?
+    sc.save_log(false)?
     w.scratch = [move sc]
     if aside is .Some(p) { "a fresh scratch canvas (the last one's log is ${below(p, w.h.root)})\n" } else { "a scratch canvas beside the painting, set up as the painting's canvas was\n" }
 }
@@ -428,7 +432,7 @@ fn Worker.command(mut w: Worker, cmd: str, args: [str], payload: str) -> str nee
         let ran = w.run_chunk(payload) catch { Trouble { msg } => fail trouble("$msg\n${if w.q.stale { "(the chunk failed and is not in the log; status reports the rebuild's progress and other commands must retry after it)" } else { "(the chunk failed and changed nothing)" }}") }
         // The studio now contains this chunk. Even a failure before the
         // first write must rebuild from disk before another command runs.
-        w.save_log() catch { Trouble { msg } => { w.q.stale = true; fail trouble(msg) } }
+        w.save_log(true) catch { Trouble { msg } => { w.q.stale = true; fail trouble(msg) } }
         let out = std.bytes.Bytes.new()
         out.push_str("${ran.out}${time_of_day(w.q.s.p.clock)}\n")
         if w.q.s.p.board.summary() is .Some(p) { out.push_str("$p\n") }
@@ -444,7 +448,7 @@ fn Worker.command(mut w: Worker, cmd: str, args: [str], payload: str) -> str nee
         return "frames ${if w.frames_on { "on" } else { "off" }} (${w.dir()}/frames)\n"
     }
     if cmd == "close" {
-        w.save_log()?
+        w.save_log(false)?
         // Let the next open skip replay when the checkpoint fits.
         if w.saved_done != w.q.log.len() { w.write_checkpoint(w.current_identity())? }
         let live = w.save_live()?

@@ -110,9 +110,31 @@ fn flock(fd: i32) -> bool needs { std.sys.Fs } {
 // ---- the supervisor
 
 struct Waiting { conn: i32, req: Vec<u8> }
+@derive(Copy, Eq)
+enum Publication { Unchanged, Saving(u64), Kept }
+
+/// A complete append with a matching pending witness is kept by
+/// recover_publication too. With unreadable or partial files, do not
+/// tell a painter to repeat an operation that might already be recorded.
+fn Publication.checked(state: Publication, log: str, witness: str) -> Publication needs { std.sys.Fs } {
+    let .Saving(want) = state else { return state }
+    let source: Result<u64, std.sys.IoError> = try file_hash(log)
+    let .Ok(got) = source else { return state }
+    let saved: Result<u64, std.sys.IoError> = try file_hash(witness)
+    if saved is .Ok(sum) && sum == got { return if got == want { .Kept } else { .Unchanged } }
+    if got == want {
+        let pending: Result<u64, std.sys.IoError> = try file_hash(with_ext(witness, "pending"))
+        if pending is .Ok(sum) && sum == want { return .Kept }
+    }
+    state
+}
+
 /// Parts of what the worker says, as they come.
-struct Hearing { buf: std.bytes.Bytes, news: str, kept: bool, log_hash: u64, chunks: u64, built: Option<(u64, u64)>, leaving: bool }
-fn Hearing.new() -> Hearing { Hearing { buf: std.bytes.Bytes.new(), news: "", kept: false, log_hash: 0, chunks: 0, built: .None, leaving: false } }
+struct Hearing {
+    buf: std.bytes.Bytes, news: str, publication: Publication = .Unchanged, scratch: bool = false,
+    log_hash: u64, chunks: u64, built: Option<(u64, u64)>, leaving: bool
+}
+fn Hearing.new() -> Hearing { Hearing { buf: std.bytes.Bytes.new(), news: "", log_hash: 0, chunks: 0, built: .None, leaving: false } }
 /// The reply, once it is all there; news is taken in on the way.
 fn Hearing.reply(mut e: Hearing) -> Option<Vec<u8>> {
     loop {
@@ -131,10 +153,15 @@ fn Hearing.reply(mut e: Hearing) -> Option<Vec<u8>> {
         e.buf.consume(nl + 1)
         let f = line.split("\t")
         if f[0] == "Pbuild" { e.built = .Some((std.num.parse_u64(f[1]) ?? 0, std.num.parse_u64(f[2]) ?? 0)) }
-        else if f[0] == "Pkept" { e.news = "kept\t${f[1]}"; e.kept = true; e.log_hash = hex_value(f[2]) ?? 0 }
+        else if f[0] == "Psaving" { e.publication = .Saving(hex_value(f[1]) ?? 0) }
+        else if f[0] == "Pkept" {
+            e.news = "kept\t${f[1]}"
+            e.publication = .Kept
+            if !e.scratch { e.log_hash = hex_value(f[2]) ?? 0; e.chunks = std.num.parse_u64(f[1]) ?? e.chunks }
+        }
         else if f[0] == "Plog" { e.log_hash = hex_value(f[1]) ?? 0; e.chunks = std.num.parse_u64(f[2]) ?? 0 }
         else if f[0] == "Pleaving" { e.leaving = true }
-        else if f[0] == "Pchunk" { e.news = line[1..].clone(); e.kept = false }
+        else if f[0] == "Pchunk" { e.news = line[1..].clone(); e.publication = .Unchanged }
     }
 }
 fn spawn_worker(h: House, name: str) -> std.sys.IoChild needs { std.sys.Process } fails { Trouble } {
@@ -219,8 +246,9 @@ fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, limit: u64
             from = std.perf.now_ns()
             words_from = log_size(log)
             hear.news = ""
-            hear.kept = false
-            if !metadata_only(cmd) || has(head, "--scratch") {
+            hear.publication = .Unchanged
+            hear.scratch = has(head, "--scratch")
+            if !metadata_only(cmd) || hear.scratch {
                 if check is .Some(j) { if !j.finished(h) { j.stop() }; check = .None }
                 last_use = from
                 resting = false
@@ -247,7 +275,7 @@ fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, limit: u64
                                 if refuse && hear.log_hash != 0 { validate_log(h, name, hear.log_hash)? }
                                 "rebuilding from the log (${b.0} of ${b.1} chunks)"
                             } else {
-                                if !hear.kept { validate_log(h, name, hear.log_hash)? }
+                                if hear.publication is .Unchanged { validate_log(h, name, hear.log_hash)? }
                                 progress_text(hear.news, elapsed(from))
                             }
                         }
@@ -310,7 +338,13 @@ fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, limit: u64
             retried_open = true
         }
         if running is .Some(q) { if q.conn >= 0 {
-            reply_to(q.conn, false, if hear.kept { "$what\n(the chunk is in the log; the easel stopped while finishing its reply and rebuilds the painting from its log; status reports the rebuild's progress and other commands must retry after it)" }
+            if hear.publication is .Saving(want) {
+                let target = if hear.scratch { scratch_name(name) } else { name }
+                hear.publication = hear.publication.checked(h.log_path(target), h.witness_path(target))
+                if !hear.scratch && hear.publication is .Kept { hear.log_hash = want; hear.chunks += 1 }
+            }
+            reply_to(q.conn, false, if hear.publication is .Kept { "$what\n(the chunk is in the log. Do not repeat it. The easel stopped while finishing its reply and is rebuilding. Check status for progress.)" }
+                else if hear.publication is .Saving(_) { "$what\n(the worker stopped while saving. Check the log after the rebuild before repeating this chunk.)" }
                 else if cmd == "do" { "$what\n(the easel rebuilds the painting from its log before it paints again)\n(the chunk failed and is not in the log; status reports the rebuild's progress and other commands must retry after it)" }
                 else { "$what\n(nothing was painted; the easel rebuilds the painting from its log; status reports the rebuild's progress and other commands must retry after it)" })
             close_raw(q.conn)
