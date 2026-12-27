@@ -82,6 +82,7 @@ fn Studio.mask_room(mut s: Studio, mut l: lua.Lua, planes: u64) fails { lua.LuaE
     let bytes = s.canvas.px.len() * 4
     s.make_room(mut l, bytes)
     s.require_room(planes * bytes, "a mask")?
+    if bytes >= MIB { s.bound_lua(mut l, bytes) }
 }
 /// Gives a mask to Lua: `l.ret(s.give_mask(mut l, m))`.
 pub fn Studio.give_mask(mut s: Studio, mut l: lua.Lua, move m: paint.Mask) -> lua.Value {
@@ -391,7 +392,10 @@ pub fn Studio.curve_of(mut s: Studio, mut l: lua.Lua, v: lua.Value, w: f32) -> V
 }
 @overflow(wrap)
 fn Studio.noise_of(mut s: Studio, mut l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource fails { lua.LuaError } {
-    let .Some(o) = t else { return .Fbm { n: paint.Fbm.new(1, 4, 200.0) } }
+    let .Some(o) = t else {
+        s.allocate(mut l, 4 * std.mem.size_of<paint.Perlin>(), "noise octaves")?
+        return .Fbm { n: paint.Fbm.new(1, 4, 200.0) }
+    }
     check_keys(l, o, ["seed", "octaves", "period", "persistence", "kind", "warp", "stretch"], "noise")?
     let seed = (opt_whole(l, o, "seed", "u32")? ?? 1).to_u32()
     let octaves = opt_whole(l, o, "octaves", "usize")? ?? 4
@@ -412,6 +416,7 @@ fn Studio.noise_of(mut s: Studio, mut l: lua.Lua, t: Option<lua.Value>) -> paint
     }
     let stretch: Option<paint.Aniso> = if pair(l, o, "stretch")? is .Some(p) { .Some(paint.Aniso.new(p.0, p.1)) } else { .None }
     if kind == "fbm" {
+        s.allocate(mut l, paint.uclamp(octaves, 1, 32) * std.mem.size_of<paint.Perlin>(), "noise octaves")?
         let n = paint.Fbm.new(seed, octaves, period)
         if keep is .Some(p) { n.set_persistence(p) }
         return .Fbm { n, warp, stretch }

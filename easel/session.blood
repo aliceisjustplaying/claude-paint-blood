@@ -97,7 +97,7 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     if q.s.live && had_canvas { q.s.rollback = .Armed }
     q.l.clear_capped()
     let ceiling = q.l.limits.max_bytes
-    q.s.bound_lua(mut q.l)
+    q.s.bound_lua(mut q.l, 0)
     let r: Result<Vec<Global>, Trouble> = try {
         let g = q.run_inside(src, n)?
         // Even if the script caught it.
@@ -114,7 +114,7 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
         if q.s.deadline > 0 && std.perf.now_ns() > q.s.deadline { fail trouble("the chunk ran longer than ${q.s.limit_min} minutes and was stopped; nothing it did was kept") }
         g
     }
-    if q.l.limits.max_bytes < ceiling && q.l.capped() { r = .Err(trouble(q.s.memory_error("Lua values"))) }
+    if q.l.limits.max_bytes < ceiling && (q.l.capped() || q.l.used() > q.l.limits.max_bytes) { r = .Err(trouble(q.s.memory_error("Lua values"))) }
     q.l.limits.max_bytes = ceiling
     q.s.deadline = 0
     let secs = elapsed(from)

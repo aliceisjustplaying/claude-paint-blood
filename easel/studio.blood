@@ -335,7 +335,7 @@ pub fn Studio.make_room(mut s: Studio, mut l: lua.Lua, bytes: u64) {
 fn Studio.allocate(mut s: Studio, mut l: lua.Lua, bytes: u64, what: str) fails { lua.LuaError } {
     s.make_room(mut l, bytes)
     s.require_room(bytes, what)?
-    if bytes >= MIB { s.bound_lua(mut l) }
+    if bytes >= MIB { s.bound_lua(mut l, bytes) }
 }
 
 // ---- errors

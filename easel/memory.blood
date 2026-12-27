@@ -72,8 +72,11 @@ fn Studio.require_room(mut s: Studio, bytes: u64, what: str) fails { lua.LuaErro
 
 /// A growing string can coexist with both old and new storage as it is interned.
 /// Tighten the Lua ceiling only for this chunk. It never goes into a checkpoint.
-fn Studio.bound_lua(s: Studio, mut l: lua.Lua) {
-    if s.worker_bytes > 0 { l.limits.max_bytes = paint.umin(l.limits.max_bytes, l.used() + s.room() / 4) }
+fn Studio.bound_lua(s: Studio, mut l: lua.Lua, pending: u64) {
+    if s.worker_bytes > 0 {
+        let available = s.room().saturating_sub(pending)
+        l.limits.max_bytes = paint.umin(l.limits.max_bytes, l.used() + available / 4)
+    }
 }
 fn Session.undo_bytes(q: Session) -> u64 {
     let n = q.l.copy_bytes()

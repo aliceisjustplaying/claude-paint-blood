@@ -786,14 +786,35 @@ priv fn World.probe(w: World, b: Body, x: f32, y: f32) -> f32 {
     let p = b.spot.world([x, y, h.z])
     if p[1] >= w.surface(p[0], p[2]) - 0.002 { p[2] } else { std.f32.NAN }
 }
-priv fn World.patch(w: World, b: Body, f: Frame) -> DepthPatch needs { std.tasks.Tasks } {
+/// Before the view builds a depth map, include each visible body's patch
+/// and the largest temporary pair of sampling buffers.
+pub fn View.depth_bytes(v: View) -> u64 {
+    if v.depths is .Some(_) { return 0 }
+    let bytes = v.f.w * v.f.h * (6 + v.world.layers.len() * 4)
+    let largest: u64 = 0
+    for b in v.world.bodies {
+        if !b.visible { continue }
+        let r = v.world.patch_bounds(b, v.f)
+        if r.is_empty() { continue }
+        let n = r.w() * r.h()
+        bytes += 8 * n
+        largest = umax(largest, n)
+    }
+    bytes + 12 * largest
+}
+priv fn World.patch_bounds(w: World, b: Body, f: Frame) -> Rect {
     let q = sdf_bounds(b.sdf)
     let v = w.view
     let x0 = umin(fmax(fmax(q[0], v[0]).floor() * f.scale, 0.0).to_u64(), f.w).saturating_sub(1)
     let y0 = umin(fmax(fmax(q[1], v[1]).floor() * f.scale, 0.0).to_u64(), f.h).saturating_sub(1)
     let x1 = umin(umin(fmax(fmin(q[2], v[0] + v[2]) * f.scale, 0.0).to_u64(), f.w) + 2, f.w)
     let y1 = umin(umin(fmax(fmin(q[3], v[1] + v[3]) * f.scale, 0.0).to_u64(), f.h) + 2, f.h)
-    let r = Rect.of(x0, y0, x1, y1)
+    Rect.of(x0, y0, x1, y1)
+}
+priv fn World.patch(w: World, b: Body, f: Frame) -> DepthPatch needs { std.tasks.Tasks } {
+    let r = w.patch_bounds(b, f)
+    let x0 = r.x0
+    let y0 = r.y0
     if r.is_empty() { return DepthPatch { r: Rect.of(0, 0, 0, 0), cov: [], dep: [] } }
     let pw = r.w()
     let ph = r.h()

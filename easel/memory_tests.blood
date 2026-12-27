@@ -141,3 +141,27 @@ test "a pass refused during planning cannot be caught and partially committed" {
         assert q.s.canvas.tally.strokes > 0
     }
 }
+
+test "repeatedly doubling a body refuses the copy and keeps the previous solids" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("original=body.ellipsoid({1,1,1},{1,1,1}); marker=5")?
+        q.s.worker_bytes = ((std.perf.rss_bytes() ?? 0) + 32 * MIB) * 4 / 3
+        let log = q.program("test")
+        for op in ["b+b", "b:subtract(b)"] {
+            let why = refusal(mut q, "marker=1; local b=original; pcall(function() for i=1,24 do b=$op end end)")
+            assert why.contains("memory") && why.contains("body") && !q.stale
+            assert log == q.program("test") && q.s.held.solids.at.len() == 1
+        }
+        let _ = q.run("assert(marker==5); b=original+original; b:bounds()")?
+    }
+}
+
+test "excessively nested bodies fail before overflowing a renderer stack" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let why = refusal(mut q, "local b=body.ellipsoid({1,1,1},{1,1,1}); pcall(function() for i=1,300 do b=b:facet(i) end end)")
+        assert why.contains("nested too deeply") && !q.stale
+        assert q.s.held.solids.at.is_empty()
+    }
+}

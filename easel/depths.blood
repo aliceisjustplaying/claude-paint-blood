@@ -111,6 +111,7 @@ pub fn Things.layer_depth(t: Things, l: lua.Lua, w: paint.World, v: lua.Value) -
 fn Studio.deep_view(mut s: Studio, id: u32) -> u64 needs { std.tasks.Tasks } fails { lua.LuaError } {
     let i = s.held.views.find(id)?
     if s.held.views.at[i].v.depths is .Some(_) { return i }
+    s.require_room(s.held.views.at[i].v.depth_bytes(), "the view's depth map")?
     let covers: Vec<paint.Mask> = []
     for q in s.held.views.at[i].v.world.layers { covers.push(s.held.masks.at[s.held.masks.find(q.mask)?].v.pixels()) }
     s.held.views.at[i].v.make_depths(move covers)

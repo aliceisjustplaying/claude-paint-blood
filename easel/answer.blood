@@ -50,6 +50,7 @@ pub fn Studio.answer(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) needs { std.ta
         .Tick(line) => {
             s.check_tick()?
             s.require_room(1, "the running script")?
+            s.bound_lua(mut l, 0)
             if s.live { s.report_line(line) }
         }
     }
@@ -61,7 +62,7 @@ fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks
     if (s.native_calls & 255) == 0 {
         s.check_deadline()?
         s.require_room(1, "the running script")?
-        s.bound_lua(mut l)
+        s.bound_lua(mut l, 0)
     }
     try {
         match id >> 8 {

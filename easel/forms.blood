@@ -84,6 +84,38 @@ fn Things.solid_at(t: Things, v: lua.Value) -> u64 fails { lua.LuaError } {
     if kind != SOLID { fail plain("userdata is not expected type") }
     t.solids.find(id)?
 }
+/// Body operators copy whole subtrees. Combining the same body twice
+/// doubles the storage, even if Lua keeps just one handle to it. Bound
+/// the depth too, since evaluating and saving the result use recursion.
+fn body_bytes(b: paint.Sdf, depth: u64) -> u64 fails { lua.LuaError } {
+    if depth >= 256 { fail stopped("this body is nested too deeply. Combine smaller groups of shapes. Nothing this chunk did was kept.") }
+    let bytes = std.mem.size_of<paint.Sdf>()
+    let parts = match b {
+        .Union { of, .. } => of.view_of()
+        .Inter { of, .. } => of.view_of()
+        .Subtract { of, .. } => of.view_of()
+        .Turn { body, .. } => body.view_of()
+        .Rough { body, .. } => body.view_of()
+        .Facet { body, .. } => body.view_of()
+        _ => return bytes
+    }
+    for p in parts { bytes += body_bytes(p, depth + 1)? }
+    bytes
+}
+fn Things.solid_bytes(t: Things, v: lua.Value) -> u64 fails { lua.LuaError } {
+    if v is .User { kind, id } && kind == SOLID {
+        if t.solids.at[t.solids.find(id)?].v is .Body(b) { return body_bytes(b, 1)? }
+    }
+    0
+}
+fn Studio.body_room(mut s: Studio, mut l: lua.Lua, n: u32) fails { lua.LuaError } {
+    let bytes = std.mem.size_of<paint.Sdf>()
+    if n >= 20 { bytes += s.held.solid_bytes(l.arg(0))? }
+    if n == 21 { bytes += 2 * std.mem.size_of<paint.Sdf>() }
+    if n == 24 || n == 25 { bytes += s.held.solid_bytes(l.arg(1))? }
+    if bytes > 2048 * MIB { fail s.refuse("this body alone would take over 2 GiB of memory. Use fewer shapes. Nothing this chunk did was kept.") }
+    s.allocate(mut l, bytes, "a copy of the body")?
+}
 /// A copy of the body at `i`; `msg` refuses terrain.
 fn Things.body_at(t: Things, i: u64, msg: str) -> paint.Sdf fails { lua.LuaError } { if t.solids.at[i].v is .Body(b) { b.clone() } else { fail bad(msg) } }
 /// The other body of a union or a cut.
@@ -170,6 +202,7 @@ fn Studio.forms(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
         ret_f32(mut l, paint.aerial(d, arg_f32(l, 1)?))
     } else if n == 4 { s.form_command(mut l)? }
     else {
+        if n != 3 { s.body_room(mut l, n)? }
         let made: paint.Solid = if n == 3 { .Relief(s.terrain(mut l)?) } else if n >= 20 { .Body(s.changed_body(l, n)?) } else { .Body(new_body(l, n)?) }
         let v = s.held.solids.give(mut l, SOLID, move made)
         l.ret(v)
@@ -225,6 +258,7 @@ fn Studio.changed_body(s: Studio, l: lua.Lua, n: u32) -> paint.Sdf fails { lua.L
 fn Studio.solid_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) fails { lua.LuaError } {
     if !(op is .Add | .Sub) { l.decline(); return }
     left_is(l, SOLID, if op is .Add { "__add" } else { "__sub" })?
+    s.body_room(mut l, 24)?
     let b = s.held.body_at(s.held.solid_at(l.arg(0))?, ONLY_BODIES)?
     let o = s.held.other_body(l.arg(1))?
     let v = s.held.solids.give(mut l, SOLID, .Body(if op is .Add { (move b).union(move o, 0.0) } else { (move b).subtract(move o, 0.0) }))
