@@ -384,10 +384,9 @@ fn Session.resume_inner(mut q: Session, move p: Pack, chunks: [str], accept: (Id
     q.log = []
     for i in 0..f.done { q.log.push(Chunk { src: chunks[i].clone(), mark_effects: f.effects[i] }) }
     // The globals as they are, with the chunks that set them.
-    let now = q.read_globals()
-    q.globals = now.clone()
-    for g in mut q.globals { for k in f.globals { if k.0 == g.name { g.chunk = k.1; break } } }
+    q.globals = q.read_globals()
+    for k in f.globals { if find_global(q.globals, k.0) is .Some(i) { q.globals[i].chunk = k.1 } }
     q.own = []
-    for g in now { if f.own.contains(g.name) { q.own.push(g.clone()) } }
+    for name in f.own { if find_global(q.globals, name) is .Some(i) { q.own.push(q.globals[i].clone()) } }
     Resumed { done: f.done, elapsed: f.elapsed, identity: f.identity.clone(), digests: f.digests.clone() }
 }

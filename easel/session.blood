@@ -14,6 +14,8 @@ pub struct Session {
     pub limit_min: u64
     globals: Vec<Global>
     own: Vec<Global>
+    /// Pins installed at setup. The current globals occupy the suffix.
+    permanent_pins: u64
     /// Chunks in the save this session began from.
     pub chunks_before: u64
     /// The canvas, while it is put away to save memory.
@@ -39,9 +41,10 @@ pub fn Session.new(width: u64, move tubes: paint.Palette, paper: bool, physical:
         install(mut l, physical)?
         s.install_dry(mut l)?
     } catch { lua.LuaError { message, .. } => fail trouble(message) }
-    let q = Session { l, s, log: [], replay: false, limit_min: chunk_limit(width), globals: [], own: [], chunks_before: 0, resting: .None, stale: false, hidden: [] }
+    let q = Session { l, s, log: [], replay: false, limit_min: chunk_limit(width), globals: [], own: [], permanent_pins: 0, chunks_before: 0, resting: .None, stale: false, hidden: [] }
     q.own = q.read_globals()
     for g in q.own { q.l.pin(g.v) }
+    q.permanent_pins = q.l.pins.len()
     q
 }
 
@@ -161,7 +164,7 @@ fn Session.run_inside(mut q: Session, src: str, n: u64) -> Vec<Global> needs { s
     if r is .Err(e) { fail trouble(if e.kind is .Memory { "memory error: ${e.message}" } else if e.kind is .Stopped { e.message.clone() } else if e.kind is .Plain { located(e.message, e.traceback) ?? e.message.clone() } else { clean_error(e.message, e.traceback) }) }
     if q.s.has_canvas { if q.s.canvas.sheet is .Some(_) { fail trouble("runtime error: the chunk ended with a sheet laid on the picture: lift it (lift_sheet()) in the chunk that laid it") } }
     q.s.flush(true) catch { lua.LuaError { message, .. } => fail trouble("runtime error: $message") }
-    q.next_globals(n)
+    q.next_globals(n)?
 }
 /// Frees what the chunk left behind.
 fn Session.collect(mut q: Session) {
@@ -188,8 +191,7 @@ pub fn Session.wake(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys
 
 fn Session.read_globals(q: Session) -> Vec<Global> {
     let out: Vec<Global> = []
-    let g = q.l.globals()
-    for k in q.l.keys(g) { if k is .Str(_) { out.push(Global { name: q.l.text_of(k), v: q.l.get(g, k), chunk: 0 }) } }
+    q.l.named_globals { k, v => out.push(Global { name: q.l.text_of(k), v, chunk: 0 }) }
     out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
     out
 }
@@ -205,15 +207,24 @@ fn same_value(a: lua.Value, b: lua.Value) -> bool {
 }
 /// The globals now, each with the chunk that set it. They are pinned, so that a value replaced later can't lend its
 /// number to a new one before it is compared.
-fn Session.next_globals(mut q: Session, n: u64) -> Vec<Global> {
+fn Session.next_globals(mut q: Session, n: u64) -> Vec<Global> needs { std.sys.Fs } fails { Trouble } {
+    if q.s.worker_bytes > 0 {
+        let bytes: u64 = 0
+        q.l.named_globals { k, _ => {
+            bytes += 2 * std.mem.size_of<Global>() + std.mem.size_of<lua.Value>() + 3 * q.l.bytes_of(k).len()
+        } }
+        if !q.s.fits(bytes) { fail trouble(q.s.memory_error("global names")) }
+    }
     let now = q.read_globals()
     for g in mut now {
         g.chunk = n
         if find_global(q.globals, g.name) is .Some(i) { if same_value(q.globals[i].v, g.v) { g.chunk = q.globals[i].chunk; continue } }
         if find_global(q.own, g.name) is .Some(i) { if same_value(q.own[i].v, g.v) { g.chunk = 0 } }
     }
+    // No interpreter calls or collection between dropping the old pins and
+    // installing the new ones. Removing by value missed NaNs and took O(n²).
+    q.l.pins.truncate(q.permanent_pins)
     for g in now { q.l.pin(g.v) }
-    for g in q.globals { q.l.unpin(g.v) }
     now
 }
 fn is_name(k: str) -> bool {
@@ -225,11 +236,29 @@ fn is_name(k: str) -> bool {
     true
 }
 /// One a line: the chunk that set it, its name, what it holds.
-pub fn Session.show_globals(q: Session) -> str {
-    let last: u64 = 0
-    for g in q.globals { last = paint.umax(last, g.chunk) }
+pub fn Session.show_globals(q: Session) -> str fails { Trouble } {
+    let why = "the globals listing exceeds 1 MiB. Inspect specific values with print or remove unneeded globals."
+    let order: Vec<u64> = []
+    let bytes: u64 = 0
+    for i in 0..q.globals.len() {
+        let g = q.globals[i]
+        if g.chunk == 0 || !is_name(g.name) { continue }
+        bytes += g.name.len() + 4
+        if bytes > MAX_OUTPUT { fail trouble(why) }
+        order.push(i)
+    }
+    order.sort_by { a, b => {
+        let ca = q.globals[a].chunk
+        let cb = q.globals[b].chunk
+        if ca == cb { std.Ord.cmp(a, b) } else { std.Ord.cmp(ca, cb) }
+    } }
     let s = ""
-    for c in 1..last + 1 { for g in q.globals { if g.chunk == c && is_name(g.name) { s.push("$c\t${g.name}\t${q.describe(g.v)}\n") } } }
+    for i in order {
+        let g = q.globals[i]
+        let line = "${g.chunk}\t${g.name}\t${q.describe(g.v)}\n"
+        if line.len() > MAX_OUTPUT - s.len() { fail trouble(why) }
+        s.push(line)
+    }
     s
 }
 fn Session.describe(q: Session, v: lua.Value) -> str {
@@ -239,16 +268,21 @@ fn Session.describe(q: Session, v: lua.Value) -> str {
         .Int(i) => "number $i"
         .Num(x) => "number ${rust_f64(x)}"
         .Str(_) => {
-            let t = q.l.text_of(v)
+            let bytes = q.l.bytes_of(v)
+            // A preview of even a very large Lua string needs just 40 scalars.
+            let t = std.text.from_utf8_lossy(bytes[..paint.umin(bytes.len(), 65536)])
             let n: u64 = 0
             let head = ""
             for c in t.chars() { n += 1; if n <= 40 { push_char(mut head, c) } }
-            if n <= 60 { "string ${quoted(t)}" } else { "string ${quoted(head)}… ($n characters)" }
+            if bytes.len() > 65536 { "string ${quoted(head)}… (${bytes.len()} bytes)" }
+            else if n <= 60 { "string ${quoted(t)}" } else { "string ${quoted(head)}… ($n characters)" }
         }
-        .Table(_) => { let n = q.l.keys(v).len(); "table with $n ${if n == 1 { "entry" } else { "entries" }}" }
+        .Table(t) => { let n = q.l.entry_count(t); "table with $n ${if n == 1 { "entry" } else { "entries" }}" }
         .Fn(_) => { if q.l.function_info(v) is .Some(i) { if i.0.starts_with("chunk ") { return "function (${i.0}, line ${i.1})" } }; "function" }
         .Native(_) => "function (the easel's)"
         .User { kind, id } => {
+            if kind == lua.ERROR_KIND { return "error" }
+            if kind.to_u64() >= USER_WORDS.len() { return "userdata" }
             let own = q.s.describe_user(kind, id) ?? ""
             if own.is_empty() { own = USER_WORDS[kind.to_u64()] }
             if kind == PILE {

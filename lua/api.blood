@@ -205,6 +205,20 @@ pub fn Lua.set_str(mut l: Lua, t: Value, k: str, v: Value) {
 pub fn Lua.set_int(mut l: Lua, t: Value, i: i64, v: Value) { if t is .Table(h) { l.used += l.tabs[h].set(mut l.ss, .Int(i), v) } }
 /// `#t` without metamethods.
 pub fn Lua.len(mut l: Lua, t: Value) -> u64 { if t is .Table(h) { l.tabs[h].length() } else { 0 } }
+/// Visit only named globals. The array part may have millions of numeric
+/// keys, none of which the studio records as names.
+pub fn Lua.named_globals(l: Lua, visit: (Value, Value) -> ()) {
+    for nd in l.tabs[l.globals].nodes {
+        if nd.key is .Str(_) && !(nd.val is .Nil) { visit(nd.key, nd.val) }
+    }
+}
+/// Count entries without building and sorting a vector of every key.
+pub fn Lua.entry_count(l: Lua, t: u32) -> u64 {
+    let n: u64 = 0
+    for v in l.tabs[t].arr { if !(v is .Nil) { n += 1 } }
+    for nd in l.tabs[t].nodes { if !(nd.val is .Nil) { n += 1 } }
+    n
+}
 /// The keys in the order `pairs` walks them.
 pub fn Lua.keys(l: Lua, t: Value) -> Vec<Value> { if t is .Table(h) { l.keys_of(h) } else { [] } }
 pub fn Lua.metatable(l: Lua, v: Value) -> Value {

@@ -238,3 +238,29 @@ test "a batched save has the original bytes and a failed replacement leaves them
         assert r is .Err(_) && std.slice.eq(read_file(path)?, expected.view_of())
     }
 }
+
+test "globals handle caught native errors, sparse tables and NaNs without retaining stale pins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("ok,err=pcall(brush,'unknown',3); assert(not ok); x=0/0; list={1,2,3,a=4}; list[2]=nil; list[1000000]=5; long=string.rep('x',100000)")?
+        let pins = q.l.pins.len()
+        for _ in 0..5 { let _ = q.run("assert(tostring(err) and x ~= x); x=0/0")? }
+        let text = q.show_globals()?
+        assert text.contains("2\terr\terror\n") && text.contains("2\tlist\ttable with 4 entries\n")
+        assert text.contains("(100000 bytes)") && text.len() < 1024
+        assert pins == q.l.pins.len() && pins == q.permanent_pins + q.globals.len()
+        let _ = q.run("err=nil; list=nil; long=nil; x=nil; ok=nil")?
+        assert !q.show_globals()?.contains("\terr\t")
+    }
+}
+
+test "a huge globals listing cannot exhaust the worker or prevent a correction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("_G[string.rep('x',1100000)]=7")?
+        let r: Result<str, Trouble> = try q.show_globals()
+        assert r is .Err(e) && e.msg.contains("1 MiB")
+        let _ = q.run("local name=string.rep('x',1100000); assert(_G[name]==7); _G[name]=nil; mark=4")?
+        assert q.show_globals()?.contains("\tmark\tnumber 4")
+    }
+}

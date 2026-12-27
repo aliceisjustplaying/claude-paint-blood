@@ -385,7 +385,7 @@ fn Worker.command(mut w: Worker, cmd: str, args: [str], payload: str) -> str nee
     w.ready()?
     if cmd == "note" { return append_note(w.h, w.q.s.p.clock, payload)? }
     if cmd == "status" { return "${w.q.status()}\n" }
-    if cmd == "globals" { return w.q.show_globals() }
+    if cmd == "globals" { return w.q.show_globals()? }
     if cmd == "log" { return w.q.program(w.name) }
     if cmd == "do" {
         let ran = w.run_chunk(payload) catch { Trouble { msg } => fail trouble("$msg\n${if w.q.stale { "(the chunk failed and is not in the log; status reports the rebuild's progress and other commands must retry after it)" } else { "(the chunk failed and changed nothing)" }}") }
