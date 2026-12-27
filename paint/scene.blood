@@ -119,9 +119,10 @@ pub fn Terrain.at(t: Terrain, x: f32, z: f32) -> f32 {
     }
 }
 
-/// A mask painted into the world at a depth, so that things can be in front of it or behind.
+/// A mask painted into the world at a depth, so that things can be in front of it or behind. The world has only
+/// the mask's number: its owner keeps the pixels once, however many worlds show them.
 @derive(keep.Keep)
-pub struct WorldLayer { pub name: str, pub mask: Mask, pub depth: LayerDepth }
+pub struct WorldLayer { pub name: str, pub mask: u32, pub depth: LayerDepth }
 @derive(keep.Keep, Copy)
 pub enum LayerDepth { At(f32), Ground }
 
@@ -533,7 +534,7 @@ pub fn World.line(w: World, pts: [Pt]) -> Vec<Pt> {
 /// `n` spots going away in even steps.
 pub fn World.recede(w: World, start: Pt, step: Pt, n: u64) -> Vec<Spot> { Vec.from_fn(n) { i => w.spot_at(start.x + step.x * i.to_f32(), start.y + step.y * i.to_f32()) } }
 
-pub fn World.layer(mut w: World, name: str, move mask: Mask, depth: LayerDepth) -> u64 {
+pub fn World.layer(mut w: World, name: str, mask: u32, depth: LayerDepth) -> u64 {
     w.layers.push(WorldLayer { name: name.clone(), mask, depth })
     w.layers.len() - 1
 }
@@ -748,13 +749,12 @@ struct DepthLayer { cov: Vec<f32>, depth: LayerDepth }
 @derive(keep.Keep)
 pub struct Depths { pub f: Frame, surface: Vec<f32>, seen: Vec<bool>, water: Vec<bool>, bodies: Vec<DepthPatch>, layers: Vec<DepthLayer> }
 
-/// Works out the view's depths, once.
-pub fn View.need_depths(mut v: View) needs { std.tasks.Tasks } {
-    if v.depths is .Some(_) { return }
-    let d = Depths.new(v)
+/// Works out the view's depths. `covers` are the masks of its world's layers, in order.
+pub fn View.make_depths(mut v: View, move covers: Vec<Mask>) needs { std.tasks.Tasks } {
+    let d = Depths.new(v, move covers)
     v.depths = .Some(move d)
 }
-priv fn Depths.new(v: View) -> Depths needs { std.tasks.Tasks } {
+priv fn Depths.new(v: View, move covers: Vec<Mask>) -> Depths needs { std.tasks.Tasks } {
     let w = v.world
     let f = v.f
     let n = f.w * f.h
@@ -772,10 +772,11 @@ priv fn Depths.new(v: View) -> Depths needs { std.tasks.Tasks } {
     let bodies: Vec<DepthPatch> = []
     for b in w.bodies { bodies.push(if b.visible { w.patch(b, f) } else { DepthPatch { r: Rect.of(0, 0, 0, 0), cov: [], dep: [] } }) }
     let layers: Vec<DepthLayer> = []
-    for l in w.layers {
-        let same = l.mask.f.w == f.w && l.mask.f.h == f.h
-        let cov = if same { l.mask.data.clone() } else { Vec.from_fn(n) { i => l.mask.sample(mask_mid(f, i % f.w), mask_mid(f, i / f.w)) } }
-        layers.push(DepthLayer { cov, depth: l.depth })
+    for m in move covers {
+        let depth = w.layers[layers.len()].depth
+        let same = m.f.w == f.w && m.f.h == f.h
+        let cov = if same { m.data } else { Vec.from_fn(n) { i => m.sample(mask_mid(f, i % f.w), mask_mid(f, i / f.w)) } }
+        layers.push(DepthLayer { cov, depth })
     }
     Depths { f, surface: v.depth.clone(), seen, water, bodies, layers }
 }
@@ -968,10 +969,9 @@ pub fn Depths.behind(d: Depths, move sel: Vec<Pick>) -> Mask needs { std.tasks.T
 pub fn Depths.at_depth(d: Depths, z: f32) -> Mask needs { std.tasks.Tasks } { d.ask(.Nearer(z)) }
 
 /// Shadows of the picked bodies on the ground and water, `soft` times as soft at their edges, less
-/// what stands in front.
-pub fn View.soft_shadows(mut v: View, soft: f32, by: Vec<Pick>) -> Mask needs { std.tasks.Tasks } {
+/// what stands in front. Needs the view's depths.
+pub fn View.soft_shadows(v: View, soft: f32, by: Vec<Pick>) -> Mask needs { std.tasks.Tasks } {
     if !v.world.sun.up() { return Mask.empty(v.f) }
-    v.need_depths()
     let .Some(d) = v.depths else { return Mask.empty(v.f) }
     view_shadows(v, d, v.world.penumbra * fmax(soft, 0.05), v.world.casters(by))
 }
@@ -997,9 +997,8 @@ priv fn view_shadows(v: View, d: Depths, k: f32, by: Vec<bool>) -> Mask needs { 
     }
     m
 }
-/// How much sky the picked bodies hide from what is seen, within `reach` meters.
-pub fn View.occlusion(mut v: View, reach: f32, by: Vec<Pick>) -> Mask needs { std.tasks.Tasks } {
-    v.need_depths()
+/// How much sky the picked bodies hide from what is seen, within `reach` meters. Needs the view's depths.
+pub fn View.occlusion(v: View, reach: f32, by: Vec<Pick>) -> Mask needs { std.tasks.Tasks } {
     let .Some(d) = v.depths else { return Mask.empty(v.f) }
     view_occlusion(v, d, reach, v.world.casters(by))
 }
@@ -1065,6 +1064,7 @@ test "bodies stand where they are put, cast shadows away from the sun and hide w
         let shade = w.spot_at(-2.2, 7.4)
         let lit = w.spot_at(0.6, 8.6)
         assert v.cast(shade.x, shade.y) > 0.9 && v.cast(lit.x, lit.y) < 0.1
+        v.make_depths([])
         let soft = v.soft_shadows(1.0, [.Body(0)])
         assert soft.sample(shade.x, shade.y) > 0.9 && soft.sample(a.x, a.y - a.m(0.7)) == 0.0
         if v.depths is .Some(d) {

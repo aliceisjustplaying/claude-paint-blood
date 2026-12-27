@@ -59,6 +59,8 @@ fn Things.built_z(t: Things, id: u32, part: u32, z: f32) -> f32 fails { lua.LuaE
 pub fn Things.reach(t: Things, mut ids: Set<u32>, since: u32) {
     for q in t.fields.at { if q.id < since || ids.contains(q.id) { let _ = ids.insert(q.v.form) } }
     for q in t.forms.at { if q.id < since || ids.contains(q.id) { if q.v is .OfView(v) { let _ = ids.insert(v) } } }
+    for q in t.views.at { if q.id < since || ids.contains(q.id) { for y in q.v.world.layers { let _ = ids.insert(y.mask) } } }
+    for q in t.worlds.at { if q.id < since || ids.contains(q.id) { for y in q.v.layers { let _ = ids.insert(y.mask) } } }
 }
 pub fn Things.show_solid(t: Things, id: u32) -> str fails { lua.LuaError } {
     let i = t.solids.find(id)?

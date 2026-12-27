@@ -110,7 +110,10 @@ pub fn Things.layer_depth(t: Things, l: lua.Lua, w: paint.World, v: lua.Value) -
 /// Makes a view's depths ready and says where the view is.
 fn Studio.deep_view(mut s: Studio, id: u32) -> u64 needs { std.tasks.Tasks } fails { lua.LuaError } {
     let i = s.held.views.find(id)?
-    s.held.views.at[i].v.need_depths()
+    if s.held.views.at[i].v.depths is .Some(_) { return i }
+    let covers: Vec<paint.Mask> = []
+    for q in s.held.views.at[i].v.world.layers { covers.push(s.held.masks.at[s.held.masks.find(q.mask)?].v.pixels()) }
+    s.held.views.at[i].v.make_depths(move covers)
     i
 }
 
@@ -123,7 +126,7 @@ fn Studio.depth_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask needs 
         let part = if n == 105 { "soft" } else { "reach" }
         let amount: f32 = if n == 105 { 1.0 } else { 0.4 }
         let from: Vec<paint.Pick> = [.Bodies]
-        let i = s.held.views.find(id)?
+        let i = s.deep_view(id)?
         if given is .Some(o) {
             check_keys(l, o, [part.clone(), "from"], name)?
             amount = num(l, o, part)? ?? amount

@@ -180,11 +180,10 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
             if !(nv is .Str(_)) { fail bad("layer(name, mask, depth): name is a string, got ${nv.kind_name()}") }
             let name = l.text_of(nv)
             for taken in ["sky", "ground", "land", "water", "surface", "bodies", "layers"] { if name == taken { fail bad("layer name ${quoted(name)} is taken (it names a part of the world)") } }
-            let m = s.mask_of(l.arg(2))?
+            let m = s.held.mask_id(l.arg(2))?
             let depth = s.held.layer_depth(l, s.held.world(id)?, l.arg(3))?
-            s.make_room(mut l, m.data.len() * 4)
             let w = s.held.world(id)?.to_owned()
-            let k = w.layer(name, move m, depth)
+            let k = w.layer(name, m, depth)
             let v = s.held.worlds.give(mut l, WORLD, move w)
             l.ret(v)
             l.ret(.Int(k.to_i64() + 1))

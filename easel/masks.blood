@@ -101,9 +101,11 @@ pub fn Studio.cool_masks(mut s: Studio, limit: u64) {
         if total > limit && (k > 0 || limit == 0) && bytes >= 65536 { s.held.masks.at[i].v.pack() }
     }
 }
-/// The mask a value holds, copied. The painter is told what else to give.
-pub fn Studio.mask_of(s: Studio, v: lua.Value) -> paint.Mask fails { lua.LuaError } {
-    if v is .User { kind, id } { if kind == MASK { return s.held.masks.at[s.held.masks.find(id)?].v.pixels() } }
+/// The mask a value holds, copied.
+pub fn Studio.mask_of(s: Studio, v: lua.Value) -> paint.Mask fails { lua.LuaError } { s.held.masks.at[s.held.masks.find(s.held.mask_id(v)?)?].v.pixels() }
+/// The number of the mask a value holds. The painter is told what else to give.
+fn Things.mask_id(t: Things, v: lua.Value) -> u32 fails { lua.LuaError } {
+    if v is .User { kind, id } { if kind == MASK { let _ = t.masks.find(id)?; return id } }
     fail bad("want a mask, got ${v.kind_name()}; use rect(100,100,200,200) or convert a drawn outline with o:mask() (closed), o:below()/o:above() (open), or o:band(10). Call the method: o.mask is not a mask")
 }
 /// A mask to paint through: 0 to 1.
