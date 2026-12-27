@@ -218,3 +218,28 @@ test "a pass with room for one brush keeps its stroke order and pixels" {
         assert c.seen() == d.seen()
     }
 }
+
+/// Mimic a worker that noticed memory pressure while holding a tile. The
+/// coordinator must fail even when the pressure has gone by the time it joins.
+priv struct StopInTile {}
+impl TilePainter for StopInTile {
+    fn tile(me: StopInTile, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> TileResult {
+        TileResult { changed: .None, stopped: true }
+    }
+}
+test "a stop inside a tile returns all surface planes before failing the pass" {
+    provide { std.tasks.PoolTasks } {
+        for serial in [true, false] {
+            let c = test_canvas(64)
+            let pass = Pass {
+                tw: 2, th: 1, order: [0,1], asked: false, ids: [1,1], secs: [1.0,1.0], slice: .None,
+                rects: [.Some(Rect.of(0,0,32,64)), .Some(Rect.of(32,0,64,64))]
+            }
+            let r: Result<(), PaintError> = try c.paint_pass(move pass, serial, StopInTile {},
+                { sf, un, t, first, win => TileResult { changed: .None, stopped: true } }, { _ => () })
+            assert r is .Err(e) && e.limited && e.msg.contains("memory")
+            assert c.wet.lat.len() == 4096 && c.wet.vol.len() == 4096
+            assert c.wet_total() == 0.0
+        }
+    }
+}

@@ -328,7 +328,7 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
     // The recorders come out of the studio while the canvas is lent.
     h.plan_bytes = s.plan_bytes()
     let rec = std.mem.take(mut s.frames)
-    let deadline = paint.Deadline { ns: s.deadline, min: s.limit_min }
+    let deadline = s.paint_deadline()
     let r: Result<(), paint.PaintError> = try s.canvas.work_with_deadline(mut s.p.piles, mask, h, seed, mut dips, deadline) { c => frames_passed(mut rec, c) }
     s.frames = move rec
     if r is .Err(e) { if e.limited { fail s.refuse(e.msg) }; fail bad(e.msg) }

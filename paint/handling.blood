@@ -467,10 +467,6 @@ priv fn Canvas.work_run<D: Dipper>(
     let th = umax((f.height() / tile_y).ceil().to_u64(), 1)
     let room = hd.plan_bytes.saturating_sub(plans.len() * per + paths)
     check_plan(room, tw.saturating_mul(th), TILE_BYTES)?
-    // The pipelined scheduler can retain a brush per active tile. Serial
-    // painting only needs space for a brush and its replacement.
-    let brushes = brushes_that_fit(room - tw * th * TILE_BYTES, run.tool)?
-    let serial = brushes < umin(tw * th, plans.len())
     // Keep each plan in its original slot. Tiles need only the stroke indices, in order.
     let tiles: Vec<Vec<u64>> = Vec.from_fn(tw * th) { _ => [] }
     let rects: Vec<Option<Rect>> = Vec.filled(tw * th, .None)
@@ -494,6 +490,7 @@ priv fn Canvas.work_run<D: Dipper>(
             rects[t] = bounds_union(rects[t], r2)
         }
     } }
+    let serial = !parallel_fits(room - tw * th * TILE_BYTES, run.tool, rects, f.rect(), true)?
     let secs: Vec<f64> = Vec.with_capacity(tiles.len())
     let ids: Vec<u32> = Vec.with_capacity(tiles.len())
     for t in 0..tiles.len() {
@@ -541,30 +538,32 @@ priv fn Canvas.work_paint_batches(mut c: Canvas, move pass: Pass, w: WorkTiles, 
         let sf = c.open_surf()
         let win = std.mem.replace(mut c.win, Window.new())
         let dirty: Option<Rect> = .None
-        let timed_out = false
+        let stopped = false
         let apart = tiles_apart(tiles)
         if tiles.len() < 2 {
             let dip = NoDip {}
             for q in tiles {
-                if deadline.expired() { timed_out = true; break }
-                let ch = work_tile(w, mut sf, c.reads(), q.t, q.first, mut dip, mut win)
-                sf.settle(ch)
-                dirty = bounds_union(dirty, ch)
+                if deadline.expired() { stopped = true; break }
+                let result = work_tile(w, mut sf, c.reads(), q.t, q.first, mut dip, mut win)
+                sf.settle(result.changed)
+                dirty = bounds_union(dirty, result.changed)
+                if result.stopped { stopped = true; break }
             }
         } else if apart >= max_threads && tile_dag_par(tiles, w) >= max_threads {
             let (back, changed, expired) = tiles_run(tiles, max_threads, move sf, c.reads(), w, deadline)
             sf = move back
             dirty = changed
-            timed_out = expired
+            stopped = expired
         } else {
             let (back, changed, expired) = work_tiles_pipelined(tiles, umin(max_threads, tiles.len()), move sf, c.reads(), w, frame, deadline)
             sf = move back
             dirty = changed
-            timed_out = expired
+            stopped = expired
         }
         c.win = move win
         c.close_surf(move sf, dirty)
-        if timed_out { deadline.check()? }
+        if stopped { fail deadline.reason() }
+        deadline.check()?
         if b + 1 < batches.len() { c.hand_pass(batches[b].secs, hook)? }
     }
 }
@@ -704,7 +703,7 @@ priv fn pipe_finish(sched: Mutex<PipeSched>, k: u64, move held: Held, move new_o
         st.tiles[k].active = .None
         st.tiles[k].open = move new_open
         st.left -= 1
-        if deadline.expired() { st.aborted = true }
+        if deadline.stop(st.left) { st.aborted = true }
         let to_wake: Vec<u64> = []
         let close_all = st.left == 0 || st.aborted
         if !close_all {
@@ -882,7 +881,7 @@ priv fn work_dips(mut plans: Vec<WorkPlan>, tile: [u64], mut tally: Tally, mut p
 }
 priv struct WorkTiles { plans: [WorkPlan], tiles: [Vec<u64>], hd: view Handling, run: WorkRun, clip: Clip, model: Model }
 impl TilePainter for WorkTiles {
-    fn tile(me: WorkTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> Option<Rect> {
+    fn tile(me: WorkTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> TileResult {
         let dip = NoDip {}
         work_tile(me, mut sf, un, t, first, mut dip, mut win)
     }
@@ -951,20 +950,21 @@ priv fn work_one_stroke<D: Dipper>(me: WorkTiles, p: WorkPlan, mut held: Held, m
     drag_on(mut sf, un, mut held, p.g, own, id, mut win)
 }
 @overflow(wrap)
-priv fn work_tile<D: Dipper>(me: WorkTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut dip: D, mut win: Window) -> Option<Rect> {
+priv fn work_tile<D: Dipper>(me: WorkTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut dip: D, mut win: Window) -> TileResult {
     let hd = me.hd
     let run = me.run
     if hd.blender { sf.skim = 0.0 }
     let held = Held.new(run.tool, run.seed ^ 0x5EED ^ (t * 0x9E37_79B9))
     let changed: Option<Rect> = .None
     let n: u32 = 0
-    for i in me.tiles[t] {
-        if run.deadline.expired() { break }
+    for step in 0..me.tiles[t].len() {
+        if run.deadline.stop(step) { return TileResult { changed, stopped: true } }
+        let i = me.tiles[t][step]
         let id = me.plans[i].id ?? (first + n)
         if me.plans[i].id.is_none() { n += 1 }
         changed = bounds_union(changed, work_one_stroke(me, me.plans[i], mut held, mut sf, un, id, mut dip, mut win))
     }
-    changed
+    TileResult { changed }
 }
 
 /// How ready each pixel is for a blender's paint: wet ones wholly, dry ones beside them by nearness.

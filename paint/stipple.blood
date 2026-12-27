@@ -193,28 +193,30 @@ pub fn Canvas.stipple_with_deadline<D: Dipper>(mut c: Canvas, mut piles: Piles, 
     deadline.check()?
     let total: u64 = 0
     for row in rows { total += row.len() }
+    if total == 0 { return }
     let per = std.mem.size_of<StipplePlan>() + std.mem.size_of<StippleKey>() + 4 * std.mem.size_of<Pt>()
     check_plan(sp.plan_bytes, total, per)?
     let room = sp.plan_bytes - total * per
     check_plan(room, tw.saturating_mul(th), TILE_BYTES)?
-    let brushes = brushes_that_fit(room - tw * th * TILE_BYTES, sp.tool)?
     let spots: Vec<Vec<Pt>> = Vec.filled(tw * th, [])
-    if total == 0 { return }
     for row in rows { for p in row {
         spots[umin((p.y / tile).to_u64(), th - 1) * tw + umin((p.x / tile).to_u64(), tw - 1)].push(p)
     } }
     let tiles = std.tasks.par_map_dynamic(count_up(tw * th), 1) { t => stipple_tile(mask, sp, spots[t], t, tw, tile, g, seed) }
 
     deadline.check()?
+    let rects: Vec<Option<Rect>> = Vec.filled(tiles.len(), .None)
+    for t in 0..tiles.len() { for mark in tiles[t] {
+        if mark.rect is .Some(q) { bounds_grow(mut rects[t], q) }
+    } }
+    let serial = !parallel_fits(room - tw * th * TILE_BYTES, sp.tool, rects, f.rect(), false)?
     let prng = Rng.new(seed ^ 0xD1B)
     let secs: Vec<f64> = Vec.with_capacity(tiles.len())
     let ids: Vec<u32> = Vec.with_capacity(tiles.len())
-    let rects: Vec<Option<Rect>> = Vec.filled(tiles.len(), .None)
     for t in 0..tiles.len() {
         let was = c.tally.secs
         for k in 0..tiles[t].len() {
             c.tally.touch()
-            if tiles[t][k].rect is .Some(q) { bounds_grow(mut rects[t], q) }
             if tiles[t][k].dips {
                 let at = tiles[t][k].color_at
                 tiles[t][k].want = if sp.pile is .Some(q) { q.pile.color } else { sp.color.at(at.x, at.y) }
@@ -229,7 +231,6 @@ pub fn Canvas.stipple_with_deadline<D: Dipper>(mut c: Canvas, mut piles: Piles, 
     let pass = Pass { tw, th, order: checkerboard_order(tw, th, mut turns), asked: false, rects: move rects, secs: move secs, ids: move ids, slice: c.hand_slice_secs(), deadline }
     let both = clip_product(mask, sp.limit, sp.clip)
     let model = c.on.model
-    let serial = brushes < umin(tw * th, std.tasks.Tasks.width())
     c.stipple_paint(move pass, serial, StippleTiles { tiles, sp, seed, model, clip: clip_of(mask, sp.limit, sp.clip, both), deadline }, mut dip, hook)?
 }
 priv fn Canvas.stipple_paint<D: Dipper>(mut c: Canvas, move pass: Pass, serial: bool, w: StippleTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
@@ -248,18 +249,18 @@ priv fn stipple_tile_size(sp: Stipple, f: Frame) -> f32 fails { PaintError } {
 }
 priv struct StippleTiles { tiles: [Vec<StipplePlan>], sp: view Stipple, seed: u64, model: Model, clip: Clip, deadline: Deadline }
 impl TilePainter for StippleTiles {
-    fn tile(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> Option<Rect> {
+    fn tile(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> TileResult {
         let dip = NoDip {}
         stipple_paint_tile(me, mut sf, un, t, first, mut dip, mut win)
     }
 }
 @overflow(wrap)
-priv fn stipple_paint_tile<D: Dipper>(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut dip: D, mut win: Window) -> Option<Rect> {
+priv fn stipple_paint_tile<D: Dipper>(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut dip: D, mut win: Window) -> TileResult {
     let held = Held.new(me.sp.tool, me.seed ^ 0x5717 ^ (t * 0x9E37_79B9))
     let changed: Option<Rect> = .None
     let id = first
     for p in me.tiles[t] {
-        if me.deadline.expired() { break }
+        if me.deadline.stop((id - first).to_u64()) { return TileResult { changed, stopped: true } }
         if p.dips {
             held.wipe(me.sp.wipe)
             if dip.takes() {
@@ -277,5 +278,5 @@ priv fn stipple_paint_tile<D: Dipper>(me: StippleTiles, mut sf: Surf, un: Under,
         if p.rect.is_some() { changed = bounds_union(changed, touch_on(mut sf, un, mut held, p.touch, me.clip, id, mut win)) }
         id += 1
     }
-    changed
+    TileResult { changed }
 }

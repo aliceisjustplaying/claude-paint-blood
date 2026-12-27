@@ -70,6 +70,13 @@ fn Studio.room(s: Studio) -> u64 needs { std.sys.Fs } {
     if s.worker_bytes == 0 { return std.u64.MAX }
     (s.worker_bytes - s.worker_bytes / 4).saturating_sub(memory_in_use())
 }
+/// The paint package can sample resident bytes without filesystem access.
+/// Translate remaining allocation headroom into a threshold for this pass.
+fn Studio.paint_deadline(s: Studio) -> paint.Deadline needs { std.sys.Fs } {
+    let d = paint.Deadline { ns: s.deadline, min: s.limit_min }
+    if s.worker_bytes > 0 { d.rss_limit = (std.perf.rss_bytes() ?? 0) + s.room() }
+    d
+}
 fn Studio.release_idle(mut s: Studio) {
     s.optics = []
     let _ = std.mem.trim_heap()

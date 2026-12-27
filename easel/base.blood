@@ -83,7 +83,7 @@ fn Studio.base(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, 
             if !(m >= 0.0 && m <= MAX_WAIT_MIN) { fail bad("wait(${rust_f64(m)}): want minutes from 0 to 5259600 (10 years); days are fine: wait(3 * 24 * 60)") }
             s.verb_begin(.Wait)?
             s.edit()?
-            s.canvas.wait_with_deadline(m.to_f32(), paint.Deadline { ns: s.deadline, min: s.limit_min })?
+            s.canvas.wait_with_deadline(m.to_f32(), s.paint_deadline())?
             s.verb_end(.Wait)?
             let v = l.str(time_of_day(s.p.clock))
             l.ret(v)
