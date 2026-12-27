@@ -65,65 +65,70 @@ pub fn Out.finish(move o: Out) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move o.done)
 }
 
-struct Stream { data: Vec<u8>, at: u64, raw: Vec<u8>, pos: u64 }
-fn Stream.refill(mut s: Stream) fails { Bad } {
-    if s.at + 8 > s.data.len() { fail Bad { at: s.at } }
-    let n = le32(s.data, s.at)
-    let packed = le32(s.data, s.at + 4)
-    let from = s.at + 8
-    if n > FRAME + 64 || packed > s.data.len() - from { fail Bad { at: s.at } }
-    s.raw.clear()
+struct Stream { data: Vec<u8>, at: u64, end: u64, raw: Vec<u8>, pos: u64 }
+fn refill_frame(data: [u8], at: u64, mut raw: Vec<u8>) -> u64 fails { Bad } {
+    if at + 8 > data.len() { fail Bad { at } }
+    let n = le32(data, at)
+    let packed = le32(data, at + 4)
+    let from = at + 8
+    if n > FRAME + 64 || packed > data.len() - from { fail Bad { at } }
+    raw.clear()
     if packed == 0 {
-        if n == 0 || n > s.data.len() - from { fail Bad { at: from } }
-        s.raw.push_bytes(s.data.view_of()[from..from + n])
-        s.at = from + n
-        s.pos = 0
-        return
+        if n == 0 || n > data.len() - from { fail Bad { at: from } }
+        raw.push_bytes(data[from..from + n])
+        return from + n
     }
-    let got = std.compress.zstd.decompress_into(s.data.view_of()[from..from + packed], n, mut s.raw) catch { _ => fail Bad { at: from } }
+    let got = std.compress.zstd.decompress_into(data[from..from + packed], n, mut raw) catch { _ => fail Bad { at: from } }
     if got != n || n == 0 { fail Bad { at: from } }
-    s.at = from + packed
-    s.pos = 0
+    from + packed
 }
 @inline fn le32(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24) }
 
 /// What the tasks wrote, read back in order.
-pub struct In { streams: Vec<Stream>, cur: u64, depth: u64 }
-pub fn In.new(move shares: Vec<Vec<u8>>) -> In {
-    let streams: Vec<Stream> = []
-    for data in move shares { streams.push(Stream { data, at: 0, raw: [], pos: 0 }) }
-    In { streams, cur: 0, depth: 0 }
-}
+pub linear struct In { streams: Vec<Stream>, cur: u64, depth: u64, file: Option<std.ReadMap> }
 /// Makes sure the next `n` bytes are there. A value never straddles two frames.
-@inline fn Stream.need(mut s: Stream, n: u64) fails { Bad } {
-    if s.pos + n > s.raw.len() { s.next_frame()? }
+@inline fn Stream.need(mut s: Stream, file: Option<std.ReadMap>, n: u64) fails { Bad } {
+    if s.pos + n > s.raw.len() { s.next_frame(file)? }
 }
-@cold fn Stream.next_frame(mut s: Stream) fails { Bad } {
+@cold fn Stream.next_frame(mut s: Stream, file: Option<std.ReadMap>) fails { Bad } {
     if s.pos != s.raw.len() { fail Bad { at: s.at } }
-    s.refill()?
+    if file is .Some(m) { s.at = refill_frame(m.view_of()[0..s.end], s.at, mut s.raw)? }
+    else { s.at = refill_frame(s.data, s.at, mut s.raw)? }
+    s.pos = 0
 }
-@inline fn Stream.take1(mut s: Stream) -> u8 fails { Bad } { s.need(1)?; let v = s.raw[s.pos]; s.pos += 1; v }
-@inline fn Stream.take4(mut s: Stream) -> u32 fails { Bad } {
-    s.need(4)?
+@inline fn Stream.take1(mut s: Stream, file: Option<std.ReadMap>) -> u8 fails { Bad } { s.need(file, 1)?; let v = s.raw[s.pos]; s.pos += 1; v }
+@inline fn Stream.take4(mut s: Stream, file: Option<std.ReadMap>) -> u32 fails { Bad } {
+    s.need(file, 4)?
     if s.raw.len() < s.pos + 4 { fail Bad { at: s.at } }
     let v = std.bytes.load_u32_le(s.raw, s.pos)
     s.pos += 4
     v
 }
-@inline fn Stream.take8(mut s: Stream) -> u64 fails { Bad } {
-    s.need(8)?
+@inline fn Stream.take8(mut s: Stream, file: Option<std.ReadMap>) -> u64 fails { Bad } {
+    s.need(file, 8)?
     if s.raw.len() < s.pos + 8 { fail Bad { at: s.at } }
     let v = std.bytes.load_u64_le(s.raw, s.pos)
     s.pos += 8
     v
 }
-@inline pub fn In.b1(mut r: In) -> u8 fails { Bad } { r.streams[r.cur].take1()? }
-@inline pub fn In.b4(mut r: In) -> u32 fails { Bad } { r.streams[r.cur].take4()? }
-@inline pub fn In.b8(mut r: In) -> u64 fails { Bad } { r.streams[r.cur].take8()? }
+@inline pub fn In.b1(mut r: In) -> u8 fails { Bad } { r.streams[r.cur].take1(r.file)? }
+@inline pub fn In.b4(mut r: In) -> u32 fails { Bad } { r.streams[r.cur].take4(r.file)? }
+@inline pub fn In.b8(mut r: In) -> u64 fails { Bad } { r.streams[r.cur].take8(r.file)? }
 pub fn In.tag(mut r: In) -> u64 fails { Bad } { r.b1()?.to_u64() }
+pub fn In.new(move shares: Vec<Vec<u8>>) -> In {
+    let streams: Vec<Stream> = []
+    for data in move shares { streams.push(Stream { end: data.len(), data, at: 0, raw: [], pos: 0 }) }
+    In { streams, cur: 0, depth: 0, file: .None }
+}
 /// Fails unless every byte was read.
 pub fn In.finish(move r: In) fails { Bad } {
-    for s in r.streams { if s.at != s.data.len() || s.pos != s.raw.len() { fail Bad { at: s.at } } }
+    defer In.close(move r)
+    for s in r.streams { if s.at != s.end || s.pos != s.raw.len() { fail Bad { at: s.at } } }
+}
+
+fn In.close(move r: In) {
+    let In { file, .. } = move r
+    if move file is .Some(map) { let _: Result<(), std.os.Errno> = try std.ReadMap.close(move map) }
 }
 
 /// The shares of a value, one a task.
@@ -140,9 +145,25 @@ fn shares_as<T: Keep>(x: T, from: u64, to: u64, n: u64, plain: bool) -> Vec<Vec<
     } }
 }
 pub fn from_shares<T: Keep>(move shares: Vec<Vec<u8>>) -> T fails { Bad } {
-    if shares.is_empty() { fail Bad { at: 0 } }
-    let r = In.new(move shares)
-    let x: T = Keep.load(mut r)?
+    read_streams(In.new(move shares))?
+}
+/// Reads adjacent shares straight from a mapped file. Only a frame from each
+/// share needs heap storage alongside the value being restored.
+pub fn from_file<T: Keep>(move map: std.ReadMap, sizes: [u64]) -> T fails { Bad } {
+    let bytes = map.view_of().len()
+    let r = In { streams: [], cur: 0, depth: 0, file: .Some(move map) }
+    let at: u64 = 0
+    for n in sizes {
+        if n > bytes - at { In.close(move r); fail Bad { at } }
+        r.streams.push(Stream { data: [], at, end: at + n, raw: [], pos: 0 })
+        at += n
+    }
+    if at != bytes { In.close(move r); fail Bad { at } }
+    read_streams(move r)?
+}
+fn read_streams<T: Keep>(move r: In) -> T fails { Bad } {
+    if r.streams.is_empty() { In.close(move r); fail Bad { at: 0 } }
+    let x: T = Keep.load(mut r) catch { Bad { at } => { In.close(move r); fail Bad { at } } }
     In.finish(move r)?
     x
 }

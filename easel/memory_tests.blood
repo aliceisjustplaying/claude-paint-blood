@@ -165,3 +165,20 @@ test "excessively nested bodies fail before overflowing a renderer stack" {
         assert q.s.held.solids.at.is_empty()
     }
 }
+
+test "the mapped rollback file restores exact pixels and rejects incomplete shares" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("aside-map")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("b=brush('flat',10); b:load(pile{{'yellow ochre',1}},1); b:touch(310,420)")?
+        let before = keep.bytes(q.s.canvas)
+        q.rest()?
+        q.wake()?
+        assert keep.bytes(q.s.canvas) == before
+        q.rest()?
+        write_atomic(q.s.aside, b"partial")?
+        let r: Result<(), Trouble> = try q.wake()
+        assert r is .Err(e) && e.msg.contains("damaged") && q.stale
+    }
+}
