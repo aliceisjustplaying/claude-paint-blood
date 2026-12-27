@@ -34,10 +34,11 @@ fn Studio.stipple_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: p
     let seed = s.seed_of(l, o)?
     let dips = s.board_dips([pile.clone()], sp.mix_jitter)
     let note = s.pass_begin(l, o, mask, bounds, "stipple")?
+    sp.plan_bytes = s.plan_bytes()
     let rec = std.mem.take(mut s.frames)
     let deadline = paint.Deadline { ns: s.deadline, min: s.limit_min }
     let r: Result<(), paint.PaintError> = try s.canvas.stipple_with_deadline(mut s.p.piles, mask, sp, seed, mut dips, deadline) { c => frames_passed(mut rec, c) }
     s.frames = move rec
-    if r is .Err(e) { fail bad(e.msg) }
+    if r is .Err(e) { if e.limited { fail s.refuse(e.msg) }; fail bad(e.msg) }
     s.pass_end(note, whole, mask, "stipple", dips)?
 }

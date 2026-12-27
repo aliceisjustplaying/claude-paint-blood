@@ -107,7 +107,7 @@ fn read_saved(path: str) -> Saved needs { std.sys.Fs } fails { Trouble } {
     let s = SaveBytes.new(file)
     let r: Result<Saved, Trouble> = try {
         if std.bytes.starts_with(s.start, b"PAINTC") {
-            let (c, head, tubes) = paint.Canvas.read_state { b => s.more(file, mut b) } catch { paint.PaintError { msg } => fail trouble(msg) }
+            let (c, head, tubes) = paint.Canvas.read_state { b => s.more(file, mut b) } catch { paint.PaintError { msg, .. } => fail trouble(msg) }
             Saved.Canvas { c, head, tubes }
         } else if s.how == .Plain { Saved.Own(unpack(file)?) } else {
             let all: Vec<u8> = []

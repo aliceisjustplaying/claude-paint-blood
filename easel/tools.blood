@@ -354,7 +354,7 @@ fn Studio.brush_dust(mut s: Studio, mut l: lua.Lua, i: u64) needs { std.tasks.Ta
     s.dry = true
     s.verb_begin(.Pass)?
     s.edit()?
-    paint.knife_check_path(pts, s.canvas.f.scale) catch { paint.PaintError { msg } => fail bad("b:dust: $msg") }
+    paint.knife_check_path(pts, s.canvas.f.scale) catch { paint.PaintError { msg, .. } => fail bad("b:dust: $msg") }
     let w_mm = tool.width * s.canvas.mm_per_unit
     let (v, secs) = s.canvas.dust_pastel(tool.mark_width(press), tip, pts, mut s.p.tools.brushes.at[i].v.pastel_mg, paint.BRUSH_HOLDS_MG_MM3 * w_mm * 2.0 * 0.3 * w_mm)
     s.canvas.tally.secs += secs.to_f64()
@@ -433,7 +433,7 @@ fn Studio.read_tool(s: Studio, l: lua.Lua, v: lua.Value) -> paint.Tool fails { l
 }
 /// Fails if no brush could be made so.
 fn check_tool(t: paint.Tool) fails { lua.LuaError } {
-    t.validate() catch { paint.PaintError { msg } => fail bad(if msg.starts_with("invalid tool") { "$msg (${tool_text(t)})" } else { msg }) }
+    t.validate() catch { paint.PaintError { msg, .. } => fail bad(if msg.starts_with("invalid tool") { "$msg (${tool_text(t)})" } else { msg }) }
 }
 fn tool_text(t: paint.Tool) -> str {
     let kind = match t.kind { .Round => "Round", .Flat => "Flat", .Filbert => "Filbert", .Fan => "Fan", .Rigger => "Rigger", .Blender => "Blender" }

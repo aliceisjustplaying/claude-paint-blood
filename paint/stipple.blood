@@ -2,6 +2,7 @@
 namespace paint
 
 pub struct Stipple {
+    pub plan_bytes: u64 = DEFAULT_PLAN_BYTES
     pub tool: Tool
     pub pressure: [f32; 2] = [0.4, 0.75]
     pub coverage: Field = .Const(1.0)
@@ -180,21 +181,31 @@ pub fn Canvas.stipple_with_deadline<D: Dipper>(mut c: Canvas, mut piles: Piles, 
     let g = fmax((std.f32.PI * r * r / most).sqrt(), 0.3 * inv)
     let clumps = Fbm.new((seed.to_u32() * 2654435761) ^ 0x5717, 3, fmax(sp.clump ?? (sp.tool.width * 4.0), inv))
     let grid = StippleGrid { r: b, most, g, inv }
-    let lines = count_up(((b.y1.to_f32() * inv - b.y0.to_f32() * inv) / g).ceil().to_u64() + 1)
+    let nx = ((b.x1.to_f32() * inv - b.x0.to_f32() * inv) / g).ceil().to_u64().saturating_add(1)
+    let ny = ((b.y1.to_f32() * inv - b.y0.to_f32() * inv) / g).ceil().to_u64().saturating_add(1)
+    check_plan(sp.plan_bytes, nx.saturating_mul(ny), 2 * std.mem.size_of<Pt>())?
+    let lines = count_up(ny)
     let rows = std.tasks.par_map_dynamic(lines, 8) { j => stipple_row(mask, sp, clumps, grid, j, seed) }
 
     let tile = stipple_tile_size(sp, f)?
     let tw = umax((f.width() / tile).ceil().to_u64(), 1)
     let th = umax((f.height() / tile).ceil().to_u64(), 1)
+    deadline.check()?
+    let total: u64 = 0
+    for row in rows { total += row.len() }
+    let per = std.mem.size_of<StipplePlan>() + std.mem.size_of<StippleKey>() + 4 * std.mem.size_of<Pt>()
+    check_plan(sp.plan_bytes, total, per)?
+    let room = sp.plan_bytes - total * per
+    check_plan(room, tw.saturating_mul(th), TILE_BYTES)?
+    let brushes = brushes_that_fit(room - tw * th * TILE_BYTES, sp.tool)?
     let spots: Vec<Vec<Pt>> = Vec.filled(tw * th, [])
-    let any = false
+    if total == 0 { return }
     for row in rows { for p in row {
-        any = true
         spots[umin((p.y / tile).to_u64(), th - 1) * tw + umin((p.x / tile).to_u64(), tw - 1)].push(p)
     } }
-    if !any { return }
     let tiles = std.tasks.par_map_dynamic(count_up(tw * th), 1) { t => stipple_tile(mask, sp, spots[t], t, tw, tile, g, seed) }
 
+    deadline.check()?
     let prng = Rng.new(seed ^ 0xD1B)
     let secs: Vec<f64> = Vec.with_capacity(tiles.len())
     let ids: Vec<u32> = Vec.with_capacity(tiles.len())
@@ -218,10 +229,11 @@ pub fn Canvas.stipple_with_deadline<D: Dipper>(mut c: Canvas, mut piles: Piles, 
     let pass = Pass { tw, th, order: checkerboard_order(tw, th, mut turns), asked: false, rects: move rects, secs: move secs, ids: move ids, slice: c.hand_slice_secs(), deadline }
     let both = clip_product(mask, sp.limit, sp.clip)
     let model = c.on.model
-    c.stipple_paint(move pass, StippleTiles { tiles, sp, seed, model, clip: clip_of(mask, sp.limit, sp.clip, both), deadline }, mut dip, hook)?
+    let serial = brushes < umin(tw * th, std.tasks.Tasks.width())
+    c.stipple_paint(move pass, serial, StippleTiles { tiles, sp, seed, model, clip: clip_of(mask, sp.limit, sp.clip, both), deadline }, mut dip, hook)?
 }
-priv fn Canvas.stipple_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: StippleTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
-    c.paint_pass(move pass, dip.takes(), w, { sf, un, t, first, win => stipple_paint_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
+priv fn Canvas.stipple_paint<D: Dipper>(mut c: Canvas, move pass: Pass, serial: bool, w: StippleTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    c.paint_pass(move pass, serial || dip.takes(), w, { sf, un, t, first, win => stipple_paint_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
 }
 /// Tiles large enough that a touch reaches no further than the next one.
 priv fn stipple_tile_size(sp: Stipple, f: Frame) -> f32 fails { PaintError } {

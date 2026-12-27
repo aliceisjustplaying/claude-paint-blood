@@ -38,10 +38,10 @@ test "bad numbers are refused in words" {
         let c = test_canvas(60)
         let h = Held.new(Tool { pickup: 2.0, ..Tool.filbert(9.0) }, 1)
         let said: str = ""
-        try { c.drag(mut h, Gesture.line(pt(1.0, 1.0), pt(9.0, 9.0)), .Open)? } catch { PaintError { msg } => { said = msg } }
+        try { c.drag(mut h, Gesture.line(pt(1.0, 1.0), pt(9.0, 9.0)), .Open)? } catch { PaintError { msg, .. } => { said = msg } }
         assert said.starts_with("invalid tool: want pickup in 0..=1")
         let small = Mask.empty(Frame.new(9, 9, 0.009))
-        try { c.work(small, test_work(c), 1)? } catch { PaintError { msg } => { said = msg } }
+        try { c.work(small, test_work(c), 1)? } catch { PaintError { msg, .. } => { said = msg } }
         assert said == "mask 9x9 does not match canvas 60x60 (build masks with canvas.frame())"
         assert c.wet_total() == 0.0
     }
@@ -173,8 +173,48 @@ test "work_with_deadline stops immediately when deadline has passed" {
         let said = ""
         try {
             c.work_with_deadline(mut piles, all, test_work(c), 1, mut dip, Deadline { ns: 1, min: 10 }) { _ => {} }?
-        } catch { PaintError { msg } => { said = msg } }
+        } catch { PaintError { msg, .. } => { said = msg } }
         assert said.contains("ran longer than 10 minutes")
         assert c.wet_total() == 0.0
+    }
+}
+
+test "work and stipple refuse excessive plans before laying any paint" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(96)
+        let m = Mask.full(c.f)
+        let h = test_work(c)
+        h.plan_bytes = 32768
+        let r: Result<(), PaintError> = try c.work(m, h, 5)
+        assert r is .Err(e) && e.limited
+        h.plan_bytes = DEFAULT_PLAN_BYTES
+        h.scrub = std.u64.MAX
+        let huge: Result<(), PaintError> = try c.work(m, h, 5)
+        assert huge is .Err(e) && e.limited
+        let sp = Stipple.new(Tool.stippler(0.1))
+        sp.plan_bytes = 32768
+        let piles = Piles.new()
+        let dip = NoDip {}
+        let dots: Result<(), PaintError> = try c.stipple_with(mut piles, m, sp, 5, mut dip, { _ => () })
+        assert dots is .Err(e) && e.limited
+        assert c.tally.touches == 0 && c.tally.strokes == 0 && c.wet.lat.is_empty()
+    }
+}
+
+test "a pass with room for one brush keeps its stroke order and pixels" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(52)
+        let d = test_canvas(52)
+        let m = Mask.full(c.f)
+        let h = test_work(c)
+        h.tool = Tool { bristles: 400, ..Tool.filbert(50.0) }
+        h.coverage = 0.4
+        h.length = [60.0, 100.0]
+        c.work(m, h, 5)?
+        let one = 2 * h.tool.bristles * std.mem.size_of<Bristle>()
+        h.plan_bytes = one + one / 2
+        d.work(m, h, 5)?
+        assert c.tally.strokes > 0 && c.tally.strokes == d.tally.strokes
+        assert c.seen() == d.seen()
     }
 }

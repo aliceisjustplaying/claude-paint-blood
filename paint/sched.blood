@@ -45,6 +45,22 @@ pub fn Deadline.check(d: Deadline) fails { PaintError } {
     if d.expired() { fail PaintError { msg: "the chunk ran longer than ${d.min} minutes and was stopped; nothing it did was kept" } }
 }
 
+/// A standalone pass has a finite planning limit too. The live easel passes
+/// what remains of its worker budget after the canvas and undo state.
+pub const DEFAULT_PLAN_BYTES: u64 = 2147483648
+/// Tile lists, rectangles, counts, order and scheduling scratch.
+const TILE_BYTES: u64 = 160
+fn brushes_that_fit(bytes: u64, tool: Tool) -> u64 fails { PaintError } {
+    let stride = 2 * std.mem.size_of<Bristle>()
+    check_plan(bytes, tool.bristles, stride)?
+    bytes / (tool.bristles * stride)
+}
+fn check_plan(bytes: u64, count: u64, stride: u64) fails { PaintError } {
+    if count > bytes / stride {
+        fail PaintError { limited: true, msg: "this pass needs too much memory to plan. Try a wider brush, fewer marks or a smaller area." }
+    }
+}
+
 /// A pass laid out in tiles.
 pub struct Pass {
     pub tw: u64

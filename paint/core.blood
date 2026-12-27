@@ -9,7 +9,7 @@ namespace paint
 
 /// What a painting call refuses, in words for the painter.
 @derive(keep.Keep)
-pub struct PaintError { pub msg: str }
+pub struct PaintError { pub msg: str, pub limited: bool = false }
 
 /// A pixel rectangle `x0 <= x < x1`, `y0 <= y < y1`.
 @derive(keep.Keep, Copy, Eq)

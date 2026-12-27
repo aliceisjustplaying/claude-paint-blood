@@ -181,6 +181,13 @@ pub fn Studio.edge_quality(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: p
         }
     }
 }
+/// Planning precedes the first wet stroke, so its storage isn't in RSS yet.
+fn Studio.plan_bytes(s: Studio) -> u64 {
+    if s.worker_bytes == 0 { return paint.DEFAULT_PLAN_BYTES }
+    let wet = if s.canvas.wet.lat.is_empty() { s.canvas.px.len() * std.mem.size_of<paint.Latent>() } else { 0 }
+    s.room().saturating_sub(wet)
+}
+
 /// Works `whole` as `o` says. `preset` is the hand when `o` names none: "" or "blend".
 fn Studio.work(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, o: lua.Value, preset: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     check_keys(l, o, WORK_KEYS, "work")?
@@ -319,10 +326,11 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
     let verb: str = if preset == "blend" { "blend" } else { "work" }
     let note = s.pass_begin(l, o, mask, bounds, verb)?
     // The recorders come out of the studio while the canvas is lent.
+    h.plan_bytes = s.plan_bytes()
     let rec = std.mem.take(mut s.frames)
     let deadline = paint.Deadline { ns: s.deadline, min: s.limit_min }
     let r: Result<(), paint.PaintError> = try s.canvas.work_with_deadline(mut s.p.piles, mask, h, seed, mut dips, deadline) { c => frames_passed(mut rec, c) }
     s.frames = move rec
-    if r is .Err(e) { fail bad(e.msg) }
+    if r is .Err(e) { if e.limited { fail s.refuse(e.msg) }; fail bad(e.msg) }
     s.pass_end(note, whole, mask, verb, dips)?
 }

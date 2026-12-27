@@ -127,3 +127,17 @@ test "the supervisor bounds queued payloads and distinguishes memory failures fr
     assert !worker_stop("").contains("memory")
     assert worker_stop("trap: check_failed").starts_with("engine panic")
 }
+
+test "a pass refused during planning cannot be caught and partially committed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("plan-undo")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("p=pile{{'lead white',1}}; m=everywhere(); marker=2")?
+        let log = q.program("test")
+        let why = refusal(mut q,"marker=3; pcall(work,m,{tool='flat 8',length=8,coverage=1,pile=p,scrub=1e18})")
+        assert why.contains("memory to plan") && !q.stale && log == q.program("test")
+        let _ = q.run("assert(marker==2); work(m,{tool='flat 40',pile=p,coverage=.1})")?
+        assert q.s.canvas.tally.strokes > 0
+    }
+}

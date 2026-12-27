@@ -88,8 +88,9 @@ fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks
             }
             fail lua.LuaError { value, message, traceback, kind }
         }
-        paint.PaintError { msg } => {
+        paint.PaintError { msg, limited } => {
             s.dry = false
+            if limited { fail s.refuse(msg) }
             s.check_deadline()?
             fail bad(msg)
         }
