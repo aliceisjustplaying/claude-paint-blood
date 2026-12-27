@@ -161,6 +161,7 @@ pub fn run(h: House, args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
     if frame_width == 0 { fail trouble("--frame-width ${o.get("--frame-width") ?? ""}: want px") }
 
     let q = Session.new(width, move tubes, logged_paper(text), logged_physical(text), logged_long_edge(text), "/nonexistent")?
+    q.s.worker_bytes = h.worker_bytes
     q.replay = true
     q.s.ground_cache = h.ground_cache()
     let b = Batch.open(h, o, text, width, mut q, chunks, out)?

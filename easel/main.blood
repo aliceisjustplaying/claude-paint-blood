@@ -72,6 +72,11 @@ fn dispatch() needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.FsSys,
     if args.is_empty() { say("${usage(h)}\n"); return }
     let cmd = args[0].clone()
     let rest = args.slice(1, args.len())
+    // The standalone renderer is also used for large offline exports. It
+    // opts in explicitly, while a live replay check is always bounded.
+    if cmd == "check-log" || (cmd == "run" && set_var("EASEL_MEMORY_MIB").is_some()) {
+        h.worker_bytes = limit_worker(worker_budget()?)?
+    }
     if cmd == "open" { open_session(h, rest)? }
     else if cmd == "serve" { serve(h, rest)? }
     else if cmd == "session" && rest.len() == 1 { work(h, rest[0])? }

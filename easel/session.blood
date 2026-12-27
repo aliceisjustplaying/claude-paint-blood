@@ -71,8 +71,15 @@ pub fn Session.program(q: Session, name: str) -> str {
 /// Runs a chunk and adds it to the log. The error is for the painter.
 pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let src = src0.trim_end()
-    let lines = src.lines()
-    for l in lines { if l.trim_start().starts_with(MARK) { fail trouble("a chunk can't contain a line starting with ${quoted(MARK)} (it separates chunks in the log)") } }
+    // Never materialize one string per line of an untrusted request.
+    let lines: u64 = 0
+    let at: u64 = 0
+    while at < src.len() {
+        let end = at + (src[at..].find("\n") ?? (src.len() - at))
+        if src[at..end].trim_start().starts_with(MARK) { fail trouble("a chunk can't contain a line starting with ${quoted(MARK)} (it separates chunks in the log)") }
+        lines += 1
+        at = end + 1
+    }
     if src.trim() == "" { fail trouble("empty chunk") }
     q.wake() catch { Trouble { msg } => fail trouble("the canvas couldn't be brought back: $msg") }
     let had_canvas = q.s.has_canvas
@@ -83,7 +90,7 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     let n = q.chunks_before + q.log.len() + 1
     q.s.begin(n)
     q.s.live = !q.replay
-    if q.s.live { q.s.report_begin(lines.len()) }
+    if q.s.live { q.s.report_begin(lines) }
     let from = std.perf.now_ns()
     q.s.limit_min = q.limit_min
     q.s.deadline = if q.replay { 0 } else { from + q.limit_min * 60_000_000_000 }

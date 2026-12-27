@@ -11,6 +11,8 @@ fn Worker.check_input(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sy
     w.q.wake()?
     let c = CheckInput { log: w.q.program(w.name), seen: if w.q.s.has_canvas { w.q.s.canvas.seen() } else { [] }, height: if w.q.s.has_canvas { w.q.s.canvas.height.clone() } else { [] }, has_canvas: w.q.s.has_canvas }
     (Pack { facts: std.bytes.of_str("check"), parts: [keep.shares(c, SHARES)] }).write("${w.dir()}/check.input")?
+    // Avoid holding two full canvases while the check process paints the log.
+    w.q.rest()?
 }
 
 /// A check under way for a client.
@@ -80,6 +82,7 @@ pub fn check_log(h: House, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.s
     let chunks = parse_program(want.log)
     let r: Result<bool, Trouble> = try {
         let q = Session.new(h.width_for("", .Some(want.log.clone()))?, h.box_for(.Some(want.log.clone()))?, logged_paper(want.log), logged_physical(want.log), logged_long_edge(want.log), "/nonexistent")?
+        q.s.worker_bytes = h.worker_bytes
         q.replay = true
         for i in 0..chunks.len() { let _ = q.run(chunks[i]) catch { Trouble { msg } => fail trouble("replay failed at chunk ${i + 1}: $msg") } }
         if want.has_canvas != q.s.has_canvas { false } else if !want.has_canvas { true } else { canvases_match(want.seen, want.height, q.s.canvas.seen(), q.s.canvas.height) }

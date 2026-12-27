@@ -117,3 +117,13 @@ test "a budget refusal after painting puts back pixels, tools, globals and the l
         assert before != keep.bytes(q.s.canvas) && q.l.limits.max_bytes == ceiling
     }
 }
+
+test "the supervisor bounds queued payloads and distinguishes memory failures from other exits" {
+    let queue: Vec<Waiting> = [Waiting { conn: -1, req: [1,2,3] }]
+    assert can_queue(queue, 5, 8) && !can_queue(queue, 6, 8)
+    for _ in 1..MAX_WAITING { queue.push(Waiting { conn: -1, req: [] }) }
+    assert !can_queue(queue, 1, MAX_REQUEST)
+    assert worker_stop("trap: arena_out_of_memory in std.Vec").contains("out of memory")
+    assert !worker_stop("").contains("memory")
+    assert worker_stop("trap: check_failed").starts_with("engine panic")
+}

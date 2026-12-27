@@ -36,7 +36,7 @@ pub fn validate_log(h: House, name: str, want: u64) needs { std.sys.Fs } fails {
         if fnv1a(b) != want { fail trouble("session integrity: $p differs from the log the session wrote. $NOT_OURS") }
     }
 }
-pub fn Worker.log_hash(w: Worker) -> u64 { fnv1a(std.bytes.of_str(if w.written is .Some(t) { t.clone() } else { "" })) }
+pub fn Worker.log_hash(w: Worker) -> u64 { if w.written is .Some(t) { fnv1a(std.bytes.of_str(t)) } else { fnv1a([]) } }
 fn Worker.ready(w: Worker) needs { std.sys.Fs } fails { Trouble } {
     let .Some(t) = w.written else { fail trouble("session integrity: uninitialized log") }
     validate_log(w.h, w.name, w.log_hash())?
@@ -254,6 +254,9 @@ fn Worker.record_replay(mut w: Worker, gallery: Option<Picture>) needs { std.tas
     if n == 0 { return }
     let id = w.identity.of(w.q.program(w.name), w.q.s.width)
     w.q.s.frames_chunk_end(n, id, gallery)?
+    // A worker may have died writing a checkpoint. Do not retry the same
+    // optional allocation on every rebuild of the committed log.
+    if w.q.replay { return }
     if w.saved_done != 0 && n < w.saved_done + CHECKPOINT_CHUNKS && std.perf.now_ns() - w.saved_at < CHECKPOINT_NS { return }
     w.write_checkpoint(id)?
 }
