@@ -299,3 +299,29 @@ test "scratch descriptions reject cycles, deep nesting and exponential expansion
         assert q.s.has_canvas && q.s.p.canvas_src is .Some(src) && src.contains("{{1, 2}, {1, 2}}")
     }
 }
+
+test "oversized paint labels and recursive layer and edge lists fail without losing the session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("labels")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; p=pile{{'lead white',1}}; w=world{}; v=w:view(); m=everywhere()")?
+        let before = q.program("test")
+        for src in [
+            "pcall(pile,{{'lead white',1}, name=string.rep(string.char(7),10000)})",
+            "pcall(brush,{[string.rep('x',10000)]=1})",
+            "pcall(brush,string.rep('x',10000),5)"
+        ] {
+            assert refusal(mut q, "marker=5; $src").contains("4096")
+        }
+        let cycle = "marker=1; local a={};a[1]=a;"
+        for op in ["v:visible(a)", "v:behind(a)", "v:front(a)", "a[1]=nil; a.quality=a; work(m,{tool='flat 8',pile=p,edge=a})"] {
+            assert refusal(mut q, "$cycle $op").contains("cycle")
+        }
+        assert refusal(mut q, "local a={} for i=1,20 do a={a,a} end v:visible(a)").contains("memory")
+        assert refusal(mut q, "local t={} for i=1,40000 do t[i]={'lead white',1} end pile(t)").contains("memory")
+        assert q.program("test") == before && !q.stale
+        let ran = q.run("assert(marker==7); print(string.rep('p',10000)); b=brush('flat 4'); b:load(p); b:touch(310,420)")?
+        assert ran.out.len() >= 10000
+    }
+}

@@ -34,6 +34,7 @@ fn Studio.print_value(mut s: Studio, mut l: lua.Lua, v: lua.Value) needs { std.t
     let shown = if f is .Native(_) { lua.Value.Str(l.show(v) { k, ask => s.reply(mut k, ask) }?) } else { s.call(mut l, f, [v])? }
     // Check the byte slice before converting it to text, then check the UTF-8 length too.
     if l.bytes_of(shown).len() > MAX_OUTPUT - s.out.len() { s.refusal = OUTPUT_ERROR }
+    else if shown is .Str(_) { s.emit(l.text_of(shown)) }
     else { s.emit(text_from(l, shown)?) }
     if s.refusal != "" { fail stopped(s.refusal) }
 }
@@ -168,7 +169,7 @@ fn Studio.palette_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks
                 let v = l.get_int(gone, i)
                 i += 1
                 if v is .Str(_) {
-                    let name = l.text_of(v)
+                    let name = paint_name(l, v)?
                     let on: Vec<str> = []
                     let found = false
                     for h in s.p.board.heaps {

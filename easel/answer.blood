@@ -114,7 +114,7 @@ fn Studio.work_out(s: Studio, mut l: lua.Lua, ask: lua.Ask) -> bool fails { lua.
         .Index => {
             let .User { kind, .. } = l.arg(0) else { return false }
             if kind != MASK && kind != NOISE && kind != WORLEY { return false }
-            let .Some(m) = method_of(kind, l.text_of(l.arg(1))) else { return false }
+            let .Some(m) = method_of(kind, paint_name(l, l.arg(1))?) else { return false }
             l.ret(.Native(m))
         }
         // smoothstep, lerp and clamp
@@ -240,7 +240,7 @@ fn find_name(names: [Native], name: str) -> Option<u32> {
 
 fn Studio.index(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
     let .User { kind, id } = l.arg(0) else { l.decline(); return }
-    let key = l.text_of(l.arg(1))
+    let key = paint_name(l, l.arg(1))?
     if kind == BRUSH && key == "dust" && !s.paper { l.ret(.Nil); return }
     if method_of(kind, key) is .Some(m) { l.ret(.Native(m)); return }
     // Fields.
@@ -484,25 +484,67 @@ pub fn opt_text(l: lua.Lua, t: lua.Value, k: str) -> Option<str> fails { lua.Lua
 }
 pub fn text_from(l: lua.Lua, v: lua.Value) -> str fails { lua.LuaError } {
     match v {
-        .Str(_) => l.text_of(v)
+        .Str(_) => paint_name(l, v)?
         .Int(n) => "$n"
         .Num(_) => { let b: Vec<u8> = []; let _ = l.append_text(mut b, v); std.text.from_utf8(b) ?? "" }
         _ => fail unfit(l, v, "String")
     }
 }
-/// Refuses an option nobody reads.
+/// Labels and option names may be copied, quoted and echoed in every
+/// subsequent palette summary. Reject oversized ones before converting them.
+fn short_name(bytes: [u8]) -> str fails { lua.LuaError } {
+    if bytes.len() > 4096 { fail stopped("a painting name or option exceeds 4096 bytes. Use a shorter name. Nothing this chunk did was kept.") }
+    std.text.from_utf8_lossy(bytes)
+}
+fn paint_name(l: lua.Lua, v: lua.Value) -> str fails { lua.LuaError } { short_name(l.bytes_of(v))? }
+/// Refuse the first unknown option in the same order as pairs, without
+/// sorting or even visiting the array part of a large list.
 pub fn check_keys(l: lua.Lua, t: lua.Value, allowed: [str], what: str) fails { lua.LuaError } {
-    for k in l.keys(t) {
-        if !(k is .Str(_)) { continue }
-        let name = l.text_of(k)
+    let .Table(h) = t else { return }
+    let unknown: Option<u32> = .None
+    for nd in l.tabs[h].nodes {
+        if nd.val is .Nil { continue }
+        let .Str(key) = nd.key else { continue }
+        let name = paint_name(l, nd.key)?
         let known = false
-        for a in allowed { if a == name { known = true; break } }
-        if !known {
-            let all: Vec<str> = []
-            for a in allowed { all.push(a.clone()) }
-            fail bad("$what: unknown option ${quoted(name)} (options: ${std.text.join(all, ", ")})")
-        }
+        for a in allowed { if name == a { known = true; break } }
+        if known { continue }
+        if unknown is .Some(k) && l.ss.compare(key, k) >= 0 { continue }
+        unknown = .Some(key)
     }
+    if unknown is .Some(k) {
+        let name = l.text_of(.Str(k))
+        fail bad("$what: unknown option ${quoted(name)} (options: ${std.text.join(allowed.to_vec(), ", ")})")
+    }
+}
+
+/// A tiny Lua graph can expand into a huge native list or scratch script.
+/// Count repeated subtrees once per occurrence, with room for numbers,
+/// separators and escapes. Only an ancestor is a cycle.
+fn check_expansion(l: lua.Lua, v: lua.Value, what: str) fails { lua.LuaError } {
+    let path: Vec<u32> = []
+    let left = MIB
+    check_branch(l, v, what, mut path, mut left)?
+}
+fn check_branch(l: lua.Lua, v: lua.Value, what: str, mut path: Vec<u32>, mut left: u64) fails { lua.LuaError } {
+    let cost = match v {
+        .Str(_) => 4 * l.bytes_of(v).len()
+        .Table(t) => 32 * (1 + l.tabs[t].arr.len() + 2 * l.tabs[t].nodes.len())
+        _ => 0
+    }
+    if cost > left { fail stopped("$what: expanding this table needs too much memory. Use a smaller table. Nothing this chunk did was kept.") }
+    left -= cost
+    let .Table(t) = v else { return }
+    if path.contains(t) { fail bad("$what: this table contains a cycle. Remove the reference back to an enclosing table.") }
+    if path.len() >= 32 { fail bad("$what: tables are nested too deeply") }
+    path.push(t)
+    for x in l.tabs[t].arr { check_branch(l, x, what, mut path, mut left)? }
+    for nd in l.tabs[t].nodes {
+        if nd.val is .Nil { continue }
+        check_branch(l, nd.key, what, mut path, mut left)?
+        check_branch(l, nd.val, what, mut path, mut left)?
+    }
+    let _ = path.try_pop()
 }
 /// `{{x, y}, ...}` or `{x1, y1, x2, y2, ...}`.
 pub fn points(l: lua.Lua, v: lua.Value) -> Vec<paint.Pt> fails { lua.LuaError } {

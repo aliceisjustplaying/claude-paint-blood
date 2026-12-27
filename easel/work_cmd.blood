@@ -155,10 +155,14 @@ fn lend<T>(v: Option<T>) -> Option<view T> from { v } { if v is .Some(q) { .Some
 const EDGE_KEYS: [str; 8] = ["found", "soft", "lost", "period", "seed", "quality", "waver", "reach"]
 /// How lost the edge of `whole` is at each place: 0 found, 1 lost. `b` is where a function is asked.
 pub fn Studio.edge_quality(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: paint.Mask, b: [f32; 4], seed: u64) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if v is .Table(_) { check_expansion(l, v, "edge")? }
+    s.edge_value(mut l, v, whole, b, seed)?
+}
+fn Studio.edge_value(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: paint.Mask, b: [f32; 4], seed: u64) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     let f = whole.f
     match v {
         .Str(_) => {
-            let w = l.text_of(v)
+            let w = paint_name(l, v)?
             let q: f32 = if w == "found" || w == "crisp" || w == "hard" { 0.0 } else if w == "firm" { 0.25 } else if w == "soft" { 0.5 } else if w == "loose" { 0.75 } else if w == "lost" { 1.0 }
                 else { fail bad("edge ${quoted(w)}: \"found\", \"firm\", \"soft\", \"loose\" or \"lost\" (or a number 0..1, a function, a mask or a table)") }
             paint.Mask { f, data: Vec.filled(f.w * f.h, q) }
@@ -167,7 +171,7 @@ pub fn Studio.edge_quality(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: p
         .Table(_) => {
             check_keys(l, v, EDGE_KEYS, "edge")?
             let own = field(l, v, "quality")
-            if !(own is .Nil) { return s.edge_quality(mut l, own, whole, b, seed)? }
+            if !(own is .Nil) { return s.edge_value(mut l, own, whole, b, seed)? }
             let found = num_or(l, v, "found", 0.0)?
             let soft = num_or(l, v, "soft", 0.0)?
             let lost = num_or(l, v, "lost", 0.0)?
@@ -304,7 +308,7 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
     if num(l, o, "mix_jitter")? is .Some(v) { h.mix_jitter = v }
     let ov = field(l, o, "order")
     if ov is .Str(_) {
-        let w = l.text_of(ov)
+        let w = paint_name(l, ov)?
         h.order = .Some(if w == "passages" { .Passages } else if w == "scatter" { .Scatter } else if w == "down" { .Sweep(std.f32.HALF_PI) } else if w == "across" { .Sweep(0.0) }
             else { fail bad("order ${quoted(w)}: \"passages\", \"scatter\", \"down\", \"across\" or a sweep angle") })
     } else if !(ov is .Nil) { h.order = .Some(.Sweep(plain_f32(ov)?)) }

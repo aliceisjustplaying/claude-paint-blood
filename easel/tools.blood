@@ -27,7 +27,7 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
     if n == 0 {
         let w = opt_f32(l, 1)?
         let a = l.arg(0)
-        let t = if a is .Str(_) && w is .Some(v) { tool_named(l.text_of(a), v)? } else { s.read_tool(l, a)? }
+        let t = if a is .Str(_) && w is .Some(v) { tool_named(paint_name(l, a)?, v)? } else { s.read_tool(l, a)? }
         s.brush_room(mut l, t)?
         let seed = s.auto_seed()
         let v = s.p.tools.brushes.give(mut l, BRUSH, paint.Held.new(t, seed))
@@ -375,13 +375,13 @@ fn Studio.show_brush(s: Studio, id: u32) -> str fails { lua.LuaError } {
     let h = s.p.tools.brushes.at[s.p.tools.brushes.find(id)?].v
     "brush(${kind_text(h.tool.kind)} ${rust_f32(h.tool.width)}, ${fixed((100.0 * h.fullness()).to_f64(), 0)}% full)"
 }
-fn words_of(s: str) -> Vec<str> {
+fn tool_words(s: [u8]) -> Vec<str> fails { lua.LuaError } {
     let out: Vec<str> = []
     let from: u64 = 0
     for i in 0..=s.len() {
-        if i < s.len() && s.byte(i) != ' ' && (s.byte(i) < 9 || s.byte(i) > 13) { continue }
+        if i < s.len() && s[i] != ' ' && (s[i] < 9 || s[i] > 13) { continue }
         if i > from {
-            out.push(s[from..i].clone())
+            out.push(short_name(s[from..i])?)
             if out.len() == 2 { break }
         }
         from = i + 1
@@ -406,10 +406,9 @@ fn Studio.read_tool(s: Studio, l: lua.Lua, v: lua.Value) -> paint.Tool fails { l
             s.p.tools.brushes.at[s.p.tools.brushes.find(id)?].v.tool
         }
         .Str(_) => {
-            let text = l.text_of(v)
-            let words = words_of(text)
+            let words = tool_words(l.bytes_of(v))?
             if words.len() > 1 { if parse_num(words[1]) is .Some(w) { return tool_named(words[0], w.to_f32())? } }
-            fail bad("tool ${quoted(text)}: want \"kind width\", e.g. \"filbert 8\"")
+            fail bad("tool ${quoted(paint_name(l, v)?)}: want \"kind width\", e.g. \"filbert 8\"")
         }
         .Table(_) => {
             if s.tubes.calls_agree { check_keys(l, v, TOOL_KEYS, "brush")? }
@@ -460,7 +459,7 @@ pub fn orient_of(l: lua.Lua, v: lua.Value) -> Option<paint.Orient> fails { lua.L
     match v {
         .Nil => .None
         .Str(_) => {
-            let w = l.text_of(v)
+            let w = paint_name(l, v)?
             if w == "across" { .Some(.Across) } else if w == "along" { .Some(.Along) } else { fail bad("orient ${quoted(w)}: \"across\", \"along\" or an angle") }
         }
         .Num(n) => .Some(.Fixed(n.to_f32()))

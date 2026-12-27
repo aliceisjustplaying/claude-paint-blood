@@ -195,7 +195,7 @@ fn marked_points(l: lua.Lua, o: lua.Value) -> (Vec<paint.Pt>, Vec<bool>) fails {
                 marks.push(match m {
                     .Nil => false
                     .Bool(b) => { any = true; b }
-                    .Str(_) => { any = true; l.text_of(m).starts_with("c") }
+                    .Str(_) => { any = true; l.bytes_of(m).starts_with(b"c") }
                     _ => fail bad("outline point $i: a third element marks a corner (\"c\" or true), got ${m.kind_name()}")
                 })
                 i += 1

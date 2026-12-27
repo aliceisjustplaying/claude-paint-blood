@@ -16,7 +16,7 @@ fn pick(l: lua.Lua, w: paint.World, v: lua.Value, mut out: Vec<paint.Pick>) fail
             pick(l, w, .Int(x.to_i64()), mut out)?
         }
         .Str(_) => {
-            let name = l.text_of(v)
+            let name = paint_name(l, v)?
             if name == "sky" { out.push(.Sky) }
             else if name == "ground" || name == "land" { out.push(.Ground) }
             else if name == "water" { out.push(.Water) }
@@ -39,7 +39,10 @@ fn pick(l: lua.Lua, w: paint.World, v: lua.Value, mut out: Vec<paint.Pick>) fail
 }
 fn picks_of(l: lua.Lua, w: paint.World, names: [lua.Value]) -> Vec<paint.Pick> fails { lua.LuaError } {
     let out: Vec<paint.Pick> = []
-    for v in names { pick(l, w, v, mut out)? }
+    for v in names {
+        if v is .Table(_) { check_expansion(l, v, "view selection")? }
+        pick(l, w, v, mut out)?
+    }
     out
 }
 fn is_mask(v: lua.Value) -> bool { if v is .User { kind, .. } { kind == MASK } else { false } }
@@ -56,6 +59,7 @@ fn depths_of(v: paint.View) -> view paint.Depths from { v } fails { lua.LuaError
 
 /// `for_paint` holds the masks to 0..1.
 fn Studio.visible_of(s: Studio, l: lua.Lua, view: paint.View, v: lua.Value, for_paint: bool) -> paint.Mask needs { std.tasks.Tasks } fails { lua.LuaError } {
+    check_expansion(l, v, "view selection")?
     let masks: Vec<lua.Value> = []
     let names: Vec<lua.Value> = []
     split_masks(l, v, mut masks, mut names)
@@ -64,6 +68,7 @@ fn Studio.visible_of(s: Studio, l: lua.Lua, view: paint.View, v: lua.Value, for_
     out
 }
 fn Studio.behind_of(s: Studio, l: lua.Lua, view: paint.View, v: lua.Value, move all: paint.Mask) -> paint.Mask needs { std.tasks.Tasks } fails { lua.LuaError } {
+    check_expansion(l, v, "view selection")?
     let masks: Vec<lua.Value> = []
     let names: Vec<lua.Value> = []
     if v is .Table(_) {
@@ -76,6 +81,7 @@ fn Studio.behind_of(s: Studio, l: lua.Lua, view: paint.View, v: lua.Value, move 
     out
 }
 fn Studio.front_of(s: Studio, l: lua.Lua, view: paint.View, v: lua.Value) -> paint.Mask needs { std.tasks.Tasks } fails { lua.LuaError } {
+    check_expansion(l, v, "view selection")?
     let masks: Vec<lua.Value> = []
     let names: Vec<lua.Value> = []
     split_masks(l, v, mut masks, mut names)
@@ -104,7 +110,7 @@ fn Things.meters(t: Things, l: lua.Lua, w: paint.World, v: lua.Value) -> f32 fai
     }
 }
 pub fn Things.layer_depth(t: Things, l: lua.Lua, w: paint.World, v: lua.Value) -> paint.LayerDepth fails { lua.LuaError } {
-    if v is .Str(_) { if l.text_of(v) == "ground" { return .Ground } }
+    if v is .Str(_) { if std.slice.eq(l.bytes_of(v), b"ground") { return .Ground } }
     .At(t.meters(l, w, v)?)
 }
 /// Makes a view's depths ready and says where the view is.

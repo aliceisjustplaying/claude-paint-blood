@@ -294,7 +294,7 @@ fn Studio.form_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, s
     let f = s.frame()?
     for k in l.keys(o) {
         if k is .Int(_) { continue }
-        if !(k is .Str(_)) || l.text_of(k) != "light" { fail bad("form{}: a list of {solid, dist=} entries and light={...}") }
+        if !(k is .Str(_)) || !std.slice.eq(l.bytes_of(k), b"light") { fail bad("form{}: a list of {solid, dist=} entries and light={...}") }
     }
     s.allocate(mut l, f.w * f.h * 28, "a form")?
     let form = paint.Form.new(f)

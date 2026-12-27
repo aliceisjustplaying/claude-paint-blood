@@ -190,7 +190,7 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
         24 => {
             let nv = l.arg(1)
             if !(nv is .Str(_)) { fail bad("layer(name, mask, depth): name is a string, got ${nv.kind_name()}") }
-            let name = l.text_of(nv)
+            let name = paint_name(l, nv)?
             for taken in ["sky", "ground", "land", "water", "surface", "bodies", "layers"] { if name == taken { fail bad("layer name ${quoted(name)} is taken (it names a part of the world)") } }
             let m = s.held.mask_id(l.arg(2))?
             let depth = s.held.layer_depth(l, s.held.world(id)?, l.arg(3))?
