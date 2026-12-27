@@ -108,7 +108,7 @@ test "setup_profiles_and_render_brief_all_six" {
 
         if p == .WetOnWet {
             assert spec.wet_clock
-            assert spec.expected_box.is_none()
+            assert spec.expected_box == .Some("wet-on-wet")
             assert brief.contains("without calling `wait(minutes)` to dry layers")
             assert !brief.contains("`wait(minutes)` lets it rest")
             assert brief.contains("one open canvas day")

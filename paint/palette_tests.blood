@@ -16,6 +16,9 @@ test "boxes hold their tubes, and blotting stops at the drained floor" {
     assert (p.pile([Share { i: z, f: 1.0 }]).paint(-0.5).oil - 0.5).abs() < 1e-6
     assert Palette.named_box("no such box").is_none()
     assert (try p.only(["zinc white"]))?.tubes.len() == 1
+    let wow = palette_named("wet-on-wet")?
+    assert wow.tubes.len() == 14 && period_of("wet-on-wet") == .Modern
+    assert wow.find("permanent alizarin").is_some() && wow.find("Prussian blue").is_some() && wow.find("Indian yellow").is_some()
 }
 priv fn palette_ratio(p: Paint, coats: f32) -> f32 { luminance(p.over([0.01; 3], coats)) / luminance(p.over([0.85; 3], coats)) }
 test "a tube's hiding controls its opacity, and a changed tube is mixed anew" {

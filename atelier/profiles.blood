@@ -11,10 +11,12 @@ pub const DEFAULT_COUNCIL: [str; 3] = [
     "anthropic/claude-fable-5-2:xhigh",
 ]
 
-pub const REF_PARA: str = r#"After choosing a subject or technical question, use `reference` to search
-the studio's reference library, or `reference_list` to browse its titles.
-Read a result with `reference` by its id; follow next_page
-until it is null to read the full text."#
+pub const REF_PARA: str = r#"After choosing a subject or technical question, use `reference_list` to browse
+the studio's reference library and `reference` to read relevant entries (if your
+picture has a prominent tree, read `tree-character` and `tree-structure` before
+drawing it, and check water, rocks, snow or frost when they matter). Read a
+result with `reference` by its id; follow next_page until it is null to read the
+full text."#
 
 pub const CRITIC_PARA_3: str = r#"Three painters visit your studio independently as critics when you call `ask_critic` and
 at the end of each sitting. Each finishes inspecting the canvas and settles a verdict
@@ -375,8 +377,8 @@ notes/research/oil_paint_physics.md as needed."#,
         },
         .WetOnWet => ProfileSpec {
             name: "wet-on-wet",
-            export_profile: "blank",
-            expected_box: .None,
+            export_profile: "wet-on-wet",
+            expected_box: .Some("wet-on-wet"),
             wet_clock: true,
             opening: r#"Compose and paint one original outdoor landscape in the fast wet-on-wet oil
 landscape tradition, at the easel, a simulator of oil paint on linen — built

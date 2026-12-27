@@ -243,10 +243,10 @@ const EXTENDED_20: [TubeShare; 3] = [
 ]
 
 /// The boxes, in order.
-const BOX_NAMES: [str; 11] = ["tube box", "friedrich", "sargent", "inness", "alma-tadema", "tonn", "hopper", "giverny", "impressionist", "seurat", "cezanne"]
+const BOX_NAMES: [str; 12] = ["tube box", "friedrich", "sargent", "inness", "alma-tadema", "tonn", "hopper", "giverny", "impressionist", "seurat", "cezanne", "wet-on-wet"]
 
 /// The boxes' tubes, box by box.
-const BOX_TUBES: [(str, str); 183] = [
+const BOX_TUBES: [(str, str); 197] = [
     ("tube box", "lead white"),
     ("tube box", "smalt"),
     ("tube box", "pale smalt"),
@@ -430,6 +430,20 @@ const BOX_TUBES: [(str, str); 183] = [
     ("cezanne", "ultramarine blue"),
     ("cezanne", "viridian"),
     ("cezanne", "emerald green"),
+    ("wet-on-wet", "lead white"),
+    ("wet-on-wet", "zinc white"),
+    ("wet-on-wet", "Prussian blue"),
+    ("wet-on-wet", "ultramarine blue"),
+    ("wet-on-wet", "cobalt blue"),
+    ("wet-on-wet", "viridian"),
+    ("wet-on-wet", "permanent alizarin"),
+    ("wet-on-wet", "cadmium red"),
+    ("wet-on-wet", "cadmium yellow"),
+    ("wet-on-wet", "Indian yellow"),
+    ("wet-on-wet", "yellow ochre"),
+    ("wet-on-wet", "burnt sienna"),
+    ("wet-on-wet", "raw umber"),
+    ("wet-on-wet", "bone black"),
 ]
 
 /// The catalog tubes mixed from measured pigments.

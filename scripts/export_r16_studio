@@ -48,7 +48,7 @@
 # it replays every box, reading the box from the log.
 set -euo pipefail
 
-usage() { echo "usage: $0 friedrich|blank|sargent|inness|alma-tadema|tonn|hopper|giverny|impressionist|seurat|cezanne|every <dest>" >&2; exit 2; }
+usage() { echo "usage: $0 friedrich|blank|sargent|inness|alma-tadema|tonn|hopper|giverny|impressionist|seurat|cezanne|wet-on-wet|every <dest>" >&2; exit 2; }
 [ $# -eq 2 ] || usage
 profile=$1
 dest=$2
@@ -65,6 +65,7 @@ case "$profile" in
   giverny) box=giverny; materials=giverny_materials.md; own=(Monet) ;;
   seurat) box=seurat; materials=seurat_materials.md; own=(Seurat) ;;
   cezanne) box=cezanne; materials=cezanne_materials.md; own=(Cézanne) ;;
+  wet-on-wet) box=wet-on-wet; materials=wet_on_wet.md; own=() ;;
   every) box=every; materials=every_materials.md; own=() ;;
   impressionist) box=impressionist; materials=impressionist_materials.md; own=(Monet Renoir Pissarro Sisley Morisot Degas Cézanne Seurat) ;;
   *) usage ;;

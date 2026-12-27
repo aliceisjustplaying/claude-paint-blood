@@ -32,7 +32,7 @@ pub fn period_of(box_name: str) -> Period {
     match box_name {
         "tube box" | "friedrich" => .Bladder
         "hopper" => .Tube20
-        "tonn" => .Modern
+        "tonn" | "wet-on-wet" => .Modern
         _ => .Tube19
     }
 }
