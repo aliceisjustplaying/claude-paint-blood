@@ -220,7 +220,11 @@ fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, limit: u64
             words_from = log_size(log)
             hear.news = ""
             hear.kept = false
-            if !metadata_only(cmd) || has(head, "--scratch") { last_use = from; resting = false }
+            if !metadata_only(cmd) || has(head, "--scratch") {
+                if check is .Some(j) { if !j.finished(h) { j.stop() }; check = .None }
+                last_use = from
+                resting = false
+            }
             send_worker(mut c, q.req)
             running = .Some(Waiting { conn: q.conn, req: [] })
         }
@@ -284,18 +288,18 @@ fn supervise(h: House, name: str, listener: i32, log: str, idle: u64, limit: u64
                 if q.conn >= 0 {
                     if cmd == "check" && ok {
                         // The worker put down what to compare with; the check itself is a process of its own.
-                        if check is .Some(old) { old.stop() }
                         check = CheckJob.start(h, name, q.conn)
                     } else { answer_client(q.conn, r); close_raw(q.conn); log_line("$cmd ${secs_since(from)}s ${if ok { "ok" } else { "err" }}") }
                 }
             }
             running = .None
             if !metadata_only(cmd) && cmd != "rest" { last_use = std.perf.now_ns() }
-            if cmd == "close" && ok { if check is .Some(j) { j.stop() }; return .None }
+            if cmd == "close" && ok { return .None }
             if !hear.leaving { continue }
             gone = true
         }
         if !gone { continue }
+        if check is .Some(j) { j.stop(); check = .None }
         // It died, or left because it couldn't put the painting back.
         let why = last_words(log, words_from)
         let what = worker_stop(why)
