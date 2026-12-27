@@ -39,3 +39,18 @@ test "a caught canvas setup error leaves a valid retry" {
         let _ = q.run("canvas{size=400,aspect=1,linen=15,ground={{pile={{'lead white',1}},um=120,apply='knife'}}}; assert(W==1000 and H==1000)")?
     }
 }
+
+test "print refuses one huge value or many small ones without committing partial work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("kept=7")?
+        let before = q.log.len()
+        for src in ["print(string.rep('x',1100000))", "local p=string.rep('x',4096) for i=1,256 do print(p) end", "tostring=function() return string.rep('x',1100000) end; print(0)"] {
+            let r: Result<Ran, Trouble> = try q.run("kept=0; pcall(function() $src end)")
+            assert r is .Err(e) && e.msg.contains("1 MiB of output") && e.msg.len() < 500
+            assert q.log.len() == before && q.s.out == ""
+        }
+        let ran = q.run("print(kept,'ok')")?
+        assert ran.out == "7\tok\n"
+    }
+}

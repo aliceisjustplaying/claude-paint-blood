@@ -21,18 +21,32 @@ pub const BASE_NAMES: [Native; 15] = [
 /// Ten years, in minutes.
 const MAX_WAIT_MIN: f64 = 5259600.0
 
+/// Keep space for the actual error, including when a single value is enormous.
+const MAX_OUTPUT: u64 = 1024 * 1024
+const OUTPUT_ERROR: str = "this chunk produced more than 1 MiB of output; print fewer or shorter values. Nothing it did was kept."
+fn Studio.emit(mut s: Studio, text: str) {
+    if s.refusal != "" { return }
+    if text.len() > MAX_OUTPUT - s.out.len() { s.refusal = OUTPUT_ERROR; return }
+    s.out.push(text)
+}
+fn Studio.print_value(mut s: Studio, mut l: lua.Lua, v: lua.Value) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let f = l.get_global("tostring")
+    let shown = if f is .Native(_) { lua.Value.Str(l.show(v) { k, ask => s.reply(mut k, ask) }?) } else { s.call(mut l, f, [v])? }
+    // Check the byte slice before converting it to text, then check the UTF-8 length too.
+    if l.bytes_of(shown).len() > MAX_OUTPUT - s.out.len() { s.refusal = OUTPUT_ERROR }
+    else { s.emit(text_from(l, shown)?) }
+    if s.refusal != "" { fail stopped(s.refusal) }
+}
+
 fn Studio.base(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     match id {
         0 => {
             for i in 0..l.nargs() {
-                if i > 0 { s.out.push("\t") }
+                if i > 0 { s.emit("\t") }
                 let v = l.arg(i)
-                // As the script's own `tostring` shows it.
-                let f = l.get_global("tostring")
-                let text = if f is .Native(_) { s.text(mut l, v)? } else { text_from(l, s.call(mut l, f, [v])?)? }
-                s.out.push(text)
+                s.print_value(mut l, v)?
             }
-            s.out.push("\n")
+            s.emit("\n")
         }
         1 => { let v = s.random(l)?; l.ret(v) }
         2 => s.p.rng = paint.Rng.new(arg_u64(l, 0)?).state

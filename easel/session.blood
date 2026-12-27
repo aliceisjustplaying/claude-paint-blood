@@ -98,8 +98,9 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     q.s.deadline = 0
     let secs = elapsed(from)
     q.s.finish_feedback()
+    if q.s.refusal != "" { r = .Err(trouble(q.s.refusal)); q.s.out = "" }
     if r is .Err(e) {
-        let out = q.s.out.clone()
+        let out = std.mem.take(mut q.s.out)
         let why = e.msg.clone()
         if before.try_pop() is .Some(b) {
             let (small, back) = move b
@@ -116,7 +117,7 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     if r is .Ok(g) { q.globals = g.clone() }
     q.collect()
     q.log.push(Chunk { src, mark_effects: q.s.mark_effects + if !had_canvas && q.s.has_canvas { 1 } else { 0 } })
-    Ran { out: q.s.out.clone(), secs }
+    Ran { out: std.mem.take(mut q.s.out), secs }
 }
 fn Session.run_inside(mut q: Session, src: str, n: u64) -> Vec<Global> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let f = q.l.load(std.bytes.of_str(src), "chunk $n") catch { lua.LuaError { message, .. } => fail trouble("syntax error: $message") }

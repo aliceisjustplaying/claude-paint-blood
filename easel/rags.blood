@@ -122,10 +122,10 @@ fn Studio.say_rag_full(mut s: Studio, i: u64, strokes: Option<(u64, u64)>, verb:
     let whole = r.soaked >= paint.RAG_FULL
     if strokes is .Some(q) {
         let (full, n) = q
-        s.out.push(if whole { "rag: the whole cloth is full: $full of $n strokes lifted almost nothing (load $load, soaked $soaked). rag() takes a fresh one.\n" }
+        s.emit(if whole { "rag: the whole cloth is full: $full of $n strokes lifted almost nothing (load $load, soaked $soaked). rag() takes a fresh one.\n" }
             else { "rag: the face in use is full: $full of $n strokes began on it and lifted almost nothing (load $load). A refold (r:refold(), or refold= in the wipe) turns out a cleaner face.\n" })
     } else {
-        s.out.push(if whole { "rag: the whole cloth is full, so this $verb lifted almost nothing (load $load, soaked $soaked). rag() takes a fresh one.\n" }
+        s.emit(if whole { "rag: the whole cloth is full, so this $verb lifted almost nothing (load $load, soaked $soaked). rag() takes a fresh one.\n" }
             else { "rag: the face in use was full when this $verb began, so it lifted almost nothing (load $load). r:refold() turns out a cleaner face.\n" })
     }
 }

@@ -156,6 +156,8 @@ pub struct Studio {
     pub aside: str
     /// What the chunk has said so far.
     pub out: str
+    /// A resource refusal aborts the whole chunk even through a protected call or a failing closer.
+    refusal: str
     pub mark_effects: u64
     pub feedback: Feedback
     /// When the chunk must stop (monotonic ns), and the limit in minutes for the message.
@@ -200,7 +202,7 @@ pub fn Studio.new(width: u64, move tubes: paint.Palette, aside: str) -> Studio {
             piles: paint.Piles.new(), board, view: 0, pencil_meta: 0, tools: Tools { brushes: Arena.new(), knives: Arena.new(), rags: Arena.new() }
         }
         held: Things { piles: Arena.new(), masks: Arena.new(), noises: Arena.new(), worleys: Arena.new(), solids: Arena.new(), forms: Arena.new(), fields: Arena.new(), worlds: Arena.new(), spots: Arena.new(), views: Arena.new(), outlines: Arena.new() }
-        has_canvas: false, canvas: no_canvas_yet(), optics: [], rollback: .Idle, next_trim: 0, trimmed_bare: true, aside: aside.clone(), frames: [], progress: Progress {}, out: "", mark_effects: 0, feedback: Feedback {}
+        has_canvas: false, canvas: no_canvas_yet(), optics: [], rollback: .Idle, next_trim: 0, trimmed_bare: true, aside: aside.clone(), frames: [], progress: Progress {}, out: "", refusal: "", mark_effects: 0, feedback: Feedback {}
         deadline: 0, limit_min: 0, in_callback: 0, native_calls: 0, main_ticks: 0, max_main_ticks: MAX_MAIN_TICKS, max_chunk_marks: MAX_CHUNK_MARKS, fresh_bytes: 0, since: 0, field_secs: 0.0, dry: false
     }
 }
@@ -211,6 +213,7 @@ pub fn Studio.begin(mut s: Studio, n: u64) {
     s.p.rng = paint.Rng.new(mixseed(s.p.seed, n, 0xC0FFEE)).state
     s.mark_effects = 0
     s.out = ""
+    s.refusal = ""
     s.feedback = Feedback {}
     s.in_callback = 0
     s.native_calls = 0

@@ -38,6 +38,7 @@ fn Studio.reply(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) -> Result<(), lua.L
 }
 
 pub fn Studio.answer(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if s.refusal != "" { fail stopped(s.refusal) }
     match ask {
         .Call(id) => s.native(mut l, id)?
         .Index => s.index(mut l)?
@@ -51,6 +52,7 @@ pub fn Studio.answer(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) needs { std.ta
             if s.live { s.report_line(line) }
         }
     }
+    if s.refusal != "" { fail stopped(s.refusal) }
 }
 
 fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
