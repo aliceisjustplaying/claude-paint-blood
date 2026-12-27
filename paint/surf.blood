@@ -116,8 +116,7 @@ pub fn px_lay_prepared(
 }
 @inline
 priv fn px_push_film(mut below: Vec<Layer>, vol: f32, lat: Latent, hide: [f32; 10]) {
-    if below.len() == below.cap() { films_widen(mut below) }
-    below.push(Layer { share: vol, lat: FlatLat { color: lat.color.clone_fast(), parts: lat.parts.clone_fast(), mask: lat.mask }, hide })
+    films_push(mut below, Layer { share: vol, lat: FlatLat { color: lat.color.clone_fast(), parts: lat.parts.clone_fast(), mask: lat.mask }, hide })
 }
 @inline
 priv fn px_lift_films(mut below: Vec<Layer>, vol: f32, mut lat: Latent, hide: [f32; 10]) {
@@ -262,6 +261,10 @@ priv fn px_lay_layers(
         }
     }
     if n == 0 {
+        if (!drain || hide[7] <= 0.02) && films_similar(lat.color, lat.mask, hide, src_lat.color, src_lat.mask, src_hide.list()) {
+            px_add_prepared(mut vol, mut lat, mut hide, mut dry, mut absorb, i, drain, v, src_lat, src_hide, cure)
+            return
+        }
         let bot_hide = hide
         let top_hide = if drain { take_props(mut bot_hide, vol, skim).list() } else { bot_hide }
         let films = std.mem.take(mut lat.layers)
@@ -274,7 +277,8 @@ priv fn px_lay_layers(
         props_blend(mut top_hide, src_hide, a)
         if dry.len() > 0 { px_cure(mut dry[i], t, cure, a) }
         if absorb.len() > 0 { t = px_drink(mut lat, mut top_hide, mut absorb[i], v, t, drain) }
-        films.push(Layer { share: t, lat: FlatLat { color: std.mem.replace(mut lat.color, LatColor.empty()), parts: std.mem.replace(mut lat.parts, Shares.empty()), mask: lat.mask }, hide: top_hide })
+        let top_flat = FlatLat { color: std.mem.replace(mut lat.color, LatColor.empty()), parts: std.mem.replace(mut lat.parts, Shares.empty()), mask: lat.mask }
+        films.push(Layer { share: t, lat: move top_flat, hide: top_hide })
         lat.layers = move films
         vol = under + t
         lat.mask = FILMS_OPEN

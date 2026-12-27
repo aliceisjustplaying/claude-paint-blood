@@ -538,7 +538,15 @@ pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs 
     if !any {
         if all {
             c.wet.dirty = .None
-            for y in ex.y0..ex.y1 { for i in y * w + ex.x0..y * w + ex.x1 { if c.wet.vol[i] < 1e-5 { c.wet.vol[i] = 0.0 } } }
+            let has_lat = c.wet.lat.len() > 0
+            for y in ex.y0..ex.y1 {
+                for i in y * w + ex.x0..y * w + ex.x1 {
+                    if c.wet.vol[i] < 1e-5 {
+                        c.wet.vol[i] = 0.0
+                        if has_lat { c.wet.lat[i] = Latent.empty() }
+                    }
+                }
+            }
             c.clear_bare_solvent(ex)
         }
         return
@@ -567,6 +575,7 @@ pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs 
     if all { c.wet.dirty = .None }
     bake_cover(c.wet, w, ex, mut k.cover, mut k.prev)
     c.bake_colors(ex, k.add, k.cover)
+    let has_lat = c.wet.lat.len() > 0
     for y in 0..eh {
         for x in 0..ew {
             let i = (ex.y0 + y) * w + ex.x0 + x
@@ -575,6 +584,7 @@ pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs 
                 if all {
                     c.wet.vol[i] = 0.0
                     c.wet.cover[i] = 1.0
+                    if has_lat { c.wet.lat[i] = Latent.empty() }
                 }
                 continue
             }
@@ -582,6 +592,7 @@ pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs 
             c.film[i] += k.add[j] / COAT_UM
             c.wet.vol[i] = 0.0
             c.wet.cover[i] = 1.0
+            if has_lat { c.wet.lat[i] = Latent.empty() }
         }
     }
     c.clear_bare_solvent(ex)
@@ -719,12 +730,14 @@ pub fn Canvas.dry_ground(mut c: Canvas) needs { std.tasks.Tasks } {
     bake_cover(c.wet, w, ex, mut k.cover, mut k.prev)
     let films: Vec<f32> = Vec.from_fn(n) { j => if add[j] > 0.0 { fmax(t[j], 1e-30) } else { 0.0 } }
     c.bake_colors(ex, films, k.cover)
+    let has_lat = c.wet.lat.len() > 0
     for j in 0..n {
         let i = (ex.y0 + j / ew) * w + ex.x0 + j % ew
         if add[j] > 0.0 { c.film[i] += t[j] / COAT_UM }
         c.wet.vol[i] = 0.0
         c.wet.cover[i] = 1.0
         c.wet.solv[i] = 0.0
+        if has_lat { c.wet.lat[i] = Latent.empty() }
     }
     c.wet.dirty = .None
     c.wet.now += left.to_f64()

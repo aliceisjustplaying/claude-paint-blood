@@ -618,17 +618,102 @@ pub fn layers_finish(mut layers: Vec<Layer>) -> Batch {
     b
 }
 
-/// Puts a film on top. A stack takes room for two films at first and then half as much again: most are low, and every
-/// pixel may have one.
+/// Maximum stacked wet films per pixel; prevents unbounded micro-slice growth from wide overlapping passes.
+pub const MAX_FILMS: u64 = 6
+
+/// Max-channel difference between two packed pigment latents.
+@inline
+@overflow(wrap)
+pub fn lat_color_diff(a: LatColor, am: u64, b: LatColor, bm: u64) -> f32 {
+    if am == bm && a.more.len() + b.more.len() == 0 {
+        let n = am.popcount()
+        let d: f32 = 0.0
+        for k in 0..n {
+            let e = (a.f[k] - b.f[k]).abs()
+            if e > d { d = e }
+        }
+        return d
+    }
+    lat_color_diff_apart(a, am, b, bm)
+}
+@inline(never)
+priv fn lat_color_diff_apart(a: LatColor, am: u64, b: LatColor, bm: u64) -> f32 {
+    let aa = lat_color_to_array(a, am)
+    let ba = lat_color_to_array(b, bm)
+    let m = (am | bm) & ((1 << 52) - 1)
+    let d: f32 = 0.0
+    while m != 0 {
+        let k = m.trailing_zeros()
+        let e = (aa[k] - ba[k]).abs()
+        if e > d { d = e }
+        m &= m - 1
+    }
+    d
+}
+/// Whether two wet films are optically and physically close enough to merge without visible loss.
+@inline
+pub fn films_similar(ac: LatColor, am: u64, ah: [f32; 10], bc: LatColor, bm: u64, bh: [f32; 10]) -> bool {
+    let sc_tol = 0.015 * fmax(1.0, fmax(ah[0], bh[0]))
+    if (ah[0] - bh[0]).abs() > sc_tol { return false }
+    if (ah[1] - bh[1]).abs() > 0.03 || (ah[2] - bh[2]).abs() > 0.05 { return false }
+    if (ah[4] - bh[4]).abs() > 0.03 || (ah[7] - bh[7]).abs() > 0.03 { return false }
+    lat_color_diff(ac, am, bc, bm) <= 0.012
+}
+@inline
+priv fn layer_merge_into(mut dst: Layer, src: Layer) {
+    mix_flat_into_flat(mut dst.share, mut dst.lat, mut dst.hide, src.share, src.lat, src.hide)
+}
+@inline(never)
+priv fn films_compact_one(mut films: Vec<Layer>) {
+    let n = films.len()
+    if n < 2 { return }
+    let best: u64 = 0
+    let best_cost: f32 = std.f32.INFINITY
+    for j in 0..n - 1 {
+        let cd = lat_color_diff(films[j].lat.color, films[j].lat.mask, films[j + 1].lat.color, films[j + 1].lat.mask)
+        let sd = (films[j].hide[0] - films[j + 1].hide[0]).abs()
+        let sa = films[j].share
+        let sb = films[j + 1].share
+        let w = if sa + sb > 0.0 { (sa * sb) / (sa + sb) } else { 0.0 }
+        let cost = (cd + 0.5 * sd + 1e-4) * w
+        if cost < best_cost {
+            best_cost = cost
+            best = j
+        }
+    }
+    let empty_layer = Layer { share: 0.0, lat: FlatLat.empty(), hide: [0.0; 10] }
+    let merged = std.mem.replace(mut films[best + 1], empty_layer)
+    layer_merge_into(mut films[best], merged)
+    for j in best + 1..n - 1 {
+        let next = std.mem.replace(mut films[j + 1], Layer { share: 0.0, lat: FlatLat.empty(), hide: [0.0; 10] })
+        films[j] = move next
+    }
+    let _ = films.try_pop()
+}
+
+/// Puts a newly laid top film on the stack. Never merges `top` downward (which would dilute a thin
+/// glaze into an underlayer); instead coalesces the topmost buried pair when optically identical
+/// and compacts the lowest-error buried pair when at `MAX_FILMS`.
 @inline
 pub fn films_push(mut films: Vec<Layer>, move top: Layer) {
+    if top.share <= 0.0 { return }
+    let n = films.len()
+    if n >= 2 {
+        let a = n - 2
+        let b = n - 1
+        if films_similar(films[a].lat.color, films[a].lat.mask, films[a].hide, films[b].lat.color, films[b].lat.mask, films[b].hide) {
+            if films.try_pop() is .Some(buried) { layer_merge_into(mut films[a], buried) }
+        }
+    }
+    while films.len() >= MAX_FILMS { films_compact_one(mut films) }
     if films.len() == films.cap() { films_widen(mut films) }
     films.push(move top)
 }
 @inline(never)
 fn films_widen(mut films: Vec<Layer>) {
     let n = films.len()
-    let wide: Vec<Layer> = Vec.with_capacity(if n == 0 { 2 } else { n + umax(n / 2, 1) })
+    let cap = umin(if n == 0 { 2 } else { n + umax(n / 2, 1) }, MAX_FILMS)
+    let wide: Vec<Layer> = Vec.with_capacity(umax(cap, n + 1))
     if n > 0 { for q in move std.mem.take(mut films) { wide.push(q) } }
     films = move wide
 }
@@ -650,6 +735,16 @@ pub const FILMS_OPEN: u64 = 1 << 63
 @inline(never)
 pub fn films_close(mut vol: f32, mut l: Latent, mut hide: [f32; 10]) {
     let films = std.mem.take(mut l.layers)
+    if films.len() <= 1 {
+        if films.len() == 1 {
+            vol = films_stir(films, mut l, mut hide)
+        } else {
+            vol = 0.0
+            l = Latent.empty()
+            hide = [0.0; 10]
+        }
+        return
+    }
     vol = films_stir(films, mut l, mut hide)
     for q in mut films { q.share /= vol }
     l.layers = move films
@@ -858,6 +953,8 @@ pub fn over_latent(m: Model, lat: Latent, scatter: f32, under: [f32; 3], coats: 
 /// Films in no more room than they need.
 @inline
 fn Latent.trim(mut l: Latent) {
+    if l.color.more.len() == 0 && l.color.more.cap() > 0 { let _ = std.mem.take(mut l.color.more) }
+    l.parts.trim()
     let n = l.layers.len()
     let room = l.layers.cap()
     if room == 0 || (n > 0 && room <= n + n / 2) { return }
@@ -901,6 +998,25 @@ test "copy_from clears stale pigment channels left under FILMS_OPEN" {
     a.copy_from(b)
     let out = a.to_array()
     assert a.mask == 1 && out[0] == 0.5 && out[24] == 0.0
+}
+test "films_push coalesces buried similar layers and caps stack at MAX_FILMS" {
+    let films: Vec<Layer> = []
+    let red_arr: [f32; 52] = [0.0; 52]
+    red_arr[3] = 0.8
+    let red = FlatLat.from_color(red_arr)
+    for _ in 0..30 { films_push(mut films, Layer { share: 0.05, lat: red.clone_fast(), hide: HIDE_NONE }) }
+    let total: f32 = 0.0
+    for q in films { total += q.share }
+    assert films.len() == 2 && (total - 1.5).abs() < 1e-4
+
+    // Distinct colors stack cleanly up to MAX_FILMS, then compact without exceeding MAX_FILMS.
+    let stack: Vec<Layer> = []
+    for k in 0..20 {
+        let arr: [f32; 52] = [0.0; 52]
+        arr[k % 52] = 0.9
+        films_push(mut stack, Layer { share: 0.1 + 0.01 * k.to_f32(), lat: FlatLat.from_color(arr), hide: HIDE_NONE })
+    }
+    assert stack.len() == MAX_FILMS && stack.cap() <= MAX_FILMS
 }
 test "packed LatColor matches dense arithmetic across subset, merge, and >16 overflow" {
     let ca: [f32; 52] = [0.0; 52]

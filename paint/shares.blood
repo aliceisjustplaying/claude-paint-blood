@@ -61,6 +61,10 @@ pub fn Shares.clear(mut s: Shares) {
 pub fn Shares.clone_fast(s: Shares) -> Shares {
     if s.more.len() == 0 { Shares { f: s.f, has: s.has, order: s.order, more: [] } } else { s.clone() }
 }
+@inline
+pub fn Shares.trim(mut s: Shares) {
+    if s.more.len() == 0 && s.more.cap() > 0 { let _ = std.mem.take(mut s.more) }
+}
 /// The lane of the tube whose bit is `bit`.
 @inline(always) @overflow(wrap) priv fn shares_lane(has: u64, bit: u64) -> u64 { (has & (bit - 1)).popcount() & 15 }
 /// The tube that came `k`th.

@@ -117,3 +117,24 @@ test "thin paint on a coarse grid still spreads before evaporating" {
         assert worst * COAT_UM <= 5e-2
     }
 }
+test "baking dried paint clears per-pixel wet layer stacks" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(24, 1.0, [0.95; 3], .None, Switches { drain: false })
+        let a = Paint.new([0.1, 0.2, 0.7], 0.8, 0.6).with_drying(2.0)
+        let b = Paint.new([0.9, 0.7, 0.1], 0.4, 0.5).with_drying(2.0)
+        let sf = c.open_surf()
+        for y in 4..20 {
+            for x in 4..20 {
+                let i = y * 24 + x
+                sf.lay(i, 0.6, a.latent(), a.prop(), 0.0, BRUSH_SKIM_COATS)
+                sf.lay(i, 0.4, b.latent(), b.prop(), 0.0, BRUSH_SKIM_COATS)
+            }
+        }
+        sf.settle(.Some(Rect.of(4, 4, 20, 20)))
+        c.close_surf(move sf, .Some(Rect.of(4, 4, 20, 20)))
+        assert c.wet.lat[10 * 24 + 10].layers.len() == 2
+        c.wait(14.0 * 1440.0)?
+        assert c.wet.vol[10 * 24 + 10] == 0.0
+        assert c.wet.lat[10 * 24 + 10].layers.len() == 0 && c.wet.lat[10 * 24 + 10].layers.cap() == 0
+    }
+}
