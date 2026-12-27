@@ -357,3 +357,24 @@ test "a scratch canvas reserves room for the parked painting and new native obje
         assert q.return_bytes() == 0
     }
 }
+
+test "dropping a large brush under pressure still permits rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("drop-brush")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("cached=brush{width=3, bristles=14000}; kept=rect(100,100,20,20)")?
+        let undo = q.undo_bytes()
+        let old = q.s.before(mut q.l)
+        let back = q.l.snapshot()
+        let _ = q.run_inside("cached=nil; kept=nil", 3)?
+        q.l.gc()
+        q.s.worker_bytes = 1
+        assert !q.can_keep(undo)
+        assert q.undo_bytes() + MIB < undo && q.s.held.masks.at.len() == 1
+        q.s.worker_bytes = 0
+        q.l = move back
+        q.s.restore(move old)?
+        let _ = q.run("assert(kept:area()>0); cached:load(pile{{'yellow ochre',1}},1); cached:touch(500,500)")?
+    }
+}

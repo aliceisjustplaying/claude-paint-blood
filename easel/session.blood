@@ -123,13 +123,7 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
             let size = if ceiling == lua.MAX_STATE_BYTES { "2 GiB" } else { "${ceiling / MIB} MiB" }
             fail trouble("the chunk asked for more memory than a painting may hold ($size), so nothing it did was kept")
         }
-        // Dropping this snapshot may leave its mappings with the allocator.
-        // Leave room for another snapshot and a small edit even in that case.
-        if q.s.worker_bytes > 0 {
-            let next = if q.replay { 0 } else { q.undo_bytes() }
-            let edit = if q.replay { 1 } else { paint.umin(4 * MIB, q.s.worker_bytes / 128) }
-            if !q.s.fits_undo(next, edit, q.return_bytes()) { fail trouble(q.s.memory_error("the painting and its undo state")) }
-        }
+        if !q.can_keep(undo) { fail trouble(q.s.memory_error("the painting and its undo state")) }
         if q.s.deadline > 0 && std.perf.now_ns() > q.s.deadline { fail trouble("the chunk ran longer than ${q.s.limit_min} minutes and was stopped; nothing it did was kept") }
         g
     }
@@ -171,8 +165,7 @@ fn Session.run_inside(mut q: Session, src: str, n: u64) -> Vec<Global> needs { s
 /// Frees what the chunk left behind.
 fn Session.collect(mut q: Session) {
     q.l.gc()
-    let live = q.l.live_users().to_vec()
-    q.s.sweep(live, 0)
+    q.s.sweep(q.l.live_users(), 0)
 }
 
 // ---- resting: the canvas out of memory while nobody paints

@@ -147,3 +147,21 @@ fn Session.undo_bytes(q: Session) -> u64 {
     n += tools.knives.at.len() * std.mem.size_of<Slot<paint.Knife>>()
     n + tools.rags.at.len() * std.mem.size_of<Slot<paint.Rag>>()
 }
+
+/// Leave space for the next edit, including another snapshot. A large
+/// addition can leave both the old and new mappings in the allocator.
+fn Session.fits_next(q: Session, undo: u64) -> bool needs { std.sys.Fs } {
+    let limit = q.s.worker_bytes
+    let next = if q.replay { 0 } else { q.undo_bytes() }
+    let edit = if q.replay { 1 } else { paint.umin(4 * MIB, limit / 128) }
+    if next > undo + edit { edit = paint.umin(32 * MIB, limit / 16) }
+    memory_in_use().fits_undo(limit, next, edit, q.return_bytes())
+}
+fn Session.can_keep(mut q: Session, undo: u64) -> bool needs { std.sys.Fs } {
+    if q.s.worker_bytes == 0 || q.fits_next(undo) { return true }
+    // A corrective edit may itself release a big brush. Tools have their
+    // own undo copy. Older immutable objects are still needed by rollback.
+    q.s.sweep(q.l.live_users(), q.s.since)
+    q.s.release_idle()
+    q.fits_next(undo)
+}
