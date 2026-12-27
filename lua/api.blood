@@ -276,12 +276,26 @@ pub fn Lua.copy_bytes(l: Lua) -> u64 {
     n += l.frames.len() * std.mem.size_of<Frame>()
     n + (l.open.len() + l.tbc.len() + l.metas.len() + l.ss.tab.len()) * 4
 }
+/// A plain clone has no room to intern even the next chunk name. After
+/// rollback that one name could double a large string arena. Copy it once,
+/// with a little room for the first correction.
+pub fn Lua.snapshot(mut l: Lua) -> Lua {
+    let data = std.mem.take(mut l.ss.data)
+    let back = l.clone()
+    back.ss.data = Vec.with_capacity(data.len() + 65536)
+    back.ss.data.push_bytes(data)
+    l.ss.data = move data
+    back
+}
 /// Whether the last failure was the memory limit; cleared by `clear_capped`.
 pub fn Lua.capped(l: Lua) -> bool { l.capped }
 pub fn Lua.clear_capped(mut l: Lua) { l.capped = false }
 
 pub fn Lua.to_bytes(l: Lua) -> Vec<u8> {
     let out = std.buf.new<u8>()
+    // A checkpoint is made beside the live heap. Avoid holding both the
+    // old and the next doubled buffer as the string arena is packed.
+    out.reserve(l.copy_bytes())
     l.pack(mut out)
     Vec { items: move out }
 }

@@ -411,3 +411,16 @@ test "large native errors stay intact inside Lua and cross the host boundary onc
     assert message.len() < 66000 && message.ends_with("(error message truncated)")
     assert eval(mut l, mut h, "return 43") == "43"
 }
+
+test "undo holds the original string arena through growth of the live one" {
+    let l = test_lua(Limits { tick_every: 1000 })
+    let h = TestHost.new()
+    let _ = eval(mut l, mut h, "v=string.rep('abc',100000); t={v}")
+    let bytes = l.to_bytes()
+    let back = l.snapshot()
+    assert back.to_bytes() == bytes && l.to_bytes() == bytes
+    let _ = eval(mut l, mut h, "v=v..v; t[1]=v")
+    l.gc()
+    assert eval(mut l, mut h, "return #v") == "600000"
+    assert eval(mut back, mut h, "return #t[1] .. v:sub(1,3)") == "300000abc"
+}

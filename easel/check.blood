@@ -7,8 +7,7 @@ struct CheckInput { log: str, seen: Vec<[f32; 3]>, height: Vec<f32>, has_canvas:
 
 fn Worker.check_input(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     w.ready()?
-    for sc in mut w.scratch { sc.q.rest()? }
-    w.q.wake()?
+    w.wake_main()?
     let c = CheckInput { log: w.q.program(w.name), seen: if w.q.s.has_canvas { w.q.s.canvas.seen() } else { [] }, height: if w.q.s.has_canvas { w.q.s.canvas.height.clone() } else { [] }, has_canvas: w.q.s.has_canvas }
     // Only the canvas leaves memory. Charge everything still resident here
     // against the check process, including the studio and its Lua state.

@@ -10,7 +10,11 @@ const ASIDE_SHARES: u64 = 32
 const ASIDE_AT_ONCE: u64 = 8
 
 /// A file in the session's folder, which nothing else reads. It is removed when it has served.
-pub struct CanvasSnapshot { path: str, sizes: Vec<u64> }
+pub struct CanvasSnapshot {
+    path: str, sizes: Vec<u64>
+    /// Space released while resting, needed when switching back from scratch.
+    released: u64 = 0
+}
 
 pub fn CanvasSnapshot.take(c: paint.Canvas, path: str) -> CanvasSnapshot needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let from = std.perf.now_ns()

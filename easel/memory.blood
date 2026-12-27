@@ -73,6 +73,28 @@ fn MemoryUse.room(m: MemoryUse, limit: u64) -> u64 {
     let writable = paint.umax(soft.saturating_sub(m.data), limit.saturating_sub(m.data) / 4)
     paint.umin(soft.saturating_sub(m.rss), writable)
 }
+/// Unlike a growing table, an undo copy has a known size. It can use up
+/// to half of the remaining writable space, under the same resident limit.
+/// This matters after a rollback leaves empty mappings with the allocator.
+fn MemoryUse.fits_undo(m: MemoryUse, limit: u64, undo: u64, bytes: u64, reserve: u64) -> bool {
+    if limit == 0 { return true }
+    let resident = (limit - limit / 4).saturating_sub(m.rss)
+    let writable = limit.saturating_sub(m.data)
+    bytes <= m.room(limit) && paint.umax(undo, reserve) <= resident.saturating_sub(bytes) &&
+        paint.umax(undo.saturating_mul(2), reserve) <= writable.saturating_sub(bytes)
+}
+fn Studio.fits_undo(mut s: Studio, undo: u64, bytes: u64, reserve: u64) -> bool needs { std.sys.Fs } {
+    if s.worker_bytes == 0 || memory_in_use().fits_undo(s.worker_bytes, undo, bytes, reserve) { return true }
+    s.release_idle()
+    memory_in_use().fits_undo(s.worker_bytes, undo, bytes, reserve)
+}
+/// A checkpoint can use the recovery reserve. Budget for a packed Lua
+/// buffer, a compressed copy and one extra copy during packing or growth.
+fn MemoryUse.can_checkpoint(m: MemoryUse, limit: u64, undo: u64) -> bool {
+    if limit == 0 { return true }
+    let left = limit.saturating_sub(paint.umax(m.rss, m.data))
+    undo <= left.saturating_sub(16 * MIB) / 3
+}
 fn Studio.room(s: Studio) -> u64 needs { std.sys.Fs } {
     if s.worker_bytes == 0 { return std.u64.MAX }
     memory_in_use().room(s.worker_bytes)

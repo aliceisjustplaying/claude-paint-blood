@@ -325,3 +325,35 @@ test "oversized paint labels and recursive layer and edge lists fail without los
         assert ran.out.len() >= 10000
     }
 }
+
+test "a saved painting leaves space to undo, display and release retained values" {
+    let m = MemoryUse { rss: 224 * MIB, data: 305 * MIB }
+    assert m.fits_undo(384 * MIB, 32 * MIB, 3 * MIB, 32 * MIB)
+    assert !m.fits_undo(384 * MIB, 40 * MIB, 3 * MIB, 32 * MIB)
+    assert !m.fits_undo(384 * MIB, MIB, 3 * MIB, 64 * MIB)
+    assert !m.can_checkpoint(384 * MIB, 32 * MIB)
+    assert m.can_checkpoint(384 * MIB, 20 * MIB)
+    m.rss = 269 * MIB
+    assert !m.fits_undo(384 * MIB, MIB, 3 * MIB, 32 * MIB)
+    assert m.fits_undo(384 * MIB, MIB, 3 * MIB, 0)
+    assert m.fits_undo(0, MIB, 3 * MIB, 0) && m.can_checkpoint(0, MIB)
+}
+
+test "a scratch canvas reserves room for the parked painting and new native objects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("switch")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        q.other_canvas = 80 * MIB
+        let first = q.return_bytes()
+        assert first > 0 && first < q.other_canvas
+        q.other_canvas = 0
+        let _ = q.run("cached=form{}")?
+        q.s.worker_bytes = 384 * MIB
+        assert q.return_bytes() == 32 * MIB
+        q.s.worker_bytes = 0
+        let _ = q.run("cached=nil")?
+        q.s.worker_bytes = 384 * MIB
+        assert q.return_bytes() == 0
+    }
+}

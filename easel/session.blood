@@ -20,6 +20,8 @@ pub struct Session {
     pub chunks_before: u64
     /// The canvas, while it is put away to save memory.
     resting: Option<CanvasSnapshot>
+    /// Room to switch back to the other canvas in this worker.
+    other_canvas: u64 = 0
     /// Something couldn't be put back: the painting must be built again from its log.
     pub stale: bool
     /// Commands kept from this session's painter. Checkpoints have them, for the scripts that go on from there.
@@ -99,9 +101,9 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
     let undo = if q.replay || q.s.worker_bytes == 0 { 0 } else { q.undo_bytes() }
     // Give the script room to grow before fixing its temporary Lua ceiling.
     if q.s.worker_bytes > 0 && q.s.room() < undo + q.s.worker_bytes / 4 { q.s.release_idle() }
-    if !q.s.fits(undo + src.len() * 16) { fail trouble(q.s.memory_error("the script and its undo state")) }
+    if !q.s.fits_undo(undo, src.len() * 16, 0) { fail trouble(q.s.memory_error("the script and its undo state")) }
     // What a failure puts back. A replay that fails is over.
-    let before: Vec<(Before, lua.Lua)> = if q.replay { [] } else { [(q.s.before(mut q.l), q.l.clone())] }
+    let before: Vec<(Before, lua.Lua)> = if q.replay { [] } else { [(q.s.before(mut q.l), q.l.snapshot())] }
     let n = q.chunks_before + q.log.len() + 1
     q.s.begin(n)
     q.s.live = !q.replay
@@ -121,10 +123,12 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
             let size = if ceiling == 2147483648 { "2 GiB" } else { "${ceiling / MIB} MiB" }
             fail trouble("the chunk asked for more memory than a painting may hold ($size), so nothing it did was kept")
         }
-        // Releasing this snapshot must leave room to take the next one.
+        // Dropping this snapshot may leave its mappings with the allocator.
+        // Leave room for another snapshot and a small edit even in that case.
         if q.s.worker_bytes > 0 {
-            let extra = if q.replay { 0 } else { q.undo_bytes().saturating_sub(undo) }
-            if !q.s.fits(extra + 1) { fail trouble(q.s.memory_error("the painting and its undo state")) }
+            let next = if q.replay { 0 } else { q.undo_bytes() }
+            let edit = if q.replay { 1 } else { paint.umin(4 * MIB, q.s.worker_bytes / 128) }
+            if !q.s.fits_undo(next, edit, q.return_bytes()) { fail trouble(q.s.memory_error("the painting and its undo state")) }
         }
         if q.s.deadline > 0 && std.perf.now_ns() > q.s.deadline { fail trouble("the chunk ran longer than ${q.s.limit_min} minutes and was stopped; nothing it did was kept") }
         g
@@ -173,12 +177,36 @@ fn Session.collect(mut q: Session) {
 
 // ---- resting: the canvas out of memory while nobody paints
 
+fn Session.parked_bytes(q: Session) -> u64 {
+    if q.resting is .Some(snap) { snap.released + q.undo_bytes() } else { 0 }
+}
+/// Loading new native objects from a checkpoint can touch previously empty
+/// pages. Leave room for those pages without blocking edits that release them.
+fn Session.return_bytes(q: Session) -> u64 {
+    if q.replay { return 0 }
+    let margin: u64 = 0
+    for v in q.l.live_users() {
+        if v is .User { id, .. } && id >= q.s.since {
+            margin = paint.umin(32 * MIB, q.s.worker_bytes / 12)
+            break
+        }
+    }
+    // Only one canvas is resident at a time. Count the difference, using a
+    // lower bound on what putting the active canvas aside will release.
+    if q.other_canvas == 0 { return margin }
+    let c = q.s.canvas
+    let planes = (c.px.len() * 3 + c.wet.hide.len() * 10 + c.wet.vol.len() + c.height.len() + c.film.len() + c.absorb.len() + c.gloss.len()) * 4
+    margin + q.other_canvas.saturating_sub(planes + c.wet.lat.len() * std.mem.size_of<paint.Latent>())
+}
 pub fn Session.rest(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     if q.resting is .Some(_) || !q.s.has_canvas { return }
-    q.resting = .Some(CanvasSnapshot.take(q.s.canvas, q.s.aside)?)
+    let before = memory_in_use()
+    let snap = CanvasSnapshot.take(q.s.canvas, q.s.aside)?
     q.s.canvas = no_canvas_yet()
-    q.s.optics = []
-    let _ = std.mem.trim_heap()
+    q.s.release_idle()
+    let after = memory_in_use()
+    snap.released = paint.umax(before.rss.saturating_sub(after.rss), before.data.saturating_sub(after.data))
+    q.resting = .Some(move snap)
 }
 pub fn Session.wake(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let was = std.mem.replace(mut q.resting, Option<CanvasSnapshot>.None)

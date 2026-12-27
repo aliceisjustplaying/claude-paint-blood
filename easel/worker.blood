@@ -20,6 +20,9 @@ pub struct Worker {
     saved_at: u64
     /// The scratch canvas beside the painting: none or one.
     scratch: Vec<Worker>
+    /// A known live trial was released to make room. Preserve its log
+    /// on a failed reload so the painter can retry after releasing objects.
+    scratch_released: bool = false
     /// Looks whose display versions are still to be made.
     pub later: Vec<(View, str)>
 }
@@ -282,6 +285,17 @@ fn Worker.record_replay(mut w: Worker, gallery: Option<Picture>) needs { std.tas
     w.write_checkpoint(id)?
 }
 fn Worker.write_checkpoint(mut w: Worker, id: Identity) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+    // Only the log is required for replay. A close still writes the live
+    // painting, and the previous replay checkpoint remains a valid prefix.
+    let budget = w.q.s.worker_bytes
+    let undo = w.q.undo_bytes()
+    if !memory_in_use().can_checkpoint(budget, undo) {
+        w.q.s.release_idle()
+        if !memory_in_use().can_checkpoint(budget, undo) {
+            log_line("warning: deferring replay checkpoint to stay within the worker memory limit")
+            return
+        }
+    }
     w.q.write_checkpoint("${w.dir()}/replay.ckpt", id, .None, 0.0)?
     w.saved_done = w.q.log.len()
     w.saved_at = std.perf.now_ns()
@@ -309,6 +323,24 @@ fn Worker.save_live(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, s
 /// Commands that never need the canvas in memory.
 pub fn metadata_only(cmd: str) -> bool { cmd == "status" || cmd == "log" || cmd == "note" || cmd == "globals" }
 
+/// A scratch pad can hold large forms and Lua values even with its canvas
+/// on disk. Its own committed log lets us release those too when the main
+/// painting needs the space. The next scratch command opens it again.
+fn Worker.wake_main(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    for sc in mut w.scratch { sc.q.rest() catch { Trouble { msg } => fail trouble("the scratch canvas couldn't be put aside: $msg") } }
+    if !w.scratch.is_empty() && w.q.resting is .Some(_) {
+        if !w.q.s.fits(w.q.parked_bytes() + 4 * MIB) {
+            remove_quiet(w.scratch[0].q.s.aside)
+            w.scratch = []
+            w.scratch_released = true
+            let _ = std.mem.trim_heap()
+            log_line("released scratch state to bring back the painting")
+        }
+    }
+    w.q.other_canvas = if w.scratch.is_empty() { 0 } else { w.scratch[0].q.parked_bytes() }
+    w.q.wake() catch { Trouble { msg } => fail trouble("the painting couldn't be brought back: $msg") }
+}
+
 /// Answers a command. Scratch commands go to the scratch canvas; only one of the two is in memory.
 pub fn Worker.handle(mut w: Worker, cmd: str, args0: [str], payload: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys } fails { Trouble } {
     let args: Vec<str> = []
@@ -318,8 +350,7 @@ pub fn Worker.handle(mut w: Worker, cmd: str, args0: [str], payload: str) -> str
     if fresh && !(scratch && cmd == "do") { fail trouble("--new starts a fresh scratch canvas: do --scratch --new") }
     if !scratch {
         if !metadata_only(cmd) {
-            for sc in mut w.scratch { sc.q.rest() catch { Trouble { msg } => fail trouble("the scratch canvas couldn't be put aside: $msg") } }
-            w.q.wake() catch { Trouble { msg } => fail trouble("the painting couldn't be brought back: $msg") }
+            w.wake_main()?
         }
         return w.command(cmd, args, payload)?
     }
@@ -327,7 +358,7 @@ pub fn Worker.handle(mut w: Worker, cmd: str, args0: [str], payload: str) -> str
     w.ready()?
     if !metadata_only(cmd) || w.scratch.is_empty() { w.q.rest() catch { Trouble { msg } => fail trouble("the painting couldn't be put aside: $msg") } }
     let out = ""
-    if w.scratch.is_empty() && !fresh { out.push(w.resume_scratch()) }
+    if w.scratch.is_empty() && !fresh { out.push(w.resume_scratch()?) }
     if fresh || (w.scratch.is_empty() && cmd == "do") { out.push(w.new_scratch() catch { Trouble { msg } => fail trouble("$out$msg") }) }
     if w.scratch.is_empty() { fail trouble("${out}there is no scratch canvas yet: the first chunk painted on it sets it up beside the painting") }
     w.scratch[0].ready() catch { Trouble { msg } => {
@@ -335,6 +366,7 @@ pub fn Worker.handle(mut w: Worker, cmd: str, args0: [str], payload: str) -> str
         fail trouble("$out$msg\n(the scratch canvas is put away; the next chunk painted on it starts a fresh one)")
     } }
     if !metadata_only(cmd) { w.scratch[0].q.wake() catch { Trouble { msg } => fail trouble("${out}the scratch canvas couldn't be brought back: $msg") } }
+    w.scratch[0].q.other_canvas = w.q.parked_bytes()
     let said = w.scratch[0].command(cmd, args, payload) catch { Trouble { msg } => { let m = "$out$msg"; w.mend_scratch(); fail trouble(m) } }
     w.later.append_move(std.mem.take(mut w.scratch[0].later))
     "$out$said"
@@ -344,16 +376,20 @@ fn Worker.mend_scratch(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.s
     if w.scratch.is_empty() { return }
     if !w.scratch[0].q.stale { return }
     w.scratch = []
-    let _ = w.resume_scratch()
+    let _ = w.resume_scratch() catch { Trouble { msg } => { log_line(msg); "" } }
 }
 fn Worker.like(w: Worker) -> Option<(paint.Palette, u64, bool, bool, bool)> { .Some((w.q.s.tubes.clone(), w.q.s.width, w.q.s.paper, w.q.s.physical, w.q.s.long_edge)) }
-fn Worker.resume_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+fn Worker.resume_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     let name = scratch_name(w.name)
-    if !there(w.h.log_path(name)) && !there(w.h.witness_path(name)) { return "" }
+    if !there(w.h.log_path(name)) && !there(w.h.witness_path(name)) {
+        if w.scratch_released { fail trouble("the scratch log is missing. Restore it or explicitly start a new scratch canvas.") }
+        return ""
+    }
     let r: Result<Worker, Trouble> = try Worker.open(w.h, name, w.like())
     match move r {
-        .Ok(sc) => { w.scratch = [move sc]; "" }
+        .Ok(sc) => { w.scratch = [move sc]; w.scratch_released = false; "" }
         .Err(e) => {
+            if w.scratch_released { fail trouble("the scratch canvas couldn't be brought back (${e.msg}). Its log is still in place.") }
             log_line("warning: the scratch canvas couldn't be reopened (${e.msg}); it is put aside")
             let gone: Result<Option<str>, Trouble> = try put_log_aside(w.h, name)
             if gone is .Err(g) { "(the scratch canvas couldn't be reopened, nor put aside: ${g.msg})\n" } else { "(the scratch canvas couldn't be reopened, so it is put aside)\n" }
@@ -365,6 +401,7 @@ fn Worker.new_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs,
     let name = scratch_name(w.name)
     w.scratch = []
     let aside = put_log_aside(w.h, name)?
+    w.scratch_released = false
     let sc = Worker.open(w.h, name, w.like())?
     sc.ready()?
     let _ = sc.run_chunk(src)?
@@ -408,7 +445,7 @@ fn Worker.command(mut w: Worker, cmd: str, args: [str], payload: str) -> str nee
     }
     if cmd == "close" {
         w.save_log()?
-        // So that opening it again has nothing to paint.
+        // Let the next open skip replay when the checkpoint fits.
         if w.saved_done != w.q.log.len() { w.write_checkpoint(w.current_identity())? }
         let live = w.save_live()?
         if w.q.s.frames.len() > 0 { if w.q.s.frames[0].err is .Some(_) {
