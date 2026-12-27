@@ -62,6 +62,7 @@ fn Session.stage_pack(q: Session, path: str, facts: [u8], checkpoint: bool) -> s
     stage_parts(path, facts, counts) { f, sizes => try {
         if checkpoint {
             let code = if q.hidden.is_empty() { q.l.to_bytes() } else { q.whole_lua().to_bytes() }
+            if code.len() > lua.MAX_STATE_BYTES { fail std.sys.io(.Invalid, "Lua replay state larger than 2 GiB") }
             stage_part(f, mut sizes, code, 1, batch)?
         }
         stage_part(f, mut sizes, q.s.p, 1, batch)?

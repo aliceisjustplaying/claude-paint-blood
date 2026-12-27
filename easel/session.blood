@@ -120,7 +120,7 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
         // Even if the script caught it.
         q.l.gc()
         if q.l.capped() || q.l.used() > q.l.limits.max_bytes {
-            let size = if ceiling == 2147483648 { "2 GiB" } else { "${ceiling / MIB} MiB" }
+            let size = if ceiling == lua.MAX_STATE_BYTES { "2 GiB" } else { "${ceiling / MIB} MiB" }
             fail trouble("the chunk asked for more memory than a painting may hold ($size), so nothing it did was kept")
         }
         // Dropping this snapshot may leave its mappings with the allocator.

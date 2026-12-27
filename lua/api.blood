@@ -15,11 +15,14 @@
 /// A `Lua` is plain owned data: `l.clone()` is a snapshot, and assigning it back is a rollback.
 namespace lua
 
+/// Upper bound for the easel's Lua heap and its packed state.
+pub const MAX_STATE_BYTES: u64 = 2147483648
+
 /// The easel runs with `tick_every: 200000`.
 @derive(Copy, bind.Pack)
 pub struct Limits {
     /// Bytes the values may take before a chunk is refused.
-    pub max_bytes: u64 = 2147483648
+    pub max_bytes: u64 = MAX_STATE_BYTES
     /// Loop rounds, jumps and calls between two `Ask.Tick`s; 0 for none.
     pub tick_every: u64 = 10000
 }
@@ -301,7 +304,9 @@ pub fn Lua.to_bytes(l: Lua) -> Vec<u8> {
 }
 pub fn Lua.from_bytes(data: [u8]) -> Option<Lua> {
     try {
-        let r = bind.reader(data)?
+        // This is an entire Lua state. The default 16 MiB message limit
+        // rejects valid checkpoints with even one large retained string.
+        let r = bind.reader_with_limit(data, MAX_STATE_BYTES)?
         let l: Lua = bind.Pack.unpack(data, mut r)?
         bind.finished(data, r)?
         .Some(move l)

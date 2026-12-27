@@ -81,6 +81,18 @@ test "to_bytes and from_bytes give the same state back, borders and orders inclu
     assert Lua.from_bytes(data.view_of()[0..data.len() / 2]) is .None
     assert Lua.from_bytes(b"nonsense") is .None
 }
+test "checkpoint strings above the default message limit round trip" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    assert eval(mut l, mut h, "cache = string.rep('abc', 6000000) return #cache") == "18000000"
+    let bytes = l.to_bytes()
+    assert bytes.len() > bind.MAX_PACK_BYTES
+    let .Some(back) = Lua.from_bytes(bytes) else {
+        assert false
+        return
+    }
+    assert eval(mut back, mut h, "return #cache .. cache:sub(-3)") == "18000000abc"
+}
 test "errors reach the host with text, lines and a traceback, and leave the state usable" {
     let l = test_lua(Limits {})
     let h = TestHost.new()
