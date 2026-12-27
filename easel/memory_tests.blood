@@ -286,3 +286,16 @@ test "bounded terrain and curve samples do not consume the main loop allowance" 
         assert refusal(mut q, "while true do end").contains("infinite loop")
     }
 }
+
+test "scratch descriptions reject cycles, deep nesting and exponential expansion before painting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = Session.new(96, paint.Palette.cobalt_box(), false, false, true, "/nonexistent")?
+        let setup = "local o={size=400,aspect=1,linen=15,ground={{pile={{'lead white',1}},um=120,apply='knife'}}};"
+        assert refusal(mut q, "$setup o[1]=o; canvas(o)").contains("cycle")
+        assert refusal(mut q, "$setup local a={} for i=1,100 do a={a} end; o[1]=a; canvas(o)").contains("nested")
+        assert refusal(mut q, "$setup local a={} for i=1,24 do a={a,a} end; o[1]=a; pcall(canvas,o)").contains("memory")
+        assert !q.stale && !q.s.has_canvas && q.s.p.canvas_src.is_none() && q.log.is_empty()
+        let _ = q.run("$setup local t={1,2}; o[1]={t,t}; canvas(o)")?
+        assert q.s.has_canvas && q.s.p.canvas_src is .Some(src) && src.contains("{{1, 2}, {1, 2}}")
+    }
+}
