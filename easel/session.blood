@@ -60,12 +60,24 @@ fn Session.whole_lua(q: Session) -> lua.Lua {
     l
 }
 
+/// Use the same spelling when writing the log and checking it in place.
+fn Session.log_parts(q: Session, name: str, emit: (str) -> ()) {
+    emit(log_head(name, q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge))
+    for i in 0..q.log.len() { emit("\n$MARK ${i + 1}\n"); emit(q.log[i].src); emit("\n") }
+}
+fn Session.matches_log(q: Session, name: str, text: str) -> bool {
+    let at: u64 = 0
+    let matches = true
+    q.log_parts(name) { part => {
+        if matches && text[at..].starts_with(part) { at += part.len() } else { matches = false }
+    } }
+    matches && at == text.len()
+}
 /// The log as text, which replays to this painting.
 pub fn Session.program(q: Session, name: str) -> str {
-    let s = std.bytes.Bytes.new()
-    s.push_str(log_head(name, q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge))
-    for i in 0..q.log.len() { s.push_str("\n$MARK ${i + 1}\n"); s.push_str(q.log[i].src); s.push_byte('\n') }
-    s.to_str() ?? ""
+    let s = ""
+    q.log_parts(name) { part => s.push(part) }
+    s
 }
 
 /// Runs a chunk and adds it to the log. The error is for the painter.

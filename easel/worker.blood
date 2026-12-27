@@ -29,18 +29,30 @@ pub fn Worker.dir(w: Worker) -> str { w.h.session_dir(w.name) }
 fn Worker.log(w: Worker) -> str { w.h.log_path(w.name) }
 fn scratch_name(name: str) -> str { if name == PAINTING { "scratch" } else { "$name-scratch" } }
 
+/// Check both copies on every request without allocating a log-sized buffer.
+fn file_hash(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let h = FNV
+    while std.sys.Fs.read_some_max(fd, mut buf, 65536)? > 0 {
+        h = fnv1a_from(h, buf.view_of())
+        buf.consume(buf.len())
+    }
+    h
+}
 /// Both copies of the log must be the text the session wrote.
 pub fn validate_log(h: House, name: str, want: u64) needs { std.sys.Fs } fails { Trouble } {
     for p in [h.log_path(name), h.witness_path(name)] {
-        let b = std.sys.Fs.read(p) catch { e => fail trouble("session integrity: $p can't be read (${os_text(e)}). $NOT_OURS") }
-        if fnv1a(b) != want { fail trouble("session integrity: $p differs from the log the session wrote. $NOT_OURS") }
+        let hash = file_hash(p) catch { e => fail trouble("session integrity: $p can't be read (${os_text(e)}). $NOT_OURS") }
+        if hash != want { fail trouble("session integrity: $p differs from the log the session wrote. $NOT_OURS") }
     }
 }
 pub fn Worker.log_hash(w: Worker) -> u64 { if w.written is .Some(t) { fnv1a(std.bytes.of_str(t)) } else { fnv1a([]) } }
 fn Worker.ready(w: Worker) needs { std.sys.Fs } fails { Trouble } {
     let .Some(t) = w.written else { fail trouble("session integrity: uninitialized log") }
     validate_log(w.h, w.name, w.log_hash())?
-    if t != w.q.program(w.name) { fail trouble("session integrity: uncommitted state; restart required") }
+    if !w.q.matches_log(w.name, t) { fail trouble("session integrity: uncommitted state; restart required") }
 }
 
 /// Moves a log out of the way and says where it went.
@@ -161,7 +173,7 @@ fn Worker.replay_log(mut w: Worker, text: str) needs { std.tasks.Tasks, std.sys.
     }
     w.q.replay = false
     w.replayed = chunks.len()
-    if w.q.program(w.name) != text { fail trouble("session integrity: noncanonical or incomplete log; refusing replay") }
+    if !w.q.matches_log(w.name, text) { fail trouble("session integrity: noncanonical or incomplete log; refusing replay") }
     w.save_effects()
     log_line("resumed ${w.q.log.len()} chunks from ${w.log()}")
 }
@@ -170,10 +182,12 @@ fn Worker.replay_log(mut w: Worker, text: str) needs { std.tasks.Tasks, std.sys.
 fn Worker.save_log(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     let text = w.q.program(w.name)
     let first = w.written is .None
-    let before = if w.written is .Some(t) { t.clone() } else { "" }
-    if !first { validate_log(w.h, w.name, w.log_hash())? }
-    if !text.starts_with(before) { fail trouble("session integrity: log would rewrite history") }
-    let changed = first || before != text
+    let prior = if w.written is .Some(t) {
+        validate_log(w.h, w.name, w.log_hash())?
+        if !text.starts_with(t) { fail trouble("session integrity: log would rewrite history") }
+        t.len()
+    } else { 0 }
+    let changed = first || prior != text.len()
     let p = w.log()
     let wp = w.h.witness_path(w.name)
     let pending = with_ext(wp, "pending")
@@ -184,7 +198,7 @@ fn Worker.save_log(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.S
         write_synced(pending, .Truncate, std.bytes.of_str(text))?
         if first { let fd = std.sys.Fs.open(p, .CreateNew)?; std.sys.Fs.close_quiet(move fd) }
         grown = true
-        write_synced(p, .Append, std.bytes.of_str(text[before.len()..]))?
+        write_synced(p, .Append, std.bytes.of_str(text[prior..]))?
         std.sys.Fs.rename(pending, wp)?
     }
     if r is .Err(e) {
@@ -193,7 +207,7 @@ fn Worker.save_log(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.S
             if grown {
                 if first { std.sys.Fs.remove(p)? } else {
                     let fd = std.sys.Fs.open(p, .WriteOnly)?
-                    let cut: Result<(), std.sys.IoError> = try { std.sys.Fs.truncate(fd, before.len())?; std.sys.Fs.sync(fd, .Stable)? }
+                    let cut: Result<(), std.sys.IoError> = try { std.sys.Fs.truncate(fd, prior)?; std.sys.Fs.sync(fd, .Stable)? }
                     std.sys.Fs.close_quiet(move fd)
                     if cut is .Err(c) { fail c }
                 }
@@ -206,7 +220,7 @@ fn Worker.save_log(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.S
         if undone is .Err(u) { fail trouble("the chunk ran, but the easel couldn't write it to the log ($why) or take it back out (${os_text(u)}): reopen the painting, which goes on from the last chunk the log holds whole") }
         fail trouble("the chunk ran, but the easel couldn't write it to the log ($why), so it isn't kept: the painting goes on from the chunk before it; the easel rebuilds the painting from its log now; status reports the rebuild's progress and other commands must retry after it")
     }
-    w.written = .Some(text)
+    w.written = .Some(move text)
     if changed { w.record_commit() }
     w.save_effects()
 }
@@ -219,7 +233,8 @@ fn write_synced(path: str, how: std.sys.OpenHow, data: [u8]) needs { std.sys.Fs 
 fn Worker.save_effects(w: Worker) needs { std.sys.Fs, std.sys.Stdio } {
     let list: Vec<str> = []
     for c in w.q.log { list.push("${c.mark_effects}") }
-    let text = "{\"mark_effects\":[${std.text.join(list, ",")}],\"source_sha256\":\"${hex_bytes(sha(std.bytes.of_str(if w.written is .Some(t) { t.clone() } else { "" })))}\"}"
+    let digest = if w.written is .Some(t) { sha(std.bytes.of_str(t)) } else { sha([]) }
+    let text = "{\"mark_effects\":[${std.text.join(list, ",")}],\"source_sha256\":\"${hex_bytes(digest)}\"}"
     write_atomic("${w.dir()}/painting-effects.json", std.bytes.of_str(text)) catch { Trouble { msg } => log_line("warning: painting effects: $msg") }
 }
 
@@ -249,10 +264,16 @@ fn Worker.record_commit(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.
 }
 const CHECKPOINT_CHUNKS: u64 = 10
 const CHECKPOINT_NS: u64 = 900_000_000_000
+/// A replay is still partway through its log. A live commit already
+/// holds the canonical spelling and can hash it directly.
+fn Worker.current_identity(w: Worker) -> Identity {
+    if !w.q.replay && w.written is .Some(t) { return w.identity.of(t, w.q.s.width) }
+    w.identity.of(w.q.program(w.name), w.q.s.width)
+}
 fn Worker.record_replay(mut w: Worker, gallery: Option<Picture>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     let n = w.q.log.len()
     if n == 0 { return }
-    let id = w.identity.of(w.q.program(w.name), w.q.s.width)
+    let id = w.current_identity()
     w.q.s.frames_chunk_end(n, id, gallery)?
     // A worker may have died writing a checkpoint. Do not retry the same
     // optional allocation on every rebuild of the committed log.
@@ -368,7 +389,9 @@ fn Worker.command(mut w: Worker, cmd: str, args: [str], payload: str) -> str nee
     if cmd == "log" { return w.q.program(w.name) }
     if cmd == "do" {
         let ran = w.run_chunk(payload) catch { Trouble { msg } => fail trouble("$msg\n${if w.q.stale { "(the chunk failed and is not in the log; status reports the rebuild's progress and other commands must retry after it)" } else { "(the chunk failed and changed nothing)" }}") }
-        w.save_log()?
+        // The studio now contains this chunk. Even a failure before the
+        // first write must rebuild from disk before another command runs.
+        w.save_log() catch { Trouble { msg } => { w.q.stale = true; fail trouble(msg) } }
         let out = std.bytes.Bytes.new()
         out.push_str("${ran.out}${time_of_day(w.q.s.p.clock)}\n")
         if w.q.s.p.board.summary() is .Some(p) { out.push_str("$p\n") }
@@ -386,13 +409,13 @@ fn Worker.command(mut w: Worker, cmd: str, args: [str], payload: str) -> str nee
     if cmd == "close" {
         w.save_log()?
         // So that opening it again has nothing to paint.
-        if w.saved_done != w.q.log.len() { w.write_checkpoint(w.identity.of(w.q.program(w.name), w.q.s.width))? }
+        if w.saved_done != w.q.log.len() { w.write_checkpoint(w.current_identity())? }
         let live = w.save_live()?
         if w.q.s.frames.len() > 0 { if w.q.s.frames[0].err is .Some(_) {
             w.q.s.frames = [w.q.s.frames[0].mended()?]
             // The chunk whose frame failed gets it now.
             let n = w.q.log.len()
-            if n > 0 && w.q.s.frames[0].s.chunk != n { w.q.s.frames_chunk_end(n, w.identity.of(w.q.program(w.name), w.q.s.width), .None)? }
+            if n > 0 && w.q.s.frames[0].s.chunk != n { w.q.s.frames_chunk_end(n, w.current_identity(), .None)? }
         } }
         w.q.s.frames_finish()
         for r in w.q.s.frames { if r.err is .Some(e) { fail trouble("final hand-time frame not saved: $e") } }

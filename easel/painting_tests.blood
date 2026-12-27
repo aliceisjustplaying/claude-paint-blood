@@ -3,6 +3,28 @@ namespace easel
 
 const TEST_TOOLS: str = "p = pile{{\"lead white\", 1}, {\"yellow ochre\", 0.3}}; q = pile{{\"cobalt blue\", 1}, medium=0.2}; b = brush('flat', 40); k = knife{width=30}; m = rect(300, 300, 200, 150)"
 
+test "checking a long log sees changes past the first read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("log-parts")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let text = "-- "
+        for _ in 0..5000 { text.push("verdigris and ochre ") }
+        q.log.push(Chunk { src: text, mark_effects: 0 })
+        let before = q.program("test")
+        q.log.push(Chunk { src: "name='café'", mark_effects: 0 })
+        let after = q.program("test")
+        assert after.len() > 65536 && after.starts_with(before)
+        assert !q.matches_log("test", before) && !q.matches_log("test", "$after\n")
+        assert q.matches_log("test", after)
+        let p = join(t.path(), "committed.lua")
+        write_atomic(p, std.bytes.of_str(after))?
+        assert file_hash(p)? == fnv1a(std.bytes.of_str(after))
+        write_atomic(p, std.bytes.of_str(before))?
+        assert file_hash(p)? != fnv1a(std.bytes.of_str(after))
+    }
+}
+
 test "chance follows the painting's own generator" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let q = test_session(false, "/nonexistent")?

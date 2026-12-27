@@ -372,10 +372,11 @@ pub fn work(h0: House, name: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
     }
 }
 fn send_reply(ok: bool, text: str) needs { std.sys.Stdio } {
-    let b = std.bytes.Bytes.new()
     let word = if ok { "ok\n" } else { "err\n" }
-    b.push_str("R${word.len() + text.len()}\n$word$text")
-    let _: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(b)
+    let _: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(std.bytes.of_str("R${word.len() + text.len()}\n$word"))?
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+    }
 }
 fn serve_requests(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys } {
     let buf = std.bytes.Bytes.new()
