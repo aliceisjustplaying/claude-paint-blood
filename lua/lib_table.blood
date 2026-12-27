@@ -174,9 +174,10 @@ priv fn Lua.sort_part(mut l: Lua, lo0: i64, up0: i64, rnd0: u32, f: Value, host:
     let up = up0
     let rnd = rnd0
     while lo < up {
+        // The next lookup can call __index and collect the first result.
         let a = l.geti(1, lo, host)?
-        let b = l.geti(1, up, host)?
         l.push(a)
+        let b = l.geti(1, up, host)?
         l.push(b)
         if l.sort_less(b, a, f, host)? { l.set_two(lo, b, up, a, host)? }
         l.top -= 2
@@ -187,8 +188,8 @@ priv fn Lua.sort_part(mut l: Lua, lo0: i64, up0: i64, rnd0: u32, f: Value, host:
             p = ((rnd ^ lo.to_u32() ^ up.to_u32()).to_i64()) % (r4 * 2) + (lo + r4)
         }
         a = l.geti(1, p, host)?
-        b = l.geti(1, lo, host)?
         l.push(a)
+        b = l.geti(1, lo, host)?
         l.push(b)
         if l.sort_less(a, b, f, host)? {
             l.set_two(p, b, lo, a, host)?
@@ -228,12 +229,14 @@ priv fn Lua.sort_part(mut l: Lua, lo0: i64, up0: i64, rnd0: u32, f: Value, host:
                 b = l.geti(1, j, host)?
                 l.push(b)
             }
-            l.top -= 2
+            // Either write can call __newindex and trigger collection.
             if j < i {
                 l.set_two(up - 1, a, i, pivot, host)?
+                l.top -= 2
                 break
             }
             l.set_two(i, b, j, a, host)?
+            l.top -= 2
         }
         l.top -= 1
         let n: i64 = 0

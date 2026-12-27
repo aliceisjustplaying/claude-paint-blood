@@ -4,7 +4,7 @@ namespace lua
 priv struct TestHost { ticks: u64, line: u64, stop: bool, calls: u64, log: Vec<str> }
 priv fn TestHost.new() -> TestHost { TestHost { ticks: 0, line: 0, stop: false, calls: 0, log: [] } }
 priv fn TestHost.run(mut h: TestHost, mut l: Lua, f: Value, args: [Value]) -> Value fails { LuaError } { l.call(f, args) { k, a => try h.answer(mut k, a) }? }
-/// 1: note(...), 2: fail(text), 3: call(f, ...), 4: thing(), 5: thing.name(), 6: two tables made while Lua runs
+/// 1: note(...), 2: fail(text), 3: call(f, ...), 4: thing(), 5: thing.name(), 6: two tables made while Lua runs, 7: collect now
 priv fn TestHost.answer(mut h: TestHost, mut l: Lua, a: Ask) fails { LuaError } {
     h.calls += 1
     match a {
@@ -23,6 +23,7 @@ priv fn TestHost.answer(mut h: TestHost, mut l: Lua, a: Ask) fails { LuaError } 
             l.set_str(t, "seq", u)
             l.ret(t)
         }
+        .Call(7) => l.gc()
         .Index => if l.text_of(l.arg(1)) == "name" { l.ret(.Native(5)) } else { l.ret(.Nil) }
         .Tick(n) => {
             h.ticks += 1
@@ -182,4 +183,124 @@ test "calling a colour field makes no allocation" {
     }
     assert ok && sum > 3.0
     assert std.perf.heap_allocs() == n
+}
+
+/// Make collection deterministic inside a callback, independent of the heap threshold.
+priv fn collect_during(src: str) -> str {
+    let l = test_lua(Limits {})
+    l.set_global("collect", .Native(7))
+    let h = TestHost.new()
+    eval(mut l, mut h, src)
+}
+
+test "GC roots - proxy reads keep the first item until sort compares both" {
+    let result = collect_during(r#"
+        local w = {}
+        local t = setmetatable({}, {
+          __len = function() return 2 end,
+          __index = function(_, k)
+            if k == 2 then collect() local other = {rank=7} end
+            return {rank=3-k}
+          end,
+          __newindex = function(_, k, v) w[k] = v.rank end
+        })
+        table.sort(t, function(a, b) return a.rank < b.rank end)
+        return table.concat(w, ',')
+    "#)
+    assert result == "1,2"
+}
+
+test "GC roots - a closer may drop its argument without losing the pending error" {
+    let result = collect_during(r#"
+        local mt = {__close=function(_, e)
+          e=nil
+          collect()
+          local another={code='replacement'}
+        end}
+        local ok,why=pcall(function()
+          local guard <close> = setmetatable({}, mt)
+          error({code='original'})
+        end)
+        return why.code
+    "#)
+    assert result == "original"
+}
+
+test "GC roots - a second closer sees the error raised by the first" {
+    let result = collect_during(r#"
+        local mt={__close=function(_,e)
+          e=nil
+          collect()
+          local other={code='unrelated'}
+        end}
+        local ok,why=pcall(function()
+          local a <close> = setmetatable({}, mt)
+          local b <close> = setmetatable({}, {__close=function() error({code='inner'}) end})
+          error({code='outer'})
+        end)
+        return why.code
+    "#)
+    assert result == "inner"
+}
+
+test "GC roots - plain array records survive a collecting comparison" {
+    let result = collect_during(r#"
+        local t = {}
+        for i=1,20 do t[i]={rank=21-i} end
+        table.sort(t, function(a,b) collect() local other={rank=7} return a.rank < b.rank end)
+        for i=1,20 do assert(t[i].rank==i) end
+        return 'ok'
+    "#)
+    assert result == "ok"
+}
+
+test "GC roots - ordinary protected error survives collection after the call" {
+    let result = collect_during(r#"
+        local ok,err=pcall(function() error({code='original'}) end)
+        collect()
+        local other={code='replacement'}
+        assert(not ok)
+        return err.code
+    "#)
+    assert result == "original"
+}
+
+test "GC roots - proxy sort keeps temporary values while collecting on both reads and writes" {
+    let result = collect_during(r#"
+        local w = {1, 6, 4, 5, 2, 3, 7}
+        local t = setmetatable({}, {
+          __len = function() return #w end,
+          __index = function(_, k)
+            collect()
+            local other={rank=9}
+            return {rank=w[k]}
+          end,
+          __newindex = function(_, k, v)
+            collect()
+            local other={rank=8}
+            w[k]=v.rank
+          end
+        })
+        table.sort(t, function(a,b) return a.rank < b.rank end)
+        return table.concat(w, ',')
+    "#)
+    assert result == "1,2,3,4,5,6,7"
+}
+
+test "GC roots - proxy sort keeps an item until both partition writes finish" {
+    let result = collect_during(r#"
+        local w = {1, 6, 4, 5, 2, 3, 7}
+        local t = setmetatable({}, {
+          __len = function() return #w end,
+          __index = function(_, k) return {rank=w[k]} end,
+          __newindex = function(_, k, v)
+            collect()
+            local other={rank=8}
+            w[k]=v.rank
+          end
+        })
+        table.sort(t, function(a,b) return a.rank < b.rank end)
+        return table.concat(w, ',')
+    "#)
+    assert result == "1,2,3,4,5,6,7"
 }

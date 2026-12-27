@@ -511,7 +511,9 @@ pub fn Lua.close_failed(mut l: Lua, level: u64, move err: LuaError, host: (mut L
         l.tbc.truncate(l.tbc.len() - 1)
         let v = l.stack[at]
         let f = l.tm_of(v, TM_CLOSE)
-        l.top = at + 2
+        // The closer can discard its own argument before collection.
+        l.top = at + 1
+        l.push(e.value)
         let r = try l.close_one(f, v, e.value, host)
         if r is .Err(_) {
             l.cur = keep
