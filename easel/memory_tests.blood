@@ -264,3 +264,25 @@ test "a huge globals listing cannot exhaust the worker or prevent a correction" 
         assert q.show_globals()?.contains("\tmark\tnumber 4")
     }
 }
+
+test "bounded terrain and curve samples do not consume the main loop allowance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        q.s.max_main_ticks = 3
+        q.l.limits.tick_every = 100
+        q.l.budget = 100
+        let _ = q.run("function sample(x) local v=0; for i=1,20 do v=v+i end; return v end")?
+        for src in [
+            "land=terrain{area={0,0,20,20},height=sample}",
+            "sky=above(sample)",
+            "w=world{ground=function(x,z) return 0 end}",
+            "m=w:ribbon({{0,3},{1,12}},sample)"
+        ] {
+            let _ = q.run(src)?
+            assert q.s.in_callback == 0
+        }
+        let _ = q.run("assert(not pcall(above,function(x) error('bad curve') end)); m=everywhere()")?
+        assert q.s.in_callback == 0
+        assert refusal(mut q, "while true do end").contains("infinite loop")
+    }
+}

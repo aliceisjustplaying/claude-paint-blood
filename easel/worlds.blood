@@ -145,7 +145,7 @@ fn Studio.world_command(mut s: Studio, mut l: lua.Lua) -> paint.World needs { st
     for j in 0..257 {
         let z = (l0 + j.to_f32() * dl).exp()
         for i in 0..257 {
-            let v = s.call(mut l, g, [.Num(((-half + i.to_f32() * du) * z).to_f64()), .Num(z.to_f64())])?
+            let v = s.sample_at(mut l, g, [.Num(((-half + i.to_f32() * du) * z).to_f64()), .Num(z.to_f64())])?
             h.push(as_f32(l, v)?)
         }
     }
@@ -207,7 +207,7 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
             let ws: Vec<f32> = []
             if is_fn(wv) {
                 for i in 0..65 {
-                    let v = s.call(mut l, wv, [.Num((i.to_f32() / 64.0).to_f64())])?
+                    let v = s.sample_at(mut l, wv, [.Num((i.to_f32() / 64.0).to_f64())])?
                     ws.push(as_f32(l, v)?)
                 }
             } else { ws = Vec.filled(65, only_f32(wv)?) }

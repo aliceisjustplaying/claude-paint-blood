@@ -283,7 +283,7 @@ fn Studio.terrain(mut s: Studio, mut l: lua.Lua) -> paint.Relief needs { std.tas
     let z: Vec<f32> = Vec.with_capacity(nx * ny)
     for j in 0..ny {
         for i in 0..nx {
-            let v = s.call(mut l, h, [.Num((area[0] + i.to_f32() * step).to_f64()), .Num((area[1] + j.to_f32() * step).to_f64())])?
+            let v = s.sample_at(mut l, h, [.Num((area[0] + i.to_f32() * step).to_f64()), .Num((area[1] + j.to_f32() * step).to_f64())])?
             z.push(if v is .Nil { std.f32.NAN } else { as_f32(l, v)? })
         }
     }

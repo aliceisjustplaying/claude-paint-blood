@@ -385,7 +385,7 @@ pub fn Studio.curve_of(mut s: Studio, mut l: lua.Lua, v: lua.Value, w: f32) -> V
     let out: Vec<paint.Pt> = Vec.with_capacity(251)
     for i in 0..251 {
         let x = w * i.to_f32() / 250.0
-        let y = s.call(mut l, v, [.Num(x.to_f64())])?
+        let y = s.sample_at(mut l, v, [.Num(x.to_f64())])?
         out.push(paint.pt(x, as_f32(l, y)?))
     }
     out

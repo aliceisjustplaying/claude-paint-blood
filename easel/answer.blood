@@ -26,6 +26,14 @@ pub const DRY: u32 = 3072
 pub fn Studio.call(mut s: Studio, mut l: lua.Lua, f: lua.Value, args: [lua.Value]) -> lua.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     l.call(f, args) { k, ask => s.reply(mut k, ask) }?
 }
+/// A finite sampling loop belongs to the easel. Time and memory limits
+/// still apply, and a sample cannot allocate a full-canvas mask.
+fn Studio.sample_at(mut s: Studio, mut l: lua.Lua, f: lua.Value, args: [lua.Value]) -> lua.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.in_callback += 1
+    let r: Result<lua.Value, lua.LuaError> = try s.call(mut l, f, args)
+    s.in_callback -= 1
+    r?
+}
 /// Runs a whole chunk of the painting.
 pub fn Studio.run_chunk(mut s: Studio, mut l: lua.Lua, f: lua.Value) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     l.run_chunk(f) { k, ask => s.reply(mut k, ask) }?
