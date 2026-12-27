@@ -964,8 +964,13 @@ each campaign, and compare before and after.
   in `print`, `tostring`, `string.format`'s `%s` and errors alike, and
   `%p` is refused: an address differs from run to run, so a replay would
   print or choose differently.
-- **Memory.** Masks and forms are large: keep big ones `local` when
-  later chunks don't need them.
+- **Memory.** If the easel refuses a chunk for lack of memory, the earlier
+  strokes and assignments in that chunk are undone too, even inside `pcall`.
+  Try a smaller area or fewer marks. Keep large masks, forms and views `local`
+  when later chunks do not need them. You can also set an unused global to
+  `nil` in a separate chunk before trying again.
+- **Output.** The chunk has 1 MiB for `print` and painting feedback together.
+  Print a few examples or a count instead of dumping an entire table.
 
 ## The scratch canvas
 
@@ -986,8 +991,11 @@ with `scratch: true`; without it they work on the painting.
   painting's `canvas{}` (do not call `canvas{}` again). The old log stays, as `paintings/lua/scratch-1.lua`, and so on.
   The fresh canvas stays even if the chunk stops with an error: the old trial's marks,
   variables and clock don't come back, though its log is still there to read.
-- A scratch canvas the easel can't reopen is put aside the same way the first time it is
-  used after the easel opens, and the reply says so.
+- The painting and scratch share memory. To bring back the painting, the easel may
+  release the scratch objects and rebuild them from their log the next time you use
+  scratch. If that rebuild fails, the log stays in place for another attempt.
+- A scratch canvas the easel can't reopen the first time it is used after a fresh start
+  is put aside as before, and the reply says so.
 - A trial judges a passage only as far as it repeats that passage's conditions: lay the
   underlayer you mean to work over, and let it dry as long as it has on the painting.
 
