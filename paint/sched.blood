@@ -94,6 +94,16 @@ fn check_plan(bytes: u64, count: u64, stride: u64) fails { PaintError } {
     }
 }
 
+/// A short list of points can imply billions of samples. Charge each
+/// subdivision before extending a vector, across all spans and strokes.
+struct SampleBudget { left: u64, message: str }
+fn SampleBudget.take(mut b: SampleBudget, count: u64, stride: u64) fails { PaintError } {
+    if count > b.left / stride {
+        fail PaintError { limited: true, msg: b.message.clone() }
+    }
+    b.left -= count * stride
+}
+
 /// A pass laid out in tiles.
 pub struct Pass {
     pub tw: u64

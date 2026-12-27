@@ -396,3 +396,20 @@ test "extreme outline samples and Lua point copies respect their budgets" {
         let _ = q.run("assert(marker==7 and pts==nil and #o:path()>1)")?
     }
 }
+
+test "pencil paths refuse impossible sampling inside pcall before changing the drawing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("pencil-budget")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; pen=pencil('4B')")?
+        let log = q.program("test")
+        for src in ["pen:line({{1,1},{1e9,1}})", "pen:rule({1,1},{1e9,1})", "pen:sketch({{1,1},{1e9,1}})"] {
+            let why = refusal(mut q, "marker=1; pcall(function() $src end)")
+            assert why.contains("drawing needs too much memory") && q.program("test") == log
+            assert !q.s.canvas.has_drawing()
+        }
+        let _ = q.run("assert(marker==7); pen:rule({70,100},{320,110})")?
+        assert q.s.canvas.has_drawing() && q.s.drawing_bytes() == 0
+    }
+}

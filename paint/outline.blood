@@ -131,16 +131,10 @@ priv fn line_cr(p0: Pt, p1: Pt, p2: Pt, p3: Pt, u: f32) -> Pt {
     let c = cr_mix(p2, p3, t2, t3, t)
     cr_mix(cr_mix(a, b, 0.0, t2, t), cr_mix(b, c, t1, t3, t), t1, t2, t)
 }
-/// A short list of points can imply billions of samples. Charge each
-/// subdivision before extending a vector, across all spans and strokes.
-struct OutlineBudget { left: u64 }
-fn OutlineBudget.take(mut b: OutlineBudget, count: u64, stride: u64) fails { PaintError } {
-    if count > b.left / stride {
-        fail PaintError { limited: true, msg: "this outline needs too much memory. Try a shorter path, smaller offset or fewer points." }
-    }
-    b.left -= count * stride
+priv fn outline_samples(bytes: u64) -> SampleBudget {
+    SampleBudget { left: bytes, message: "this outline needs too much memory. Try a shorter path, smaller offset or fewer points." }
 }
-priv fn line_spline(q: Vec<Pt>, periodic: bool, step: f32, mut budget: OutlineBudget) -> Vec<Pt> fails { PaintError } {
+priv fn line_spline(q: Vec<Pt>, periodic: bool, step: f32, mut budget: SampleBudget) -> Vec<Pt> fails { PaintError } {
     let n = q.len()
     if n < 2 { return q.clone() }
     let out: Vec<Pt> = []
@@ -158,7 +152,7 @@ priv fn line_spline(q: Vec<Pt>, periodic: bool, step: f32, mut budget: OutlineBu
     out
 }
 /// Points `step` apart along a line.
-priv fn line_resample(pts: Vec<Pt>, closed: bool, step: f32, mut budget: OutlineBudget) -> Vec<Pt> fails { PaintError } {
+priv fn line_resample(pts: Vec<Pt>, closed: bool, step: f32, mut budget: SampleBudget) -> Vec<Pt> fails { PaintError } {
     let p = pts.clone()
     if closed && p.len() > 1 { p.push(pts[0]) }
     if p.len() < 2 { return pts.clone() }
@@ -311,7 +305,7 @@ priv fn outline_step(scale: f32) -> f32 { fclamp(scale / 400.0, 0.1, 1.0) }
 
 /// Draws a line through points. `corners` says which are sharp, or is left empty to find them.
 pub fn Outline.draw(pts: Vec<Pt>, corners: Vec<bool>, closed: bool, ch: Character, seed: u64, size: Option<f32>, bytes: u64) -> Outline fails { PaintError } {
-    let budget = OutlineBudget { left: bytes }
+    let budget = outline_samples(bytes)
     let q: Vec<Pt> = []
     for p in pts { if q.len() == 0 || !(dist(p, q[q.len() - 1]) < 1e-4) { q.push(p) } }
     let cor = if corners.len() == pts.len() && q.len() == pts.len() { corners.clone() } else { auto_corners(q, closed, 60.0) }
@@ -376,7 +370,7 @@ priv fn Bone.width(b: Bone, i: u64) -> f32 { if b.widths.len() == 0 { 1.0 } else
 /// The outline round limbs that run into each other, smoothly over `blend` of their radius. Each
 /// starts from the first, or with `nearest` from whichever is close.
 pub fn Outline.body(limbs0: Vec<Bone>, blend: f32, ch: Character, seed: u64, size: Option<f32>, nearest: bool, bytes: u64) -> Outline needs { std.tasks.Tasks } fails { PaintError } {
-    let budget = OutlineBudget { left: bytes }
+    let budget = outline_samples(bytes)
     let limbs: Vec<Bone> = []
     for k in 0..limbs0.len() {
         let l = limbs0[k].clone()
@@ -485,7 +479,7 @@ pub fn Outline.offset(o: Outline, d: f32, amount: f32, bytes: u64) -> Outline ne
     outline_offset(o, d, o.ch.amount(amount), o.seed * 0x9E37_79B9_7F4A_7C15 + (d * 1000.0).to_i64().to_u64(), bytes)?
 }
 priv fn outline_offset(o: Outline, d: f32, ch: Character, seed: u64, bytes: u64) -> Outline needs { std.tasks.Tasks } fails { PaintError } {
-    let budget = OutlineBudget { left: bytes }
+    let budget = outline_samples(bytes)
     for l in o.lines { budget.take(l.pts.len(), 48)? }
     let step = outline_step(o.scale)
     let plans: Vec<LinePlan> = []
@@ -525,7 +519,7 @@ priv fn segs_distance(segs: Vec<(Pt, Pt)>, x: f32, y: f32) -> f32 {
 
 @overflow(wrap)
 priv fn outline_seed(seed: u64, i: u64) -> u32 { seed.to_u32() + i.to_u32() * 7919 }
-priv fn outline_from(move plans: Vec<LinePlan>, ch: Character, seed: u64, scale: f32, step: f32, mut budget: OutlineBudget) -> Outline fails { PaintError } {
+priv fn outline_from(move plans: Vec<LinePlan>, ch: Character, seed: u64, scale: f32, step: f32, mut budget: SampleBudget) -> Outline fails { PaintError } {
     let drawn = ch.applied()
     let rng = Rng.new(seed ^ 0xD1B5_4A32_D192_ED03)
     let lines: Vec<Line> = []
@@ -742,7 +736,7 @@ priv fn OutlineGrid.cross(g: OutlineGrid, v: Vec<f32>, e: u64) -> Pt {
     if e % 2 == 0 { pt(g.x0 + (i + t) * g.gx, g.y0 + j * g.gy) } else { pt(g.x0 + i * g.gx, g.y0 + (j + t) * g.gy) }
 }
 /// Smooths the loops that are big enough to draw and finds their corners.
-priv fn loops_to_plans(loops: Vec<Vec<Pt>>, step: f32, scale: f32, mut budget: OutlineBudget) -> Vec<LinePlan> fails { PaintError } {
+priv fn loops_to_plans(loops: Vec<Vec<Pt>>, step: f32, scale: f32, mut budget: SampleBudget) -> Vec<LinePlan> fails { PaintError } {
     let min_area = sq(scale * 0.01)
     let min_hole = sq(scale * 0.08)
     let out: Vec<LinePlan> = []
@@ -835,7 +829,7 @@ priv fn line_index(n: u64, closed: bool, start: u64, o: i64) -> Option<u64> {
 }
 /// Splits a line into strokes: lifted at corners and every so often, some with gaps, some running
 /// past corners, some drawn again.
-priv fn plan_strokes(l: Line, ch: Character, scale: f32, step: f32, mut rng: Rng, mut out: Vec<Stroke>, mut budget: OutlineBudget) fails { PaintError } {
+priv fn plan_strokes(l: Line, ch: Character, scale: f32, step: f32, mut rng: Rng, mut out: Vec<Stroke>, mut budget: SampleBudget) fails { PaintError } {
     let n = l.pts.len()
     if n < 2 { return }
     let start: u64 = 0
@@ -896,7 +890,7 @@ priv fn plan_strokes(l: Line, ch: Character, scale: f32, step: f32, mut rng: Rng
     }
 }
 /// The line from `lo` to `hi`, moved off it by `off0` to `off1`.
-priv fn line_stroke(l: Line, tan: Vec<Pt>, start: u64, lo: i64, hi: i64, off0: f32, off1: f32, press: f32, mut budget: OutlineBudget) -> Stroke fails { PaintError } {
+priv fn line_stroke(l: Line, tan: Vec<Pt>, start: u64, lo: i64, hi: i64, off0: f32, off1: f32, press: f32, mut budget: SampleBudget) -> Stroke fails { PaintError } {
     budget.take((hi - lo).to_u64() + 1, 32)?
     let m = std.num.max(hi - lo, 1).to_f32()
     let s = Stroke { pts: [], pressure: [] }
@@ -913,7 +907,7 @@ priv fn line_stroke(l: Line, tan: Vec<Pt>, start: u64, lo: i64, hi: i64, off0: f
     s
 }
 /// Runs a stroke on past its end, along `t` or against it, bending and lifting.
-priv fn Stroke.overshoot(mut s: Stroke, mut rng: Rng, ch: Character, scale: f32, step: f32, t: Pt, dir: f32, mut budget: OutlineBudget) fails { PaintError } {
+priv fn Stroke.overshoot(mut s: Stroke, mut rng: Rng, ch: Character, scale: f32, step: f32, t: Pt, dir: f32, mut budget: SampleBudget) fails { PaintError } {
     let len = ch.overshoot_len * scale * rng.range(0.5, 1.4)
     let bend = rng.normal() * 0.25
     let p0 = s.pts[s.pts.len() - 1]

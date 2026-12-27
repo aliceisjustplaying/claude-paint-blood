@@ -199,10 +199,20 @@ fn Studio.units_mm(s: Studio) -> f32 fails { lua.LuaError } {
 }
 /// The seed given, or the next of the chunk's own.
 pub fn Studio.seed_of(mut s: Studio, l: lua.Lua, o: lua.Value) -> u64 fails { lua.LuaError } { opt_whole(l, o, "seed", "u64")? ?? s.auto_seed() }
+/// The first pencil or pastel stroke opens a drawing and a full-size guide.
+fn Studio.drawing_bytes(s: Studio) -> u64 {
+    let c = s.canvas
+    if !s.has_canvas || c.has_drawing() { return 0 }
+    c.px.len() * std.mem.size_of<paint.DrawCell>() + c.f.full_w * c.f.full_h * 4
+}
+fn Studio.drawing_room(s: Studio) -> u64 needs { std.sys.Fs } {
+    paint.umin(s.room().saturating_sub(s.drawing_bytes()), paint.DEFAULT_PLAN_BYTES)
+}
 /// A pass with a tool that works beside a laid sheet: `dry_begin`, the canvas's change, `dry_end` with its seconds.
 fn Studio.dry_begin(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     s.dry = true
     s.verb_begin(.Pass)?
+    s.require_room(s.drawing_bytes(), "the first drawing layer")?
     s.edit()?
 }
 fn Studio.dry_end(mut s: Studio, secs: f64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
@@ -324,7 +334,7 @@ fn Studio.draw_marks(mut s: Studio, mut l: lua.Lua, n: u32) -> f32 needs { std.t
             let seed = s.seed_of(l, o)?
             let stick = s.is_stick(l, p)?
             if stick { s.check_pastel_marks(pts, true, 0)? }
-            s.emit_marks(mut l, p, [paint.hand_line(pts, prof, smooth, ruler, tremor, seed)], seed, stick)?
+            s.emit_marks(mut l, p, [paint.hand_line(pts, prof, smooth, ruler, tremor, seed, s.drawing_room())?], seed, stick)?
         }
         31 => {
             check_keys(l, o, ["pressure", "seed"], "rule")?
@@ -336,7 +346,7 @@ fn Studio.draw_marks(mut s: Studio, mut l: lua.Lua, n: u32) -> f32 needs { std.t
             let stick = s.is_stick(l, p)?
             let ends: [paint.Pt; 2] = [a[0], b[0]]
             if stick { s.check_pastel_marks(ends, true, 0)? }
-            s.emit_marks(mut l, p, [paint.hand_line(ends, prof, false, true, 0.0, seed)], seed, stick)?
+            s.emit_marks(mut l, p, [paint.hand_line(ends, prof, false, true, 0.0, seed, s.drawing_room())?], seed, stick)?
         }
         32 => {
             let pts = draw_points(l, l.arg(1), o, ["pressure", "passes", "wander", "smooth", "tremor", "seed"], "sketch")?
@@ -349,7 +359,7 @@ fn Studio.draw_marks(mut s: Studio, mut l: lua.Lua, n: u32) -> f32 needs { std.t
             let seed = s.seed_of(l, o)?
             let stick = s.is_stick(l, p)?
             if stick { s.check_pastel_marks(pts, smooth, passes)? }
-            s.emit_marks(mut l, p, paint.sketch_marks(pts, pressure, passes, wander, smooth, tremor, seed), seed, stick)?
+            s.emit_marks(mut l, p, paint.sketch_marks(pts, pressure, passes, wander, smooth, tremor, seed, s.drawing_room())?, seed, stick)?
         }
         _ => {
             if s.paper { check_keys(l, o, ["angle", "spacing", "length", "pressure", "graded", "seed"], "hatch")? } else { check_keys(l, o, ["angle", "spacing", "length", "pressure", "seed"], "hatch")? }
@@ -362,7 +372,7 @@ fn Studio.draw_marks(mut s: Studio, mut l: lua.Lua, n: u32) -> f32 needs { std.t
             if !(spacing > 0.0 && length > 0.0) { fail bad("hatch: spacing and length want > 0 (units)") }
             let seed = s.seed_of(l, o)?
             let graded = s.paper && (opt_flag(l, o, "graded") ?? false)
-            let marks = paint.hatch_marks_graded(m, angle, spacing, length, pressure, graded, seed)
+            let marks = paint.hatch_marks_graded(m, angle, spacing, length, pressure, graded, seed, s.drawing_room())?
             let stick = s.is_stick(l, p)?
             s.emit_marks(mut l, p, marks, seed, stick)?
         }
@@ -387,6 +397,7 @@ fn Studio.emit_marks(mut s: Studio, mut l: lua.Lua, p: lua.Value, marks: [paint.
     let lead = lead_of(l, p)?
     let worn = opt_field_f32(l, p, "worn")? ?? 0.0
     s.verb_begin(.Pass)?
+    s.require_room(s.drawing_bytes(), "the first drawing layer")?
     s.edit()?
     let (drawn, now) = s.canvas.draw(lead, marks, worn, seed)
     s.canvas.tally.draw(marks.len(), drawn.to_f64())
@@ -417,7 +428,7 @@ fn check_pastel_path(c: paint.Canvas, pts: [paint.Pt], pad: Option<f32>) fails {
     if !total.is_finite() || !samples.is_finite() || samples > 100000.0 || (pad is .None && samples * pts.len().to_f64() > 10000000.0) { fail bad(PASTEL_RESAMPLING) }
 }
 /// The same for a line drawn by hand; `passes` is a sketch's, or 0.
-fn Studio.check_pastel_marks(s: Studio, pts: [paint.Pt], smooth: bool, passes: u64) fails { lua.LuaError } {
+fn Studio.check_pastel_marks(s: Studio, pts: [paint.Pt], smooth: bool, passes: u64) needs { std.sys.Fs } fails { lua.LuaError, paint.PaintError } {
     s.need_canvas_call()?
     check_pastel_path(s.canvas, pts, .None)?
     let samples: f64 = 0.0
@@ -425,7 +436,7 @@ fn Studio.check_pastel_marks(s: Studio, pts: [paint.Pt], smooth: bool, passes: u
     samples += 1.0
     if !samples.is_finite() || samples > 100000.0 { fail bad(PASTEL_RESAMPLING) }
     if passes == 0 { return }
-    let along = paint.arclen(paint.resample(pts, smooth, 0.25))
+    let along = paint.arclen(paint.resample(pts, smooth, 0.25, s.drawing_room())?)
     let total = if along.is_empty() { 0.0 } else { along[along.len() - 1].to_f64() }
     let made = passes.to_f64() * (1.1 * total / 0.25 + 2.0 * (1.0 + total / 100.0))
     if !total.is_finite() || made > 100000.0 || samples * made > 10000000.0 { fail bad(PASTEL_RESAMPLING) }
