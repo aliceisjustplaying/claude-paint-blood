@@ -621,9 +621,9 @@ pub fn World.view_bytes(w: World, f: Frame) -> u64 {
     f.h * (w.depth_width(f) + w.cast_width(f)) * 4 + a.w * a.h * (std.mem.size_of<FormPx>() + 4)
 }
 @inline
-priv fn ground_value(f: Frame, plane: Vec<f32>, i: u64) -> f32 {
-    plane[if plane.len() == f.h { i / f.w } else { i }]
-}
+priv fn ground_slot(f: Frame, n: u64, i: u64) -> u64 { if n == f.h { i / f.w } else { i } }
+@inline
+priv fn ground_value(f: Frame, plane: Vec<f32>, i: u64) -> f32 { plane[ground_slot(f, plane.len(), i)] }
 
 pub fn World.view(move world: World, f: Frame) -> View needs { std.tasks.Tasks } {
     let dw = world.depth_width(f)
@@ -793,13 +793,15 @@ priv fn Depths.new(v: View, move covers: Vec<Mask>) -> Depths needs { std.tasks.
     let w = v.world
     let f = v.f
     let n = f.w * f.h
-    let seen: Vec<bool> = Vec.filled(n, false)
-    for i in 0..n { seen[i] = w.sees(mask_mid(f, i % f.w), mask_mid(f, i / f.w)) }
-    let water: Vec<bool> = Vec.filled(n, false)
+    // The visibility of a flat, uncropped surface is the same across a row too.
+    let width = v.depth.len() / f.h
+    let seen = Vec.from_fn(v.depth.len()) { i => w.sees(mask_mid(f, i % width), mask_mid(f, i / width)) }
+    let water: Vec<bool> = []
     if w.water is .Some(_) {
-        std.tasks.par_for_chunks_mut(mut water, f.w) { y, row =>
+        water = Vec.filled(v.depth.len(), false)
+        std.tasks.par_for_chunks_mut(mut water, width) { y, row =>
             for x in 0..row.len() {
-                let z = ground_value(v.f, v.depth, y * f.w + x)
+                let z = v.depth[y * width + x]
                 if z.is_finite() { row[x] = w.is_water((mask_mid(f, x) - w.cx) * z / w.focal, z) }
             }
         }
@@ -825,7 +827,7 @@ priv fn World.probe(w: World, b: Body, x: f32, y: f32) -> f32 {
 /// and the largest temporary pair of sampling buffers.
 pub fn View.depth_bytes(v: View) -> u64 {
     if v.depths is .Some(_) { return 0 }
-    let bytes = v.depth.len() * 4 + v.f.w * v.f.h * (2 + v.world.layers.len() * 4)
+    let bytes = v.depth.len() * (if v.world.water.is_some() { 6 } else { 5 }) + v.f.w * v.f.h * v.world.layers.len() * 4
     let largest: u64 = 0
     for b in v.world.bodies {
         if !b.visible { continue }
@@ -891,10 +893,11 @@ priv fn World.patch(w: World, b: Body, f: Frame) -> DepthPatch needs { std.tasks
 /// What pixel `i`'s line of sight meets, nearest first. Nothing outside the world's view.
 pub fn Depths.stack(d: Depths, i: u64, mut out: Vec<Seen>) {
     out.clear()
-    if !d.seen[i] { return }
+    let at = ground_slot(d.f, d.surface.len(), i)
+    if !d.seen[at] { return }
     let x = i % d.f.w
     let y = i / d.f.w
-    let s = ground_value(d.f, d.surface, i)
+    let s = d.surface[at]
     for b in 0..d.bodies.len() {
         let r = d.bodies[b].r
         if x >= r.x0 && y >= r.y0 && x < r.x1 && y < r.y1 {
@@ -912,7 +915,7 @@ pub fn Depths.stack(d: Depths, i: u64, mut out: Vec<Seen>) {
             seen_put(mut out, Seen { d: z, c: fmin(c, 1.0), th: .Layer(l) })
         }
     }
-    seen_put(mut out, Seen { d: s, c: 1.0, th: if !s.is_finite() { .Sky } else if d.water[i] { .Water } else { .Ground } })
+    seen_put(mut out, Seen { d: s, c: 1.0, th: if !s.is_finite() { .Sky } else if !d.water.is_empty() && d.water[at] { .Water } else { .Ground } })
 }
 /// Puts one after those no further away.
 priv fn seen_put(mut out: Vec<Seen>, s: Seen) {
@@ -1006,7 +1009,7 @@ priv fn Depths.ask(d: Depths, a: DepthAsk) -> Mask needs { std.tasks.Tasks } {
         let buf: Vec<Seen> = Vec.with_capacity(8)
         for i in 0..part.len() {
             let k = c * d.f.w * 8 + i
-            if !d.seen[k] { continue }
+            if !d.seen[ground_slot(d.f, d.seen.len(), k)] { continue }
             d.stack(k, mut buf)
             part[i] = fclamp(a.of(buf), 0.0, 1.0)
         }
@@ -1039,7 +1042,7 @@ priv fn view_shadows(v: View, d: Depths, k: f32, by: Vec<bool>) -> Mask needs { 
         for q in 0..part.len() {
             let i = c * f.w * 2 + q
             let z = ground_value(v.f, v.depth, i)
-            if !d.seen[i] || !z.is_finite() { continue }
+            if !d.seen[ground_slot(d.f, d.seen.len(), i)] || !z.is_finite() { continue }
             d.stack(i, mut buf)
             let t: f32 = 1.0
             for e in buf {
@@ -1065,7 +1068,7 @@ priv fn view_occlusion(v: View, d: Depths, reach: f32, by: Vec<bool>) -> Mask ne
         let buf: Vec<Seen> = Vec.with_capacity(8)
         for q in 0..part.len() {
             let i = c * f.w * 2 + q
-            if !d.seen[i] { continue }
+            if !d.seen[ground_slot(d.f, d.seen.len(), i)] { continue }
             d.stack(i, mut buf)
             part[q] = v.occluded(i, buf, reach, by)
         }
@@ -1080,8 +1083,9 @@ priv fn View.occluded(v: View, i: u64, buf: Vec<Seen>, reach: f32, by: Vec<bool>
         let share = e.c * t
         if share > 1e-4 {
             if e.th is .Ground | .Water {
-                if ground_value(v.f, v.depth, i).is_finite() {
-                    let p = v.world.ground_pt(x, ground_value(v.f, v.depth, i))
+                let z = ground_value(v.f, v.depth, i)
+                if z.is_finite() {
+                    let p = v.world.ground_pt(x, z)
                     out += share * v.world.sky_occlusion(p, v.world.ground_normal(p[0], p[2]), reach, by, .None, false)
                 }
             } else if e.th is .Body(b) && v.parts[b] != 0 {
@@ -1129,6 +1133,7 @@ test "bodies stand where they are put, cast shadows away from the sun and hide w
         let soft = v.soft_shadows(1.0, [.Body(0)])
         assert soft.sample(shade.x, shade.y) > 0.9 && soft.sample(a.x, a.y - a.m(0.7)) == 0.0
         if v.depths is .Some(d) {
+            assert d.seen.len() == f.h && d.water.is_empty()
             assert d.visible([.Body(0)]).sample(a.x, a.y - a.m(0.7)) == 1.0 && d.behind([.Body(0)]).sample(a.x, a.y - a.m(0.7)) == 0.0 && d.behind([.Body(1)]).sample(a.x, a.y - a.m(0.7)) == 1.0
             assert d.at_depth(5.0).sample(a.x, a.y - a.m(0.7)) == 1.0 && d.at_depth(20.0).sample(a.x, a.y - a.m(0.7)) == 0.0
         } else { assert false }
