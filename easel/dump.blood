@@ -56,7 +56,7 @@ pub fn dump_state(q: Session, n: u64, dir: str) needs { std.tasks.Tasks, std.sys
         d.f32s("absorb", hw, c.absorb)
         d.f32s("wet.vol", hw, c.wet.vol)
         let hide: Vec<f32> = []
-        for p in c.wet.hide { for v in p { hide.push(v) } }
+        for i in 0..c.px.len() { for v in c.wet.properties(i) { hide.push(v) } }
         d.f32s("wet.hide", [c.f.h, c.f.w, 10], hide)
         let lat: Vec<f32> = []
         let width = c.on.model.width()

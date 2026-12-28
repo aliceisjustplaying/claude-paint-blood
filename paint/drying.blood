@@ -245,6 +245,7 @@ priv fn Canvas.age_from(mut c: Canvas, mut k: DryScratch, dt: f32, flow: bool, e
         let whole = if step == w { w } else { umax(b.h() * w, 1) }
         let vol: [f32] = c.wet.vol
         let hide: [[f32; 10]] = c.wet.hide
+        let pages: [u64] = c.wet.pages
         std.tasks.par_for_chunks_mut(mut c.wet.dry[b.y0 * w..b.y1 * w], whole) { q, part =>
             for j in 0..part.len() / w {
                 let at = (b.y0 + q * (whole / w) + j) * w
@@ -252,7 +253,8 @@ priv fn Canvas.age_from(mut c: Canvas, mut k: DryScratch, dt: f32, flow: bool, e
                     let i = at + x
                     if vol[i] >= low {
                         let p = part[j * w + x]
-                        part[j * w + x].cure = pace_age(p.cure, dt, drying_rate(p.th, drying_lean_of(drain, hide[i]), hide[i][2]))
+                        let hd = hide[property_slot(pages, hide.len(), vol.len(), i)]
+                        part[j * w + x].cure = pace_age(p.cure, dt, drying_rate(p.th, drying_lean_of(drain, hd), hd[2]))
                     }
                 }
             }
@@ -353,7 +355,7 @@ pub fn Canvas.dry(mut c: Canvas) needs { std.tasks.Tasks } {
                     let i = (b.y0 + q * step + j) * w + x
                     if c.wet.vol[i] >= 1e-5 {
                         let p = c.wet.dry[i]
-                        let hd = c.wet.hide[i]
+                        let hd = c.wet.properties(i)
                         part[j] = fmax(part[j], pace_to_dry(p.cure, drying_rate(p.th, drying_lean_of(c.on.drain, hd), hd[2])))
                     }
                 }
@@ -469,9 +471,10 @@ priv fn Canvas.level_open(mut c: Canvas, mut k: DryScratch) needs { std.tasks.Ta
             let i = y * w + x
             let j = (y - ex.y0) * ew + x - ex.x0
             k.add[j] = if c.wet.vol[i] >= 1e-5 { c.wet.vol[i] * COAT_UM } else { 0.0 }
-            k.stiff[j] = c.wet.hide[i][1]
+            let hd = c.wet.properties(i)
+            k.stiff[j] = hd[1]
             k.sets[j] = c.wet.dry[i].lev
-            if drain { k.fluid[j] = 1.0 - fclamp(c.wet.hide[i][7], 0.0, 1.0) }
+            if drain { k.fluid[j] = 1.0 - fclamp(hd[7], 0.0, 1.0) }
         }
     }
     k.transport.clear()
@@ -495,12 +498,14 @@ pub fn Canvas.transport_settled(mut c: Canvas, ex: Rect, add: [f32], t: [f32], t
     let w = c.f.w
     let ew = ex.w()
     let volumes = std.slice.to_vec(add)
-    let packed: Vec<f32> = Vec.from_fn(add.len()) { j => add[j] * c.wet.hide[(ex.y0 + j / ew) * w + ex.x0 + j % ew][7] }
+    let packed: Vec<f32> = Vec.from_fn(add.len()) { j => add[j] * c.wet.properties((ex.y0 + j / ew) * w + ex.x0 + j % ew)[7] }
     let timed = c.wet.dry.len() > 0
     for q in transport {
         let i = (ex.y0 + q.from / ew) * w + ex.x0 + q.from % ew
         let j = (ex.y0 + q.to / ew) * w + ex.x0 + q.to % ew
-        let prop = if c.on.drain { take_from(mut c.wet.hide[i], volumes[q.from], q.um) } else { fluid_of(c.wet.hide[i]) }
+        let a_prop = c.wet.prop_slot(i)
+        let b_prop = c.wet.prop_slot(j)
+        let prop = if c.on.drain { take_from(mut c.wet.hide[a_prop], volumes[q.from], q.um) } else { fluid_of(c.wet.hide[a_prop]) }
         let volume = volumes[q.to] + q.um
         let weight = q.um / volume
         if timed { c.wet.dry[j].cure += (c.wet.dry[i].cure - c.wet.dry[j].cure) * weight }
@@ -510,11 +515,15 @@ pub fn Canvas.transport_settled(mut c: Canvas, ex: Rect, add: [f32], t: [f32], t
         c.wet.lat[b].blend_color(source, weight)
         c.wet.lat[b].blend_parts(source, weight)
         c.wet.lat[a] = move source
-        for h in 0..10 { c.wet.hide[j][h] += (prop[h] - c.wet.hide[j][h]) * weight }
+        for h in 0..10 { c.wet.hide[b_prop][h] += (prop[h] - c.wet.hide[b_prop][h]) * weight }
         volumes[q.from] -= q.um
         volumes[q.to] = volume
     }
-    for j in 0..t.len() { if t[j] > 0.0 { c.wet.hide[(ex.y0 + j / ew) * w + ex.x0 + j % ew][7] = packed[j] / t[j] } }
+    for j in 0..t.len() {
+        if !(t[j] > 0.0) { continue }
+        let at = c.wet.prop_slot((ex.y0 + j / ew) * w + ex.x0 + j % ew)
+        c.wet.hide[at][7] = packed[j] / t[j]
+    }
 }
 
 /// Turns gelled films (or, with `all`, every film) into dry paint: the surface rises, the colour
@@ -563,7 +572,7 @@ pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs 
             let v = c.wet.vol[i]
             if !(v >= 1e-5 && (all || (timed && c.wet.dry[i].cure >= GEL))) { continue }
             let j = y * ew + x
-            let hd = c.wet.hide[i]
+            let hd = c.wet.properties(i)
             k.add[j] = v * COAT_UM
             k.oil[j] = if drain { surface_oil(hd) * PACKED_OIL / fmax(hd[5], 0.05) } else { hd[4] }
             if !all { k.rates[j] = drying_rate(c.wet.dry[i].th, drying_lean_of(drain, hd), hd[2]) * pace_set() }
@@ -666,6 +675,7 @@ priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) ne
     let model = c.on.model
     let par = ew * ex.h() >= SURFACE_PAR_MIN
     let pages: [u64] = c.wet.pages
+    let n = c.wet.vol.len()
     if c.on.glaze_film {
         if c.backing.len() == 0 { c.backing = Vec.from_fn(c.f.h) { _ => BackingRow.new(w) } }
         let px: [[f32; 3]] = c.px
@@ -680,7 +690,7 @@ priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) ne
                     if add[at] <= 0.0 { continue }
                     let i = (ex.y0 + y) * w + x
                     let ti = add[at] / COAT_UM
-                    let layer = rows[j].get(x).under(px[i]).over_wet(model, lat[pigment_slot(pages, i)], hide[i][0], ti, bead_cover(cover[at], ti, px_um))
+                    let layer = rows[j].get(x).under(px[i]).over_wet(model, lat[pigment_slot(pages, i)], hide[property_slot(pages, hide.len(), n, i)][0], ti, bead_cover(cover[at], ti, px_um))
                     rows[j].set(x, layer)
                 }
             }
@@ -699,7 +709,7 @@ priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) ne
             if add[at] <= 0.0 { continue }
             let i = ex.y0 * w + q * step + j
             let ti = add[at] / COAT_UM
-            part[j] = over_latent(model, lat[pigment_slot(pages, i)], hide[i][0], part[j], ti, bead_cover(cover[at], ti, px_um), false)
+            part[j] = over_latent(model, lat[pigment_slot(pages, i)], hide[property_slot(pages, hide.len(), n, i)][0], part[j], ti, bead_cover(cover[at], ti, px_um), false)
         }
     }
 }
@@ -717,7 +727,7 @@ pub fn Canvas.dry_ground(mut c: Canvas) needs { std.tasks.Tasks } {
     for y in b.y0..b.y1 {
         for x in b.x0..b.x1 {
             let i = y * w + x
-            if c.wet.vol[i] >= 1e-5 { left = fmax(left, pace_to_dry(0.0, drying_rate(k.th[(y - b.y0) * b.w() + x - b.x0], c.wet.hide[i][1], c.wet.hide[i][2]))) }
+            if c.wet.vol[i] >= 1e-5 { left = fmax(left, pace_to_dry(0.0, drying_rate(k.th[(y - b.y0) * b.w() + x - b.x0], c.wet.properties(i)[1], c.wet.properties(i)[2]))) }
         }
     }
     let add: Vec<f32> = Vec.filled(n, 0.0)
@@ -726,7 +736,7 @@ pub fn Canvas.dry_ground(mut c: Canvas) needs { std.tasks.Tasks } {
         let i = (ex.y0 + j / ew) * w + ex.x0 + j % ew
         if c.wet.vol[i] >= 1e-5 {
             add[j] = c.wet.vol[i] * COAT_UM
-            stiff[j] = c.wet.hide[i][1]
+            stiff[j] = c.wet.properties(i)[1]
         }
     }
     let t = c.settle(ex, add, stiff)

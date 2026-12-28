@@ -726,7 +726,7 @@ pub fn Canvas.skin_bake(mut c: Canvas, i: u64, add_um: f32, cure: f32, end: f64)
         c.skin.top = Vec.filled(n, SKIN_NONE)
         c.skin.ticked = (end / TICK_MIN).floor() * TICK_MIN - TICK_MIN
     }
-    let hd = c.wet.hide[i]
+    let hd = c.wet.properties(i)
     let drain = c.on.drain
     let mm = c.px_mm()
     let r = drying_rate(if c.wet.dry.len() > 0 { c.wet.dry[i].th } else { 0.0 }, drying_lean_of(drain, hd), hd[2])

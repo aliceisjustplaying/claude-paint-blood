@@ -900,7 +900,7 @@ pub const HIDE_NONE: [f32; 10] = [0.0, 0.5, 1.0, 0.0, 1.0, PACKED_OIL, DRAINED_F
 
 pub fn Wet.new(n: u64) -> Wet {
     Wet {
-        vol: Vec.filled(n, 0.0), lat: [], pages: [], hide: Vec.filled(n, HIDE_NONE), stroke: Vec.filled(n, 0), touched: Vec.filled(n, 0),
+        vol: Vec.filled(n, 0.0), lat: [], pages: [], hide: [HIDE_NONE], stroke: Vec.filled(n, 0), touched: Vec.filled(n, 0),
         floor: Vec.filled(n, 0.0), cover: Vec.filled(n, 1.0), solv: Vec.filled(n, 0.0), laid: Vec.filled(n, 0.0),
         laid_id: Vec.filled(n, 0), dry: [], now: 0.0, mark: 0, tacky: .None, current: 0, dirty: .None,
     }
@@ -918,10 +918,33 @@ fn pigment_slot(pages: [u64], i: u64) -> u64 {
 @inline pub fn Wet.pigment(w: Wet, i: u64) -> view Latent from { w } { w.lat[pigment_slot(w.pages, i)] }
 pub fn Wet.needs_plane(w: Wet) -> bool { w.lat.is_empty() || !w.pages.is_empty() }
 
+/// The ten paint properties use the same pages as the pigments until
+/// a full pass. Unlike pigments they may survive drying and stay flat.
+@inline(always)
+fn property_slot(pages: [u64], stored: u64, n: u64, i: u64) -> u64 {
+    if stored == n { i } else if pages.is_empty() { 0 } else { pigment_slot(pages, i) }
+}
+@inline fn Wet.prop_slot(w: Wet, i: u64) -> u64 { property_slot(w.pages, w.hide.len(), w.vol.len(), i) }
+@inline pub fn Wet.properties(w: Wet, i: u64) -> [f32; 10] { w.hide[w.prop_slot(i)] }
+
+priv fn expand_properties(mut hide: Vec<[f32; 10]>, pages: [u64], n: u64) {
+    if hide.len() == n { return }
+    let old = std.mem.take(mut hide)
+    hide = Vec.from_fn(n) { i => old[property_slot(pages, old.len(), n, i)] }
+}
+
+/// Extra space for the flat planes of a full pass.
+pub fn Wet.plane_bytes(w: Wet) -> u64 {
+    if !w.needs_plane() { return 0 }
+    let n = w.vol.len()
+    n * (std.mem.size_of<Latent>() + if w.hide.len() < n { 40 } else { 0 })
+}
+
 /// Full passes, rags and flowing solvent work in contiguous canvas order.
 fn Wet.open_plane(mut w: Wet) {
     if !w.needs_plane() { return }
     let n = w.vol.len()
+    expand_properties(mut w.hide, w.pages, n)
     if w.pages.is_empty() {
         w.lat = Vec.from_fn(n) { _ => Latent.empty() }
         return
@@ -991,10 +1014,11 @@ fn Wet.mark_slots(w: Wet, r: Rect) -> u64 {
 /// After the first mark the contact texture and page table already exist.
 /// Count a possible doubling of the pigment vector and the stroke window.
 pub fn Wet.mark_bytes(w: Wet, r: Rect) -> u64 {
-    let full = w.vol.len() * std.mem.size_of<Latent>()
+    let full = w.plane_bytes()
     let slots = w.mark_slots(r)
     if w.pages.is_empty() || slots > w.vol.len() / 8 { return full }
     let grow = if slots > w.lat.cap() { 2 * slots * std.mem.size_of<Latent>() } else { 0 }
+    if w.hide.len() != w.vol.len() && slots > w.hide.cap() { grow += 2 * slots * 40 }
     grow + 2 * r.w() * r.h() * (std.mem.size_of<Latent>() + 96)
 }
 /// Reserve complete pages under a stroke, including space for paint it can push aside.
@@ -1011,6 +1035,7 @@ fn Wet.reserve_mark(mut w: Wet, width: u64, r: Rect) -> bool {
         for g in start..end {
             if w.pages[g] != 0 { continue }
             new_page(mut w.lat, mut w.pages, g)
+            if w.hide.len() != n { for _ in 0..PIGMENT_PAGE { w.hide.push(HIDE_NONE) } }
         }
     }
     true
@@ -1025,7 +1050,8 @@ impl keep.Keep for Wet {
         w.vol.save(mut out)
         if w.pages.is_empty() { w.lat.save(mut out) }
         else { keep.save_indexed(w.lat, w.vol.len(), { i => pigment_slot(w.pages, i) }, mut out) }
-        w.hide.save(mut out); w.stroke.save(mut out); w.touched.save(mut out)
+        keep.save_indexed(w.hide, w.vol.len(), { i => w.prop_slot(i) }, mut out)
+        w.stroke.save(mut out); w.touched.save(mut out)
         w.floor.save(mut out); w.cover.save(mut out); w.solv.save(mut out)
         w.laid.save(mut out); w.laid_id.save(mut out); w.dry.save(mut out)
         w.now.save(mut out); w.mark.save(mut out); w.tacky.save(mut out)
@@ -1047,15 +1073,39 @@ impl keep.Keep for Wet {
                 lat[slot] = move p
             }
         }?
+        let hide = read_properties(mut r, vol.len(), pages, lat.len())?
         Wet {
             vol: move vol, lat: move lat, pages: move pages,
-            hide: keep.Keep.load(mut r)?, stroke: keep.Keep.load(mut r)?, touched: keep.Keep.load(mut r)?,
+            hide: move hide, stroke: keep.Keep.load(mut r)?, touched: keep.Keep.load(mut r)?,
             floor: keep.Keep.load(mut r)?, cover: keep.Keep.load(mut r)?, solv: keep.Keep.load(mut r)?,
             laid: keep.Keep.load(mut r)?, laid_id: keep.Keep.load(mut r)?, dry: keep.Keep.load(mut r)?,
             now: keep.Keep.load(mut r)?, mark: keep.Keep.load(mut r)?, tacky: keep.Keep.load(mut r)?,
             current: keep.Keep.load(mut r)?, dirty: keep.Keep.load(mut r)?,
         }
     }
+}
+
+/// A dried canvas can still carry properties where no pigment remains.
+priv fn read_properties(mut r: keep.In, n: u64, pages: [u64], slots: u64) -> Vec<[f32; 10]> fails { keep.Bad } {
+    if slots == n { return keep.Keep.load(mut r)? }
+    if r.b8()? != n { fail keep.Bad { at: 0 } }
+    let hide = Vec.filled(umax(1, slots), HIDE_NONE)
+    keep.read_runs<[f32; 10]>(mut r, n) { r, at, count, more =>
+        for k in 0..count {
+            let v: [f32; 10] = keep.Keep.load(mut r)?
+            if v.same(HIDE_NONE) { continue }
+            let copies = if k + 1 == count { more + 1 } else { 1 }
+            for i in at + k..at + k + copies {
+                let slot = property_slot(pages, hide.len(), n, i)
+                if slot == 0 && hide.len() != n {
+                    expand_properties(mut hide, pages, n)
+                    slot = i
+                }
+                hide[slot] = v
+            }
+        }
+    }?
+    hide
 }
 
 pub fn Wet.forget_laid(mut w: Wet) {
@@ -1137,11 +1187,17 @@ test "a dried plane releases the empty pixels and keeps every trace" {
     let w = Wet.new(n)
     w.open_plane()
     for i in [3u64, 5, n - 1] { w.lat[i] = Latent.from_color([0.125; 52]) }
+    // Oil can remain far outside the last pages of pigment.
+    w.hide[3][4] = 0.9
+    for i in 200..400 { w.hide[i][4] = 0.75 }
+    w.hide[n - 1][7] = 0.2
     let full = keep.bytes(w)
     w.release_dried(0)
     assert w.lat.len() == n
     w.release_dried(std.u64.MAX)
     assert w.lat.len() == 1 + 2 * PIGMENT_PAGE && keep.bytes(w) == full
+    let restored: Wet = keep.from_bytes(keep.bytes(w))?
+    assert restored.properties(300)[4] == 0.75 && keep.bytes(restored) == full
     w.open_plane()
     assert w.lat.len() == n && keep.bytes(w) == full
 }

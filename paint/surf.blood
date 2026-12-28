@@ -637,6 +637,8 @@ fn Surf.checkout_pages(mut s: Surf, mut whole: Surf, r: Rect, pages: [u64]) {
         let at = y * s.w
         let i = (y + r.y0 - whole.oy) * whole.w + r.x0 - whole.ox
         surf_move_row(mut s, at, whole, i, s.w)
+        if whole.hide.len() == whole.vol.len() { surf_copy_row(mut s.hide, at, whole.hide, i, s.w) }
+        else { for x in 0..s.w { s.hide[at + x] = whole.hide[pigment_slot(pages, i + x)] } }
         for x in 0..s.w {
             let slot = pigment_slot(pages, i + x)
             if whole.lat[slot].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[slot]) }
@@ -652,6 +654,8 @@ fn Surf.checkin_pages(mut s: Surf, mut whole: Surf, pages: [u64]) {
         let at = y * s.w
         let i = (y + s.oy - whole.oy) * whole.w + s.ox - whole.ox
         surf_move_row(mut whole, i, s, at, s.w)
+        if whole.hide.len() == whole.vol.len() { surf_copy_row(mut whole.hide, i, s.hide, at, s.w) }
+        else { for x in 0..s.w { whole.hide[pigment_slot(pages, i + x)] = s.hide[at + x] } }
         for x in 0..s.w {
             if s.lat[at + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[pigment_slot(pages, i + x)]) }
         }
@@ -677,11 +681,10 @@ pub fn Surf.set_rect(mut s: Surf, r: Rect, dry: bool, absorb: bool) {
     if dry { surf_fit(mut s.dry, n, DRY_FRESH) }
     if absorb { surf_fit(mut s.absorb, n, 0.0) }
 }
-/// Every plane but the pigments.
+/// The planes that always have one entry per pixel.
 @inline
 priv fn surf_move_row(mut to: Surf, at: u64, from: Surf, i: u64, n: u64) {
     surf_copy_row(mut to.vol, at, from.vol, i, n)
-    surf_copy_row(mut to.hide, at, from.hide, i, n)
     surf_copy_row(mut to.stroke, at, from.stroke, i, n)
     surf_copy_row(mut to.touched, at, from.touched, i, n)
     surf_copy_row(mut to.floor, at, from.floor, i, n)

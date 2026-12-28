@@ -279,7 +279,8 @@ test "small brush marks use pages and save the same pixels as a full plane" {
         c.press(mut a, t, .Open)?
         d.press(mut b, t, .Open)?
         assert c.wet_total() > 0.0 && c.wet.lat.len() < c.px.len() / 8
-        let full = c.px.len() * std.mem.size_of<Latent>()
+        assert c.wet.hide.len() == c.wet.lat.len() && d.wet.hide.len() == d.px.len()
+        let full = c.wet.plane_bytes()
         assert c.wet.mark_bytes(Rect.of(10, 10, 30, 30)) < full / 4
         assert c.wet.mark_bytes(c.f.rect()) == full
         assert test_canvas_bytes(c) == test_canvas_bytes(d)
@@ -287,6 +288,7 @@ test "small brush marks use pages and save the same pixels as a full plane" {
         assert packed == keep.bytes(d.wet)
         c.wet = keep.from_bytes(move packed)?
         assert c.fits() && c.wet.lat.len() < c.px.len() / 8
+        assert c.wet.hide.len() == c.wet.lat.len()
         let saved = test_canvas_bytes(c)
         let (shared, _, _) = Canvas.read_state { b => if b.is_empty() { b = std.mem.take(mut saved) } }?
         assert shared.fits() && shared.wet.lat.len() < c.px.len() / 8

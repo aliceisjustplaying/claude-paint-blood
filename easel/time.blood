@@ -46,7 +46,7 @@ fn Studio.start_verb(mut s: Studio, kind: Verb, samples: u64, bounds: paint.Fram
     if kind is .Marks | .Pass {
         s.check_mark_limit()?
         if !s.dry && s.has_canvas && s.canvas.wet.needs_plane() {
-            let bytes = s.canvas.px.len() * std.mem.size_of<paint.Latent>()
+            let bytes = s.canvas.wet.plane_bytes()
             if !s.canvas.wet.lat.is_empty() && s.room() < bytes + samples {
                 let f = s.canvas.f
                 if bounds(f) is .Some(r) && f.clip(r) is .Some(b) { bytes = s.canvas.wet.mark_bytes(b) }
@@ -94,7 +94,7 @@ pub fn Studio.flush(mut s: Studio, force: bool) needs { std.tasks.Tasks, std.sys
     // Flow can leave the original stroke's pages when the clock advances.
     // Other operations may have used the space since that stroke was made.
     if s.worker_bytes > 0 && s.canvas.wet.needs_plane() && s.canvas.wet.has_solvent(s.canvas.f.w) {
-        s.require_room(s.canvas.px.len() * std.mem.size_of<paint.Latent>(), "flowing wet paint")?
+        s.require_room(s.canvas.wet.plane_bytes(), "flowing wet paint")?
     }
     // Nothing owed: reading the clock must not put the canvas aside.
     if s.canvas.tally.secs.to_bits() != s.canvas.tally.clocked.to_bits() {

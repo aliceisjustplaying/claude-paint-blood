@@ -116,7 +116,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
         let col: [f32; 52] = if painted { w.pigment(i).to_array() } else { [0.0; 52] }
         for k in 0..width { b.push_u32_le(col[k].to_bits()) }
     } }, put)?
-    put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.hide[i][0..5]) }, put)?
+    put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.properties(i)[0..5]) }, put)?
     put_each<E>(mut b, n, { b, i => b.push_u32_le(w.stroke[i]) }, put)?
     put_each<E>(mut b, n, { b, i => b.push_u32_le(w.touched[i]) }, put)?
     put_u64s(mut b, [w.now.to_bits(), w.mark.to_u64()])
@@ -135,7 +135,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     put_plane<E>(mut b, w.solv, put)?
     if c.on.drain {
         put_u64s(mut b, [DRAIN_SECTION, 1, if c.soak.is_some() { 1 } else { 0 }])
-        put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.hide[i][5..10]) }, put)?
+        put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.properties(i)[5..10]) }, put)?
     }
     if c.soak is .Some(s) { put_soak<E>(mut b, s, put)? }
     if c.paper is .Some(p) { put_paper<E>(mut b, p, c.micro, put)? }
@@ -278,7 +278,8 @@ pub fn Canvas.fits(c: Canvas) -> bool {
     if !frame_ok(f) { return false }
     let n = f.w * f.h
     let w: view Wet = c.wet
-    for v in [c.px.len(), c.height.len(), c.film.len(), c.gloss.len(), c.absorb.len(), w.vol.len(), w.hide.len(), w.stroke.len(), w.touched.len(), w.floor.len(), w.cover.len(), w.solv.len(), w.laid.len(), w.laid_id.len()] { if v != n { return false } }
+    for v in [c.px.len(), c.height.len(), c.film.len(), c.gloss.len(), c.absorb.len(), w.vol.len(), w.stroke.len(), w.touched.len(), w.floor.len(), w.cover.len(), w.solv.len(), w.laid.len(), w.laid_id.len()] { if v != n { return false } }
+    if w.hide.len() != n && w.hide.len() != umax(1, w.lat.len()) { return false }
     if !w.pages.is_empty() {
         if w.pages.len() != div_ceil(n, PIGMENT_PAGE) || w.lat.is_empty() { return false }
         for g in w.pages { if g > 0 && g + PIGMENT_PAGE > w.lat.len() { return false } }

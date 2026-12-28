@@ -283,9 +283,9 @@ pub fn Canvas.look_px(c: Canvas, i: u64) -> [f32; 3] {
     let cover = bead_cover(c.wet.cover[i], v, c.px_mm() * 1000.0)
     if c.on.glaze_film {
         let b = if c.backing.len() > 0 { c.backing[i / c.f.w].get(i % c.f.w) } else { BACKING_NONE }
-        return b.under(c.px[i]).over_wet(c.on.model, c.wet.pigment(i), c.wet.hide[i][0], v, cover).color
+        return b.under(c.px[i]).over_wet(c.on.model, c.wet.pigment(i), c.wet.properties(i)[0], v, cover).color
     }
-    over_latent(c.on.model, c.wet.pigment(i), c.wet.hide[i][0], c.px[i], v, cover, false)
+    over_latent(c.on.model, c.wet.pigment(i), c.wet.properties(i)[0], c.px[i], v, cover, false)
 }
 /// Pixel `i` as the eye sees it.
 pub fn Canvas.seen_at(c: Canvas, i: u64) -> [f32; 3] {

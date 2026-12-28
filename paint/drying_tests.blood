@@ -1,8 +1,7 @@
 namespace paint
 
 priv fn drying_wet(mut c: Canvas, i: u64, v: f32, p: Paint, solv: f32) {
-    let n = c.f.w * c.f.h
-    if c.wet.lat.len() != n { c.wet.lat = Vec.from_fn(n) { _ => Latent.empty() } }
+    c.wet.open_plane()
     c.wet.vol[i] = v
     c.wet.lat[i] = p.latent()
     c.wet.hide[i] = p.prop()
