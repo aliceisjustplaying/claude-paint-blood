@@ -316,14 +316,14 @@ pub fn exchange(mut sf: Surf, un: Under, mut br: Bristle, tool: Tool, c: Contact
     }
     if gathers {
         let (gs, ld) = if !g.capped && !g.fine && g.phi == 0.0 && g.skim <= 0.0 && sf.absorb.len() == 0 {
-            exchange_gather_blend(
-                mut sf.vol, mut sf.lat, mut sf.hide, mut sf.cover, mut sf.solv, mut sf.dry,
-                mut sf.stroke, mut sf.touched, mut sf.floor, mut sf.below,
+            exchange_gather_pass<BlendGather>(
+                mut sf.vol, mut sf.lat, mut sf.hide, mut sf.cover, mut sf.solv, mut sf.dry, mut sf.absorb,
+                mut sf.stroke, mut sf.touched, mut sf.floor, mut sf.laid, mut sf.laid_id, mut sf.below,
                 win.hits[0..hit_len], mut win.cells, mut win.stamp, mut win.slot, mut win.got, mut win.lat,
                 br.lat, laid_hide, br.cure, g, throw_l, throw_r, un.receptive, clip,
             )
         } else {
-            exchange_gather_pass(
+            exchange_gather_pass<FilmGather>(
                 mut sf.vol, mut sf.lat, mut sf.hide, mut sf.cover, mut sf.solv, mut sf.dry, mut sf.absorb,
                 mut sf.stroke, mut sf.touched, mut sf.floor, mut sf.laid, mut sf.laid_id, mut sf.below,
                 win.hits[0..hit_len], mut win.cells, mut win.stamp, mut win.slot, mut win.got, mut win.lat,
@@ -507,172 +507,33 @@ priv fn px_add_scaled(
     if absorb.len() > 0 { t = px_drink(mut lat, mut hide, mut absorb[j], add, t, drain) }
     vol = t
 }
-/// Specialized fast path for plain contacts (`!capped && !fine && phi == 0 && skim <= 0 && !absorb`, e.g. `blend`),
-/// supporting both fresh and aged (`dry.len() > 0`) canvases.
-@inline(never)
-@overflow(wrap)
-priv fn exchange_gather_blend(
-    mut vol: [f32], mut lat: [Latent], mut hide: [[f32; 10]], mut cover: [f32], mut solv: [f32], mut dry: [DryPx],
-    mut stroke: [u32], mut touched: [u32], mut floor: [f32], mut below: Vec<Layer>,
-    hits: [Hit], mut cells: [Acc], mut stamp: [u32], mut slot: [u16], mut got: Acc, mut lent: Latent,
-    br_lat: Latent, laid_hide: Props, br_cure: f32, g: GatherCtx, throw_l: [Throw; 4], throw_r: [Throw; 4], receptive: Option<[f32]>, clip: Clip,
-) -> (f32, f32) {
-    let n = vol.len()
-    let rw = g.r.w()
-    let cn = rw * g.r.h()
-    let clen = cells.len()
-    let aging = dry.len() > 0
-    if lat.len() < n || hide.len() < n || cover.len() < n || solv.len() < n || stroke.len() < n || touched.len() < n || floor.len() < n || stamp.len() < cn || slot.len() < cn || (aging && dry.len() < n) {
-        return (0.0, 0.0)
-    }
-    let empty_abs: Vec<f32> = []
-    let rx0 = g.r.x0.to_i64()
-    let ry0 = g.r.y0.to_i64()
-    let rx1 = g.r.x1.to_i64()
-    let ry1 = g.r.y1.to_i64()
-    let got_s: f32 = 0.0
-    let laid: f32 = 0.0
-    let used_len: u64 = 0
-    for h in 0..hits.len() {
-        let hit = hits[h]
-        let i = hit.i
-        if i >= n { continue }
-        let wt = hit.wt
-        let fl = hit.fl
-        let x = hit.x.to_u64()
-        let y = hit.y.to_u64()
-        let v = vol[i]
-        let low = floor[i]
-        if touched[i] != g.id {
-            touched[i] = g.id
-            low = v * (1.0 - g.tool_pickup * fl)
-            floor[i] = low
-        }
-        if v > 1e-6 {
-            let own: f32 = if stroke[i] == g.id { 0.15 } else { 1.0 }
-            let tk = fmin(v * g.pickup * wt * own * fl, fmax(v - low, 0.0))
-            if tk > 0.0 {
-                let cure: f32 = if aging { dry[i].cure } else { 0.0 }
-                let si = solv[i]
-                if si > 0.0 {
-                    let ts = fmin(si * tk / v, si)
-                    solv[i] = si - ts
-                    got_s += ts / COAT_UM * g.px_area
-                }
-                let (hp, src) = px_take_ref(mut vol[i], mut lat[i], mut hide[i], mut dry, mut below, i, g.drain, tk, mut lent)
-                let amt = tk * g.px_area
-                match src {
-                    .Pixel => got.gather(lat[i], hp, cure, 0.0, 0.0, amt)
-                    .Top => got.gather_flat(lat[i].layers[lat[i].layers.len() - 1].lat, hp, cure, 0.0, 0.0, amt)
-                    .Lifted => got.gather(lent, hp, cure, 0.0, 0.0, amt)
-                }
-            }
-        }
-        if g.dep_per_w > 0.0 {
-            let d = g.dep_per_w * wt * hit.takes
-            cover[i] = 1.0
-            let add = d * g.keep
-            if add > 0.0 {
-                if lat[i].mask == FILMS_OPEN { films_collapse(mut vol[i], mut lat[i], mut hide[i]) }
-                let t = vol[i] + add
-                let a = add / t
-                px_stir(mut lat[i], mut hide[i], br_lat, laid_hide, a)
-                if aging { px_cure(mut dry[i], t, br_cure, a) }
-                vol[i] = t
-            }
-            stroke[i] = g.id
-            laid += d * g.px_area
-        }
-        if g.push_k <= 0.0 { continue }
-        let left = vol[i]
-        let m = left * g.push_k * wt * fl
-        if m <= 1e-6 { continue }
-        let side = (x.to_f32() + 0.5 - g.a.x) * -g.my + (y.to_f32() + 0.5 - g.a.y) * g.mx
-        let to = if side < 0.0 { throw_r } else { throw_l }
-        let solvent = solv[i]
-        let src_solv: f32 = if solvent > 0.0 && left > 0.0 { solvent / left } else { 0.0 }
-        let hx = hit.x.to_i64()
-        let hy = hit.y.to_i64()
-        let idxs: [u64; 4] = [0; 4]
-        let moved: [f32; 4] = [0.0; 4]
-        let cnt: u64 = 0
-        let out: f32 = 0.0
-        for q in 0..4 {
-            let t = to[q]
-            if t.share <= 0.0 { continue }
-            let tx = hx + t.dx
-            let ty = hy + t.dy
-            if tx < rx0 || ty < ry0 || tx >= rx1 || ty >= ry1 { continue }
-            let nx = tx.to_u64()
-            let ny = ty.to_u64()
-            let j = (ny - g.oy) * g.w + nx - g.ox
-            let cell = (ny - g.r.y0) * rw + (nx - g.r.x0)
-            if cell >= cn { continue }
-            let idx: u64 = 0
-            if stamp[cell] != g.generation {
-                if used_len >= clen { continue }
-                stamp[cell] = g.generation
-                idx = used_len
-                used_len += 1
-                slot[cell] = idx.to_u16()
-                cells[idx].vol = 0.0
-                cells[idx].j = j
-                let ck = clip_let_by(clip, ny * g.fw + nx)
-                let rk: f32 = if receptive is .Some(rec) { rec[(ny - g.un_oy) * g.un_w + nx - g.un_ox] } else { 1.0 }
-                cells[idx].k = ck * rk
-            } else {
-                idx = slot[cell].to_u64()
-                if idx >= clen { continue }
-            }
-            let mm = m * t.share * cells[idx].k
-            if mm > 0.0 {
-                idxs[cnt] = idx
-                moved[cnt] = mm
-                cnt += 1
-                out += mm
-            }
-        }
-        if out <= 0.0 { continue }
-        let cure: f32 = if aging { dry[i].cure } else { 0.0 }
-        if solvent > 0.0 { solv[i] = fmax(solvent - src_solv * out, 0.0) }
-        let (hp, src) = px_take_ref(mut vol[i], mut lat[i], mut hide[i], mut dry, mut below, i, g.drain, out, mut lent)
-        match src {
-            .Pixel => gather_cells(mut cells, idxs, moved, cnt, lat[i].color, lat[i].mask, lat[i].parts, hp, cure, 0.0, src_solv)
-            .Top => {
-                let top = lat[i].layers[lat[i].layers.len() - 1].lat
-                gather_cells(mut cells, idxs, moved, cnt, top.color, top.mask, top.parts, hp, cure, 0.0, src_solv)
-            }
-            .Lifted => gather_cells(mut cells, idxs, moved, cnt, lent.color, lent.mask, lent.parts, hp, cure, 0.0, src_solv)
-        }
-    }
-    let lim = umin(used_len, clen)
-    for idx in 0..lim {
-        let cvol = cells[idx].vol
-        let inv = 1.0 / cvol
-        if cvol <= 0.0 || !inv.is_finite() { continue }
-        let j = cells[idx].j
-        if j >= n { continue }
-        if cells[idx].solv > 0.0 { solv[j] += cells[idx].solv }
-        cover[j] = 1.0
-        px_add_scaled(mut vol[j], mut lat[j], mut hide[j], mut dry, mut empty_abs, j, g.drain, cvol, inv, mut cells[idx])
-    }
-    (got_s, laid)
-}
+/// Keep the simpler blend loop and the full film loop in the same order.
+/// These two instances select the work once per contact, outside the pixel loop.
+priv trait Gathering { fn blend() -> bool }
+priv struct BlendGather {}
+priv struct FilmGather {}
+impl Gathering for BlendGather { fn blend() -> bool { true } }
+impl Gathering for FilmGather { fn blend() -> bool { false } }
+
 /// Engine-10 gathering pass on borrowed slices: pickup, lay, plough and flush in one COW-free sweep.
 @inline(never)
 @overflow(wrap)
-priv fn exchange_gather_pass(
+priv fn exchange_gather_pass<M: Gathering>(
     mut vol: [f32], mut lat: [Latent], mut hide: [[f32; 10]], mut cover: [f32], mut solv: [f32], mut dry: [DryPx], mut absorb: [f32],
     mut stroke: [u32], mut touched: [u32], mut floor: [f32], mut laid_buf: [f32], mut laid_id: [u32], mut below: Vec<Layer>,
     hits: [Hit], mut cells: [Acc], mut stamp: [u32], mut slot: [u16], mut got: Acc, mut lent: Latent,
     br_lat: Latent, laid_hide: Props, br_cure: f32, g: GatherCtx, throw_l: [Throw; 4], throw_r: [Throw; 4], receptive: Option<[f32]>, clip: Clip,
 ) -> (f32, f32) {
+    let blend = M.blend()
+    let film: Option<FilmPass> = if blend { .None } else { g.film }
+    let fine = !blend && g.fine
+    let capped = !blend && g.capped
     let n = vol.len()
     let rw = g.r.w()
     let cn = rw * g.r.h()
     let clen = cells.len()
     let aging = dry.len() > 0
-    if lat.len() < n || hide.len() < n || cover.len() < n || solv.len() < n || stroke.len() < n || touched.len() < n || floor.len() < n || laid_buf.len() < n || laid_id.len() < n || stamp.len() < cn || slot.len() < cn || (aging && dry.len() < n) {
+    if lat.len() < n || hide.len() < n || cover.len() < n || solv.len() < n || stroke.len() < n || touched.len() < n || floor.len() < n || (!blend && (laid_buf.len() < n || laid_id.len() < n)) || stamp.len() < cn || slot.len() < cn || (aging && dry.len() < n) {
         return (0.0, 0.0)
     }
     let rx0 = g.r.x0.to_i64()
@@ -706,10 +567,10 @@ priv fn exchange_gather_pass(
                 if si > 0.0 {
                     let ts = fmin(si * tk / v, si)
                     solv[i] = si - ts
-                    slice_film_give(mut laid_buf, laid_id, g.film, i, ts / COAT_UM)
+                    slice_film_give(mut laid_buf, laid_id, film, i, ts / COAT_UM)
                     got_s += ts / COAT_UM * g.px_area
                 }
-                slice_film_give(mut laid_buf, laid_id, g.film, i, tk)
+                slice_film_give(mut laid_buf, laid_id, film, i, tk)
                 let (hp, src) = px_take_ref(mut vol[i], mut lat[i], mut hide[i], mut dry, mut below, i, g.drain, tk, mut lent)
                 let amt = tk * g.px_area
                 match src {
@@ -721,12 +582,16 @@ priv fn exchange_gather_pass(
         }
         if g.dep_per_w > 0.0 {
             let d = g.dep_per_w * wt * hit.takes
-            if g.film is .Some(f) { d *= slice_film_lay(mut laid_buf, mut laid_id, i, f.from, g.cap * hit.let_by, g.id, d) }
-            else if g.capped { d = slice_stroke_lay(mut laid_buf, mut laid_id, i, g.cap, g.id, d) }
-            if d > 0.0 || !g.capped {
-                cover[i] = if g.fine { fmin((if vol[i] < 1e-6 { 0.0 } else { cover[i] }) + wt, 1.0) } else { 1.0 }
-                px_lay_prepared(mut vol[i], mut lat[i], mut hide[i], mut dry, mut absorb, mut below, mut lent, i, g.drain, d * (1.0 - g.phi), g.keep, br_lat, laid_hide, br_cure, g.skim)
-                if g.phi > 0.0 { solv[i] += d * g.phi * COAT_UM }
+            if film is .Some(f) { d *= slice_film_lay(mut laid_buf, mut laid_id, i, f.from, g.cap * hit.let_by, g.id, d) }
+            else if capped { d = slice_stroke_lay(mut laid_buf, mut laid_id, i, g.cap, g.id, d) }
+            if d > 0.0 || !capped {
+                cover[i] = if fine { fmin((if vol[i] < 1e-6 { 0.0 } else { cover[i] }) + wt, 1.0) } else { 1.0 }
+                if blend {
+                    px_add_prepared(mut vol[i], mut lat[i], mut hide[i], mut dry, mut absorb, i, g.drain, d * g.keep, br_lat, laid_hide, br_cure)
+                } else {
+                    px_lay_prepared(mut vol[i], mut lat[i], mut hide[i], mut dry, mut absorb, mut below, mut lent, i, g.drain, d * (1.0 - g.phi), g.keep, br_lat, laid_hide, br_cure, g.skim)
+                    if g.phi > 0.0 { solv[i] += d * g.phi * COAT_UM }
+                }
                 stroke[i] = g.id
                 laid += d * g.px_area
             }
@@ -739,7 +604,7 @@ priv fn exchange_gather_pass(
         let to = if side < 0.0 { throw_r } else { throw_l }
         let solvent = solv[i]
         let src_solv: f32 = if solvent > 0.0 && left > 0.0 { solvent / left } else { 0.0 }
-        let src_cover: f32 = if g.fine { cover[i] / fmax(left, 1e-9) } else { 0.0 }
+        let src_cover: f32 = if fine { cover[i] / fmax(left, 1e-9) } else { 0.0 }
         let hx = hit.x.to_i64()
         let hy = hit.y.to_i64()
         let idxs: [u64; 4] = [0; 4]
@@ -769,8 +634,8 @@ priv fn exchange_gather_pass(
             } else { cells[idx].k }
             let mm = m * t.share * k
             if mm <= 0.0 { continue }
-            if g.capped {
-                if g.film is .Some(f) { mm *= slice_film_lay(mut laid_buf, mut laid_id, j, f.from, g.cap * k, g.id, mm * (1.0 + src_solv / COAT_UM)) }
+            if capped {
+                if film is .Some(f) { mm *= slice_film_lay(mut laid_buf, mut laid_id, j, f.from, g.cap * k, g.id, mm * (1.0 + src_solv / COAT_UM)) }
                 else { mm *= slice_stroke_share(mut laid_buf, mut laid_id, j, g.cap, g.id, mm + src_solv / COAT_UM * mm) }
             }
             if mm > 0.0 {
@@ -793,9 +658,9 @@ priv fn exchange_gather_pass(
         if solvent > 0.0 {
             let sleft = fmax(solvent - src_solv * out, 0.0)
             solv[i] = sleft
-            slice_film_give(mut laid_buf, laid_id, g.film, i, (solvent - sleft) / COAT_UM)
+            slice_film_give(mut laid_buf, laid_id, film, i, (solvent - sleft) / COAT_UM)
         }
-        slice_film_give(mut laid_buf, laid_id, g.film, i, out)
+        slice_film_give(mut laid_buf, laid_id, film, i, out)
         let (hp, src) = px_take_ref(mut vol[i], mut lat[i], mut hide[i], mut dry, mut below, i, g.drain, out, mut lent)
         match src {
             .Pixel => gather_cells(mut cells, idxs, moved, cnt, lat[i].color, lat[i].mask, lat[i].parts, hp, cure, src_cover, src_solv)
@@ -814,7 +679,7 @@ priv fn exchange_gather_pass(
         let j = cells[idx].j
         if j >= n { continue }
         if cells[idx].solv > 0.0 { solv[j] += cells[idx].solv }
-        cover[j] = if g.fine { fmin((if vol[j] < 1e-6 { 0.0 } else { cover[j] }) + cells[idx].cover, 1.0) } else { 1.0 }
+        cover[j] = if fine { fmin((if vol[j] < 1e-6 { 0.0 } else { cover[j] }) + cells[idx].cover, 1.0) } else { 1.0 }
         px_add_scaled(mut vol[j], mut lat[j], mut hide[j], mut dry, mut absorb, j, g.drain, cvol, inv, mut cells[idx])
     }
     (got_s, laid)
