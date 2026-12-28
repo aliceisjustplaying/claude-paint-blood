@@ -877,11 +877,11 @@ priv fn rn_open_easel(studio: str, run_dir: str, tag: str) -> bool needs { std.s
 priv fn rn_close_easel(studio: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
     let easel_bin = std.path.join(studio, "bin/easel")
     let clean_env = rn_build_child_env([])
-    let r: Result<std.sys.Output, AtelierError> = try rn_run_capture([easel_bin, "close"], studio, .Some(clean_env), 60_000_000_000u64)
+    let r: Result<std.sys.Output, AtelierError> = try rn_run_capture([easel_bin, "close"], studio, .Some(clean_env), 300_000_000_000u64)
     match r {
         .Err(e) => .Some("easel close failed: ${e.msg}")
         .Ok(out) => {
-            if out.timed_out { return .Some("easel close timed out after 60 s") }
+            if out.timed_out { return .Some("easel close timed out after 300 s") }
             let code = rn_exit_code(out.status)
             if code != 0 {
                 let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
