@@ -266,6 +266,13 @@ pub fn PreparedOptics.prepared_light(o: PreparedOptics, azimuth: f32, elevation:
     .None
 }
 pub fn PreparedOptics.seen_lit(o: PreparedOptics, azimuth: f32, elevation: f32, strength: f32) -> Vec<[f32; 3]> needs { std.tasks.Tasks } { o.lighting.lit(o.px, o.wet, azimuth, elevation, strength) }
+/// At the end of the session the unlit pixels can become the last frame.
+pub fn PreparedOptics.into_lit(move o: PreparedOptics, azimuth: f32, elevation: f32) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    if move o.view_lit is .Some(v) {
+        if v.azimuth == azimuth && v.elevation == elevation { return move v.px }
+    }
+    o.lighting.lit_owned(move o.px, o.wet, azimuth, elevation, 1.0)
+}
 pub fn PreparedOptics.lit_region(o: PreparedOptics, r: Rect, azimuth: f32, elevation: f32, strength: f32) -> Vec<[f32; 3]> needs { std.tasks.Tasks } { o.lighting.lit_region(o.px, o.wet, r, azimuth, elevation, strength) }
 
 /// The canvas seen under a lamp.
