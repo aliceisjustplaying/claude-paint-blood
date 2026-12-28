@@ -117,10 +117,16 @@ pub fn Things.layer_depth(t: Things, l: lua.Lua, w: paint.World, v: lua.Value) -
 fn Studio.deep_view(mut s: Studio, id: u32) -> u64 needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let i = s.held.views.find(id)?
     if s.held.views.at[i].v.depths is .Some(_) { return i }
-    s.require_room(s.held.views.at[i].v.depth_bytes(), "the view's depth map")?
+    let layers = s.held.views.at[i].v.world.layers.view_of()
+    s.require_room(128 * layers.len(), "the view's layer table")?
+    let ids: Map<u32, bool> = Map.new()
+    for q in layers { ids.insert(q.mask, true) }
+    s.require_room(s.held.views.at[i].v.depth_bytes_for(ids.len()), "the view's depth map")?
     let covers: Vec<paint.Mask> = []
-    for q in s.held.views.at[i].v.world.layers { covers.push(s.held.masks.at[s.held.masks.find(q.mask)?].v.pixels()) }
-    s.held.views.at[i].v.make_depths(move covers)
+    for key in ids.keys_view() { covers.push(s.held.masks.at[s.held.masks.find(key)?].v.pixels()) }
+    let slots: Vec<u64> = []
+    for q in layers { slots.push(ids.index_of_opt(q.mask) ?? fail bad("missing layer mask")) }
+    s.held.views.at[i].v.mapped_depths(move covers, slots)
     i
 }
 

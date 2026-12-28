@@ -779,17 +779,22 @@ pub struct Seen { pub d: f32, pub c: f32, pub th: Thing }
 @derive(keep.Keep)
 struct DepthPatch { r: Rect, cov: Vec<f32>, dep: Vec<f32> }
 @derive(keep.Keep)
-struct DepthLayer { cov: Vec<f32>, depth: LayerDepth }
+struct DepthLayer { mask: u64, depth: LayerDepth }
 /// Everything at every pixel in order of depth.
 @derive(keep.Keep)
-pub struct Depths { pub f: Frame, surface: Vec<f32>, seen: Vec<bool>, water: Vec<bool>, bodies: Vec<DepthPatch>, layers: Vec<DepthLayer> }
+pub struct Depths { pub f: Frame, surface: Vec<f32>, seen: Vec<bool>, water: Vec<bool>, bodies: Vec<DepthPatch>, layers: Vec<DepthLayer>, covers: Vec<Vec<f32>> }
 
 /// Works out the view's depths. `covers` are the masks of its world's layers, in order.
 pub fn View.make_depths(mut v: View, move covers: Vec<Mask>) needs { std.tasks.Tasks } {
-    let d = Depths.new(v, move covers)
+    let slots = Vec.from_fn(covers.len()) { i => i }
+    v.mapped_depths(move covers, slots)
+}
+/// Each layer keeps its own name and distance, even when it shares a mask.
+pub fn View.mapped_depths(mut v: View, move covers: Vec<Mask>, slots: [u64]) needs { std.tasks.Tasks } {
+    let d = Depths.new(v, move covers, slots)
     v.depths = .Some(move d)
 }
-priv fn Depths.new(v: View, move covers: Vec<Mask>) -> Depths needs { std.tasks.Tasks } {
+priv fn Depths.new(v: View, move covers: Vec<Mask>, slots: [u64]) -> Depths needs { std.tasks.Tasks } {
     let w = v.world
     let f = v.f
     let n = f.w * f.h
@@ -808,14 +813,13 @@ priv fn Depths.new(v: View, move covers: Vec<Mask>) -> Depths needs { std.tasks.
     }
     let bodies: Vec<DepthPatch> = []
     for b in w.bodies { bodies.push(if b.visible { w.patch(b, f) } else { DepthPatch { r: Rect.of(0, 0, 0, 0), cov: [], dep: [] } }) }
-    let layers: Vec<DepthLayer> = []
+    let layers = Vec.from_fn(slots.len()) { i => DepthLayer { mask: slots[i], depth: w.layers[i].depth } }
+    let pixels: Vec<Vec<f32>> = []
     for m in move covers {
-        let depth = w.layers[layers.len()].depth
         let same = m.f.w == f.w && m.f.h == f.h
-        let cov = if same { m.data } else { Vec.from_fn(n) { i => m.sample(mask_mid(f, i % f.w), mask_mid(f, i / f.w)) } }
-        layers.push(DepthLayer { cov, depth })
+        pixels.push(if same { m.data } else { Vec.from_fn(n) { i => m.sample(mask_mid(f, i % f.w), mask_mid(f, i / f.w)) } })
     }
-    Depths { f, surface: v.depth.clone(), seen, water, bodies, layers }
+    Depths { f, surface: v.depth.clone(), seen, water, bodies, layers, covers: move pixels }
 }
 /// How far away a body is at a canvas point; not a number where it isn't, or is under the surface.
 priv fn World.probe(w: World, b: Body, x: f32, y: f32) -> f32 {
@@ -825,9 +829,10 @@ priv fn World.probe(w: World, b: Body, x: f32, y: f32) -> f32 {
 }
 /// Before the view builds a depth map, include each visible body's patch
 /// and the largest temporary pair of sampling buffers.
-pub fn View.depth_bytes(v: View) -> u64 {
+pub fn View.depth_bytes(v: View) -> u64 { v.depth_bytes_for(v.world.layers.len()) }
+pub fn View.depth_bytes_for(v: View, masks: u64) -> u64 {
     if v.depths is .Some(_) { return 0 }
-    let bytes = v.depth.len() * (if v.world.water.is_some() { 6 } else { 5 }) + v.f.w * v.f.h * v.world.layers.len() * 4
+    let bytes = v.depth.len() * (if v.world.water.is_some() { 6 } else { 5 }) + v.f.w * v.f.h * masks * 4 + v.world.layers.len() * std.mem.size_of<DepthLayer>()
     let largest: u64 = 0
     for b in v.world.bodies {
         if !b.visible { continue }
@@ -906,7 +911,7 @@ pub fn Depths.stack(d: Depths, i: u64, mut out: Vec<Seen>) {
         }
     }
     for l in 0..d.layers.len() {
-        let c = d.layers[l].cov[i]
+        let c = d.covers[d.layers[l].mask][i]
         if c > 1e-4 {
             let z = match d.layers[l].depth {
                 .At(z) => z
@@ -1112,6 +1117,21 @@ priv fn scene_test_world() -> World {
     let b = w.spot_at(1.5, 14.0)
     w.place(b, Sdf.ellipsoid(b.p(0.0, 1.0, 0.0), b.size(1.0, 1.0, 1.0)))
     w
+}
+test "two layers sharing coverage keep their own positions in the stack" {
+    provide { std.tasks.PoolTasks } {
+        let f = Frame.new(20, 15, 0.02)
+        let w = World.new([0.0, 0.0, 1000.0, 750.0], 300.0, 1.6)
+        let _ = w.layer("far", 12, .At(5.0))
+        let _ = w.layer("absent", 17, .At(1.0))
+        let _ = w.layer("near", 12, .At(2.0))
+        let v = (move w).view(f)
+        v.mapped_depths([Mask.empty(f), Mask.full(f)], [1, 0, 1])
+        let .Some(d) = v.depths else { assert false; return }
+        let line = d.at(500.0, 100.0)
+        assert d.covers.len() == 2 && line.len() == 3
+        assert line[0].th == Thing.Layer(2) && line[1].th == Thing.Layer(0) && line[2].th == Thing.Sky
+    }
 }
 test "bodies stand where they are put, cast shadows away from the sun and hide what is behind" {
     provide { std.tasks.PoolTasks } {
