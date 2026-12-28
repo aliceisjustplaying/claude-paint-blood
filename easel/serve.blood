@@ -402,7 +402,6 @@ pub fn work(h0: House, name: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
     match move r {
         .Err(e) => { send_reply(false, "${e.msg}\n"); return }
         .Ok(w) => {
-            worker_heap()
             w.q.s.progress.on = true
             tell_supervisor("log\t${hex_of(w.log_hash())}\t${w.q.log.len()}")
             send_reply(true, "")
@@ -417,7 +416,7 @@ fn send_reply(ok: bool, text: str) needs { std.sys.Stdio } {
         std.sys.Stdio.write_out(text)?
     }
 }
-fn serve_requests(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys } {
+fn serve_requests(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys, LimitSys } {
     let buf = std.bytes.Bytes.new()
     let limit = request_limit(w.h.worker_bytes)
     loop {

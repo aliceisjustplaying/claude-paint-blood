@@ -104,7 +104,7 @@ fn starts_with_bytes(a: [u8], b: [u8]) -> bool {
 
 /// Opens the session `name`: paints its log again, from the last checkpoint on, or begins a new painting. A scratch
 /// canvas takes its box, width, paper and physical mode from the painting it is `like`.
-pub fn Worker.open(h: House, name: str, like: Option<(paint.Palette, u64, bool, bool, bool)>) -> Worker needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+pub fn Worker.open(h: House, name: str, like: Option<(paint.Palette, u64, bool, bool, bool)>) -> Worker needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, LimitSys } fails { Trouble } {
     let p = h.log_path(name)
     if recover_publication(h, name)? is .Some(note) { log_line(note) }
     let text: Option<str> = .None
@@ -128,6 +128,7 @@ pub fn Worker.open(h: House, name: str, like: Option<(paint.Palette, u64, bool, 
         frames_on: like is .None && name != "scratch" && !name.ends_with("-scratch") && !name.starts_with("sketch")
         written: .None, replayed: 0, identity: Identity.new(h, "", 0)?, saved_done: 0, saved_at: std.perf.now_ns(), scratch: [], later: []
     }
+    if like.is_none() { worker_heap() }
     w.q.s.worker_bytes = h.worker_bytes
     w.q.s.ground_cache = h.ground_cache()
     // Finishing is for the studio's scripts, after the painter is done.
@@ -346,7 +347,7 @@ fn Worker.wake_main(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.
 }
 
 /// Answers a command. Scratch commands go to the scratch canvas; only one of the two is in memory.
-pub fn Worker.handle(mut w: Worker, cmd: str, args0: [str], payload: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys } fails { Trouble } {
+pub fn Worker.handle(mut w: Worker, cmd: str, args0: [str], payload: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.FsSys, LimitSys } fails { Trouble } {
     let args: Vec<str> = []
     let scratch = false
     let fresh = false
@@ -376,14 +377,14 @@ pub fn Worker.handle(mut w: Worker, cmd: str, args0: [str], payload: str) -> str
     "$out$said"
 }
 /// A scratch canvas that can't go on is opened again from its own log.
-fn Worker.mend_scratch(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+fn Worker.mend_scratch(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, LimitSys } {
     if w.scratch.is_empty() { return }
     if !w.scratch[0].q.stale { return }
     w.scratch = []
     let _ = w.resume_scratch() catch { Trouble { msg } => { log_line(msg); "" } }
 }
 fn Worker.like(w: Worker) -> Option<(paint.Palette, u64, bool, bool, bool)> { .Some((w.q.s.tubes.clone(), w.q.s.width, w.q.s.paper, w.q.s.physical, w.q.s.long_edge)) }
-fn Worker.resume_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+fn Worker.resume_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, LimitSys } fails { Trouble } {
     let name = scratch_name(w.name)
     if !there(w.h.log_path(name)) && !there(w.h.witness_path(name)) {
         if w.scratch_released { fail trouble("the scratch log is missing. Restore it or explicitly start a new scratch canvas.") }
@@ -400,7 +401,7 @@ fn Worker.resume_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.
         }
     }
 }
-fn Worker.new_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+fn Worker.new_scratch(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, LimitSys } fails { Trouble } {
     let .Some(src) = w.q.s.p.canvas_src.clone() else { fail trouble("the scratch canvas is set up as a copy of the painting's canvas, and the painting has none yet: its first chunk is canvas{...}") }
     let name = scratch_name(w.name)
     w.scratch = []
