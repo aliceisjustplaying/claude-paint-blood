@@ -291,12 +291,7 @@ pub fn lat_color_add_scaled(mut c: LatColor, mut cm: u64, o: LatColor, om: u64, 
         }
         if cm == 0 {
             cm = om
-            let n = om.popcount()
-            let by = std.simd.f32x4.splat(w)
-            for q in 0..4 {
-                if 4 * q >= n { break }
-                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(o.f, 4 * q) * by, mut c.f, 4 * q)
-            }
+            set_lanes(mut c.f, o.f, w)
             return
         }
         if (om & ~cm) == 0 {
@@ -356,20 +351,22 @@ priv fn lat_color_add_apart(mut c: LatColor, mut cm: u64, o: LatColor, om: u64, 
         }
     }
 }
+/// Every inactive lane is zero. Overwrite them too, so changing the
+/// pigment no longer needs the lengths of both the old and new lists.
+@inline(always)
+fn set_lanes(mut dst: [f32; 16], src: [f32; 16], w: f32) {
+    let v = std.simd.f32x8.splat(w)
+    for k in 0..2 {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(src, 8 * k) * v, mut dst, 8 * k)
+    }
+}
 @inline(always)
 @overflow(wrap)
 pub fn lat_color_set_scaled(mut c: LatColor, mut cm: u64, o: LatColor, om: u64, w: f32) {
     if o.more.len() == 0 {
-        let old_n: u64 = if c.more.len() > 0 || cm == FILMS_OPEN { 16 } else { cm.popcount() }
         if c.more.len() > 0 { c.more.clear() }
-        let new_n = om.popcount()
         cm = om
-        let by = std.simd.f32x4.splat(w)
-        let lim = umax(old_n, new_n)
-        for q in 0..4 {
-            if 4 * q >= lim { break }
-            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(o.f, 4 * q) * by, mut c.f, 4 * q)
-        }
+        set_lanes(mut c.f, o.f, w)
         return
     }
     lat_color_set_scaled_more(mut c, mut cm, o, om, w)
