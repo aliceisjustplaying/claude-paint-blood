@@ -137,3 +137,18 @@ test "baking dried paint clears per-pixel wet layer stacks" {
         assert c.wet.lat[10 * 24 + 10].layers.len() == 0 && c.wet.lat[10 * 24 + 10].layers.cap() == 0
     }
 }
+
+test "settling into a new page leaves the other bare pixels untouched" {
+    let c = Canvas.new(128, 1.0, [0.8; 3], .None, Switches {})
+    drying_wet(mut c, 31, 0.8, Paint.body(hex_rgb(0xa01325)), 0.0)
+    let d = c.clone()
+    c.wet.release_dried(std.u64.MAX)
+    assert c.wet.needs_plane() && c.wet.pigment(64).is_nothing()
+    let area = Rect.of(31, 0, 33, 1)
+    let moves = [Transfer { from: 0, to: 1, um: 5.0 }]
+    c.transport_settled(area, [20.0, 10.0], [15.0, 15.0], moves)
+    d.transport_settled(area, [20.0, 10.0], [15.0, 15.0], moves)
+    assert !c.wet.pigment(32).is_nothing()
+    assert c.wet.pigment(64).is_nothing()
+    assert keep.bytes(c.wet) == keep.bytes(d.wet)
+}

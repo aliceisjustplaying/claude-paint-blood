@@ -501,7 +501,7 @@ priv fn Canvas.level_open(mut c: Canvas, mut k: DryScratch) needs { std.tasks.Ta
     k.transport.clear()
     let film = SettleFilm { add: k.add, stiff: k.stiff, sets: k.sets, fluid: if drain { Option.Some(k.fluid.view_of()) } else { Option.None } }
     let t = c.settle_with_transport(mut k.settle, ex, film, mut k.transport)
-    c.transport_settled(ex, k.add, t, k.transport)
+    c.transfer_wet(ex, k.add, t, k.transport)
     for y in ex.y0..ex.y1 {
         for x in ex.x0..ex.x1 {
             let i = y * w + x
@@ -517,6 +517,13 @@ priv fn Canvas.level_open(mut c: Canvas, mut k: DryScratch) needs { std.tasks.Ta
 }
 /// Moves pigment, oil and cure with the film that levelled.
 pub fn Canvas.transport_settled(mut c: Canvas, ex: Rect, add: [f32], t: [f32], transport: [Transfer]) {
+    // Callers supply their own volumes. A recipient can be on a page
+    // with no pigment yet, where slot zero is shared by all bare pixels.
+    if c.wet.needs_plane() && !c.wet.reserve_mark(c.f.w, ex) { c.wet.open_plane() }
+    c.transfer_wet(ex, add, t, transport)
+}
+/// The internal levelling pass only transfers between wet pixels.
+priv fn Canvas.transfer_wet(mut c: Canvas, ex: Rect, add: [f32], t: [f32], transport: [Transfer]) {
     let w = c.f.w
     let ew = ex.w()
     let volumes = std.slice.to_vec(add)
