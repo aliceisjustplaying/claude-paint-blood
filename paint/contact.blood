@@ -22,8 +22,6 @@ pub fn ContactCache.new() -> ContactCache { ContactCache { w: 0, h: 0, r: 0, gen
 @inline priv fn contact_rm(r: u64) -> u64 { umax(div_ceil(3 * r, 2), 1) }
 @inline priv fn contact_rb(r: u64) -> u64 { umax(r / 3, 1) }
 
-priv struct ContactPatch { r: Rect, level: Vec<f32> }
-
 /// Brings `base` up to date with the canvas's height field, whose edits count up in `gen`.
 pub fn ContactCache.refresh(mut c: ContactCache, height: [f32], gen: u64, w: u64, h: u64, px_mm: f32) needs { std.tasks.Tasks } {
     c.refresh_area(height, gen, w, h, px_mm, .None)
@@ -52,24 +50,22 @@ fn ContactCache.refresh_area(mut c: ContactCache, height: [f32], gen: u64, w: u6
     let area = need ?? Rect.of(0, 0, w, h)
     let b = c.block
     let bw = div_ceil(w, b)
-    let todo: Vec<Rect> = []
-    for y in area.y0 / b..div_ceil(area.y1, b) {
-        for x in area.x0 / b..div_ceil(area.x1, b) {
-            let k = y * bw + x
-            if !c.stale[k] { continue }
-            c.stale[k] = false
-            todo.push(Rect.of(x * b, y * b, umin((x + 1) * b, w), umin((y + 1) * b, h)))
+    let x0 = area.x0 / b
+    let x1 = div_ceil(area.x1, b)
+    let y0 = area.y0 / b
+    let y1 = div_ceil(area.y1, b)
+    let stale = c.stale.view_of()
+    // Each worker owns a band of the result. Blocks read their borders
+    // from height, so no intermediate image or serial copy is needed.
+    std.tasks.par_for_chunks_mut(mut c.base[y0 * b * w..umin(y1 * b, h) * w], b * w) { row, band =>
+        let y = y0 + row
+        for x in x0..x1 {
+            if !stale[y * bw + x] { continue }
+            let tile = Rect.of(x * b, y * b, umin((x + 1) * b, w), umin((y + 1) * b, h))
+            contact_block(height, w, h, tile, contact_rm(r), contact_rb(r), mut band)
         }
     }
-    if todo.is_empty() { return }
-    let patches = std.tasks.par_map_dynamic(todo, 1) { q => ContactPatch { r: q, level: contact_block(height, w, h, q, contact_rm(r), contact_rb(r)) } }
-    for p in patches {
-        let rw = p.r.w()
-        for y in p.r.y0..p.r.y1 {
-            let at = (y - p.r.y0) * rw
-            for x in 0..rw { c.base[y * w + p.r.x0 + x] = p.level[at + x] }
-        }
-    }
+    for y in y0..y1 { for x in x0..x1 { c.stale[y * bw + x] = false } }
 }
 /// The same worked out over the whole canvas at once, as the reference's early brushes had it: its running
 /// sums start at the canvas's edge, not a block's, and round otherwise.
@@ -155,7 +151,7 @@ priv fn contact_median(src: [f32], at: u64, step: u64, n: u64, r: u64, mut win: 
         win[to] = come
     }
 }
-priv fn contact_block(height: [f32], w: u64, h: u64, r: Rect, rm: u64, rb: u64) -> Vec<f32> {
+priv fn contact_block(height: [f32], w: u64, h: u64, r: Rect, rm: u64, rb: u64, mut band: [f32]) {
     let hl = rm + rb
     let x0 = r.x0.saturating_sub(hl)
     let y0 = r.y0.saturating_sub(hl)
@@ -183,20 +179,17 @@ priv fn contact_block(height: [f32], w: u64, h: u64, r: Rect, rm: u64, rb: u64) 
             acc += med[row + umin(x + rb + 1, ww - 1)] - med[row + x.saturating_sub(rb)]
         }
     }
-    let rw = r.w()
-    let out: Vec<f32> = Vec.filled(rw * r.h(), 0.0)
     for x in r.x0 - x0..r.x1 - x0 {
         let acc: f32 = 0.0
         for k in 0..2 * rb + 1 { acc += tmp[umin(k.saturating_sub(rb), wh - 1) * ww + x] }
         for y in 0..wh {
             let at = y + y0
             if at >= r.y0 && at < r.y1 {
-                out[(at - r.y0) * rw + x + x0 - r.x0] = fclamp(0.5 + (height[at * w + x0 + x] - acc / n) / (2.0 * TOOTH_UM), -0.2, 1.3)
+                band[(at - r.y0) * w + x + x0] = fclamp(0.5 + (height[at * w + x0 + x] - acc / n) / (2.0 * TOOTH_UM), -0.2, 1.3)
             }
             acc += tmp[umin(y + rb + 1, wh - 1) * ww + x] - tmp[y.saturating_sub(rb) * ww + x]
         }
     }
-    out
 }
 
 test "contact blocks filled on demand stay current when a neighbour changes" {
