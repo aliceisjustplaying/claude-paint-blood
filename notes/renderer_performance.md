@@ -1,127 +1,98 @@
-# Measuring the Blood renderer
+# Blood renderer results
 
-The question is how long a painter waits and how much memory a worker needs
-through a whole painting. Use real, stroke-heavy logs at their recorded size.
-The logs and their images stay outside the repository.
+Empty buffers for wet paint accounted for a large part of peak memory.
+Even after the layers at a pixel had mixed, that pixel could still own
+room for a stack of films. Sampling every 251st wet pixel at the end of
+chunk 9 of the 10,958-stroke painting suggested about 2,100 MiB of
+reserved storage for just 11 MiB of live films.
 
-## Protocol
+A brush can reuse its buffers across bristle contacts. When the stroke
+settles, the existing loop over the changed rectangle frees the empty
+buffers. Live layers, pigment precision, sampling order and checkpoint
+formats stay the same. A later stroke may have to allocate again.
 
-Build each revision with the same Blood compiler and `scripts/build.sh`.
-Use a fresh process and empty session and cache directories for each gallery
-run. The test workers have four vCPUs and 16 GiB on Linux. Only one render
-runs per worker at a time. Keep all recorded strokes and all chunks. For a
-log that records its own size, the gallery command is
+## Combined results
+
+Peak resident memory fell on all four runs. The 10,958-stroke gallery
+replay and the live worker took longer. Every final PNG and all six saved
+worker views matched the corresponding baseline, byte for byte.
+
+| Original size | Strokes | Mode | Elapsed | Peak GiB |
+|---|---:|---|---:|---:|
+| 2400 × 1765 | 3,372 | Gallery | 8m 59s → 8m 44s (−2.7%) | 4.52 → 2.80 (−38.1%) |
+| 2400 × 2308 | 10,958 | Gallery | 30m 02s → 31m 36s (+5.2%) | 6.32 → 3.92 (−38.0%) |
+| 1920 × 2400 | 22,483 | Gallery | 12m 04s → 11m 11s (−7.3%) | 3.76 → 3.25 (−13.6%) |
+| 1920 × 2400 | 22,483 | Live | 15m 23s → 16m 30s (+7.3%) | 4.10 → 3.41 (−16.8%) |
+
+The baseline is `d52af5a`, including the worker memory guards. The combined
+build is `c24c9f7`. The later merge of `fcbd84a` changes file error text.
+The release checks on `b6932ed` include that merge and single-thread
+coverage for a scheduling test. CPU time rose by 0.1%, 5.5%, 2.1% and 7.3%
+in table order. These results support a memory improvement. They do not
+establish a reliable speedup.
+
+The gallery clock includes startup, every logged chunk and writing the
+lit PNG. Live time sums the 65 paint requests, including preparing rollback.
+Live peak includes saving, a rejected brush request, a corrective edit,
+rest, reopening the session and resuming it. The six saved views must agree
+throughout. Live and gallery lighting differ.
+
+Each comparison used the same 4-vCPU, 16 GiB Linux VM for both builds, one
+render at a time. The 10,958-stroke control ran earlier on its VM. The
+other pairs ran consecutively. Each build ran once per row. Wall time is
+sensitive to host load. In earlier screening the same executable took 745
+and 907 seconds on one machine with identical input.
+
+## What helped and what did not
+
+- Keeping buffers for one more stroke used 4,346 MiB and took 2,059 s
+  on the 10,958-stroke painting. Immediate release alone used 3,952 MiB
+  and took 1,842 s. Growing stacks one layer at a time raised peak memory
+  on both paintings tested.
+- A single destination call in `plough_straight_slices` reduced the
+  disassembled routine from 2,519 to 1,211 instructions. In isolation it
+  took 1,650 s on the 10,958-stroke replay, versus 1,802 s on the original.
+  It made little difference on 3,372 strokes. The combined results above
+  include the cost of releasing buffers.
+- In the live profile, a development build spent 186 CPU seconds rebuilding
+  brush contact versus 23 in the original. Drying now invalidates blocks
+  only where a height change reaches the filter. A brush refreshes just
+  the blocks in its footprint and paints from the same sampled path.
+- The original live worker wrote 71.78 GiB of rollback data. Preparing
+  it took 131 of 1,235 s in a separate profile. Retaining rollback lets
+  a painter keep working after a refused edit.
+- The stored pigment plane can use pages for isolated marks. Full passes
+  still need contiguous pixels. Forms and their shadows use the area their
+  solids can cover. Layers sharing a mask share its depth data.
+- Doubling the space between bristle contacts failed 71 more cases. Moving
+  the start of a rolling filter sum changed a knife mark by up to 145
+  channel levels out of 255. Both changes were dropped. A compact film
+  representation also lost paint across a worker handoff.
+
+## Reproducing the checks
+
+Use Blood 0.0.22 and `scripts/build.sh` for both revisions. The private
+paintings and output images stay outside the repository. Use a fresh
+directory for each replay and a log that specifies the original size.
 
 ```sh
+run=$(mktemp -d)
 BLOOD_THREADS=4 EASEL_ROOT="$run" XDG_CACHE_HOME="$run" \
   "$bin" run "$log" --gallery --out "$run/gallery.png"
 ```
 
-Record elapsed seconds, user plus system CPU seconds and process peak
-resident memory (MiB). Compare the input, executable, PNG and standard
-output hashes. Alternate run order on the same machine and report paired
-results for the finalists. Keep profile builds and compiler training runs
-out of those results. A single run can screen an idea. Even an unchanged
-executable took 745 and 907 seconds on successive batches on one host.
+Record elapsed and CPU seconds, process high-water RSS and hashes of the
+input, executable, PNG and standard output. Alternate order when repeating
+trials. Keep training and instrumented builds out of the results.
 
-For a live session, send each logged chunk to one worker. Sum the time of
-the paint requests, including preparing rollback. Separately measure the
-peak across the entire session, including saving, rejected work, recovery
-and restart. Check that the worker can reject an excessive brush, discard
-the failed chunk's Lua assignments, accept a valid edit, rest, reopen and
-resume. Compare the saved views through each step. Live and gallery views
-use different lighting.
+Run `blood test --all-reaching` and `tools/verify --easel "$bin"`.
+The same 240 of 241 verifier cases passed on the starting branch, main and
+the candidate. Breakwater reports 60% tacky in Blood and the Rust text
+fixture expects 61%. Blood wrote identical PNG, checkpoint and text bytes
+before and after. No expectation was changed.
 
-## Early experiments
-
-The starting point is `d52af5a`, including the worker memory guards.
-Isolated variations use `fe35ff6` as a common development snapshot.
-Results below are single runs of each variant. Several are deliberately
-rejected experiments. They do not measure the current branch head.
-
-| Painting | Experiment | Time in seconds | Peak MiB |
-|---|---|---:|---:|
-| 3,372 strokes, 61 chunks, 2400 × 1765 | Starting point | 792 | 4,616 |
-| | Development snapshot | 745 | 4,351 |
-| | Grow film buffers one slot at a time | 837 | 4,602 |
-| | Free empty film buffers after every stroke | 891 | 2,787 |
-| 10,958 strokes, 58 chunks, 2400 × 2308 | Starting point | 1,802 | 6,471 |
-| | Development snapshot | 1,960 | 6,542 |
-| | Grow film buffers one slot at a time | 1,936 | 7,045 |
-| | Free empty film buffers after every stroke | 1,842 | 3,952 |
-| 22,483 strokes, 65 chunks, 1920 × 2400, live | Starting point | 1,242 | 4,219 |
-| | Development snapshot | 1,511 | 3,987 |
-| | Free empty film buffers after every stroke | 1,495 | 3,481 |
-| | Return idle heap pages at the wet paint sweep | 1,420 | 3,658 |
-
-The final PNGs matched the starting point in each group. An instrumented
-replay sampled every 251st wet pixel at chunk boundaries. At chunk 9 of
-the 10,958-stroke painting, the sample implies about 2,100 MiB of reserved
-film storage with only 11 MiB of live films. Empty buffers are expensive.
-Freeing them at every stroke also forces later strokes to allocate again.
-Growing one slot at a time increased peak usage on both gallery paintings.
-
-The starting worker wrote 71.78 GiB of rollback snapshots across 65 chunks
-in a separate profile. Preparing them took 131 of 1,235 seconds. A change to
-snapshot writing alone cannot deliver a large overall speedup.
-
-## Where the development build slowed down
-
-On the 22,483-stroke session, a worker profile estimated 23 CPU seconds
-rebuilding brush contact in the starting build and 186 in the development
-snapshot. The latter also incurred 117 million minor page faults, up from
-60 million. A minor fault can occur when the worker touches a freshly
-allocated page. It does not imply a disk read. Time spent preparing
-rollback was nearly unchanged.
-
-One source of extra work was a large drying rectangle. It can span old
-strokes and still contain very few pixels where paint actually rises.
-Commit `8332d78` checks those pixels before marking a contact block stale.
-It includes the border that can affect the filter and keeps pending
-changes from earlier marks.
-
-The following probes use the isolated change on `fe35ff6`. Each group
-compared the same 65 chunks on one VM. All final pictures matched, as did
-the intermediate worker saves after recovery and restart.
-
-| Workload | Build | Wall seconds | CPU seconds | Peak MiB |
-|---|---|---:|---:|---:|
-| Gallery | Starting point | 735 | 1,132 | 3,862 |
-| Gallery | Development snapshot | 699 | 1,269 | 3,611 |
-| Gallery | Precise contact update | 663 | 1,129 | 3,717 |
-| Live | Starting point | 903 | 1,612 | 4,233 |
-| Live | Development snapshot | 1,016 | 1,927 | 3,941 |
-| Live | Precise contact update | 981 | 1,785 | 3,889 |
-
-The live change recovered only part of the slowdown. Further trials
-separate worker allocation policy, repeated drying work and the brush
-loops themselves.
-
-## Ideas set aside
-
-- Keeping empty stacks for one more stroke took 2,059 seconds and
-  4,346 MiB for the 10,958-stroke gallery replay. Immediate release
-  took 1,842 seconds and 3,952 MiB on the same machine.
-- Combining four destination calls reduced the disassembled size of
-  `plough_straight_slices` from 2,519 to 1,211 instructions. The
-  3,372-stroke painting changed from 907 to 894 seconds in one run group
-  and from 508 to 512 in another. The code size reduction alone gives
-  no clear evidence of a speedup.
-- Keeping the bottom layer of a new pair outside its film vector made
-  some public film operations lose paint. A targeted test also caught
-  this when the pair was handed to a worker. That representation is
-  excluded.
-- Doubling the spacing between bristle contacts failed 71 additional
-  verification cases. It did not qualify for a timed run.
-
-## Correctness checks
-
-Run the Blood tests and `tools/verify`. Preserve the original report when
-comparing. In this series the Breakwater study prints 60% tacky where the
-fixture expects 61%. Its image matches. Small fixtures are useful for
-correctness only.
-
-Extra checks cover serial and parallel drying, rag contact with paged
-paint, clear medium after a reload, rays entering a cropped shadow,
-invalid brush coordinates inside Lua `pcall`, and memory checks when no
-hand time is due. A final image by itself cannot catch all of these.
+The 120 paired replays on engines 9 and 10 matched main on image bytes,
+text and timing-independent state digests. Eleven cases exercised native
+canvas saves and shared checkpoints with both readers and writers. All
+176 opens across the two baseline comparisons passed. Live studio
+checkpoints still require their matching build.
