@@ -1033,14 +1033,16 @@ pub fn Wet.release_dried(mut w: Wet, room: u64) {
 fn Wet.mark_slots(w: Wet, r: Rect) -> u64 {
     w.lat.len() + 1 + (r.w() + 2 * PIGMENT_PAGE) * r.h()
 }
-/// After the first mark the contact texture and page table already exist.
-/// Count a possible doubling of the pigment vector and the stroke window.
+/// Count a possible doubling of the paged arrays and the stroke window.
+/// On a bare canvas also reserve room for contact, drying and the page
+/// table, and for a full stack on every pixel under the first stroke.
 pub fn Wet.mark_bytes(w: Wet, r: Rect) -> u64 {
     let full = w.plane_bytes()
     let slots = w.mark_slots(r)
-    if w.pages.is_empty() || slots > w.vol.len() / 8 { return full }
+    if slots > w.vol.len() / 8 { return full }
     let grow = if slots > w.lat.cap() { 2 * slots * std.mem.size_of<Latent>() } else { 0 }
     grow += 2 * slots * w.extra_stride()
+    if w.pages.is_empty() { grow += 64 * w.vol.len() + slots * MAX_FILMS * std.mem.size_of<Layer>() }
     grow + 2 * r.w() * r.h() * (std.mem.size_of<Latent>() + 96)
 }
 /// Reserve complete pages under a stroke, including space for paint it can push aside.

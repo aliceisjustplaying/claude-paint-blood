@@ -47,7 +47,7 @@ fn Studio.start_verb(mut s: Studio, kind: Verb, samples: u64, bounds: paint.Fram
         s.check_mark_limit()?
         if !s.dry && s.has_canvas && s.canvas.wet.needs_plane() {
             let bytes = s.canvas.wet.plane_bytes()
-            if !s.canvas.wet.lat.is_empty() && s.room() < bytes + samples {
+            if s.room() < bytes + samples {
                 let f = s.canvas.f
                 if bounds(f) is .Some(r) && f.clip(r) is .Some(b) { bytes = s.canvas.wet.mark_bytes(b) }
             }
