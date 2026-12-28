@@ -968,7 +968,9 @@ each campaign, and compare before and after.
   strokes and assignments in that chunk are undone too, even inside `pcall`.
   Try a smaller area or fewer marks. Keep large masks, forms and views `local`
   when later chunks do not need them. You can also set an unused global to
-  `nil` in a separate chunk before trying again.
+  `nil` in a separate chunk before trying again. For a long path, check for a
+  point far outside the canvas. For dense hatching or wipes, increase the
+  spacing or rag width, or work on a smaller mask.
 - **Output.** The chunk has 1 MiB for `print` and painting feedback together.
   Print a few examples or a count instead of dumping an entire table.
 

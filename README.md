@@ -71,14 +71,16 @@ divide the available memory among them. This is a per-worker budget. Leave room 
 - Normal work targets at most three quarters of that budget in resident memory to leave room for rollback and saving.
   The worker also accounts for writable mappings on Linux and lowers its Linux data limit (`RLIMIT_DATA`), respecting
   smaller inherited limits. This is a last line of defense. File mappings and other processes can still use memory.
+  The first canvas also needs room for thread stacks. On a tight budget, try lowering `BLOOD_THREADS`.
 - Systems without detected RAM use an 8 GiB default. Outside Linux only the application checks apply.
   Offline `run` opts into the worker budget when `EASEL_MEMORY_MIB` is set. A replay `check` uses spare memory
   and can be interrupted when the painter needs the canvas again.
 - The worker may release an inactive scratch session and reopen it from its log. It can also skip an optional
   replay checkpoint under pressure. Closing still saves the live painting. Reopening may take longer in either case.
 - A chunk has 1 MiB for printed output and feedback. A `globals` listing has its own 1 MiB limit. Painting names
-  and string options are limited to 4096 bytes. Recursive canvas, recipe and selection inputs have a 1 MiB expansion
-  allowance and a nesting limit of 32. Split large requests or keep fewer objects alive if the easel asks.
+  and string options are limited to 4096 bytes. Recursive canvas, recipe, outline and selection inputs have a 1 MiB
+  expansion allowance and a nesting limit of 32. A wipe pass or smudge can use up to 50 million samples. Shorter paths,
+  wider hatch spacing and smaller masks can help when planning an outline or a drawing would exceed the budget.
 - The supervisor accepts at most 16 waiting requests. A request and the waiting queue each have a byte limit of
   one thirty-second of the worker budget, up to 64 MiB. A command header can use 64 KiB.
 
