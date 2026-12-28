@@ -58,77 +58,8 @@ priv fn Acc.gather_flat(mut a: Acc, lat: FlatLat, hd: Props, cure: f32, cover: f
 @inline(never)
 @overflow(wrap)
 priv fn gather_cells(mut cells: [Acc], idxs: [u64; 4], moved: [f32; 4], n: u64, oc: LatColor, om: u64, op: Shares, hp: Props, cure: f32, src_cover: f32, src_solv: f32) {
-    let clen = cells.len()
-    if n == 0 || n > 4 || clen == 0 { return }
-    let packed = oc.more.len() == 0 && om != 0
-    let om_n = om.popcount()
-    let v4: [simd<f32, 4>; 4] = [f4(0.0); 4]
-    let first: [bool; 4] = [false; 4]
-    let all_same = packed
-    let all_first = packed
     for q in 0..n {
-        let c = idxs[q]
-        if c >= clen { return }
-        let v = moved[q]
-        let kv = f4(v)
-        v4[q] = kv
-        let is_f = cells[c].vol == 0.0
-        first[q] = is_f
-        if is_f {
-            all_same = false
-            cells[c].vol = v
-            cells[c].hide = Props { a: hp.a * kv, b: hp.b * kv, c: hp.c * v }
-            cells[c].cure = cure * v
-            cells[c].cover = src_cover * v
-            cells[c].solv = src_solv * v
-            cells[c].lat.parts.set_scaled(op, v)
-            if all_first && (cells[c].lat.color.more.len() > 0 || cells[c].lat.mask == FILMS_OPEN || cells[c].lat.mask.popcount() > om_n) {
-                all_first = false
-            }
-        } else {
-            all_first = false
-            cells[c].vol += v
-            cells[c].hide.gather(hp, v)
-            cells[c].cure += cure * v
-            cells[c].cover += src_cover * v
-            cells[c].solv += src_solv * v
-            cells[c].lat.parts.add(op, v)
-            if all_same && (cells[c].lat.mask != om || cells[c].lat.color.more.len() > 0) {
-                all_same = false
-            }
-        }
-    }
-    let last = clen - 1
-    if all_same {
-        for sq in 0..4 {
-            if 4 * sq >= om_n { break }
-            let src = std.simd.f32x4.load_slice(oc.f, 4 * sq)
-            for q in 0..n {
-                let c = umin(idxs[q], last)
-                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(cells[c].lat.color.f, 4 * sq) + src * v4[q], mut cells[c].lat.color.f, 4 * sq)
-            }
-        }
-        return
-    }
-    if all_first {
-        for q in 0..n { cells[umin(idxs[q], last)].lat.mask = om }
-        for sq in 0..4 {
-            if 4 * sq >= om_n { break }
-            let src = std.simd.f32x4.load_slice(oc.f, 4 * sq)
-            for q in 0..n {
-                let c = umin(idxs[q], last)
-                std.simd.f32x4.store_slice(src * v4[q], mut cells[c].lat.color.f, 4 * sq)
-            }
-        }
-        return
-    }
-    for q in 0..n {
-        let c = umin(idxs[q], last)
-        if first[q] {
-            lat_color_set_scaled(mut cells[c].lat.color, mut cells[c].lat.mask, oc, om, moved[q])
-        } else {
-            lat_color_add_scaled(mut cells[c].lat.color, mut cells[c].lat.mask, oc, om, moved[q])
-        }
+        cells[idxs[q]].gather_raw(oc, om, op, hp, cure, src_cover, src_solv, moved[q])
     }
 }
 @inline(never)
