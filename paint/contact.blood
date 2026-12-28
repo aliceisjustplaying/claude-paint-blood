@@ -95,8 +95,29 @@ priv fn contact_lines(src: [f32], n: u64, lines: u64, step: u64, apart: u64, r: 
     for i in 0..lines { for k in 0..n { all[i * apart + k * step] = done[i][k] } }
     all
 }
+/// A large drying box can contain very little new paint. Only
+/// invalidate a block if paint rose in its footprint or its border.
+priv fn raised_in(add: [f32], area: Rect, block: Rect) -> bool {
+    let .Some(hit) = area.meet(block) else { return false }
+    let row = area.w()
+    for y in hit.y0..hit.y1 {
+        let start = (y - area.y0) * row + hit.x0 - area.x0
+        let end = start + hit.w()
+        let i = start
+        while i + 8 <= end {
+            if (std.simd.f32x8.load_slice(add, i) > std.simd.f32x8.splat(0.0)).bitmask() != 0 { return true }
+            i += 8
+        }
+        while i < end {
+            if add[i] > 0.0 { return true }
+            i += 1
+        }
+    }
+    false
+}
+
 /// A surface edit can affect contact just outside the changed area.
-fn Canvas.raised(mut c: Canvas, rect: Rect) {
+fn Canvas.raised(mut c: Canvas, rect: Rect, add: [f32]) {
     let previous = c.surf_gen
     c.surf_gen += 1
     if c.contact.whole || c.contact.gen != .Some(previous) { return }
@@ -106,7 +127,10 @@ fn Canvas.raised(mut c: Canvas, rect: Rect) {
     let h = div_ceil(c.contact.h, b)
     for y in rect.y0.saturating_sub(halo) / b..umin(div_ceil(rect.y1 + halo, b), h) {
         for x in rect.x0.saturating_sub(halo) / b..umin(div_ceil(rect.x1 + halo, b), w) {
-            c.contact.stale[y * w + x] = true
+            let i = y * w + x
+            if c.contact.stale[i] { continue }
+            let tile = Rect.of((x * b).saturating_sub(halo), (y * b).saturating_sub(halo), (x + 1) * b + halo, (y + 1) * b + halo)
+            c.contact.stale[i] = raised_in(add, rect, tile)
         }
     }
     c.contact.complete = false
@@ -214,9 +238,20 @@ test "bounded surface edits invalidate contact across block boundaries" {
     provide { std.tasks.PoolTasks } {
         let c = Canvas.new(192, 1.0, [0.5; 3], .None, Switches {})
         c.contact.refresh(c.height, c.surf_gen, 192, 192, 0.5)
-        for y in 54..75 { for x in 64..72 { c.height[y * 192 + x] = 50.0 } }
-        c.raised(Rect.of(64, 54, 72, 75))
+        let add: Vec<f32> = Vec.filled(192 * 192, 0.0)
+        for y in 54..75 { for x in 64..72 {
+            c.height[y * 192 + x] = 50.0
+            add[y * 192 + x] = 50.0
+        } }
+        c.raised(Rect.of(0, 0, 192, 192), add)
         assert c.contact.stale[0] && c.contact.stale[4] && !c.contact.stale[8]
+        // A second, offset rectangle must keep stale neighbours from
+        // the first edit and find a change in the final partial vector.
+        let small: Vec<f32> = Vec.filled(13 * 3, 0.0)
+        small[38] = 20.0
+        c.height[181 * 192 + 186] = 20.0
+        c.raised(Rect.of(174, 179, 187, 182), small)
+        assert c.contact.stale[0] && c.contact.stale[8] && !c.contact.stale[2]
         c.contact.refresh(c.height, c.surf_gen, 192, 192, 0.5)
         let full = ContactCache.new()
         full.refresh(c.height, c.surf_gen, 192, 192, 0.5)
