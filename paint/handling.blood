@@ -625,7 +625,7 @@ priv fn pipe_claim(sched: Mutex<PipeSched>, wid: u64, me: WorkTiles, deadline: D
                 if !pipe_ready(st.tiles, k, r_opt) { continue }
                 let t = st.tiles[k].t
                 let planned = me.plans[me.tiles[t][s]].id
-                let id = planned ?? (st.tiles[k].first + st.tiles[k].stroke_n)
+                let id = planned ?? st.tiles[k].first.wrapping_add(st.tiles[k].stroke_n)
                 if planned.is_none() { st.tiles[k].stroke_n += 1 }
                 st.tiles[k].busy = true
                 st.tiles[k].active = r_opt
@@ -752,7 +752,9 @@ priv fn work_tiles_pipelined(
                         changed = if raw is .Some(ch) { ch.meet(r) } else { .None }
                         if may_open { mine[0].settle_outside(changed, job.rem) }
                         pipe_check_in(canvas, mut mine[0], may_open, job.prev_open, job.rem)
-                        mine[0].dirty = bounds_union(mine[0].dirty, changed)
+                        // Only the borrowed window can hold open films. Drying
+                        // uses the same full stroke bounds as serial painting.
+                        mine[0].dirty = bounds_union(mine[0].dirty, raw)
                     } else {
                         mine[0].w = 0
                         mine[0].h = 0
@@ -1340,4 +1342,35 @@ priv fn work_tile_order(order: Order, tw: u64, th: u64, tile_x: f32, tile_y: f32
     let out: Vec<u64> = Vec.with_capacity(turns.len())
     for q in turns { out.push(q.t) }
     out
+}
+
+priv fn pipelined_stroke_test(bytes: u64, old: u32) -> Canvas needs { std.tasks.Tasks } fails { PaintError } {
+    let c = Canvas.new(128, 1.0, [0.8; 3], .None, Switches {})
+    c.set_linen(Linen.fine(7))
+    c.wet.current = old
+    let tool = Tool { bristles: 4, push: 0.0, ..Tool.filbert(12.0) }
+    let hd = Handling { plan_bytes: bytes, shake: 0.0, jitter: [0.0; 2], ramps: [0.0; 2], ..Handling.new(tool) }
+    let rng = Rng.new(19)
+    let plans: Vec<WorkPlan> = []
+    for at in [pt(100.0, 420.0), pt(300.0, 580.0), pt(550.0, 420.0), pt(750.0, 580.0)] {
+        let path: Vec<Pt> = [pt(at.x - 25.0, at.y), pt(at.x + 25.0, at.y)]
+        plans.push(work_finish(c.f, c.on, hd, tool, at, move path, mut rng)?)
+    }
+    let run = WorkRun { tool, gap: 200.0, ramps: hd.ramps, seed: 3, slice: .None }
+    let piles = Piles.new()
+    let dip = NoDip {}
+    c.work_run(move plans, run, hd, .Open, mut rng, mut piles, mut dip) { _ => {} }?
+    c
+}
+test "stroke-pipelined work preserves drying bounds and handles wrapping stroke numbers" {
+    provide { std.tasks.PoolTasks } {
+        for old in [0u32, 0xffff_fffe] {
+            let a = pipelined_stroke_test(60_000, old)?
+            let b = pipelined_stroke_test(400_000, old)?
+            assert a.wet_total() > 0.0 && keep.bytes(a.wet) == keep.bytes(b.wet)
+            a.wait(18.0)?
+            b.wait(18.0)?
+            assert keep.bytes(a.wet) == keep.bytes(b.wet)
+        }
+    }
 }
