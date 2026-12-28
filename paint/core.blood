@@ -254,6 +254,7 @@ priv fn path_cr(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
     let t3 = t * t * t
     0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (3.0 * b - a - 3.0 * c + d) * t3)
 }
+fn dense_steps(a: Pt, b: Pt) -> u64 { umax((dist(a, b) / 2.0).ceil().to_u64(), 1) }
 /// Catmull-Rom resampling to points about 2 px apart.
 pub fn densify(p: [Pt]) -> Vec<Pt> {
     let n = p.len()
@@ -263,7 +264,7 @@ pub fn densify(p: [Pt]) -> Vec<Pt> {
         let p1 = p[i]
         let p2 = p[i + 1]
         let p3 = p[umin(i + 2, n - 1)]
-        let k = umax((dist(p1, p2) / 2.0).ceil().to_u64(), 1)
+        let k = dense_steps(p1, p2)
         for j in 0..k {
             let t = j.to_f32() / k.to_f32()
             out.push(pt(path_cr(p0.x, p1.x, p2.x, p3.x, t), path_cr(p0.y, p1.y, p2.y, p3.y, t)))

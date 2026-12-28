@@ -423,6 +423,24 @@ test "extreme outline samples and Lua point copies respect their budgets" {
     }
 }
 
+test "a long brush path refuses before resampling and restores the previous mark" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("brush-path")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; b=brush('round',8); b:load(pile{{'yellow ochre',1}},1); b:touch(500,500); fill=b:fullness()")?
+        let before = keep.bytes(q.s.canvas)
+        let log = q.program("test")
+        for src in ["b:stroke({{1,1},{1e12,1}})", "b:rule({0,0},{1e25,1})"] {
+            let why = refusal(mut q, "marker=1; b:touch(250,300); pcall(function() $src end)")
+            assert why.contains("brush stroke needs too much memory") && q.program("test") == log
+            assert keep.bytes(q.s.canvas) == before && !q.stale
+        }
+        let _ = q.run("assert(marker==7 and fill==b:fullness()); b:stroke({{310,320},{400,450}})")?
+        assert keep.bytes(q.s.canvas) != before
+    }
+}
+
 test "pencil paths refuse impossible sampling inside pcall before changing the drawing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let t = std.test.TempDir.with_prefix("pencil-budget")?

@@ -76,7 +76,7 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
                 clip = s.clip_mask(field(l, o, "clip"))?
             }
             let tool = s.p.tools.brushes.at[i].v.tool
-            s.start_verb(.Marks) { f => f.touch_bounds(tool, t) }?
+            s.start_verb(.Marks, 0) { f => f.touch_bounds(tool, t) }?
             s.edit()?
             s.canvas.press(mut s.p.tools.brushes.at[i].v, t, clip_through(clip))?
             s.verb_end(.Marks)?
@@ -139,8 +139,7 @@ pub fn Studio.clip_mask(s: Studio, v: lua.Value) -> Option<paint.Mask> fails { l
 pub fn clip_through(m: Option<paint.Mask>) -> paint.Clip { if m is .Some(q) { .Mask(q.data) } else { .Open } }
 fn Studio.drag_brush(mut s: Studio, i: u64, g: paint.Gesture, clip: Option<paint.Mask>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     let tool = s.p.tools.brushes.at[i].v.tool
-    s.start_verb(.Marks) { f => f.stroke_bounds(tool, g) }?
-    s.edit()?
+    s.begin_stroke(tool, g)?
     s.canvas.drag(mut s.p.tools.brushes.at[i].v, g, clip_through(clip))?
     s.verb_end(.Marks)?
 }

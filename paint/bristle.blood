@@ -366,6 +366,21 @@ pub fn stroke_footprint(tool: Tool, pts: [Pt], shake: f32, scale: f32, w: u64, h
     if pts.len() == 0 { return .Some(.None) }
     path_footprint(tool, stroke_path(pts, scale), shake, scale, w, h)
 }
+/// Two distant control points can imply billions of pixels. Budget the
+/// scaled controls, resampled curve (including growth) and arc lengths
+/// before either the stroke bounds or the brush builds that curve.
+pub fn Gesture.sample_bytes(g: Gesture, scale: f32, bytes: u64) -> u64 fails { PaintError } {
+    let b = SampleBudget { left: bytes, message: "this brush stroke needs too much memory to sample. Try a shorter path." }
+    b.take(g.pts.len(), std.mem.size_of<Pt>())?
+    let stride = 3 * std.mem.size_of<Pt>() + std.mem.size_of<f32>()
+    b.take(if g.pts.len() == 1 { 2 } else { 1 }, stride)?
+    for i in 1..g.pts.len() {
+        let a = g.pts[i - 1]
+        let z = g.pts[i]
+        b.take(dense_steps(pt(a.x * scale, a.y * scale), pt(z.x * scale, z.y * scale)), stride)?
+    }
+    bytes - b.left
+}
 /// The path in pixels, resampled.
 pub fn stroke_path(pts: [Pt], s: f32) -> Vec<Pt> {
     let px: Vec<Pt> = Vec.with_capacity(pts.len())
