@@ -492,28 +492,21 @@ pub fn Form.light(mut fo: Form, l: Light) needs { std.tasks.Tasks } {
 
 /// Lights the form, with `cast` saying how far each place is in shadow, 0 to 1.
 pub fn Form.light_given(mut fo: Form, l: Light, cast: (f32, f32, Sample) -> f32 from {}) needs { std.tasks.Tasks } {
-    fo.lit = .None
-    let data = form_cast_all(fo, cast)
-    fo.cast = move data
+    let a = fo.area
+    let px = fo.px.view_of()
+    std.slice.chunks_mut_each(mut fo.cast, a.w) { j, row => form_cast_row(mut row, px, a, j, cast) }
     fo.lit = .Some(l)
 }
-priv fn form_cast_all(fo: Form, cast: (f32, f32, Sample) -> f32 from {}) -> Vec<f32> needs { std.tasks.Tasks } {
-    let data: Vec<f32> = Vec.with_capacity(fo.px.len())
-    scope {
-        let bands = Vec.new_linear()
-        for b in 0..div_ceil(fo.area.h, 4) { bands.push_linear(fork { form_cast_band(fo, b * 4 * fo.area.w, cast) }) }
-        bands.drain_with({ move t => data.append_copy(std.tasks.Task.join_ok(move t)) })
+fn form_cast_row(mut row: [f32], px: [FormPx], a: Frame, j: u64, cast: (f32, f32, Sample) -> f32 from {}) {
+    let y = a.uy(j)
+    for i in 0..row.len() {
+        let p = px[j * a.w + i]
+        row[i] = if p.part == 0 { 0.0 } else { fclamp(cast(a.ux(i), y, p.sample(Shade {})), 0.0, 1.0) }
     }
-    data
 }
-priv fn form_cast_band(fo: Form, from: u64, cast: (f32, f32, Sample) -> f32 from {}) -> Vec<f32> {
-    let w = fo.area.w
-    let v: Vec<f32> = Vec.filled(umin(fo.px.len() - from, 4 * w), 0.0)
-    for i in 0..v.len() {
-        let k = from + i
-        if fo.sample_local(k) is .Some(s) { v[i] = fclamp(cast(fo.area.ux(k % w), fo.area.uy(k / w), s), 0.0, 1.0) }
-    }
-    v
+@inline
+priv fn FormPx.sample(p: FormPx, shade: Shade) -> Sample {
+    Sample { part: p.part, facet: p.facet, z: p.z, n: p.n, dist: p.dist, shade }
 }
 
 /// What pixel `i` of the full frame shows.
@@ -526,7 +519,7 @@ pub fn Form.sample_i(fo: Form, i: u64) -> Option<Sample> {
 priv fn Form.sample_local(fo: Form, i: u64) -> Option<Sample> {
     let p = fo.px[i]
     if p.part == 0 { return .None }
-    .Some(Sample { part: p.part, facet: p.facet, z: p.z, n: p.n, dist: p.dist, shade: if fo.lit is .Some(l) { l.shade(p.n, fo.cast[i]) } else { Shade {} } })
+    .Some(p.sample(if fo.lit is .Some(l) { l.shade(p.n, fo.cast[i]) } else { Shade {} }))
 }
 pub fn Form.sample(fo: Form, x: f32, y: f32) -> Option<Sample> {
     if x >= 0.0 && y >= 0.0 && x < fo.f.width() && y < fo.f.height() { fo.sample_i(fo.f.index(x, y)) } else { .None }
@@ -700,5 +693,7 @@ test "cropping a form preserves samples, shadows and full-frame masks" {
             assert full.part(x, y) == cut.part(x, y) && full.shade(x, y) == cut.shade(x, y)
             assert full.dist(x, y, 0.0) == cut.dist(x, y, 0.0)
         }
+        cut.light_given(l, { x, y, s => if s.part == 2 && x > 300.0 && y > 320.0 { 0.75 } else { -1.0 } })
+        assert cut.shade(420.0, 430.0).cast == 0.75 && cut.shade(630.0, 610.0).cast == 0.0
     }
 }
