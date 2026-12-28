@@ -288,6 +288,8 @@ test "small brush marks use pages and save the same pixels as a full plane" {
         assert test_canvas_bytes(c) == test_canvas_bytes(d)
         let packed = keep.bytes(c.wet)
         assert packed == keep.bytes(d.wet)
+        // A task can start or end in the middle of an untouched page.
+        assert keep.shares(c.wet, 7) == keep.shares(d.wet, 7)
         c.wet = keep.from_bytes(move packed)?
         assert c.fits() && c.wet.lat.len() < c.px.len() / 8
         assert c.wet.hide.len() == c.wet.lat.len()

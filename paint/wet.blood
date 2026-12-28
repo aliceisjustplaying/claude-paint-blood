@@ -1068,8 +1068,14 @@ priv fn extend_plane<T: std.Clone>(mut v: Vec<T>, n: u64) {
     if v.len() != n { for _ in 0..PIGMENT_PAGE { v.push(v[0].clone()) } }
 }
 
-priv fn save_plane<T: keep.Keep>(v: [T], pages: [u64], n: u64, mut out: keep.Out) {
-    keep.save_indexed(v, n, { i => property_slot(pages, v.len(), n, i) }, mut out)
+priv fn save_plane<T: keep.Keep>(v: Vec<T>, pages: [u64], n: u64, mut out: keep.Out) {
+    if v.len() == n { v.save(mut out); return }
+    keep.save_indexed(v, n, { i =>
+        if pages.is_empty() { (0, n - i) } else {
+            let at = pigment_slot(pages, i)
+            (at, if at == 0 { PIGMENT_PAGE - i % PIGMENT_PAGE } else { 1 })
+        }
+    }, mut out)
 }
 
 /// Keep the original file layout. Empty space on the canvas is a run of empty pigments
@@ -1079,8 +1085,8 @@ impl keep.Keep for Wet {
     fn twin(w: Wet) -> Wet fails { keep.Bad } { keep.no_twin(w)? }
     fn save(w: Wet, mut out: keep.Out) {
         w.vol.save(mut out)
-        if w.pages.is_empty() { w.lat.save(mut out) }
-        else { keep.save_indexed(w.lat, w.vol.len(), { i => pigment_slot(w.pages, i) }, mut out) }
+        if w.lat.is_empty() { w.lat.save(mut out) }
+        else { save_plane(w.lat, w.pages, w.vol.len(), mut out) }
         save_plane(w.hide, w.pages, w.vol.len(), mut out)
         save_plane(w.stroke, w.pages, w.vol.len(), mut out)
         save_plane(w.touched, w.pages, w.vol.len(), mut out)
