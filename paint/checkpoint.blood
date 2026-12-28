@@ -85,7 +85,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     let f = c.f
     let n = f.w * f.h
     let w: view Wet = c.wet
-    let painted = w.lat.len() == n
+    let painted = !w.lat.is_empty()
     let width = c.on.model.width()
     let layers = false
     let pigments = false
@@ -113,7 +113,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     put_plane<E>(mut b, c.film, put)?
     put_plane<E>(mut b, w.vol, put)?
     put_each<E>(mut b, n, { b, i => {
-        let col: [f32; 52] = if painted { w.lat[i].to_array() } else { [0.0; 52] }
+        let col: [f32; 52] = if painted { w.pigment(i).to_array() } else { [0.0; 52] }
         for k in 0..width { b.push_u32_le(col[k].to_bits()) }
     } }, put)?
     put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.hide[i][0..5]) }, put)?
@@ -140,12 +140,12 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     if c.soak is .Some(s) { put_soak<E>(mut b, s, put)? }
     if c.paper is .Some(p) { put_paper<E>(mut b, p, c.micro, put)? }
     if c.sheet is .Some(s) { put_sheet<E>(mut b, s, put)? }
-    if pigments { put_each<E>(mut b, n, { b, i => put_shares(mut b, w.lat[i].parts) }, put)? }
+    if pigments { put_each<E>(mut b, n, { b, i => put_shares(mut b, w.pigment(i).parts) }, put)? }
     if backing { b.push_u64_le(if layers { 1 } else { 0 }) }
     if layers {
         put_each<E>(mut b, n, { b, i => {
-            b.push_u64_le(w.lat[i].layers.len())
-            for l in w.lat[i].layers {
+            b.push_u64_le(w.pigment(i).layers.len())
+            for l in w.pigment(i).layers {
                 b.push_u32_le(l.share.to_bits())
                 put_f32s(mut b, l.lat.to_array()[0..width])
                 put_f32s(mut b, l.hide)
@@ -279,7 +279,11 @@ pub fn Canvas.fits(c: Canvas) -> bool {
     let n = f.w * f.h
     let w: view Wet = c.wet
     for v in [c.px.len(), c.height.len(), c.film.len(), c.gloss.len(), c.absorb.len(), w.vol.len(), w.hide.len(), w.stroke.len(), w.touched.len(), w.floor.len(), w.cover.len(), w.solv.len(), w.laid.len(), w.laid_id.len()] { if v != n { return false } }
-    for v in [w.lat.len(), w.dry.len(), c.skin.top.len()] { if v != 0 && v != n { return false } }
+    if !w.pages.is_empty() {
+        if w.pages.len() != div_ceil(n, PIGMENT_PAGE) || w.lat.is_empty() { return false }
+        for g in w.pages { if g > 0 && g + PIGMENT_PAGE > w.lat.len() { return false } }
+    } else if !w.lat.is_empty() && w.lat.len() != n { return false }
+    for v in [w.dry.len(), c.skin.top.len()] { if v != 0 && v != n { return false } }
     for row in c.backing { if row.pages.len() != div_ceil(f.w, BACKING_GROUP) { return false } }
     if !(c.backing.is_empty() || c.backing.len() == f.h) || c.micro.len() != (if c.paper.is_some() { n } else { 0 }) { return false }
     if c.drawing is .Some(d) { if d.cells.len() != n || d.guide.len() != f.full_w * f.full_h || (d.guide_floor ?? d.guide).len() != d.guide.len() { return false } }

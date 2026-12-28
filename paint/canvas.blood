@@ -186,10 +186,12 @@ pub fn Canvas.ground_finish(mut c: Canvas, absorbent: f32) {
 
 /// Moves the wet planes out for a stroke. Give them back with `close_surf`.
 pub fn Canvas.open_surf(mut c: Canvas) -> Surf needs { std.tasks.Tasks } {
-    let n = c.f.w * c.f.h
+    c.wet.open_plane()
+    c.take_surf()
+}
+priv fn Canvas.take_surf(mut c: Canvas) -> Surf needs { std.tasks.Tasks } {
     let px_mm = c.px_mm()
     if c.on.early_brush { c.contact.refresh_whole(c.height, c.surf_gen, c.f.w, c.f.h, px_mm) } else { c.contact.refresh(c.height, c.surf_gen, c.f.w, c.f.h, px_mm) }
-    if c.wet.lat.len() != n { c.wet.lat = Vec.from_fn(n) { _ => Latent.empty() } }
     Surf {
         w: c.f.w, h: c.f.h, ox: c.f.x0, oy: c.f.y0, fw: c.f.full_w, fh: c.f.full_h, scale: c.f.scale, frame: c.f.rect(),
         vol: std.mem.take(mut c.wet.vol), lat: std.mem.take(mut c.wet.lat), hide: std.mem.take(mut c.wet.hide),
@@ -230,33 +232,50 @@ pub fn Canvas.next_stroke_ids(mut c: Canvas, n: u32) -> u32 {
     first
 }
 
+/// A short stroke can borrow the same kind of window as a pass worker. The
+/// brush still sees the canvas's original coordinates and contact texture.
+priv fn Canvas.mark(mut c: Canvas, limit: Option<Rect>, apply: (mut Surf, Under, u32, mut Window) -> Option<Rect>) needs { std.tasks.Tasks } {
+    let id = c.next_stroke_ids(1)
+    let win = std.mem.replace(mut c.win, Window.new())
+    let local: Option<Rect> = .None
+    if limit is .Some(r) && c.f.clip(r) is .Some(b) {
+        if c.wet.reserve_mark(c.f.w, b) { local = r.meet(c.f.rect()) }
+    }
+    if local.is_none() { c.wet.open_plane() }
+    let whole = c.take_surf()
+    let sf = Surf.window_of(whole)
+    if local is .Some(r) { sf.checkout_pages(mut whole, r, c.wet.pages) }
+    else { std.mem.swap(mut sf, mut whole) }
+    let changed = apply(mut sf, c.reads(), id, mut win)
+    sf.settle(changed)
+    if local.is_some() { sf.checkin_pages(mut whole, c.wet.pages) }
+    else { std.mem.swap(mut sf, mut whole) }
+    c.win = move win
+    c.close_surf(move whole, changed)
+}
+
+pub fn Frame.stroke_bounds(f: Frame, tool: Tool, g: Gesture) -> Option<Rect> {
+    stroke_footprint(tool, g.pts, g.shake, f.scale, f.full_w, f.full_h) ?? .None
+}
+pub fn Frame.touch_bounds(f: Frame, tool: Tool, t: Touch) -> Option<Rect> {
+    touch_footprint(tool, t, f.scale, f.full_w, f.full_h) ?? .None
+}
 /// Drags a held brush along a gesture.
 pub fn Canvas.drag(mut c: Canvas, mut held: Held, g: Gesture, clip: Clip) needs { std.tasks.Tasks } fails { PaintError } {
     held.tool.validate()?
     g.validate()?
     c.tally.stroke(held.tool, g.pts, c.mm_per_unit)
-    let id = c.next_stroke_ids(1)
-    let sf = c.open_surf()
-    let win = std.mem.replace(mut c.win, Window.new())
-    let changed = drag_on(mut sf, c.reads(), mut held, g, clip, id, mut win)
-    c.win = move win
-    sf.settle(changed)
-    c.close_surf(move sf, changed)
+    let limit: Option<Rect> = if c.wet.needs_plane() { c.f.stroke_bounds(held.tool, g) } else { .None }
+    c.mark(limit) { sf, un, id, win => drag_on(mut sf, un, mut held, g, clip, id, mut win) }
 }
 /// Presses a held brush once.
 pub fn Canvas.press(mut c: Canvas, mut held: Held, t: Touch, clip: Clip) needs { std.tasks.Tasks } fails { PaintError } {
     held.tool.validate()?
     t.validate()?
     c.tally.touch()
-    let id = c.next_stroke_ids(1)
-    let sf = c.open_surf()
-    let win = std.mem.replace(mut c.win, Window.new())
-    let changed = touch_on(mut sf, c.reads(), mut held, t, clip, id, mut win)
-    c.win = move win
-    sf.settle(changed)
-    c.close_surf(move sf, changed)
+    let limit = c.f.touch_bounds(held.tool, t)
+    c.mark(limit) { sf, un, id, win => touch_on(mut sf, un, mut held, t, clip, id, mut win) }
 }
-
 /// Pixel `i`'s colour with its wet paint, before the surface's sheen.
 pub fn Canvas.look_px(c: Canvas, i: u64) -> [f32; 3] {
     let v = c.wet.vol[i]
@@ -264,9 +283,9 @@ pub fn Canvas.look_px(c: Canvas, i: u64) -> [f32; 3] {
     let cover = bead_cover(c.wet.cover[i], v, c.px_mm() * 1000.0)
     if c.on.glaze_film {
         let b = if c.backing.len() > 0 { c.backing[i / c.f.w].get(i % c.f.w) } else { BACKING_NONE }
-        return b.under(c.px[i]).over_wet(c.on.model, c.wet.lat[i], c.wet.hide[i][0], v, cover).color
+        return b.under(c.px[i]).over_wet(c.on.model, c.wet.pigment(i), c.wet.hide[i][0], v, cover).color
     }
-    over_latent(c.on.model, c.wet.lat[i], c.wet.hide[i][0], c.px[i], v, cover, false)
+    over_latent(c.on.model, c.wet.pigment(i), c.wet.hide[i][0], c.px[i], v, cover, false)
 }
 /// Pixel `i` as the eye sees it.
 pub fn Canvas.seen_at(c: Canvas, i: u64) -> [f32; 3] {

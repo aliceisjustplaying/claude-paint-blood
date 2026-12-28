@@ -629,21 +629,32 @@ priv fn surf_fit<T: std.Clone>(mut v: Vec<T>, n: u64, x: T) { while v.len() < n 
 /// Moves rectangle `r` of the canvas out of `whole` into this window. Between tiles a window's
 /// pigments are all empty, so a pixel with none needs no move.
 pub fn Surf.check_out(mut s: Surf, mut whole: Surf, r: Rect) {
+    s.checkout_pages(mut whole, r, [])
+}
+fn Surf.checkout_pages(mut s: Surf, mut whole: Surf, r: Rect, pages: [u64]) {
     s.set_rect(r, whole.dry.len() > 0, whole.absorb.len() > 0)
     for y in 0..s.h {
         let at = y * s.w
         let i = (y + r.y0 - whole.oy) * whole.w + r.x0 - whole.ox
         surf_move_row(mut s, at, whole, i, s.w)
-        for x in 0..s.w { if whole.lat[i + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[i + x]) } }
+        for x in 0..s.w {
+            let slot = pigment_slot(pages, i + x)
+            if whole.lat[slot].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[slot]) }
+        }
     }
 }
 /// Puts it back.
 pub fn Surf.check_in(mut s: Surf, mut whole: Surf) {
+    s.checkin_pages(mut whole, [])
+}
+fn Surf.checkin_pages(mut s: Surf, mut whole: Surf, pages: [u64]) {
     for y in 0..s.h {
         let at = y * s.w
         let i = (y + s.oy - whole.oy) * whole.w + s.ox - whole.ox
         surf_move_row(mut whole, i, s, at, s.w)
-        for x in 0..s.w { if s.lat[at + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[i + x]) } }
+        for x in 0..s.w {
+            if s.lat[at + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[pigment_slot(pages, i + x)]) }
+        }
     }
 }
 /// Makes room for `r`, so that `check_out` allocates nothing while others wait for the canvas.

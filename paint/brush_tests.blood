@@ -260,3 +260,41 @@ test "the stroke pipeline fits two small windows without reserving two whole til
         }
     }
 }
+
+priv fn test_canvas_bytes(c: Canvas) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    c.write_state<PaintError>("") { data => out.push_bytes(data) }
+    out.into_vec()
+}
+
+test "small brush marks use pages and save the same pixels as a full plane" {
+    provide { std.tasks.PoolTasks } {
+        let crop = Crop { x0: 100.0, y0: 150.0, x1: 840.0, y1: 880.0, margin: 0.0 }
+        let c = Canvas.new(321, 1.0, [0.8; 3], .Some(crop), Switches {})
+        let d = c.clone()
+        d.wet.open_plane()
+        let a = test_held(Tool.round_sable(8.0), 2, 0x2040a0, 0.0)
+        let b = a.clone()
+        let t = Touch { at: pt(500.0, 500.0) }
+        c.press(mut a, t, .Open)?
+        d.press(mut b, t, .Open)?
+        assert c.wet_total() > 0.0 && c.wet.lat.len() < c.px.len() / 8
+        let full = c.px.len() * std.mem.size_of<Latent>()
+        assert c.wet.mark_bytes(Rect.of(10, 10, 30, 30)) < full / 4
+        assert c.wet.mark_bytes(c.f.rect()) == full
+        assert test_canvas_bytes(c) == test_canvas_bytes(d)
+        let packed = keep.bytes(c.wet)
+        assert packed == keep.bytes(d.wet)
+        c.wet = keep.from_bytes(move packed)?
+        assert c.fits() && c.wet.lat.len() < c.px.len() / 8
+        let g = Gesture.line(pt(490.0, 480.0), pt(530.0, 510.0))
+        c.drag(mut a, g, .Open)?
+        d.drag(mut b, g, .Open)?
+        c.wait(14.0 * 1440.0)?
+        d.wait(14.0 * 1440.0)?
+        assert c.seen() == d.seen()
+        assert test_canvas_bytes(c) == test_canvas_bytes(d)
+        c.wet.open_plane()
+        assert keep.bytes(c.wet) == keep.bytes(d.wet)
+    }
+}

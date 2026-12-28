@@ -31,12 +31,22 @@ pub enum Verb {
 
 /// A tool a laid sheet is modelled for sets `s.dry` first; other marks refuse while one lies on the picture.
 pub fn Studio.verb_begin(mut s: Studio, kind: Verb) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.start_verb(kind) { _ => .None }?
+}
+/// Only compute a second footprint when a small edit can still fit under
+/// pressure and a whole canvas cannot. Passes always need the full plane.
+fn Studio.start_verb(mut s: Studio, kind: Verb, bounds: paint.Frame -> Option<paint.Rect>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     s.check_deadline()?
     if kind is .Query | .Wait { s.flush(true)? }
     if kind is .Marks | .Pass {
         s.check_mark_limit()?
-        if !s.dry && s.has_canvas && s.canvas.wet.lat.is_empty() {
-            s.require_room(s.canvas.px.len() * std.mem.size_of<paint.Latent>(), "the first layer of wet paint")?
+        if !s.dry && s.has_canvas && s.canvas.wet.needs_plane() {
+            let bytes = s.canvas.px.len() * std.mem.size_of<paint.Latent>()
+            if !s.canvas.wet.lat.is_empty() && s.room() < bytes {
+                let f = s.canvas.f
+                if bounds(f) is .Some(r) && f.clip(r) is .Some(b) { bytes = s.canvas.wet.mark_bytes(b) }
+            }
+            s.require_room(bytes, "the first layer of wet paint")?
         }
         if !s.dry && s.has_canvas && s.canvas.sheet is .Some(_) {
             fail bad("a sheet of paper lies on the picture: only pastel, the finger, a dry brush (b:dust), a puff (blow), a tap (tap), the eraser and fixative are modeled with one down; lift it first (lift_sheet())")
@@ -76,6 +86,11 @@ pub fn Studio.flush(mut s: Studio, force: bool) needs { std.tasks.Tasks, std.sys
     if !s.has_canvas { return }
     s.tidy()
     if !force && s.canvas.hand_owed_secs() / 60.0 < GRAIN_MIN { return }
+    // Flow can leave the original stroke's pages when the clock advances.
+    // Other operations may have used the space since that stroke was made.
+    if s.worker_bytes > 0 && s.canvas.wet.needs_plane() && s.canvas.wet.has_solvent(s.canvas.f.w) {
+        s.require_room(s.canvas.px.len() * std.mem.size_of<paint.Latent>(), "flowing wet paint")?
+    }
     // Nothing owed: reading the clock must not put the canvas aside.
     if s.canvas.tally.secs.to_bits() != s.canvas.tally.clocked.to_bits() {
         s.edit()?

@@ -178,7 +178,8 @@ fn Session.parked_bytes(q: Session) -> u64 {
 fn Session.return_bytes(q: Session) -> u64 {
     if q.replay { return 0 }
     let margin: u64 = 0
-    for v in q.l.live_users() {
+    let live = q.l.live_users()
+    for v in live {
         if v is .User { id, .. } && id >= q.s.since {
             margin = paint.umin(32 * MIB, q.s.worker_bytes / 12)
             break
@@ -189,7 +190,20 @@ fn Session.return_bytes(q: Session) -> u64 {
     if q.other_canvas == 0 { return margin }
     let c = q.s.canvas
     let planes = (c.px.len() * 3 + c.wet.hide.len() * 10 + c.wet.vol.len() + c.height.len() + c.film.len() + c.absorb.len() + c.gloss.len()) * 4
-    margin + q.other_canvas.saturating_sub(planes + c.wet.lat.len() * std.mem.size_of<paint.Latent>())
+    let need = q.other_canvas.saturating_sub(planes + c.wet.lat.len() * std.mem.size_of<paint.Latent>())
+    // The undo state still owns old forms. A successful edit that drops
+    // them frees their pixels before the parked canvas can return. Credit
+    // only that future switch, never the running chunk or its undo copy.
+    if need > 0 && (!q.s.held.forms.at.is_empty() || !q.s.held.views.at.is_empty()) {
+        let kept = q.s.live_ids(live, 0)
+        for b in q.s.held.forms.at {
+            if !kept.contains(b.id) && b.v is .Own(f) { need = need.saturating_sub(f.px.len() * std.mem.size_of<paint.FormPx>()) }
+        }
+        for v in q.s.held.views.at {
+            if !kept.contains(v.id) { need = need.saturating_sub(v.v.form.px.len() * std.mem.size_of<paint.FormPx>()) }
+        }
+    }
+    margin + need
 }
 pub fn Session.rest(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     if q.resting is .Some(_) || !q.s.has_canvas { return }

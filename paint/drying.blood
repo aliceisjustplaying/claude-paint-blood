@@ -504,10 +504,12 @@ pub fn Canvas.transport_settled(mut c: Canvas, ex: Rect, add: [f32], t: [f32], t
         let volume = volumes[q.to] + q.um
         let weight = q.um / volume
         if timed { c.wet.dry[j].cure += (c.wet.dry[i].cure - c.wet.dry[j].cure) * weight }
-        let source = std.mem.replace(mut c.wet.lat[i], Latent.empty())
-        c.wet.lat[j].blend_color(source, weight)
-        c.wet.lat[j].blend_parts(source, weight)
-        c.wet.lat[i] = move source
+        let a = pigment_slot(c.wet.pages, i)
+        let b = pigment_slot(c.wet.pages, j)
+        let source = std.mem.replace(mut c.wet.lat[a], Latent.empty())
+        c.wet.lat[b].blend_color(source, weight)
+        c.wet.lat[b].blend_parts(source, weight)
+        c.wet.lat[a] = move source
         for h in 0..10 { c.wet.hide[j][h] += (prop[h] - c.wet.hide[j][h]) * weight }
         volumes[q.from] -= q.um
         volumes[q.to] = volume
@@ -543,7 +545,7 @@ pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs 
                 for i in y * w + ex.x0..y * w + ex.x1 {
                     if c.wet.vol[i] < 1e-5 {
                         c.wet.vol[i] = 0.0
-                        if has_lat { c.wet.lat[i] = Latent.empty() }
+                        if has_lat { c.wet.lat[pigment_slot(c.wet.pages, i)] = Latent.empty() }
                     }
                 }
             }
@@ -584,7 +586,7 @@ pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs 
                 if all {
                     c.wet.vol[i] = 0.0
                     c.wet.cover[i] = 1.0
-                    if has_lat { c.wet.lat[i] = Latent.empty() }
+                    if has_lat { c.wet.lat[pigment_slot(c.wet.pages, i)] = Latent.empty() }
                 }
                 continue
             }
@@ -592,7 +594,7 @@ pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs 
             c.film[i] += k.add[j] / COAT_UM
             c.wet.vol[i] = 0.0
             c.wet.cover[i] = 1.0
-            if has_lat { c.wet.lat[i] = Latent.empty() }
+            if has_lat { c.wet.lat[pigment_slot(c.wet.pages, i)] = Latent.empty() }
         }
     }
     c.clear_bare_solvent(ex)
@@ -663,6 +665,7 @@ priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) ne
     let px_um = c.px_mm() * 1000.0
     let model = c.on.model
     let par = ew * ex.h() >= SURFACE_PAR_MIN
+    let pages: [u64] = c.wet.pages
     if c.on.glaze_film {
         if c.backing.len() == 0 { c.backing = Vec.from_fn(c.f.h) { _ => BackingRow.new(w) } }
         let px: [[f32; 3]] = c.px
@@ -677,7 +680,7 @@ priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) ne
                     if add[at] <= 0.0 { continue }
                     let i = (ex.y0 + y) * w + x
                     let ti = add[at] / COAT_UM
-                    let layer = rows[j].get(x).under(px[i]).over_wet(model, lat[i], hide[i][0], ti, bead_cover(cover[at], ti, px_um))
+                    let layer = rows[j].get(x).under(px[i]).over_wet(model, lat[pigment_slot(pages, i)], hide[i][0], ti, bead_cover(cover[at], ti, px_um))
                     rows[j].set(x, layer)
                 }
             }
@@ -696,7 +699,7 @@ priv fn Canvas.bake_colors(mut c: Canvas, ex: Rect, add: [f32], cover: [f32]) ne
             if add[at] <= 0.0 { continue }
             let i = ex.y0 * w + q * step + j
             let ti = add[at] / COAT_UM
-            part[j] = over_latent(model, lat[i], hide[i][0], part[j], ti, bead_cover(cover[at], ti, px_um), false)
+            part[j] = over_latent(model, lat[pigment_slot(pages, i)], hide[i][0], part[j], ti, bead_cover(cover[at], ti, px_um), false)
         }
     }
 }
@@ -737,7 +740,7 @@ pub fn Canvas.dry_ground(mut c: Canvas) needs { std.tasks.Tasks } {
         c.wet.vol[i] = 0.0
         c.wet.cover[i] = 1.0
         c.wet.solv[i] = 0.0
-        if has_lat { c.wet.lat[i] = Latent.empty() }
+        if has_lat { c.wet.lat[pigment_slot(c.wet.pages, i)] = Latent.empty() }
     }
     c.wet.dirty = .None
     c.wet.now += left.to_f64()

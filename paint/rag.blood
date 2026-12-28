@@ -195,8 +195,7 @@ priv fn check_wipe_samples(n: f64) fails { PaintError } {
 
 /// Brings the pigment plane up, which stays empty until paint is laid.
 fn rag_ready(mut c: Canvas) {
-    let n = c.f.w * c.f.h
-    if c.wet.lat.len() != n { c.wet.lat = Vec.from_fn(n) { _ => Latent.empty() } }
+    c.wet.open_plane()
 }
 /// Takes volume and its share of the solvent off a pixel. Returns the solvent, in coats.
 priv fn rag_take(mut w: Wet, i: u64, take: f32) -> f32 {

@@ -362,7 +362,7 @@ pub fn Canvas.spread_banded(mut c: Canvas, mut z: FlowScratch, dt: f32, mut solv
     if solvent.len() == 0 || dt <= 0.0 { return }
     let w = c.f.w
     let h = c.f.h
-    if c.wet.lat.len() != w * h { c.wet.lat = Vec.from_fn(w * h) { _ => Latent.empty() } }
+    c.wet.open_plane()
     let drain = c.on.drain
     let soaks = drain && c.absorb_any
     let timed = c.wet.dry.len() > 0

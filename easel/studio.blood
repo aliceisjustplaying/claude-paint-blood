@@ -299,13 +299,17 @@ pub fn Studio.restore(mut s: Studio, move b: Before) needs { std.tasks.Tasks, st
         s.canvas = CanvasSnapshot.put_back(move snap)?
     }
 }
-/// Forgets what Lua no longer reaches. While a chunk runs, what it could still give back must stay: pass
-/// the serial it began at (`Before.serial`), or 0 between chunks.
-pub fn Studio.sweep(mut s: Studio, live: [lua.Value], since: u32) {
+fn Studio.live_ids(s: Studio, live: [lua.Value], since: u32) -> Set<u32> {
     let ids: Set<u32> = Set.new()
     for v in live { if v is .User { id, .. } { let _ = ids.insert(id) } }
     if s.p.view > 0 { let _ = ids.insert(s.p.view) }
     s.held.reach(mut ids, since)
+    ids
+}
+/// Forgets what Lua no longer reaches. While a chunk runs, what it could still give back must stay: pass
+/// the serial it began at (`Before.serial`), or 0 between chunks.
+pub fn Studio.sweep(mut s: Studio, live: [lua.Value], since: u32) {
+    let ids = s.live_ids(live, since)
     s.p.tools.brushes.sweep(ids, 0)
     s.p.tools.knives.sweep(ids, 0)
     s.p.tools.rags.sweep(ids, 0)

@@ -253,69 +253,80 @@ impl<A: Keep, B: Keep, C: Keep> Keep for (A, B, C) {
 /// Fewer repeats than this aren't worth a count.
 const RUN: u64 = 8
 /// Elements `lo..hi`: how many follow, how often the last of them comes again, and those that follow; and so on.
-fn save_runs<T: Keep>(x: [T], lo: u64, hi: u64, mut out: Out) {
+fn save_runs<T: Keep>(x: [T], lo: u64, hi: u64, slot: u64 -> u64, mut out: Out) {
     let i = lo
     while i < hi {
         let from = i
         let more: u64 = 0
         i += 1
         while i < hi {
-            if !x[i].same(x[i - 1]) { i += 1; continue }
+            if !x[slot(i)].same(x[slot(i - 1)]) { i += 1; continue }
             let r: u64 = 1
-            while i + r < hi && x[i + r].same(x[i - 1]) { r += 1 }
+            while i + r < hi && x[slot(i + r)].same(x[slot(i - 1)]) { r += 1 }
             if r >= RUN { more = r; break }
             i += r
         }
         out.b8(i - from)
         out.b8(more)
-        for k in from..i { x[k].save(mut out) }
+        for k in from..i { x[slot(k)].save(mut out) }
         i += more
     }
 }
-fn load_runs<T: Keep>(mut x: Vec<T>, end: u64, mut r: In) fails { Bad } {
-    while x.len() < end {
-        let n = r.b8()?
-        let more = r.b8()?
-        if n == 0 || n > end - x.len() || more > end - x.len() - n { fail Bad { at: 0 } }
-        for _i in 0..n { x.push(Keep.load(mut r)?) }
-        for _i in 0..more {
-            let t = x[x.len() - 1].twin()?
-            x.push(move t)
-        }
+/// Write a logical vector in index order even if its elements live in pages.
+pub fn save_indexed<T: Keep>(x: [T], n: u64, slot: u64 -> u64, mut out: Out) {
+    out.b8(n)
+    if out.depth == 0 && n * std.mem.size_of<T>() >= SHARED {
+        out.depth = 1
+        save_runs(x, n * out.share / out.shares, n * (out.share + 1) / out.shares, slot, mut out)
+        out.depth = 0
+    } else {
+        for i in 0..n { x[slot(i)].save(mut out) }
     }
 }
+
+/// Read the runs following a vector's length. Each run starts at `at` and
+/// contains `count` values, the last followed by `more` copies of itself.
+pub fn read_runs<T>(mut r: In, n: u64, read: (mut In, u64, u64, u64) -> () fails E) fails { Bad, E } {
+    if n > 1 << 33 { fail Bad { at: 0 } }
+    if r.depth > 0 || n * std.mem.size_of<T>() < SHARED {
+        read(mut r, 0, n, 0)?
+        return
+    }
+    r.depth = 1
+    let at: u64 = 0
+    let shares = r.streams.len()
+    for s in 0..shares {
+        r.cur = s
+        let end = n * (s + 1) / shares
+        while at < end {
+            let count = r.b8()?
+            let more = r.b8()?
+            if count == 0 || count > end - at || more > end - at - count { fail Bad { at: 0 } }
+            read(mut r, at, count, more)?
+            at += count + more
+        }
+    }
+    r.cur = 0
+    r.depth = 0
+}
+
 /// A long list is shared out; a short one is walked by every task, for the long lists inside it.
 impl<T: Keep> Keep for Vec<T> {
     fn same(a: Vec<T>, b: Vec<T>) -> bool { false }
     fn twin(x: Vec<T>) -> Vec<T> fails { Bad } { no_twin(x)? }
-    fn save(x: Vec<T>, mut out: Out) {
-        let n = x.len()
-        out.b8(n)
-        if out.depth == 0 && n * std.mem.size_of<T>() >= SHARED {
-            out.depth = 1
-            save_runs(x, n * out.share / out.shares, n * (out.share + 1) / out.shares, mut out)
-            out.depth = 0
-        } else {
-            for v in x { v.save(mut out) }
-        }
-    }
+    fn save(x: Vec<T>, mut out: Out) { save_indexed(x, x.len(), { i => i }, mut out) }
     fn load(mut r: In) -> Vec<T> fails { Bad } {
         let n = r.b8()?
         let size = std.mem.size_of<T>()
         if n > 1 << 33 { fail Bad { at: 0 } }
         let x: Vec<T> = Vec.with_capacity(if n * size < 1 << 30 { n } else { 0 })
-        if r.depth == 0 && n * size >= SHARED {
-            r.depth = 1
-            let shares = r.streams.len()
-            for s in 0..shares {
-                r.cur = s
-                load_runs(mut x, n * (s + 1) / shares, mut r)?
+        read_runs<T>(mut r, n) { r, _, count, more =>
+            for _i in 0..count { x.push(Keep.load(mut r)?) }
+            for _i in 0..more {
+                let t = x[x.len() - 1].twin()?
+                x.push(move t)
             }
-            r.cur = 0
-            r.depth = 0
-        } else {
-            for _i in 0..n { x.push(Keep.load(mut r)?) }
-        }
+        }?
         x
     }
 }

@@ -361,6 +361,29 @@ test "a scratch canvas reserves room for the parked painting and new native obje
     }
 }
 
+test "a form dropped before a canvas switch can still be rolled back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("drop-form")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("cached=form{body.ellipsoid({500,400,0},{200,150,100})}; flow=cached:field('fall')")?
+        let old = q.s.before(mut q.l)
+        let back = q.l.snapshot()
+        q.other_canvas = 80 * MIB
+        let full = q.return_bytes()
+        let _ = q.run_inside("cached=nil", 3)?
+        q.l.gc()
+        assert q.return_bytes() == full
+        let _ = q.run_inside("flow=nil", 3)?
+        q.l.gc()
+        assert q.return_bytes() < full && q.s.held.forms.at.len() == 1
+        q.l = move back
+        q.s.restore(move old)?
+        let _ = q.run("assert(cached:sample(500,400) and flow)")?
+        assert q.return_bytes() == full
+    }
+}
+
 test "dropping a large brush under pressure still permits rollback" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let t = std.test.TempDir.with_prefix("drop-brush")?

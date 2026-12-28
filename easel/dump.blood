@@ -60,13 +60,17 @@ pub fn dump_state(q: Session, n: u64, dir: str) needs { std.tasks.Tasks, std.sys
         d.f32s("wet.hide", [c.f.h, c.f.w, 10], hide)
         let lat: Vec<f32> = []
         let width = c.on.model.width()
-        for p in c.wet.lat {
-            let col = p.to_array()
-            for v in col[0..width] { lat.push(v) }
+        let films: Vec<f32> = []
+        if !c.wet.lat.is_empty() {
+            for i in 0..c.px.len() {
+                let p = c.wet.pigment(i)
+                let col = p.to_array()
+                for v in col[0..width] { lat.push(v) }
+                dump_shares(mut films, p)
+                dump_films(mut films, p.layers, width)
+            }
         }
         d.f32s("wet.lat", [c.f.h, c.f.w, width], lat)
-        let films: Vec<f32> = []
-        for p in c.wet.lat { dump_shares(mut films, p); dump_films(mut films, p.layers, width) }
         d.f32s("wet.films", [films.len()], films)
         d.u32s("wet.stroke", hw, c.wet.stroke)
         d.u32s("wet.touched", hw, c.wet.touched)

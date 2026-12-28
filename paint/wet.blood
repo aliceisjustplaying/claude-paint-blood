@@ -875,10 +875,11 @@ pub fn Paint.over(p: Paint, under: [f32; 3], coats: f32) -> [f32; 3] {
 
 /// The wet film over the canvas, a plane per property. `lat` stays empty until paint is laid, and
 /// `dry` until time first passes.
-@derive(keep.Keep)
 pub struct Wet {
     pub vol: Vec<f32>
     pub lat: Vec<Latent>
+    /// Single marks may use only a few pages. An empty table means ordinary canvas indexing.
+    pages: Vec<u64>
     pub hide: Vec<[f32; 10]>
     pub stroke: Vec<u32>
     pub touched: Vec<u32>
@@ -899,11 +900,128 @@ pub const HIDE_NONE: [f32; 10] = [0.0, 0.5, 1.0, 0.0, 1.0, PACKED_OIL, DRAINED_F
 
 pub fn Wet.new(n: u64) -> Wet {
     Wet {
-        vol: Vec.filled(n, 0.0), lat: [], hide: Vec.filled(n, HIDE_NONE), stroke: Vec.filled(n, 0), touched: Vec.filled(n, 0),
+        vol: Vec.filled(n, 0.0), lat: [], pages: [], hide: Vec.filled(n, HIDE_NONE), stroke: Vec.filled(n, 0), touched: Vec.filled(n, 0),
         floor: Vec.filled(n, 0.0), cover: Vec.filled(n, 1.0), solv: Vec.filled(n, 0.0), laid: Vec.filled(n, 0.0),
         laid_id: Vec.filled(n, 0), dry: [], now: 0.0, mark: 0, tacky: .None, current: 0, dirty: .None,
     }
 }
+const PIGMENT_PAGE: u64 = 32
+
+/// Slot zero stands for unpainted pixels until their page is first touched.
+@inline(always)
+fn pigment_slot(pages: [u64], i: u64) -> u64 {
+    if pages.is_empty() { return i }
+    let base = pages[i / PIGMENT_PAGE]
+    if base == 0 { 0 } else { base + i % PIGMENT_PAGE }
+}
+
+@inline pub fn Wet.pigment(w: Wet, i: u64) -> view Latent from { w } { w.lat[pigment_slot(w.pages, i)] }
+pub fn Wet.needs_plane(w: Wet) -> bool { w.lat.is_empty() || !w.pages.is_empty() }
+
+/// Full passes, rags and flowing solvent work in contiguous canvas order.
+fn Wet.open_plane(mut w: Wet) {
+    if !w.needs_plane() { return }
+    let n = w.vol.len()
+    if w.pages.is_empty() {
+        w.lat = Vec.from_fn(n) { _ => Latent.empty() }
+        return
+    }
+    expand_pages(mut w.lat, mut w.pages, n)
+}
+
+priv fn expand_pages(mut lat: Vec<Latent>, mut index: Vec<u64>, n: u64) {
+    let pages = std.mem.take(mut index)
+    let old = std.mem.take(mut lat)
+    lat = Vec.from_fn(n) { i =>
+        let slot = pigment_slot(pages, i)
+        if slot == 0 { Latent.empty() } else { std.mem.replace(mut old[slot], Latent.empty()) }
+    }
+}
+
+priv fn new_page(mut lat: Vec<Latent>, mut pages: Vec<u64>, g: u64) {
+    pages[g] = lat.len()
+    for _ in 0..PIGMENT_PAGE { lat.push(Latent.empty()) }
+}
+
+/// Allow two partial pages per scan line. A bigger footprint goes straight
+/// to the flat plane, so that even a resize and a temporary window fit.
+fn Wet.mark_slots(w: Wet, r: Rect) -> u64 {
+    w.lat.len() + 1 + (r.w() + 2 * PIGMENT_PAGE) * r.h()
+}
+/// After the first mark the contact texture and page table already exist.
+/// Count a possible doubling of the pigment vector and the stroke window.
+pub fn Wet.mark_bytes(w: Wet, r: Rect) -> u64 {
+    let full = w.vol.len() * std.mem.size_of<Latent>()
+    let slots = w.mark_slots(r)
+    if w.pages.is_empty() || slots > w.vol.len() / 8 { return full }
+    let grow = if slots > w.lat.cap() { 2 * slots * std.mem.size_of<Latent>() } else { 0 }
+    grow + 2 * r.w() * r.h() * (std.mem.size_of<Latent>() + 96)
+}
+/// Reserve complete pages under a stroke, including space for paint it can push aside.
+fn Wet.reserve_mark(mut w: Wet, width: u64, r: Rect) -> bool {
+    let n = w.vol.len()
+    if !w.needs_plane() || w.mark_slots(r) > n / 8 { return false }
+    if w.pages.is_empty() {
+        w.pages = Vec.filled(div_ceil(n, PIGMENT_PAGE), 0)
+        w.lat.push(Latent.empty())
+    }
+    for y in r.y0..r.y1 {
+        let start = (y * width + r.x0) / PIGMENT_PAGE
+        let end = div_ceil(y * width + r.x1, PIGMENT_PAGE)
+        for g in start..end {
+            if w.pages[g] != 0 { continue }
+            new_page(mut w.lat, mut w.pages, g)
+        }
+    }
+    true
+}
+
+/// Keep the original file layout. Empty space on the canvas is a run of empty pigments
+/// on disk, so even a large, nearly blank painting can be restored page by page.
+impl keep.Keep for Wet {
+    fn same(a: Wet, b: Wet) -> bool { false }
+    fn twin(w: Wet) -> Wet fails { keep.Bad } { keep.no_twin(w)? }
+    fn save(w: Wet, mut out: keep.Out) {
+        w.vol.save(mut out)
+        if w.pages.is_empty() { w.lat.save(mut out) }
+        else { keep.save_indexed(w.lat, w.vol.len(), { i => pigment_slot(w.pages, i) }, mut out) }
+        w.hide.save(mut out); w.stroke.save(mut out); w.touched.save(mut out)
+        w.floor.save(mut out); w.cover.save(mut out); w.solv.save(mut out)
+        w.laid.save(mut out); w.laid_id.save(mut out); w.dry.save(mut out)
+        w.now.save(mut out); w.mark.save(mut out); w.tacky.save(mut out)
+        w.current.save(mut out); w.dirty.save(mut out)
+    }
+    fn load(mut r: keep.In) -> Wet fails { keep.Bad } {
+        let vol: Vec<f32> = keep.Keep.load(mut r)?
+        let n = r.b8()?
+        if n != 0 && n != vol.len() { fail keep.Bad { at: 0 } }
+        let lat: Vec<Latent> = []
+        let pages: Vec<u64> = Vec.filled(div_ceil(n, PIGMENT_PAGE), 0)
+        if n > 0 { lat.push(Latent.empty()) }
+        keep.read_runs<Latent>(mut r, n) { r, at, count, more =>
+            for i in at..at + count {
+                let p: Latent = keep.Keep.load(mut r)?
+                if p.is_nothing() { continue }
+                if more > 0 && i + 1 == at + count { fail keep.Bad { at: 0 } }
+                let g = i / PIGMENT_PAGE
+                if !pages.is_empty() && pages[g] == 0 {
+                    if lat.len() + PIGMENT_PAGE > n / 8 { expand_pages(mut lat, mut pages, n) }
+                    else { new_page(mut lat, mut pages, g) }
+                }
+                lat[pigment_slot(pages, i)] = move p
+            }
+        }?
+        Wet {
+            vol: move vol, lat: move lat, pages: move pages,
+            hide: keep.Keep.load(mut r)?, stroke: keep.Keep.load(mut r)?, touched: keep.Keep.load(mut r)?,
+            floor: keep.Keep.load(mut r)?, cover: keep.Keep.load(mut r)?, solv: keep.Keep.load(mut r)?,
+            laid: keep.Keep.load(mut r)?, laid_id: keep.Keep.load(mut r)?, dry: keep.Keep.load(mut r)?,
+            now: keep.Keep.load(mut r)?, mark: keep.Keep.load(mut r)?, tacky: keep.Keep.load(mut r)?,
+            current: keep.Keep.load(mut r)?, dirty: keep.Keep.load(mut r)?,
+        }
+    }
+}
+
 pub fn Wet.forget_laid(mut w: Wet) {
     for i in 0..w.laid.len() {
         w.laid[i] = 0.0
@@ -967,6 +1085,10 @@ fn Latent.trim(mut l: Latent) {
 /// Gives back the room of films that are gone. A pixel's stack otherwise keeps what its tallest ever took, which on a
 /// painting worked all over is more than everything else.
 pub fn Wet.trim(mut w: Wet, row: u64) needs { std.tasks.Tasks } {
+    if !w.pages.is_empty() {
+        for p in mut w.lat { p.trim() }
+        return
+    }
     let d = w.dirty ?? Rect.of(0, 0, row, w.lat.len() / row)
     if w.lat.len() < d.y1 * row { return }
     let (x0, x1) = (d.x0, d.x1)
