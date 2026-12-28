@@ -5,7 +5,7 @@ namespace paint
 const WINDOW_CAP: u64 = 1024
 
 @derive(Copy)
-pub struct Hit { pub i: u64, pub x: u32, pub y: u32, pub fl: f32, pub wt: f32, pub takes: f32 }
+pub struct Hit { pub i: u64, pub x: u32, pub y: u32, pub fl: f32, pub wt: f32, pub takes: f32, pub let_by: f32 }
 /// Paint gathered, weighted by volume.
 pub struct Acc {
     pub vol: f32
@@ -260,7 +260,7 @@ pub fn exchange(mut sf: Surf, un: Under, mut br: Bristle, tool: Tool, c: Contact
 
     // Which pixels the hair reaches, and how hard: four at a time, added up in order.
     let max_hits = r.w() * r.h()
-    while win.hits.len() < max_hits { win.hits.push(Hit { i: 0, x: 0, y: 0, fl: 0.0, wt: 0.0, takes: 0.0 }) }
+    while win.hits.len() < max_hits { win.hits.push(Hit { i: 0, x: 0, y: 0, fl: 0.0, wt: 0.0, takes: 0.0, let_by: 0.0 }) }
     let (hit_len, sum_w, sum_cov, sum_tack, sum_fence, sum_r) = exchange_find_hits(
         r, sf.vol, sf.dry, un.base, un.receptive, mut win.hits,
         sf.ox, sf.oy, sf.w, sf.fw, un.ox, un.oy, un.w,
@@ -379,7 +379,6 @@ priv fn exchange_find_hits(
     let sum_tack: f32 = 0.0
     let sum_fence: f32 = 0.0
     let sum_r: f32 = 0.0
-    let open = clip is .Open
     let fenced = clip is .Fence { .. }
     let aging = dry.len() > 0
     let n = r.x1 - r.x0
@@ -436,14 +435,12 @@ priv fn exchange_find_hits(
                 let cov = std.simd.f32x4.lane(covs, q)
                 let wt = std.simd.f32x4.lane(wts, q)
                 sum_cov += cov
-                if !open {
-                    if fenced {
-                        let (let_by, lift) = clip.at(y * fw + x)
-                        wt = cov * exchange_ramp(s_e0 + lift, s_inv, std.simd.f32x4.lane(level, q)) * let_by
-                        sum_fence += wt * let_by * let_by
-                    } else {
-                        wt *= clip_let_by(clip, y * fw + x)
-                    }
+                let (let_by, lift) = clip.at(y * fw + x)
+                if fenced {
+                    wt = cov * exchange_ramp(s_e0 + lift, s_inv, std.simd.f32x4.lane(level, q)) * let_by
+                    sum_fence += wt * let_by * let_by
+                } else {
+                    wt *= let_by
                 }
                 if wt <= 0.0 { continue }
                 let fl: f32 = 1.0
@@ -455,7 +452,7 @@ priv fn exchange_find_hits(
                 let tk_r: f32 = if receptive is .Some(rec) { rec[under + k + q] } else { 1.0 }
                 sum_w += wt
                 sum_r += wt * tk_r
-                hits[hit_len] = Hit { i, x: x.to_u32(), y: y.to_u32(), fl, wt, takes: tk_r }
+                hits[hit_len] = Hit { i, x: x.to_u32(), y: y.to_u32(), fl, wt, takes: tk_r, let_by }
                 hit_len += 1
             }
             k += 4
@@ -724,7 +721,7 @@ priv fn exchange_gather_pass(
         }
         if g.dep_per_w > 0.0 {
             let d = g.dep_per_w * wt * hit.takes
-            if g.film is .Some(f) { d *= slice_film_lay(mut laid_buf, mut laid_id, i, f.from, g.cap * clip_let_by(clip, y * g.fw + x), g.id, d) }
+            if g.film is .Some(f) { d *= slice_film_lay(mut laid_buf, mut laid_id, i, f.from, g.cap * hit.let_by, g.id, d) }
             else if g.capped { d = slice_stroke_lay(mut laid_buf, mut laid_id, i, g.cap, g.id, d) }
             if d > 0.0 || !g.capped {
                 cover[i] = if g.fine { fmin((if vol[i] < 1e-6 { 0.0 } else { cover[i] }) + wt, 1.0) } else { 1.0 }
@@ -884,7 +881,7 @@ priv fn exchange_straight_pass(
         }
         if g.dep_per_w > 0.0 {
             let d = g.dep_per_w * wt * hit.takes
-            if g.film is .Some(f) { d *= slice_film_lay(mut laid_buf, mut laid_id, i, f.from, g.cap * clip_let_by(clip, y * g.fw + x), g.id, d) }
+            if g.film is .Some(f) { d *= slice_film_lay(mut laid_buf, mut laid_id, i, f.from, g.cap * hit.let_by, g.id, d) }
             else if g.capped { d = slice_stroke_lay(mut laid_buf, mut laid_id, i, g.cap, g.id, d) }
             if d > 0.0 || !g.capped {
                 cover[i] = if g.fine { fmin((if vol[i] < 1e-6 { 0.0 } else { cover[i] }) + wt, 1.0) } else { 1.0 }
