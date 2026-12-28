@@ -209,7 +209,7 @@ pub fn Canvas.stipple_with_deadline<D: Dipper>(mut c: Canvas, mut piles: Piles, 
     for t in 0..tiles.len() { for mark in tiles[t] {
         if mark.rect is .Some(q) { bounds_grow(mut rects[t], q) }
     } }
-    let serial = !parallel_fits(room - tw * th * TILE_BYTES, sp.tool, rects, f.rect(), false)?
+    let serial = pass_mode(room - tw * th * TILE_BYTES, sp.tool, rects, f.rect(), .None)? is .Serial
     let prng = Rng.new(seed ^ 0xD1B)
     let secs: Vec<f64> = Vec.with_capacity(tiles.len())
     let ids: Vec<u32> = Vec.with_capacity(tiles.len())

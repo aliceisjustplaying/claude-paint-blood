@@ -244,3 +244,19 @@ test "a stop inside a tile returns all surface planes before failing the pass" {
         }
     }
 }
+
+test "the stroke pipeline fits two small windows without reserving two whole tiles" {
+    provide { std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() >= 2 {
+            let frame = Rect.of(0, 0, 1000, 1000)
+            let rects: [Option<Rect>; 3] = [.Some(frame); 3]
+            let tool = Tool.filbert(50.0)
+            let fixed = 3 * 2 * tool.bristles * std.mem.size_of<Bristle>() + 3 * 3 * 8
+            let bytes = fixed + 2 * 800 * 2 * (std.mem.size_of<Latent>() + 96)
+            assert pass_mode(bytes, tool, rects, frame, .Some(800))? is .Strokes(2)
+            assert pass_mode(bytes - 1, tool, rects, frame, .Some(800))? is .Serial
+            assert pass_mode(bytes, tool, rects, frame, .None)? is .Serial
+            assert pass_mode(DEFAULT_PLAN_BYTES, tool, rects, frame, .Some(800))? is .Tiles
+        }
+    }
+}

@@ -62,13 +62,17 @@ pub fn Deadline.check(d: Deadline) fails { PaintError } {
 pub const DEFAULT_PLAN_BYTES: u64 = 2147483648
 /// Tile lists, rectangles, counts, order and scheduling scratch.
 const TILE_BYTES: u64 = 160
-/// One brush and its replacement must always fit. Parallel painting can
-/// also hold a brush per active tile, a surface window per worker and the
-/// overlap graph. Serial painting uses the canvas itself.
-fn parallel_fits(bytes: u64, tool: Tool, rects: [Option<Rect>], frame: Rect, pipeline: bool) -> bool needs { std.tasks.Tasks } fails { PaintError } {
+/// A tile worker can hold an entire group of strokes. A pipeline worker
+/// only checks out one stroke at a time and must never take a whole tile.
+@derive(Copy)
+enum PassMode { Serial, Tiles, Strokes(u64) }
+
+/// One brush and its replacement must always fit. The stroke pipeline also
+/// retains a brush per active tile, even when fewer workers are painting.
+fn pass_mode(bytes: u64, tool: Tool, rects: [Option<Rect>], frame: Rect, stroke_pixels: Option<u64>) -> PassMode needs { std.tasks.Tasks } fails { PaintError } {
     let stride = 2 * std.mem.size_of<Bristle>()
     check_plan(bytes, tool.bristles, stride)?
-    if std.tasks.Tasks.width() < 2 { return false }
+    if std.tasks.Tasks.width() < 2 { return .Serial }
     let largest: u64 = 0
     let count: u64 = 0
     for rect in rects {
@@ -78,15 +82,17 @@ fn parallel_fits(bytes: u64, tool: Tool, rects: [Option<Rect>], frame: Rect, pip
         }
     }
     let workers = umin(count, std.tasks.Tasks.width())
-    if workers < 2 { return false }
-    let brushes = if pipeline { count } else { workers }
+    if workers < 2 { return .Serial }
+    let brushes = if stroke_pixels.is_some() { count } else { workers }
     let cost = brushes.saturating_mul(tool.bristles * stride)
-    // Windows grow geometrically. In addition to the latent, allow for the
-    // ten hiding channels, volume, stroke ids, drying and smaller planes.
-    let per = 2 * (std.mem.size_of<Latent>() + 96)
-    let windows = workers.saturating_mul(largest).saturating_mul(per)
     let graph = count.saturating_mul(count).saturating_mul(8)
-    cost.saturating_add(windows).saturating_add(graph) <= bytes
+    // Keep room for geometric growth of all window planes.
+    let pixels = bytes.saturating_sub(cost).saturating_sub(graph) / (2 * (std.mem.size_of<Latent>() + 96))
+    if largest <= pixels / workers { return .Tiles }
+    if stroke_pixels is .Some(n) && n > 0 && n <= pixels / 2 {
+        return .Strokes(umin(workers, pixels / n))
+    }
+    .Serial
 }
 fn check_plan(bytes: u64, count: u64, stride: u64) fails { PaintError } {
     if count > bytes / stride {

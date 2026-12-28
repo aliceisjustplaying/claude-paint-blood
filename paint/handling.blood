@@ -489,7 +489,13 @@ priv fn Canvas.work_run<D: Dipper>(
             rects[t] = bounds_union(rects[t], r2)
         }
     } }
-    let serial = !parallel_fits(room - tw * th * TILE_BYTES, run.tool, rects, f.rect(), true)?
+    // The pipeline intersects each gesture with its planned rectangle.
+    // Include any extensions for the brush carried across a broken stroke.
+    let largest: u64 = 0
+    for p in plans {
+        if p.rect is .Some(r) && r.meet(f.rect()) is .Some(b) { largest = umax(largest, b.w() * b.h()) }
+    }
+    let mode = pass_mode(room - tw * th * TILE_BYTES, run.tool, rects, f.rect(), .Some(largest))?
     let secs: Vec<f64> = Vec.with_capacity(tiles.len())
     let ids: Vec<u32> = Vec.with_capacity(tiles.len())
     for t in 0..tiles.len() {
@@ -501,24 +507,24 @@ priv fn Canvas.work_run<D: Dipper>(
     let pass = Pass { tw, th, order: move order, asked: hd.order.is_some(), rects: move rects, secs: move secs, ids: move ids, slice: run.slice, deadline: run.deadline }
     if hd.blender && c.on.blend_feather { c.receptive = .Some(c.receptive_now(run.tool)) }
     let model = c.on.model
-    c.work_paint(move pass, WorkTiles { plans, tiles, hd, run, clip, model }, serial, mut dip, hook)?
+    c.work_paint(move pass, WorkTiles { plans, tiles, hd, run, clip, model }, mode, mut dip, hook)?
     c.receptive = .None
 }
-priv fn Canvas.work_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: WorkTiles, serial: bool, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
-    if serial || dip.takes() || std.tasks.Tasks.width() < 2 {
+priv fn Canvas.work_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: WorkTiles, mode: PassMode, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    if mode is .Serial || dip.takes() {
         c.paint_pass(move pass, true, w, { sf, un, t, first, win => work_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
         return
     }
-    c.work_paint_batches(move pass, w, hook)?
+    c.work_paint_batches(move pass, w, mode, hook)?
 }
 @overflow(wrap)
-priv fn Canvas.work_paint_batches(mut c: Canvas, move pass: Pass, w: WorkTiles, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+priv fn Canvas.work_paint_batches(mut c: Canvas, move pass: Pass, w: WorkTiles, mode: PassMode, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
     let deadline = pass.deadline
     let order = if pass.slice.is_some() && !pass.asked { sweep_down(pass.tw, pass.th) } else { std.mem.take(mut pass.order) }
     let batches = work_pass_batches(order, pass.secs, pass.slice)
     let firsts: Vec<u32> = Vec.filled(pass.ids.len(), 0)
     let frame = c.f.rect()
-    let max_threads = std.tasks.Tasks.width()
+    let max_threads = if mode is .Strokes(n) { n } else { std.tasks.Tasks.width() }
     for b in 0..batches.len() {
         deadline.check()?
         let todo = batches[b].order.clone()
@@ -538,7 +544,6 @@ priv fn Canvas.work_paint_batches(mut c: Canvas, move pass: Pass, w: WorkTiles, 
         let win = std.mem.replace(mut c.win, Window.new())
         let dirty: Option<Rect> = .None
         let stopped = false
-        let apart = tiles_apart(tiles)
         if tiles.len() < 2 {
             let dip = NoDip {}
             for q in tiles {
@@ -548,7 +553,7 @@ priv fn Canvas.work_paint_batches(mut c: Canvas, move pass: Pass, w: WorkTiles, 
                 dirty = bounds_union(dirty, result.changed)
                 if result.stopped { stopped = true; break }
             }
-        } else if apart >= max_threads && tile_dag_par(tiles, w) >= max_threads {
+        } else if mode is .Tiles && tiles_apart(tiles) >= max_threads && tile_dag_par(tiles, w) >= max_threads {
             let (back, changed, expired) = tiles_run(tiles, max_threads, move sf, c.reads(), w, deadline)
             sf = move back
             dirty = changed
