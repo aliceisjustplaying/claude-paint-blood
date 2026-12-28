@@ -180,19 +180,29 @@ pub fn Latent.from_color(color: [f32; 52]) -> Latent {
 /// The groups of four channels that `mask` has any of, a bit at the first of each.
 @inline(always) pub fn latent_groups(mask: u64) -> u64 { (mask | (mask >> 1) | (mask >> 2) | (mask >> 3)) & 0x1_1111_1111_1111 }
 
+@inline(always)
+fn blend_lanes(mut dst: [f32; 16], src: [f32; 16], a: f32) {
+    let v = std.simd.f32x8.splat(a)
+    for k in 0..2 {
+        let was = std.simd.f32x8.load_slice(dst, 8 * k)
+        std.simd.f32x8.store_slice(was + (std.simd.f32x8.load_slice(src, 8 * k) - was) * v, mut dst, 8 * k)
+    }
+}
+@inline(always)
+fn add_lanes(mut dst: [f32; 16], src: [f32; 16], w: f32) {
+    let v = std.simd.f32x8.splat(w)
+    for k in 0..2 {
+        let was = std.simd.f32x8.load_slice(dst, 8 * k)
+        std.simd.f32x8.store_slice(was + std.simd.f32x8.load_slice(src, 8 * k) * v, mut dst, 8 * k)
+    }
+}
 /// Moves packed pigment channels `c` (active bits `cm`) a share `a` of the way to `(o, om)`.
 @inline(always)
 @overflow(wrap)
 pub fn lat_color_blend(mut c: LatColor, mut cm: u64, o: LatColor, om: u64, a: f32) {
     if c.more.len() + o.more.len() == 0 {
         if cm == om {
-            let n = cm.popcount()
-            let w = std.simd.f32x4.splat(a)
-            for q in 0..4 {
-                if 4 * q >= n { break }
-                let was = std.simd.f32x4.load_slice(c.f, 4 * q)
-                std.simd.f32x4.store_slice(was + (std.simd.f32x4.load_slice(o.f, 4 * q) - was) * w, mut c.f, 4 * q)
-            }
+            blend_lanes(mut c.f, o.f, a)
             return
         }
         if (om & ~cm) == 0 {
@@ -281,12 +291,7 @@ pub fn lat_color_add_scaled(mut c: LatColor, mut cm: u64, o: LatColor, om: u64, 
     if om == 0 { return }
     if c.more.len() + o.more.len() == 0 {
         if cm == om {
-            let n = cm.popcount()
-            let by = std.simd.f32x4.splat(w)
-            for q in 0..4 {
-                if 4 * q >= n { break }
-                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(c.f, 4 * q) + std.simd.f32x4.load_slice(o.f, 4 * q) * by, mut c.f, 4 * q)
-            }
+            add_lanes(mut c.f, o.f, w)
             return
         }
         if cm == 0 {

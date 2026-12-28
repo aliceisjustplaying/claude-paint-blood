@@ -179,14 +179,8 @@ priv fn px_lay_top2_slice(
         let a0 = need / t0
         let m0 = fs[k - 1].lat.mask
         if fs[k].lat.mask == m0 && fs[k].lat.color.more.len() + fs[k - 1].lat.color.more.len() == 0 {
-            let cn = m0.popcount()
-            let w0 = std.simd.f32x4.splat(a0)
-            for q in 0..4 {
-                if 4 * q >= cn { break }
-                let ov = std.simd.f32x4.load_slice(fs[k - 1].lat.color.f, 4 * q)
-                let was = std.simd.f32x4.load_slice(fs[k].lat.color.f, 4 * q)
-                std.simd.f32x4.store_slice(was + (ov - was) * w0, mut fs[k].lat.color.f, 4 * q)
-            }
+            let other = fs[k - 1].lat.color.f
+            blend_lanes(mut fs[k].lat.color.f, other, a0)
         } else {
             lat_color_copy_from(mut scratch.color, mut scratch.mask, fs[k - 1].lat.color, m0)
             lat_color_blend(mut fs[k].lat.color, mut fs[k].lat.mask, scratch.color, scratch.mask, a0)

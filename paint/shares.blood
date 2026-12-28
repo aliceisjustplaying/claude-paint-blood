@@ -153,7 +153,7 @@ pub fn Shares.add(mut s: Shares, o: Shares, w: f32) {
     if o.is_empty() { return }
     if s.more.len() + o.more.len() == 0 {
         if s.has == o.has {
-            shares_add_same(mut s.f, o.f, s.has, w)
+            add_lanes(mut s.f, o.f, w)
             return
         }
         if s.has == 0 {
@@ -175,16 +175,6 @@ pub fn Shares.add(mut s: Shares, o: Shares, w: f32) {
         }
     }
     shares_merge(mut s, o, w)
-}
-@inline(always)
-@overflow(wrap)
-priv fn shares_add_same(mut f: [f32; 16], o: [f32; 16], has: u64, w: f32) {
-    let n = has.popcount()
-    let k = std.simd.f32x4.splat(w)
-    for q in 0..4 {
-        if 4 * q >= n { break }
-        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(f, 4 * q) + std.simd.f32x4.load_slice(o, 4 * q) * k, mut f, 4 * q)
-    }
 }
 /// Moves a share `w` of the way to `o`, and forgets tubes that are no longer there.
 @inline(always)
