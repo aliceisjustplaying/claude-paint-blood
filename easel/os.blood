@@ -68,7 +68,9 @@ fn worker_heap() needs { LimitSys, std.sys.Env } {
         if (set_var("GLIBC_TUNABLES") ?? "").contains("glibc.malloc.") { return }
         let mmap_threshold: i32 = -3
         let trim_threshold: i32 = -1
-        if set_var("MALLOC_MMAP_THRESHOLD_").is_none() { let _ = LimitSys.mallopt(mmap_threshold, 1024 * 1024) }
+        // A mask's temporary buffers can be much smaller than the canvas.
+        // Give these mappings back too after a large edit rolls back.
+        if set_var("MALLOC_MMAP_THRESHOLD_").is_none() { let _ = LimitSys.mallopt(mmap_threshold, 128 * 1024) }
         if set_var("MALLOC_TRIM_THRESHOLD_").is_none() { let _ = LimitSys.mallopt(trim_threshold, 128 * 1024) }
     }
 }
