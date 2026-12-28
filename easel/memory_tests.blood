@@ -187,6 +187,9 @@ test "the mapped rollback file restores exact pixels and rejects incomplete shar
 
 test "the Linux data limit includes writable mappings even before they are resident" {
     let report = "Name:\teasel\nVmRSS:\t  10240 kB\nVmData:\t 100000 kB\nVmStk:\t 132 kB\n"
+    assert starting_threads("${report}Threads:\t1\n", 8) == 90 * MIB
+    assert starting_threads("${report}Threads:\t10\n", 8) == 0
+    assert starting_threads("${report}Threads:\t13\n", 8) == 0
     assert status_bytes(report, "\nVmRSS:") == 10 * MIB
     assert status_bytes(report, "\nVmData:") == 100000 * 1024
     assert status_bytes(report, "\nVmSwap:") == 0

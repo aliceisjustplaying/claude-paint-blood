@@ -45,13 +45,23 @@ fn worker_budget() -> u64 needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
     memory_setting(total, set_var("EASEL_MEMORY_MIB"))?
 }
 
-fn status_bytes(text: str, name: str) -> u64 {
+fn status_number(text: str, name: str, unit: str) -> u64 {
     let at = text.find(name) ?? return 0
     let from = at + name.len()
     let end = from + (text[from..].find("\n") ?? (text.len() - from))
     let field = text[from..end].trim()
-    if !field.ends_with(" kB") { return 0 }
-    (std.num.parse_u64(field[..field.len() - 3]) ?? 0).saturating_mul(1024)
+    if !field.ends_with(unit) { return 0 }
+    std.num.parse_u64(field[..field.len() - unit.len()]) ?? 0
+}
+fn status_bytes(text: str, name: str) -> u64 {
+    status_number(text, name, " kB").saturating_mul(1024)
+}
+/// The first parallel ground preparation starts carriers lazily. Each
+/// needs an 8 MiB stack plus allocator space. Allow two extra carriers for
+/// blocking work. Existing stacks already count towards VmData.
+fn starting_threads(status: str, width: u64) -> u64 {
+    let running = status_number(status, "\nThreads:", "")
+    (width + 2).saturating_sub(running) * 10 * MIB
 }
 /// Linux charges writable mappings, including reserved thread stacks, to
 /// RLIMIT_DATA before their pages are resident.
