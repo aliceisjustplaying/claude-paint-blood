@@ -62,6 +62,14 @@ fn ContactCache.refresh_area(mut c: ContactCache, height: [f32], gen: u64, w: u6
     let y0 = area.y0 / b
     let y1 = div_ceil(area.y1, b)
     let stale = c.stale.view_of()
+    // Repeated marks on clean blocks need no worker tasks.
+    while y0 < y1 {
+        let x = x0
+        while x < x1 && !stale[y0 * bw + x] { x += 1 }
+        if x < x1 { break }
+        y0 += 1
+    }
+    if y0 == y1 { return }
     // Each worker owns a band of the result. Blocks read their borders
     // from height, so no intermediate image or serial copy is needed.
     std.tasks.par_for_chunks_mut(mut c.base[y0 * b * w..umin(y1 * b, h) * w], b * w) { row, band =>
@@ -263,5 +271,38 @@ test "bounded surface edits invalidate contact across block boundaries" {
         let full = ContactCache.new()
         full.refresh(c.height, c.surf_gen, 192, 192, 0.5)
         assert c.contact.base == full.base
+    }
+}
+
+test "dense brush marks need only local contact after drying" {
+    provide { std.tasks.PoolTasks } {
+        let crop = Crop { x0: 100.0, y0: 200.0, x1: 700.0, y1: 800.0, margin: 0.0 }
+        let c = Canvas.new(320, 1.0, [0.8; 3], .Some(crop), Switches {})
+        for i in 0..c.height.len() { c.height[i] = ((11 * i + 7 * (i / c.f.w)) % 89).to_f32() }
+        c.wet.open_plane()
+        let d = c.clone()
+        let a = Held.new(Tool.round_sable(8.0), 2)
+        a.load(Paint.body([0.1, 0.2, 0.5]), 0.8)
+        let b = a.clone()
+        let g = Gesture.line(pt(95.0, 230.0), pt(210.0, 280.0))
+        d.contact.refresh(d.height, d.surf_gen, d.f.w, d.f.h, c.px_mm())
+        c.drag(mut a, g, .Open)?
+        d.drag(mut b, g, .Open)?
+        assert !c.contact.stale[0] && c.contact.stale[8]
+        assert c.wet_total() > 0.0 && keep.bytes(c.wet) == keep.bytes(d.wet)
+        c.dry()
+        d.dry()
+        assert c.contact.stale[0]
+        d.contact.refresh(d.height, d.surf_gen, d.f.w, d.f.h, c.px_mm())
+        let t = Touch { at: pt(300.0, 400.0) }
+        for _ in 0..2 {
+            c.press(mut a, t, .Open)?
+            d.press(mut b, t, .Open)?
+        }
+        assert !c.contact.stale[0] && !c.contact.stale[4] && c.contact.stale[8]
+        assert keep.bytes(c.wet) == keep.bytes(d.wet) && keep.bytes(a) == keep.bytes(b)
+        let sf = c.open_surf()
+        assert c.contact.complete && c.contact.base == d.contact.base
+        c.close_surf(move sf, .None)
     }
 }

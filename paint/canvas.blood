@@ -237,12 +237,14 @@ pub fn Canvas.next_stroke_ids(mut c: Canvas, n: u32) -> u32 {
 priv fn Canvas.mark(mut c: Canvas, limit: Option<Rect>, apply: (mut Surf, Under, u32, mut Window) -> Option<Rect>) needs { std.tasks.Tasks } {
     let id = c.next_stroke_ids(1)
     let win = std.mem.replace(mut c.win, Window.new())
+    // A hair reads contact only within its footprint, even on a flat wet plane.
+    let need: Option<Rect> = .None
     let local: Option<Rect> = .None
     if limit is .Some(r) && c.f.clip(r) is .Some(b) {
+        need = .Some(b)
         if c.wet.reserve_mark(c.f.w, b) { local = r.meet(c.f.rect()) }
     }
     if local.is_none() { c.wet.open_plane() }
-    let need: Option<Rect> = if local is .Some(r) { c.f.clip(r) } else { .None }
     let whole = c.take_surf(need)
     let sf = Surf.window_of(whole)
     if local is .Some(r) { sf.checkout_pages(mut whole, r, c.wet.pages) }
@@ -266,8 +268,9 @@ pub fn Canvas.drag(mut c: Canvas, mut held: Held, g: Gesture, clip: Clip) needs 
     held.tool.validate()?
     g.validate()?
     c.tally.stroke(held.tool, g.pts, c.mm_per_unit)
-    let limit: Option<Rect> = if c.wet.needs_plane() { c.f.stroke_bounds(held.tool, g) } else { .None }
-    c.mark(limit) { sf, un, id, win => drag_on(mut sf, un, mut held, g, clip, id, mut win) }
+    let (path, footprint) = trace_stroke(held.tool, g.pts, g.shake, c.f.scale, c.f.full_w, c.f.full_h)
+    let limit = footprint ?? .None
+    c.mark(limit) { sf, un, id, win => drag_path(mut sf, un, mut held, g, clip, id, mut win, path, limit) }
 }
 /// Presses a held brush once.
 pub fn Canvas.press(mut c: Canvas, mut held: Held, t: Touch, clip: Clip) needs { std.tasks.Tasks } fails { PaintError } {
