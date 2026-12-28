@@ -323,8 +323,8 @@ pub fn Outline.draw(pts: Vec<Pt>, corners: Vec<bool>, closed: bool, ch: Characte
     for c in cor { sharp = sharp || c }
     if closed && n >= 3 && !sharp {
         let spine = line_spline(q, true, step, mut budget)?
-        let pts = line_resample(spine, true, step, mut budget)?
-        return outline_from([LinePlan { pts, closed: true, corners: [], room: [] }], ch, seed, scale, step, mut budget)?
+        let samples = line_resample(spine, true, step, mut budget)?
+        return outline_from([LinePlan { pts: samples, closed: true, corners: [], room: [] }], ch, seed, scale, step, mut budget)?
     }
     // Spans between corners, each a curve of its own.
     let idx: Vec<u64> = []
