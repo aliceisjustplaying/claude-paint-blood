@@ -1034,11 +1034,15 @@ fn Wet.reserve_mark(mut w: Wet, width: u64, r: Rect) -> bool {
         let end = div_ceil(y * width + r.x1, PIGMENT_PAGE)
         for g in start..end {
             if w.pages[g] != 0 { continue }
-            new_page(mut w.lat, mut w.pages, g)
-            if w.hide.len() != n { for _ in 0..PIGMENT_PAGE { w.hide.push(HIDE_NONE) } }
+            mark_page(mut w.lat, mut w.hide, mut w.pages, n, g)
         }
     }
     true
+}
+
+fn mark_page(mut lat: Vec<Latent>, mut hide: Vec<[f32; 10]>, mut pages: Vec<u64>, n: u64, g: u64) {
+    new_page(mut lat, mut pages, g)
+    if hide.len() != n { for _ in 0..PIGMENT_PAGE { hide.push(HIDE_NONE) } }
 }
 
 /// Keep the original file layout. Empty space on the canvas is a run of empty pigments
@@ -1073,7 +1077,7 @@ impl keep.Keep for Wet {
                 lat[slot] = move p
             }
         }?
-        let hide = read_properties(mut r, vol.len(), pages, lat.len())?
+        let hide = read_properties(mut r, vol.len(), mut pages, mut lat)?
         Wet {
             vol: move vol, lat: move lat, pages: move pages,
             hide: move hide, stroke: keep.Keep.load(mut r)?, touched: keep.Keep.load(mut r)?,
@@ -1086,10 +1090,10 @@ impl keep.Keep for Wet {
 }
 
 /// A dried canvas can still carry properties where no pigment remains.
-priv fn read_properties(mut r: keep.In, n: u64, pages: [u64], slots: u64) -> Vec<[f32; 10]> fails { keep.Bad } {
-    if slots == n { return keep.Keep.load(mut r)? }
+priv fn read_properties(mut r: keep.In, n: u64, mut pages: Vec<u64>, mut lat: Vec<Latent>) -> Vec<[f32; 10]> fails { keep.Bad } {
+    if lat.len() == n { return keep.Keep.load(mut r)? }
     if r.b8()? != n { fail keep.Bad { at: 0 } }
-    let hide = Vec.filled(umax(1, slots), HIDE_NONE)
+    let hide = Vec.filled(umax(1, lat.len()), HIDE_NONE)
     keep.read_runs<[f32; 10]>(mut r, n) { r, at, count, more =>
         for k in 0..count {
             let v: [f32; 10] = keep.Keep.load(mut r)?
@@ -1098,8 +1102,15 @@ priv fn read_properties(mut r: keep.In, n: u64, pages: [u64], slots: u64) -> Vec
             for i in at + k..at + k + copies {
                 let slot = property_slot(pages, hide.len(), n, i)
                 if slot == 0 && hide.len() != n {
-                    expand_properties(mut hide, pages, n)
-                    slot = i
+                    // A trace left by a dried dab is worth one extra page.
+                    // Bound those pages so a dried wash stays flat.
+                    if !pages.is_empty() && lat.len() + PIGMENT_PAGE <= n / 64 {
+                        mark_page(mut lat, mut hide, mut pages, n, i / PIGMENT_PAGE)
+                        slot = pigment_slot(pages, i)
+                    } else {
+                        expand_properties(mut hide, pages, n)
+                        slot = i
+                    }
                 }
                 hide[slot] = v
             }
@@ -1198,6 +1209,13 @@ test "a dried plane releases the empty pixels and keeps every trace" {
     assert w.lat.len() == 1 + 2 * PIGMENT_PAGE && keep.bytes(w) == full
     let restored: Wet = keep.from_bytes(keep.bytes(w))?
     assert restored.properties(300)[4] == 0.75 && keep.bytes(restored) == full
+    assert restored.hide.len() == n
+    for i in 200..400 { w.hide[i] = HIDE_NONE }
+    w.hide[300][4] = 0.75
+    let dab: Wet = keep.from_bytes(keep.bytes(w))?
+    assert dab.hide.len() == 1 + 3 * PIGMENT_PAGE && dab.properties(300)[4] == 0.75
+    assert keep.bytes(dab) == keep.bytes(w)
+    w = move restored
     w.open_plane()
     assert w.lat.len() == n && keep.bytes(w) == full
 }
