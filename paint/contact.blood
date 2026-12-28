@@ -13,12 +13,11 @@ pub struct ContactCache {
     block: u64
     stale: Vec<bool>
     complete: bool = false
-    seen: Vec<f32>
     pub base: Vec<f32>
     /// Whether `base` came from `refresh_whole`.
     whole: bool
 }
-pub fn ContactCache.new() -> ContactCache { ContactCache { w: 0, h: 0, r: 0, gen: .None, block: CONTACT_BLOCK_MIN, stale: [], seen: [], base: [], whole: false } }
+pub fn ContactCache.new() -> ContactCache { ContactCache { w: 0, h: 0, r: 0, gen: .None, block: CONTACT_BLOCK_MIN, stale: [], base: [], whole: false } }
 
 @inline priv fn contact_rm(r: u64) -> u64 { umax(div_ceil(3 * r, 2), 1) }
 @inline priv fn contact_rb(r: u64) -> u64 { umax(r / 3, 1) }
@@ -34,19 +33,19 @@ pub fn ContactCache.refresh(mut c: ContactCache, height: [f32], gen: u64, w: u64
 fn ContactCache.refresh_area(mut c: ContactCache, height: [f32], gen: u64, w: u64, h: u64, px_mm: f32, need: Option<Rect>) needs { std.tasks.Tasks } {
     let r = umax((1.5 / px_mm).round().to_u64(), 1)
     let halo = contact_rm(r) + contact_rb(r)
-    if c.w != w || c.h != h || c.r != r || c.seen.len() != w * h {
+    if c.w != w || c.h != h || c.r != r || c.base.len() != w * h {
         c.w = w
         c.h = h
         c.r = r
         c.block = umax(2 * halo, CONTACT_BLOCK_MIN)
         c.stale = Vec.filled(div_ceil(w, c.block) * div_ceil(h, c.block), true)
-        c.seen = height.to_vec()
         c.base = Vec.filled(w * h, 0.0)
         c.whole = false
     } else if c.gen is .Some(g) && g == gen {
         if c.complete { return }
     } else {
-        contact_mark(mut c, height, halo)
+        // Changes with no known bounds, such as a new support.
+        std.slice.fill(mut c.stale, true)
     }
     c.gen = .Some(gen)
     c.complete = need.is_none()
@@ -100,27 +99,22 @@ priv fn contact_lines(src: [f32], n: u64, lines: u64, step: u64, apart: u64, r: 
     for i in 0..lines { for k in 0..n { all[i * apart + k * step] = done[i][k] } }
     all
 }
-priv fn contact_mark(mut c: ContactCache, height: [f32], halo: u64) {
-    let w = c.w
-    let b = c.block
-    let bw = div_ceil(w, b)
-    let bh = div_ceil(c.h, b)
-    let found: Vec<Option<Rect>> = Vec.filled(bw * bh, .None)
-    for y in 0..c.h {
-        for x in 0..w {
-            let i = y * w + x
-            if c.seen[i].to_bits() != height[i].to_bits() {
-                c.seen[i] = height[i]
-                bounds_grow(mut found[(y / b) * bw + x / b], Rect.of(x, y, x + 1, y + 1))
-            }
+/// A surface edit can affect contact just outside the changed area.
+fn Canvas.raised(mut c: Canvas, rect: Rect) {
+    let previous = c.surf_gen
+    c.surf_gen += 1
+    if c.contact.whole || c.contact.gen != .Some(previous) { return }
+    let b = c.contact.block
+    let halo = contact_rm(c.contact.r) + contact_rb(c.contact.r)
+    let w = div_ceil(c.contact.w, b)
+    let h = div_ceil(c.contact.h, b)
+    for y in rect.y0.saturating_sub(halo) / b..umin(div_ceil(rect.y1 + halo, b), h) {
+        for x in rect.x0.saturating_sub(halo) / b..umin(div_ceil(rect.x1 + halo, b), w) {
+            c.contact.stale[y * w + x] = true
         }
     }
-    for f in found {
-        let .Some(r) = f else { continue }
-        for by in r.y0.saturating_sub(halo) / b..umin(div_ceil(r.y1 + halo, b), bh) {
-            for bx in r.x0.saturating_sub(halo) / b..umin(div_ceil(r.x1 + halo, b), bw) { c.stale[by * bw + bx] = true }
-        }
-    }
+    c.contact.complete = false
+    c.contact.gen = .Some(c.surf_gen)
 }
 
 /// The first index of `win` not below `v`.
@@ -220,5 +214,19 @@ test "contact blocks filled on demand stay current when a neighbour changes" {
         let full = ContactCache.new()
         full.refresh(height, 2, w, h, 0.5)
         assert c.base == full.base
+    }
+}
+
+test "bounded surface edits invalidate contact across block boundaries" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(192, 1.0, [0.5; 3], .None, Switches {})
+        c.contact.refresh(c.height, c.surf_gen, 192, 192, 0.5)
+        for y in 54..75 { for x in 64..72 { c.height[y * 192 + x] = 50.0 } }
+        c.raised(Rect.of(64, 54, 72, 75))
+        assert c.contact.stale[0] && c.contact.stale[4] && !c.contact.stale[8]
+        c.contact.refresh(c.height, c.surf_gen, 192, 192, 0.5)
+        let full = ContactCache.new()
+        full.refresh(c.height, c.surf_gen, 192, 192, 0.5)
+        assert c.contact.base == full.base
     }
 }

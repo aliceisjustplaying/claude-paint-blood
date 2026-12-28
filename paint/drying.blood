@@ -583,7 +583,7 @@ pub fn Canvas.bake(mut c: Canvas, mut k: DryScratch, all: bool, end: f64) needs 
             c.absorb[i] *= exact_exp(-coats / 0.4)
         }
     }
-    c.surf_gen += 1
+    c.raised(ex)
     if all { c.wet.dirty = .None }
     bake_cover(c.wet, w, ex, mut k.cover, mut k.prev)
     c.bake_colors(ex, k.add, k.cover)
