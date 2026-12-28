@@ -1005,6 +1005,18 @@ fn restore_slot(mut lat: Vec<Latent>, mut pages: Vec<u64>, n: u64, i: u64) -> u6
     pigment_slot(pages, i)
 }
 
+/// A mix can lose its last pigment without losing its volume. Even in
+/// a run of empty pigments, that pixel needs its own drying clock.
+fn restore_medium(mut lat: Vec<Latent>, mut pages: Vec<u64>, vol: [f32]) {
+    if !lat.is_empty() && pages.is_empty() { return }
+    for i in 0..vol.len() {
+        if vol[i] > 0.0 {
+            let _ = restore_slot(mut lat, mut pages, vol.len(), i)
+            if pages.is_empty() { return }
+        }
+    }
+}
+
 /// A wait can leave just a few traces outside the drying rectangle. The
 /// rectangle alone cannot tell us whether they can all be discarded.
 pub fn Wet.release_dried(mut w: Wet, room: u64) {
@@ -1015,18 +1027,24 @@ pub fn Wet.release_dried(mut w: Wet, room: u64) {
     let limit = umin(n / 64, room.saturating_sub(groups * 16) / (2 * std.mem.size_of<Latent>()))
     if limit == 0 { return }
     let live: Vec<u64> = []
-    for i in 0..n {
-        if w.lat[i].is_nothing() { continue }
-        if 1 + (live.len() + 1) * PIGMENT_PAGE > limit { return }
-        live.push(i)
+    // Count each page once, even when every pixel in a streak is wet.
+    for g in 0..groups {
+        for i in g * PIGMENT_PAGE..umin((g + 1) * PIGMENT_PAGE, n) {
+            if w.vol[i] <= 0.0 && w.lat[i].is_nothing() { continue }
+            if 1 + (live.len() + 1) * PIGMENT_PAGE > limit { return }
+            live.push(g)
+            break
+        }
     }
     let old = std.mem.take(mut w.lat)
     w.pages = Vec.filled(groups, 0)
     w.lat = Vec.with_capacity(1 + live.len() * PIGMENT_PAGE)
     w.lat.push(Latent.empty())
-    for i in live {
-        let at = restore_slot(mut w.lat, mut w.pages, n, i)
-        w.lat[at] = std.mem.replace(mut old[i], Latent.empty())
+    for g in live {
+        new_page(mut w.lat, mut w.pages, g)
+        for i in g * PIGMENT_PAGE..umin((g + 1) * PIGMENT_PAGE, n) {
+            w.lat[w.pages[g] + i % PIGMENT_PAGE] = std.mem.replace(mut old[i], Latent.empty())
+        }
     }
 }
 
@@ -1125,6 +1143,7 @@ impl keep.Keep for Wet {
                 lat[slot] = move p
             }
         }?
+        restore_medium(mut lat, mut pages, vol)
         let hide = read_properties(mut r, vol.len(), mut pages, mut lat, HIDE_NONE, .Properties)?
         let stroke: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, .Stroke)?
         let touched: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, .Stroke)?

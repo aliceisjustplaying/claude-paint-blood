@@ -346,7 +346,7 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
     c.height = r.f32s(n, "height", more)?
     c.film = r.f32s(n, "film", more)?
     c.wet.vol = r.f32s(n, "wet paint", more)?
-    // No pigment anywhere is written as nothing but zeros, and kept as nothing.
+    // Pigments are written in flat rows. Reserve only the pages that hold paint.
     c.wet.lat = []
     for y in 0..f.h {
         let row = r.f32s(width * f.w, "pigment", more)?
@@ -360,6 +360,7 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
             c.wet.lat[slot] = move p
         }
     }
+    restore_medium(mut c.wet.lat, mut c.wet.pages, c.wet.vol)
     let hide = r.f32s(5 * n, "paint's hiding", more)?
     c.wet.hide = Vec.from_fn(n) { i => {
         let h = HIDE_NONE

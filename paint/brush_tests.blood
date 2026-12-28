@@ -353,3 +353,27 @@ test "a small mark keeps a small drying clock across a wait, save and second mar
         assert c.wet.dry == d.wet.dry
     }
 }
+
+test "clear medium among empty pigments keeps its own drying clock" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(128, 1.0, [0.8; 3], .None, Switches {})
+        let sf = c.open_surf()
+        let p = Paint.body(hex_rgb(0x2040a0))
+        for i in 0..32 { sf.lay(i, 0.6, p.latent(), p.prop(), 0.0, 0.0) }
+        sf.lay(199, 0.6, Latent.empty(), HIDE_NONE, 0.0, 0.0)
+        c.close_surf(move sf, .Some(Rect.of(0, 0, 128, 2)))
+        let d: Canvas = keep.from_shares(keep.shares(c, 7))?
+        let saved = test_canvas_bytes(c)
+        let (e, _, _) = Canvas.read_state { b => if b.is_empty() { b = std.mem.take(mut saved) } }?
+        let small = c.clone()
+        small.wet.release_dried(std.u64.MAX)
+        assert small.wet.lat.len() == 1 + 2 * PIGMENT_PAGE
+        c.wait(11.0)?
+        d.wait(11.0)?
+        e.wait(11.0)?
+        small.wait(11.0)?
+        assert c.wet.clock_at(199).cure > 0.0 && d.wet.clock_at(2000) == DRY_FRESH
+        assert keep.bytes(c.wet) == keep.bytes(d.wet) && keep.bytes(c.wet) == keep.bytes(small.wet)
+        assert test_canvas_bytes(c) == test_canvas_bytes(e)
+    }
+}
