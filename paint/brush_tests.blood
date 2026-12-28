@@ -415,3 +415,15 @@ test "an idle clock expands with the first mark and saves like a flat clock" {
         assert keep.bytes(c.wet) == keep.bytes(d.wet)
     }
 }
+
+test "settling a stroke returns only the spent film stacks inside its bounds" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(32)
+        let sf = c.open_surf()
+        for i in 0..3 { sf.lat[i].layers = Vec.with_capacity(4) }
+        sf.lat[1].layers.push(Layer { share: 1.0, lat: FlatLat.empty(), hide: HIDE_NONE })
+        sf.settle(.Some(Rect.of(0, 0, 2, 1)))
+        assert sf.lat[0].layers.cap() == 0
+        assert sf.lat[1].layers.len() == 1 && sf.lat[2].layers.cap() >= 4
+    }
+}

@@ -465,7 +465,12 @@ pub fn Surf.settle(mut s: Surf, r: Option<Rect>) {
     let .Some(b) = q.meet(s.rect()) else { return }
     for y in b.y0..b.y1 {
         let row = (y - s.oy) * s.w
-        for i in row + b.x0 - s.ox..row + b.x1 - s.ox { if s.lat[i].mask == FILMS_OPEN { films_close(mut s.vol[i], mut s.lat[i], mut s.hide[i]) } }
+        for i in row + b.x0 - s.ox..row + b.x1 - s.ox {
+            if s.lat[i].mask == FILMS_OPEN { films_close(mut s.vol[i], mut s.lat[i], mut s.hide[i]) }
+            // Reuse a stack among the hairs of one stroke. A broad brush can
+            // otherwise leave millions of empty stacks behind as it travels.
+            if s.lat[i].layers.is_empty() && s.lat[i].layers.cap() > 0 { s.lat[i].layers = [] }
+        }
     }
 }
 /// Closes open films inside `r` except those inside `keep` (which the same tile will still touch).
