@@ -822,33 +822,28 @@ priv fn plough_straight_slices(
         }
         cover[j] = if g.fine { fmin((if vol[j] < 1e-6 { 0.0 } else { cover[j] }) + fmin(mm / fmax(v, 1e-9), 1.0) * src_cover, 1.0) } else { 1.0 }
         let was = cure
-        if one {
-            slice_film_give(mut laid_buf, laid_id, g.film, i, mm)
-            let hd = if g.drain { take_props(mut hd_i, vi, mm) } else { props_of(hd_i) }
+        slice_film_give(mut laid_buf, laid_id, g.film, i, mm)
+        let hd = if one {
+            let p = if g.drain { take_props(mut hd_i, vi, mm) } else { props_of(hd_i) }
             vi -= mm
             if vi < 1e-5 { cure = 0.0 }
-            px_add(mut vol[j], mut lat[j], mut hide[j], mut dry, mut absorb, j, g.drain, mm, lent, hd, was)
+            p
         } else {
-            slice_film_give(mut laid_buf, laid_id, g.film, i, mm)
-            let (hd, src) = px_take_ref(mut vol[i], mut lat[i], mut hide[i], mut dry, mut below, i, g.drain, mm, mut lent)
+            let (p, src) = px_take_ref(mut vol[i], mut lat[i], mut hide[i], mut dry, mut below, i, g.drain, mm, mut lent)
             vi = vol[i]
             if timed { cure = dry[i].cure }
             match src {
-                .Pixel => {
-                    lent.copy_from(lat[i])
-                    px_add(mut vol[j], mut lat[j], mut hide[j], mut dry, mut absorb, j, g.drain, mm, lent, hd, was)
-                }
-                .Top => {
-                    lent.copy_from_flat(lat[i].layers[lat[i].layers.len() - 1].lat)
-                    px_add(mut vol[j], mut lat[j], mut hide[j], mut dry, mut absorb, j, g.drain, mm, lent, hd, was)
-                }
-                .Lifted => px_add(mut vol[j], mut lat[j], mut hide[j], mut dry, mut absorb, j, g.drain, mm, lent, hd, was)
+                .Pixel => lent.copy_from(lat[i])
+                .Top => lent.copy_from_flat(lat[i].layers[lat[i].layers.len() - 1].lat)
+                .Lifted => {}
             }
-            if lat[i].layers.len() == 0 {
-                one = true
-                hd_i = hide[i]
-                lent.copy_from(lat[i])
-            }
+            p
+        }
+        px_add(mut vol[j], mut lat[j], mut hide[j], mut dry, mut absorb, j, g.drain, mm, lent, hd, was)
+        if !one && lat[i].layers.is_empty() {
+            one = true
+            hd_i = hide[i]
+            lent.copy_from(lat[i])
         }
     }
     solv[i] = si
