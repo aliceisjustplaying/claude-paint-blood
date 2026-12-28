@@ -346,13 +346,15 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
     c.wet.lat = []
     for y in 0..f.h {
         let row = r.f32s(width * f.w, "pigment", more)?
-        if c.wet.lat.is_empty() {
-            let any: u32 = 0
-            for v in row { any |= v.to_bits() }
-            if any == 0 { continue }
-            rag_ready(mut c)
+        let any: u32 = 0
+        for v in row { any |= v.to_bits() }
+        if any == 0 { continue }
+        for x in 0..f.w {
+            let p = Latent.from_color(color_at(row[width * x..width * (x + 1)]))
+            if p.mask == 0 { continue }
+            let slot = restore_slot(mut c.wet.lat, mut c.wet.pages, n, y * f.w + x)
+            c.wet.lat[slot] = move p
         }
-        for x in 0..f.w { c.wet.lat[y * f.w + x] = Latent.from_color(color_at(row[width * x..width * (x + 1)])) }
     }
     let hide = r.f32s(5 * n, "paint's hiding", more)?
     c.wet.hide = Vec.from_fn(n) { i => {
@@ -461,14 +463,18 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
 
     if pigments { for i in 0..n {
         let parts = r.shares(mut tubes, more)?
-        if !parts.is_empty() { rag_ready(mut c); c.wet.lat[i].parts = move parts }
+        if !parts.is_empty() {
+            let slot = restore_slot(mut c.wet.lat, mut c.wet.pages, n, i)
+            c.wet.lat[slot].parts = move parts
+        }
     } }
     if (if kind == 21 { r.flag("films", more)? } else { kind == 20 }) {
         if !pigments { fail damaged("films") }
-        rag_ready(mut c)
         for i in 0..n {
             let share: f32 = 0.0
             let count = r.up_to(1 << 20, "films", more)?
+            if count == 0 { continue }
+            let slot = restore_slot(mut c.wet.lat, mut c.wet.pages, n, i)
             for _ in 0..count {
                 let v = r.f32s(width + 11, "films", more)?
                 let hide: [f32; 10] = [0.0; 10]
@@ -477,9 +483,9 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
                 lat.parts = r.shares(mut tubes, more)?
                 share += v[0]
                 if !(v[0] > 0.0) { fail damaged("films") }
-                c.wet.lat[i].layers.push(Layer { share: v[0], lat, hide })
+                c.wet.lat[slot].layers.push(Layer { share: v[0], lat, hide })
             }
-            if count > 0 && (share - 1.0).abs() > 1e-4 { fail damaged("films") }
+            if (share - 1.0).abs() > 1e-4 { fail damaged("films") }
         }
     }
     if kind == 21 {

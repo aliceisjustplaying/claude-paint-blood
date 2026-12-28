@@ -287,6 +287,10 @@ test "small brush marks use pages and save the same pixels as a full plane" {
         assert packed == keep.bytes(d.wet)
         c.wet = keep.from_bytes(move packed)?
         assert c.fits() && c.wet.lat.len() < c.px.len() / 8
+        let saved = test_canvas_bytes(c)
+        let (shared, _, _) = Canvas.read_state { b => if b.is_empty() { b = std.mem.take(mut saved) } }?
+        assert shared.fits() && shared.wet.lat.len() < c.px.len() / 8
+        assert test_canvas_bytes(shared) == test_canvas_bytes(d)
         let g = Gesture.line(pt(490.0, 480.0), pt(530.0, 510.0))
         c.drag(mut a, g, .Open)?
         d.drag(mut b, g, .Open)?

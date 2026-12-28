@@ -943,6 +943,21 @@ priv fn new_page(mut lat: Vec<Latent>, mut pages: Vec<u64>, g: u64) {
     for _ in 0..PIGMENT_PAGE { lat.push(Latent.empty()) }
 }
 
+/// Both save formats list pigments in canvas order. Build the same page
+/// table as we read, switching once to a flat plane for a dense painting.
+fn restore_slot(mut lat: Vec<Latent>, mut pages: Vec<u64>, n: u64, i: u64) -> u64 {
+    if lat.is_empty() {
+        pages = Vec.filled(div_ceil(n, PIGMENT_PAGE), 0)
+        lat.push(Latent.empty())
+    }
+    let g = i / PIGMENT_PAGE
+    if !pages.is_empty() && pages[g] == 0 {
+        if lat.len() + PIGMENT_PAGE > n / 8 { expand_pages(mut lat, mut pages, n) }
+        else { new_page(mut lat, mut pages, g) }
+    }
+    pigment_slot(pages, i)
+}
+
 /// Allow two partial pages per scan line. A bigger footprint goes straight
 /// to the flat plane, so that even a resize and a temporary window fit.
 fn Wet.mark_slots(w: Wet, r: Rect) -> u64 {
@@ -1003,12 +1018,8 @@ impl keep.Keep for Wet {
                 let p: Latent = keep.Keep.load(mut r)?
                 if p.is_nothing() { continue }
                 if more > 0 && i + 1 == at + count { fail keep.Bad { at: 0 } }
-                let g = i / PIGMENT_PAGE
-                if !pages.is_empty() && pages[g] == 0 {
-                    if lat.len() + PIGMENT_PAGE > n / 8 { expand_pages(mut lat, mut pages, n) }
-                    else { new_page(mut lat, mut pages, g) }
-                }
-                lat[pigment_slot(pages, i)] = move p
+                let slot = restore_slot(mut lat, mut pages, n, i)
+                lat[slot] = move p
             }
         }?
         Wet {
