@@ -167,6 +167,23 @@ pub trait TilePainter { fn tile(me: Self, mut sf: Surf, un: Under, t: u64, first
 pub fn Canvas.paint_pass<P: TilePainter + std.Shareable>(
     mut c: Canvas, move pass: Pass, in_order: bool, apart: P, serial: (mut Surf, Under, u64, u32, mut Window) -> TileResult, hook: (view Canvas) -> (),
 ) needs { std.tasks.Tasks } fails { PaintError } {
+    let width = std.tasks.Tasks.width()
+    c.paint_batches(move pass, serial,
+        { tiles => if in_order { 1 } else { umin(width, tiles_apart(tiles)) } },
+        { tiles, n, move sf, un, deadline => tiles_run(tiles, n, move sf, un, apart, deadline) },
+        hook)?
+}
+
+/// Every kind of pass numbers its strokes in the same order, observes the
+/// same deadline and pauses for the drying clock at the same boundaries.
+/// Only the work to run on one worker or on several depends on the brush.
+@overflow(wrap)
+fn Canvas.paint_batches(
+    mut c: Canvas, move pass: Pass, serial: (mut Surf, Under, u64, u32, mut Window) -> TileResult,
+    worker_count: ([Tile]) -> u64,
+    together: ([Tile], u64, move Surf, Under, Deadline) -> (Surf, Option<Rect>, bool),
+    hook: (view Canvas) -> (),
+) needs { std.tasks.Tasks } fails { PaintError } {
     let deadline = pass.deadline
     let order = if pass.slice.is_some() && !pass.asked { sweep_down(pass.tw, pass.th) } else { std.mem.take(mut pass.order) }
     let batches = pass_batches(order, pass.secs, pass.slice)
@@ -192,7 +209,7 @@ pub fn Canvas.paint_pass<P: TilePainter + std.Shareable>(
         let win = std.mem.replace(mut c.win, Window.new())
         let dirty: Option<Rect> = .None
         let stopped = false
-        let workers = if in_order { 1 } else { umin(std.tasks.Tasks.width(), tiles_apart(tiles)) }
+        let workers = worker_count(tiles)
         if workers < 2 {
             for q in tiles {
                 if deadline.expired() { stopped = true; break }
@@ -202,7 +219,7 @@ pub fn Canvas.paint_pass<P: TilePainter + std.Shareable>(
                 if result.stopped { stopped = true; break }
             }
         } else {
-            let (back, changed, expired) = tiles_run(tiles, workers, move sf, c.reads(), apart, deadline)
+            let (back, changed, expired) = together(tiles, workers, move sf, c.reads(), deadline)
             sf = move back
             dirty = changed
             stopped = expired

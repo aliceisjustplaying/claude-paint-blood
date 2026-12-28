@@ -515,74 +515,19 @@ priv fn Canvas.work_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: WorkTile
         c.paint_pass(move pass, true, w, { sf, un, t, first, win => work_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
         return
     }
-    c.work_paint_batches(move pass, w, mode, hook)?
-}
-@overflow(wrap)
-priv fn Canvas.work_paint_batches(mut c: Canvas, move pass: Pass, w: WorkTiles, mode: PassMode, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
-    let deadline = pass.deadline
-    let order = if pass.slice.is_some() && !pass.asked { sweep_down(pass.tw, pass.th) } else { std.mem.take(mut pass.order) }
-    let batches = work_pass_batches(order, pass.secs, pass.slice)
-    let firsts: Vec<u32> = Vec.filled(pass.ids.len(), 0)
     let frame = c.f.rect()
-    let max_threads = if mode is .Strokes(n) { n } else { std.tasks.Tasks.width() }
-    for b in 0..batches.len() {
-        deadline.check()?
-        let todo = batches[b].order.clone()
-        todo.sort()
-        let n: u32 = 0
-        for t in todo { n += pass.ids[t] }
-        let id: u32 = if n > 0 { c.next_stroke_ids(n) } else { 0 }
-        for t in todo {
-            firsts[t] = id
-            id += pass.ids[t]
-        }
-        let tiles: Vec<Tile> = []
-        for t in batches[b].order {
-            if pass.rects[t] is .Some(r) { if r.meet(frame) is .Some(q) { tiles.push(Tile { t, r: q, first: firsts[t] }) } }
-        }
-        let sf = c.open_surf()
-        let win = std.mem.replace(mut c.win, Window.new())
-        let dirty: Option<Rect> = .None
-        let stopped = false
-        if tiles.len() < 2 {
-            let dip = NoDip {}
-            for q in tiles {
-                if deadline.expired() { stopped = true; break }
-                let result = work_tile(w, mut sf, c.reads(), q.t, q.first, mut dip, mut win)
-                sf.settle(result.changed)
-                dirty = bounds_union(dirty, result.changed)
-                if result.stopped { stopped = true; break }
+    let width = if mode is .Strokes(n) { n } else { std.tasks.Tasks.width() }
+    c.paint_batches(move pass,
+        { sf, un, t, first, win => w.tile(mut sf, un, t, first, mut win) },
+        { tiles => umin(width, tiles.len()) },
+        { tiles, n, move sf, un, deadline =>
+            if mode is .Tiles && tiles_apart(tiles) >= width && tile_dag_par(tiles, w) >= width {
+                tiles_run(tiles, width, move sf, un, w, deadline)
+            } else {
+                work_tiles_pipelined(tiles, n, move sf, un, w, frame, deadline)
             }
-        } else if mode is .Tiles && tiles_apart(tiles) >= max_threads && tile_dag_par(tiles, w) >= max_threads {
-            let (back, changed, expired) = tiles_run(tiles, max_threads, move sf, c.reads(), w, deadline)
-            sf = move back
-            dirty = changed
-            stopped = expired
-        } else {
-            let (back, changed, expired) = work_tiles_pipelined(tiles, umin(max_threads, tiles.len()), move sf, c.reads(), w, frame, deadline)
-            sf = move back
-            dirty = changed
-            stopped = expired
-        }
-        c.win = move win
-        c.close_surf(move sf, dirty)
-        if stopped { fail deadline.reason() }
-        deadline.check()?
-        if b + 1 < batches.len() { c.hand_pass(batches[b].secs, hook)? }
-    }
-}
-priv struct WorkBatch { order: Vec<u64>, secs: f64 }
-priv fn work_pass_batches(order: [u64], secs: [f64], slice: Option<f64>) -> Vec<WorkBatch> {
-    let limit = slice ?? std.f64.INFINITY
-    if !(limit > 0.0) { limit = std.f64.INFINITY }
-    let out: Vec<WorkBatch> = [WorkBatch { order: [], secs: 0.0 }]
-    for t in order {
-        if out[out.len() - 1].secs >= limit { out.push(WorkBatch { order: [], secs: 0.0 }) }
-        let last = out.len() - 1
-        out[last].order.push(t)
-        out[last].secs += secs[t]
-    }
-    out
+        },
+        hook)?
 }
 priv struct PipeTile {
     t: u64
