@@ -320,7 +320,7 @@ priv fn Canvas.work_fill<D: Dipper>(mut c: Canvas, mask: Mask, hd: Handling, bef
         for x in 0..f.w {
             let i = y * f.w + x
             let laid = if film0.len() > 0 { c.wet.vol[i] + (c.film[i] - film0[i]) } else { c.wet.vol[i] }
-            if c.wet.stroke[i] > before && laid >= FILL_BARE { continue }
+            if c.wet.last_stroke(i) > before && laid >= FILL_BARE { continue }
             let ux = f.ux(x)
             if work_mask_at(mask, pt(ux, uy)) < thr { continue }
             let k = row + umin((ux / cell).to_u64(), cw - 1)

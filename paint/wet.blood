@@ -900,9 +900,9 @@ pub const HIDE_NONE: [f32; 10] = [0.0, 0.5, 1.0, 0.0, 1.0, PACKED_OIL, DRAINED_F
 
 pub fn Wet.new(n: u64) -> Wet {
     Wet {
-        vol: Vec.filled(n, 0.0), lat: [], pages: [], hide: [HIDE_NONE], stroke: Vec.filled(n, 0), touched: Vec.filled(n, 0),
-        floor: Vec.filled(n, 0.0), cover: Vec.filled(n, 1.0), solv: Vec.filled(n, 0.0), laid: Vec.filled(n, 0.0),
-        laid_id: Vec.filled(n, 0), dry: [], now: 0.0, mark: 0, tacky: .None, current: 0, dirty: .None,
+        vol: Vec.filled(n, 0.0), lat: [], pages: [], hide: [HIDE_NONE], stroke: [0], touched: [0],
+        floor: [0.0], cover: Vec.filled(n, 1.0), solv: Vec.filled(n, 0.0), laid: [0.0],
+        laid_id: [0], dry: [], now: 0.0, mark: 0, tacky: .None, current: 0, dirty: .None,
     }
 }
 const PIGMENT_PAGE: u64 = 32
@@ -918,8 +918,8 @@ fn pigment_slot(pages: [u64], i: u64) -> u64 {
 @inline pub fn Wet.pigment(w: Wet, i: u64) -> view Latent from { w } { w.lat[pigment_slot(w.pages, i)] }
 pub fn Wet.needs_plane(w: Wet) -> bool { w.lat.is_empty() || !w.pages.is_empty() }
 
-/// The ten paint properties use the same pages as the pigments until
-/// a full pass. Unlike pigments they may survive drying and stay flat.
+/// Paint properties, stroke IDs and deposition limits share pigment pages.
+/// They can also stay flat after the pigments dry.
 @inline(always)
 fn property_slot(pages: [u64], stored: u64, n: u64, i: u64) -> u64 {
     if stored == n { i } else if pages.is_empty() { 0 } else { pigment_slot(pages, i) }
@@ -927,17 +927,29 @@ fn property_slot(pages: [u64], stored: u64, n: u64, i: u64) -> u64 {
 @inline fn Wet.prop_slot(w: Wet, i: u64) -> u64 { property_slot(w.pages, w.hide.len(), w.vol.len(), i) }
 @inline pub fn Wet.properties(w: Wet, i: u64) -> [f32; 10] { w.hide[w.prop_slot(i)] }
 
-priv fn expand_properties(mut hide: Vec<[f32; 10]>, pages: [u64], n: u64) {
-    if hide.len() == n { return }
-    let old = std.mem.take(mut hide)
-    hide = Vec.from_fn(n) { i => old[property_slot(pages, old.len(), n, i)] }
+@inline pub fn Wet.last_stroke(w: Wet, i: u64) -> u32 { w.stroke[property_slot(w.pages, w.stroke.len(), w.vol.len(), i)] }
+@inline pub fn Wet.last_touch(w: Wet, i: u64) -> u32 { w.touched[property_slot(w.pages, w.touched.len(), w.vol.len(), i)] }
+
+priv fn expand_properties<T: std.Clone + std.Storable>(mut values: Vec<T>, pages: [u64], n: u64) {
+    if values.len() == n { return }
+    let old = std.mem.take(mut values)
+    let full: Vec<T> = Vec.with_capacity(n)
+    for i in 0..n { full.push(old[property_slot(pages, old.len(), n, i)].clone()) }
+    values = move full
+}
+
+priv fn Wet.extra_stride(w: Wet) -> u64 {
+    let n = w.vol.len()
+    let bytes: u64 = if w.hide.len() < n { 40 } else { 0 }
+    for count in [w.stroke.len(), w.touched.len(), w.floor.len(), w.laid.len(), w.laid_id.len()] { if count < n { bytes += 4 } }
+    bytes
 }
 
 /// Extra space for the flat planes of a full pass.
 pub fn Wet.plane_bytes(w: Wet) -> u64 {
     if !w.needs_plane() { return 0 }
     let n = w.vol.len()
-    n * (std.mem.size_of<Latent>() + if w.hide.len() < n { 40 } else { 0 })
+    n * (std.mem.size_of<Latent>() + w.extra_stride())
 }
 
 /// Full passes, rags and flowing solvent work in contiguous canvas order.
@@ -945,6 +957,11 @@ fn Wet.open_plane(mut w: Wet) {
     if !w.needs_plane() { return }
     let n = w.vol.len()
     expand_properties(mut w.hide, w.pages, n)
+    expand_properties(mut w.stroke, w.pages, n)
+    expand_properties(mut w.touched, w.pages, n)
+    expand_properties(mut w.floor, w.pages, n)
+    expand_properties(mut w.laid, w.pages, n)
+    expand_properties(mut w.laid_id, w.pages, n)
     if w.pages.is_empty() {
         w.lat = Vec.from_fn(n) { _ => Latent.empty() }
         return
@@ -1018,7 +1035,7 @@ pub fn Wet.mark_bytes(w: Wet, r: Rect) -> u64 {
     let slots = w.mark_slots(r)
     if w.pages.is_empty() || slots > w.vol.len() / 8 { return full }
     let grow = if slots > w.lat.cap() { 2 * slots * std.mem.size_of<Latent>() } else { 0 }
-    if w.hide.len() != w.vol.len() && slots > w.hide.cap() { grow += 2 * slots * 40 }
+    grow += 2 * slots * w.extra_stride()
     grow + 2 * r.w() * r.h() * (std.mem.size_of<Latent>() + 96)
 }
 /// Reserve complete pages under a stroke, including space for paint it can push aside.
@@ -1034,15 +1051,25 @@ fn Wet.reserve_mark(mut w: Wet, width: u64, r: Rect) -> bool {
         let end = div_ceil(y * width + r.x1, PIGMENT_PAGE)
         for g in start..end {
             if w.pages[g] != 0 { continue }
-            mark_page(mut w.lat, mut w.hide, mut w.pages, n, g)
+            new_page(mut w.lat, mut w.pages, g)
+            extend_plane(mut w.hide, n)
+            extend_plane(mut w.stroke, n)
+            extend_plane(mut w.touched, n)
+            extend_plane(mut w.floor, n)
+            extend_plane(mut w.laid, n)
+            extend_plane(mut w.laid_id, n)
         }
     }
     true
 }
 
-fn mark_page(mut lat: Vec<Latent>, mut hide: Vec<[f32; 10]>, mut pages: Vec<u64>, n: u64, g: u64) {
-    new_page(mut lat, mut pages, g)
-    if hide.len() != n { for _ in 0..PIGMENT_PAGE { hide.push(HIDE_NONE) } }
+/// The first slot of a paged plane holds the untouched value.
+priv fn extend_plane<T: std.Clone>(mut v: Vec<T>, n: u64) {
+    if v.len() != n { for _ in 0..PIGMENT_PAGE { v.push(v[0].clone()) } }
+}
+
+priv fn save_plane<T: keep.Keep>(v: [T], pages: [u64], n: u64, mut out: keep.Out) {
+    keep.save_indexed(v, n, { i => property_slot(pages, v.len(), n, i) }, mut out)
 }
 
 /// Keep the original file layout. Empty space on the canvas is a run of empty pigments
@@ -1054,10 +1081,15 @@ impl keep.Keep for Wet {
         w.vol.save(mut out)
         if w.pages.is_empty() { w.lat.save(mut out) }
         else { keep.save_indexed(w.lat, w.vol.len(), { i => pigment_slot(w.pages, i) }, mut out) }
-        keep.save_indexed(w.hide, w.vol.len(), { i => w.prop_slot(i) }, mut out)
-        w.stroke.save(mut out); w.touched.save(mut out)
-        w.floor.save(mut out); w.cover.save(mut out); w.solv.save(mut out)
-        w.laid.save(mut out); w.laid_id.save(mut out); w.dry.save(mut out)
+        save_plane(w.hide, w.pages, w.vol.len(), mut out)
+        save_plane(w.stroke, w.pages, w.vol.len(), mut out)
+        save_plane(w.touched, w.pages, w.vol.len(), mut out)
+        save_plane(w.floor, w.pages, w.vol.len(), mut out)
+        w.cover.save(mut out)
+        w.solv.save(mut out)
+        save_plane(w.laid, w.pages, w.vol.len(), mut out)
+        save_plane(w.laid_id, w.pages, w.vol.len(), mut out)
+        w.dry.save(mut out)
         w.now.save(mut out); w.mark.save(mut out); w.tacky.save(mut out)
         w.current.save(mut out); w.dirty.save(mut out)
     }
@@ -1077,53 +1109,58 @@ impl keep.Keep for Wet {
                 lat[slot] = move p
             }
         }?
-        let hide = read_properties(mut r, vol.len(), mut pages, mut lat)?
+        let hide = read_properties(mut r, vol.len(), mut pages, mut lat, HIDE_NONE, true)?
+        let stroke: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, false)?
+        let touched: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, false)?
+        let floor: Vec<f32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0.0, false)?
+        let cover: Vec<f32> = keep.Keep.load(mut r)?
+        let solv: Vec<f32> = keep.Keep.load(mut r)?
+        let laid: Vec<f32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0.0, false)?
+        let laid_id: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, false)?
         Wet {
-            vol: move vol, lat: move lat, pages: move pages,
-            hide: move hide, stroke: keep.Keep.load(mut r)?, touched: keep.Keep.load(mut r)?,
-            floor: keep.Keep.load(mut r)?, cover: keep.Keep.load(mut r)?, solv: keep.Keep.load(mut r)?,
-            laid: keep.Keep.load(mut r)?, laid_id: keep.Keep.load(mut r)?, dry: keep.Keep.load(mut r)?,
+            vol: move vol, lat: move lat, pages: move pages, hide: move hide,
+            stroke, touched, floor, cover, solv, laid, laid_id, dry: keep.Keep.load(mut r)?,
             now: keep.Keep.load(mut r)?, mark: keep.Keep.load(mut r)?, tacky: keep.Keep.load(mut r)?,
             current: keep.Keep.load(mut r)?, dirty: keep.Keep.load(mut r)?,
         }
     }
 }
 
-/// A dried canvas can still carry properties where no pigment remains.
-priv fn read_properties(mut r: keep.In, n: u64, mut pages: Vec<u64>, mut lat: Vec<Latent>) -> Vec<[f32; 10]> fails { keep.Bad } {
+/// Dried marks can leave data outside the remaining pigment. The first
+/// plane can extend the page table. Later planes must keep it stable.
+priv fn read_properties<T: keep.Keep + std.Clone + std.Storable>(mut r: keep.In, n: u64, mut pages: Vec<u64>, mut lat: Vec<Latent>, blank: T, extend: bool) -> Vec<T> fails { keep.Bad } {
     if lat.len() == n { return keep.Keep.load(mut r)? }
     if r.b8()? != n { fail keep.Bad { at: 0 } }
-    let hide = Vec.filled(umax(1, lat.len()), HIDE_NONE)
-    keep.read_runs<[f32; 10]>(mut r, n) { r, at, count, more =>
+    let values = Vec.filled(umax(1, lat.len()), blank.clone())
+    keep.read_runs<T>(mut r, n) { r, at, count, more =>
         for k in 0..count {
-            let v: [f32; 10] = keep.Keep.load(mut r)?
-            if v.same(HIDE_NONE) { continue }
+            let v: T = keep.Keep.load(mut r)?
+            if v.same(blank) { continue }
             let copies = if k + 1 == count { more + 1 } else { 1 }
             for i in at + k..at + k + copies {
-                let slot = property_slot(pages, hide.len(), n, i)
-                if slot == 0 && hide.len() != n {
+                let slot = property_slot(pages, values.len(), n, i)
+                if slot == 0 && values.len() != n {
                     // A trace left by a dried dab is worth one extra page.
                     // Bound those pages so a dried wash stays flat.
-                    if !pages.is_empty() && lat.len() + PIGMENT_PAGE <= n / 64 {
-                        mark_page(mut lat, mut hide, mut pages, n, i / PIGMENT_PAGE)
+                    if extend && !pages.is_empty() && lat.len() + PIGMENT_PAGE <= n / 64 {
+                        new_page(mut lat, mut pages, i / PIGMENT_PAGE)
+                        extend_plane(mut values, n)
                         slot = pigment_slot(pages, i)
                     } else {
-                        expand_properties(mut hide, pages, n)
+                        expand_properties(mut values, pages, n)
                         slot = i
                     }
                 }
-                hide[slot] = v
+                values[slot] = v.clone()
             }
         }
     }?
-    hide
+    values
 }
 
 pub fn Wet.forget_laid(mut w: Wet) {
-    for i in 0..w.laid.len() {
-        w.laid[i] = 0.0
-        w.laid_id[i] = 0
-    }
+    for v in mut w.laid { v = 0.0 }
+    for id in mut w.laid_id { id = 0 }
 }
 pub fn Wet.touch(mut w: Wet, r: Rect) { bounds_grow(mut w.dirty, r) }
 pub fn Wet.has_solvent(wet: Wet, w: u64) -> bool {

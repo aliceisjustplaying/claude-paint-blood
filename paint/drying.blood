@@ -398,7 +398,7 @@ priv fn Canvas.absorb_with(mut c: Canvas, mut k: DryScratch, flow: bool) needs {
             for x in b.x0..b.x1 {
                 let i = (b.y0 + q * step + j) * w + x
                 let v = c.wet.vol[i]
-                if v >= 1e-5 && (c.wet.touched[i] > mark || c.wet.stroke[i] > mark || c.wet.dry[i].seen != v || c.wet.dry[i].th <= 0.0) {
+                if v >= 1e-5 && (c.wet.last_touch(i) > mark || c.wet.last_stroke(i) > mark || c.wet.dry[i].seen != v || c.wet.dry[i].th <= 0.0) {
                     part[j] = 1
                     break
                 }
@@ -409,6 +409,7 @@ priv fn Canvas.absorb_with(mut c: Canvas, mut k: DryScratch, flow: bool) needs {
     let bw = b.w()
     let whole = if par { w } else { umax(b.h() * w, 1) }
     let vol: [f32] = c.wet.vol
+    let pages: [u64] = c.wet.pages
     let touched: [u32] = c.wet.touched
     let stroke: [u32] = c.wet.stroke
     let th: [f32] = k.th
@@ -423,7 +424,7 @@ priv fn Canvas.absorb_with(mut c: Canvas, mut k: DryScratch, flow: bool) needs {
                     if !(flow && v > 0.0) { part[j * w + x] = DryPx { cure: 0.0, lev: SET_TIME, seen: 0.0, th: 0.0, ..p } }
                     continue
                 }
-                let worked = touched[i] > mark || stroke[i] > mark || p.seen != v
+                let worked = touched[property_slot(pages, touched.len(), vol.len(), i)] > mark || stroke[property_slot(pages, stroke.len(), vol.len(), i)] > mark || p.seen != v
                 if worked { p.lev = SET_TIME * drying_fluid(p.cure) }
                 if worked || p.th <= 0.0 { p.th = th[y * bw + x - b.x0] }
                 p.seen = v

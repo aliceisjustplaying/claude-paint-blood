@@ -626,6 +626,17 @@ priv fn surf_copy_row<T: std.Copy>(mut to: Vec<T>, at: u64, from: Vec<T>, i: u64
 }
 priv fn surf_fit<T: std.Clone>(mut v: Vec<T>, n: u64, x: T) { while v.len() < n { v.push(x.clone()) } }
 
+/// Whole rows for dense windows. A single mark can borrow a row
+/// assembled from the pages beneath it.
+priv fn surf_read<T: std.Copy + std.Storable + std.Clone>(mut dst: Vec<T>, at: u64, src: Vec<T>, i: u64, len: u64, n: u64, pages: [u64]) {
+    if src.len() == n { surf_copy_row(mut dst, at, src, i, len) }
+    else { for x in 0..len { dst[at + x] = src[pigment_slot(pages, i + x)].clone() } }
+}
+priv fn surf_write<T: std.Copy + std.Storable + std.Clone>(mut dst: Vec<T>, i: u64, src: Vec<T>, at: u64, len: u64, n: u64, pages: [u64]) {
+    if dst.len() == n { surf_copy_row(mut dst, i, src, at, len) }
+    else { for x in 0..len { dst[pigment_slot(pages, i + x)] = src[at + x].clone() } }
+}
+
 /// Moves rectangle `r` of the canvas out of `whole` into this window. Between tiles a window's
 /// pigments are all empty, so a pixel with none needs no move.
 pub fn Surf.check_out(mut s: Surf, mut whole: Surf, r: Rect) {
@@ -637,8 +648,12 @@ fn Surf.checkout_pages(mut s: Surf, mut whole: Surf, r: Rect, pages: [u64]) {
         let at = y * s.w
         let i = (y + r.y0 - whole.oy) * whole.w + r.x0 - whole.ox
         surf_move_row(mut s, at, whole, i, s.w)
-        if whole.hide.len() == whole.vol.len() { surf_copy_row(mut s.hide, at, whole.hide, i, s.w) }
-        else { for x in 0..s.w { s.hide[at + x] = whole.hide[pigment_slot(pages, i + x)] } }
+        surf_read(mut s.hide, at, whole.hide, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.stroke, at, whole.stroke, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.touched, at, whole.touched, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.floor, at, whole.floor, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.laid, at, whole.laid, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.laid_id, at, whole.laid_id, i, s.w, whole.vol.len(), pages)
         for x in 0..s.w {
             let slot = pigment_slot(pages, i + x)
             if whole.lat[slot].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[slot]) }
@@ -654,8 +669,12 @@ fn Surf.checkin_pages(mut s: Surf, mut whole: Surf, pages: [u64]) {
         let at = y * s.w
         let i = (y + s.oy - whole.oy) * whole.w + s.ox - whole.ox
         surf_move_row(mut whole, i, s, at, s.w)
-        if whole.hide.len() == whole.vol.len() { surf_copy_row(mut whole.hide, i, s.hide, at, s.w) }
-        else { for x in 0..s.w { whole.hide[pigment_slot(pages, i + x)] = s.hide[at + x] } }
+        surf_write(mut whole.hide, i, s.hide, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.stroke, i, s.stroke, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.touched, i, s.touched, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.floor, i, s.floor, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.laid, i, s.laid, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.laid_id, i, s.laid_id, at, s.w, whole.vol.len(), pages)
         for x in 0..s.w {
             if s.lat[at + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[pigment_slot(pages, i + x)]) }
         }
@@ -685,13 +704,8 @@ pub fn Surf.set_rect(mut s: Surf, r: Rect, dry: bool, absorb: bool) {
 @inline
 priv fn surf_move_row(mut to: Surf, at: u64, from: Surf, i: u64, n: u64) {
     surf_copy_row(mut to.vol, at, from.vol, i, n)
-    surf_copy_row(mut to.stroke, at, from.stroke, i, n)
-    surf_copy_row(mut to.touched, at, from.touched, i, n)
-    surf_copy_row(mut to.floor, at, from.floor, i, n)
     surf_copy_row(mut to.cover, at, from.cover, i, n)
     surf_copy_row(mut to.solv, at, from.solv, i, n)
-    surf_copy_row(mut to.laid, at, from.laid, i, n)
-    surf_copy_row(mut to.laid_id, at, from.laid_id, i, n)
     if from.dry.len() > 0 { surf_copy_row(mut to.dry, at, from.dry, i, n) }
     if from.absorb.len() > 0 { surf_copy_row(mut to.absorb, at, from.absorb, i, n) }
 }

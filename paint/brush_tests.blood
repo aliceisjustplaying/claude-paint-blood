@@ -280,6 +280,8 @@ test "small brush marks use pages and save the same pixels as a full plane" {
         d.press(mut b, t, .Open)?
         assert c.wet_total() > 0.0 && c.wet.lat.len() < c.px.len() / 8
         assert c.wet.hide.len() == c.wet.lat.len() && d.wet.hide.len() == d.px.len()
+        assert c.wet.stroke.len() == c.wet.lat.len() && c.wet.floor.len() == c.wet.lat.len()
+        assert c.wet.laid.len() == c.wet.lat.len() && c.wet.touched.len() == c.wet.lat.len()
         let full = c.wet.plane_bytes()
         assert c.wet.mark_bytes(Rect.of(10, 10, 30, 30)) < full / 4
         assert c.wet.mark_bytes(c.f.rect()) == full
@@ -303,4 +305,21 @@ test "small brush marks use pages and save the same pixels as a full plane" {
         c.wet.open_plane()
         assert keep.bytes(c.wet) == keep.bytes(d.wet)
     }
+}
+
+test "a saved stroke can outlive every colored pixel in its page" {
+    let w = Wet.new(8192)
+    w.open_plane()
+    w.stroke[4901] = 9
+    w.floor[4901] = 0.125
+    w.laid[4901] = 0.25
+    let r: Wet = keep.from_bytes(keep.bytes(w))?
+    assert r.last_stroke(4901) == 9 && r.last_touch(4901) == 0
+    assert keep.bytes(w) == keep.bytes(r)
+    assert r.reserve_mark(128, Rect.of(5, 6, 9, 10))
+    assert keep.bytes(w) == keep.bytes(r)
+    r.forget_laid()
+    r.open_plane()
+    assert r.floor[4901] == 0.125 && r.laid[4901] == 0.0 && r.laid_id[4901] == 0
+    assert r.touched.len() == 8192 && r.laid_id.len() == 8192
 }

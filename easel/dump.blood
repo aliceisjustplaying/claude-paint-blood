@@ -83,8 +83,8 @@ fn Dump.fields(mut d: Dump, f: std.sys.AtomicFile, q: Session) needs { std.sys.F
                 }
             }?
         }
-        d.plane(f, "wet.stroke", "u32", hw, n) { b, i => b.push_u32_le(c.wet.stroke[i]) }?
-        d.plane(f, "wet.touched", "u32", hw, n) { b, i => b.push_u32_le(c.wet.touched[i]) }?
+        d.plane(f, "wet.stroke", "u32", hw, n) { b, i => b.push_u32_le(c.wet.last_stroke(i)) }?
+        d.plane(f, "wet.touched", "u32", hw, n) { b, i => b.push_u32_le(c.wet.last_touch(i)) }?
         d.f32s(f, "wet.cover", hw, c.wet.cover)?
         d.f32s(f, "wet.solv", hw, c.wet.solv)?
         d.plane(f, "wet.clock.px", "f32", [c.f.h, c.f.w, 6], c.wet.dry.len()) { b, i =>
