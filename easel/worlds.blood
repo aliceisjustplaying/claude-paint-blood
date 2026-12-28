@@ -237,7 +237,10 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
         }
         28 => {
             let f = s.frame()?
-            s.allocate(mut l, f.w * f.h * 40 + world_bytes(s.held.world(id)?)?, "a view")?
+            let a = s.held.world(id)?.form_area(f)
+            // Full ground depth and shadows, plus the bodies and their lighting buffers.
+            let pixels = f.w * f.h * 8 + a.w * a.h * (std.mem.size_of<paint.FormPx>() + 12)
+            s.allocate(mut l, pixels + world_bytes(s.held.world(id)?)?, "a view")?
             let w = s.held.world(id)?.to_owned()
             let v = s.held.views.give(mut l, VIEW, (move w).view(f))
             if v is .User { id: made, .. } { s.p.view = made }

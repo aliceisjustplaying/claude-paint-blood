@@ -545,23 +545,34 @@ pub fn World.layer_named(w: World, name: str) -> Option<u64> {
     found
 }
 
-/// Adds body `b` to a form where it is nearer than what is there, and not past `depth` or under the
-/// surface when a depth for every pixel is given.
+/// Only visible bodies need form pixels. Ground and sky still span the view.
+pub fn World.form_area(w: World, f: Frame) -> Frame {
+    let box: Option<Rect> = .None
+    for b in w.bodies {
+        if !b.visible { continue }
+        let r = form_box(f, sdf_bounds(b.sdf))
+        if !r.is_empty() { box = bounds_union(box, .Some(r)) }
+    }
+    Frame.new(f.w, f.h, f.scale).window(box ?? Rect.of(0, 0, 1, 1))
+}
+
+/// Adds a body where it is nearer than what is there and above the surface.
 priv fn World.add_to_form(w: World, mut fo: Form, b: u64, depth: Vec<f32>) -> u32 needs { std.tasks.Tasks } {
     fo.parts += 1
     fo.lit = .None
     let id = fo.parts
     let f = fo.f
-    let r = form_box(f, sdf_bounds(w.bodies[b].sdf))
-    if r.is_empty() { return id }
-    std.tasks.par_for_chunks_mut(mut fo.px[r.y0 * f.w..r.y1 * f.w], f.w) { j, row =>
-        let y = mask_mid(f, r.y0 + j)
+    let a = fo.area
+    let .Some(r) = a.clip(form_box(f, sdf_bounds(w.bodies[b].sdf))) else { return id }
+    std.tasks.par_for_chunks_mut(mut fo.px[r.y0 * a.w..r.y1 * a.w], a.w) { j, row =>
+        let y = a.uy(r.y0 + j)
+        let start = (a.y0 + r.y0 + j) * f.w + a.x0
         for i in r.x0..r.x1 {
-            let x = mask_mid(f, i)
-            if depth.len() > 0 && !w.sees(x, y) { continue }
+            let x = a.ux(i)
+            if !w.sees(x, y) { continue }
             let .Some(h) = w.bodies[b].sdf.hit_z(x, y, w.bodies[b].front, w.bodies[b].back) else { continue }
             let p = w.bodies[b].spot.world([x, y, h.z])
-            if depth.len() > 0 && !(p[2] <= depth[(r.y0 + j) * f.w + i] + 0.005 && p[1] >= w.surface(p[0], p[2]) - 0.002) { continue }
+            if !(p[2] <= depth[start + i] + 0.005 && p[1] >= w.surface(p[0], p[2]) - 0.002) { continue }
             if row[i].part == 0 || p[2] < row[i].dist { row[i] = FormPx { z: h.z, n: h.n, dist: p[2], part: id, facet: h.facet } }
         }
     }
@@ -603,7 +614,7 @@ pub fn World.view(move world: World, f: Frame) -> View needs { std.tasks.Tasks }
     std.tasks.par_for_chunks_mut(mut depth, f.w) { y, row =>
         for x in 0..row.len() { row[x] = if world.sight(mask_mid(f, x), mask_mid(f, y), steps) is .Some(p) { p[2] } else { std.f32.INFINITY } }
     }
-    let form = Form.new(f)
+    let form = Form.in_window(f, world.form_area(f))
     let parts: Vec<u32> = Vec.filled(world.bodies.len(), 0)
     let body_of: Vec<u64> = [NO_BODY]
     for i in 0..world.bodies.len() {
@@ -1078,6 +1089,9 @@ test "bodies stand where they are put, cast shadows away from the sun and hide w
     provide { std.tasks.PoolTasks } {
         let f = Frame.new(200, 150, 0.2)
         let v = (scene_test_world()).view(f)
+        assert v.form.px.len() < f.w * f.h / 4 && v.form.area.x0 > 0
+        let plain = (World.new([0.0, 0.0, 1000.0, 750.0], 300.0, 1.6)).view(f)
+        assert plain.form.px.len() == 1 && plain.at(500.0, 700.0).what == What.Ground
         let w = v.world.clone()
         let a = w.spot_at(-1.0, 8.0)
         assert v.at(a.x, a.y - a.m(0.7)).what == What.Body(0) && v.at(500.0, 100.0).what == What.Sky && v.at(500.0, 700.0).what == What.Ground
