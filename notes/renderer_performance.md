@@ -65,6 +65,55 @@ The starting worker wrote 71.78 GiB of rollback snapshots across 65 chunks
 in a separate profile. Preparing them took 131 of 1,235 seconds. A change to
 snapshot writing alone cannot deliver a large overall speedup.
 
+## Where the development build slowed down
+
+On the 22,483-stroke session, a worker profile estimated 23 CPU seconds
+rebuilding brush contact in the starting build and 186 in the development
+snapshot. The latter also incurred 117 million minor page faults, up from
+60 million. A minor fault can occur when the worker touches a freshly
+allocated page. It does not imply a disk read. Time spent preparing
+rollback was nearly unchanged.
+
+One source of extra work was a large drying rectangle. It can span old
+strokes and still contain very few pixels where paint actually rises.
+Commit `8332d78` checks those pixels before marking a contact block stale.
+It includes the border that can affect the filter and keeps pending
+changes from earlier marks.
+
+The following probes use the isolated change on `fe35ff6`. Each group
+compared the same 65 chunks on one VM. All final pictures matched, as did
+the intermediate worker saves after recovery and restart.
+
+| Workload | Build | Wall seconds | CPU seconds | Peak MiB |
+|---|---|---:|---:|---:|
+| Gallery | Starting point | 735 | 1,132 | 3,862 |
+| Gallery | Development snapshot | 699 | 1,269 | 3,611 |
+| Gallery | Precise contact update | 663 | 1,129 | 3,717 |
+| Live | Starting point | 903 | 1,612 | 4,233 |
+| Live | Development snapshot | 1,016 | 1,927 | 3,941 |
+| Live | Precise contact update | 981 | 1,785 | 3,889 |
+
+The live change recovered only part of the slowdown. Further trials
+separate worker allocation policy, repeated drying work and the brush
+loops themselves.
+
+## Ideas set aside
+
+- Keeping empty stacks for one more stroke took 2,059 seconds and
+  4,346 MiB for the 10,958-stroke gallery replay. Immediate release
+  took 1,842 seconds and 3,952 MiB on the same machine.
+- Combining four destination calls reduced the disassembled size of
+  `plough_straight_slices` from 2,519 to 1,211 instructions. The
+  3,372-stroke painting changed from 907 to 894 seconds in one run group
+  and from 508 to 512 in another. The code size reduction alone gives
+  no clear evidence of a speedup.
+- Keeping the bottom layer of a new pair outside its film vector made
+  some public film operations lose paint. A targeted test also caught
+  this when the pair was handed to a worker. That representation is
+  excluded.
+- Doubling the spacing between bristle contacts failed 71 additional
+  verification cases. It did not qualify for a timed run.
+
 ## Correctness checks
 
 Run the Blood tests and `tools/verify`. Preserve the original report when
