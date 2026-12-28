@@ -59,8 +59,8 @@ fn MaskBox.pack(mut b: MaskBox) {
     // cannot make this one any easier to pack.
     if b.incompressible { return }
     let .Dense(d) = b.store else { return }
-    let blocks: Vec<(u32, u32)> = []
-    let pixels: Vec<f32> = []
+    let blocks: Vec<(u32, u32)> = Vec.with_capacity(paint.div_ceil(d.len(), BLOCK))
+    let used: u64 = 0
     let at: u64 = 0
     while at < d.len() {
         let to = paint.umin(at + BLOCK, d.len())
@@ -71,11 +71,19 @@ fn MaskBox.pack(mut b: MaskBox) {
         if flat { blocks.push((FLAT, first)) }
         else {
             // A noisy mask is smaller as it is.
-            if pixels.len() + to - at > d.len() * 3 / 4 { b.incompressible = true; return }
-            blocks.push((pixels.len().to_u32(), 0))
-            for i in at..to { pixels.push(d[i]) }
+            if used + to - at > d.len() * 3 / 4 { b.incompressible = true; return }
+            blocks.push((used.to_u32(), 0))
+            used += to - at
         }
         at = to
+    }
+    // Allocate the nonuniform values once and only for a mask we will keep packed.
+    let pixels: Vec<f32> = Vec.filled(used, 0.0)
+    for k in 0..blocks.len() {
+        if blocks[k].0 == FLAT { continue }
+        let start = k * BLOCK
+        let dest = blocks[k].0.to_u64()
+        let _ = std.slice.copy_from(mut pixels[dest..used], d[start..paint.umin(start + BLOCK, d.len())])
     }
     b.store = .Packed { blocks, pixels }
 }
