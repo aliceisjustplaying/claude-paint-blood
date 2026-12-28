@@ -3,11 +3,12 @@ namespace easel
 
 /// "No such file or directory (os error 2)", as the reference shows it.
 pub fn os_text(e: std.sys.IoError) -> str {
+    if e.kind is .UnexpectedEof { return "failed to fill whole buffer" }
     let code: i32 = match e.kind {
         .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21, .Invalid => 22, .BrokenPipe => 32, .WouldBlock => 35
-        .NotEmpty => 66, .TimedOut => 60, .UnexpectedEof => 0, .Other { code } => code
+        .NotEmpty => 66, .TimedOut => 60, .Other { code } => code, _ => -1
     }
-    if code == 0 { "failed to fill whole buffer" } else { "${e.kind.message()} (os error $code)" }
+    if code < 0 { e.kind.message() } else { "${e.kind.message()} (os error $code)" }
 }
 /// "PATH: why".
 pub fn path_trouble(path: str, e: std.sys.IoError) -> Trouble { trouble("$path: ${os_text(e)}") }
