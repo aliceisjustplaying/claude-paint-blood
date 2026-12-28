@@ -413,3 +413,20 @@ test "pencil paths refuse impossible sampling inside pcall before changing the d
         assert q.s.canvas.has_drawing() && q.s.drawing_bytes() == 0
     }
 }
+
+test "a wipe that asks for too many samples restores the rag and the painting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("rag-budget")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; cloth=rag{width=2}; cloth:dip(0.45); damp=cloth.damp")?
+        let before = keep.bytes(q.s.canvas)
+        let log = q.program("test")
+        for src in ["rag{width=0.1}:wipe(everywhere())", "cloth:wipe({{0,0},{1e9,1}})"] {
+            let why = refusal(mut q, "marker=1; cloth:refold(); pcall(function() $src end)")
+            assert why.contains("wipe: too many samples") && q.program("test") == log
+            assert keep.bytes(q.s.canvas) == before && !q.stale
+        }
+        let _ = q.run("assert(marker==7 and cloth.damp==damp); cloth:wipe({{110,180},{120,189}})")?
+    }
+}

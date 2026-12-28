@@ -83,16 +83,21 @@ fn Studio.rag_wipe_command(mut s: Studio, l: lua.Lua, i: u64) needs { std.tasks.
                 if !q.is_finite() { fail bad("wipe: refold is a load 0..1") }
                 refold = .Some(paint.fclamp(q, 0.0, 1.0))
             }
-            let pass = paint.RagPass { pressure: pr[0], angle, passes: passes.to_u32(), refold, seed: s.seed_of(l, o)?, graded: s.tubes.calls_agree }
+            let seed = s.seed_of(l, o)?
             s.verb_begin(.Pass)?
             s.edit()?
+            let pass = paint.RagPass { pressure: pr[0], angle, passes: passes.to_u32(), refold, seed, graded: s.tubes.calls_agree, plan_bytes: s.plan_bytes(), deadline: s.paint_deadline() }
             // The recorders come out of the studio while the canvas is lent.
             let rec = std.mem.take(mut s.frames)
             let r: Result<(u64, u64), paint.PaintError> = try s.canvas.rag_region(mut s.p.tools.rags.at[i].v, m, pass) { c => frames_passed(mut rec, c) }
             s.frames = move rec
             match r {
                 .Ok((wipes, full)) => if full > 0 { s.say_rag_full(i, .Some((full, wipes)), "wipe") }
-                .Err(e) => fail bad(e.msg)
+                .Err(e) => {
+                    if e.limited { fail s.refuse(e.msg) }
+                    s.check_deadline()?
+                    fail bad(e.msg)
+                }
             }
             s.verb_end(.Pass)?
         }
@@ -106,7 +111,8 @@ fn Studio.rag_wipe_command(mut s: Studio, l: lua.Lua, i: u64) needs { std.tasks.
             s.verb_begin(.Marks)?
             s.edit()?
             let full = s.p.tools.rags.at[i].v.load >= paint.RAG_FULL
-            let _ = s.canvas.rag_wipe(mut s.p.tools.rags.at[i].v, pts, pr, seed)
+            let deadline = s.paint_deadline()
+            let _ = s.canvas.rag_wipe(mut s.p.tools.rags.at[i].v, pts, pr, seed, deadline)?
             if full { s.say_rag_full(i, .None, "wipe") }
             s.verb_end(.Marks)?
         }
