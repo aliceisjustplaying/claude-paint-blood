@@ -133,7 +133,9 @@ pub fn Canvas.wait_with_deadline(mut c: Canvas, minutes: f32, deadline: Deadline
 /// expand the clock before letting neighbouring pixels exchange paint.
 priv fn Canvas.ensure_dry(mut c: Canvas) {
     if !c.wet.dry.is_empty() { return }
-    let n = if c.wet.pages.is_empty() { c.wet.vol.len() } else { c.wet.lat.len() }
+    // Before the first mark every pixel reads the same fresh clock.
+    // reserve_mark and open_plane expand it alongside the paint.
+    let n = umax(1, c.wet.lat.len())
     c.wet.dry = Vec.filled(n, DRY_FRESH)
 }
 /// The flat clock can be split into disjoint rows. A sparse one has
@@ -168,11 +170,10 @@ priv fn wait_grid_step(rate: f64, tau_min: f64) -> f64 {
 /// A wait while solvent is about, in steps that fall on fixed marks of the clock, so that waits
 /// split differently come out alike.
 priv fn Canvas.wait_on_grid(mut c: Canvas, mut k: DryScratch, dt: f32, deadline: Deadline) needs { std.tasks.Tasks } fails { PaintError } {
-    if dt > 0.0 {
-        c.ensure_dry()
-        c.absorb_with(mut k, true)
-        c.level_open(mut k)
-    }
+    if dt == 0.0 { return }
+    c.ensure_dry()
+    c.absorb_with(mut k, true)
+    c.level_open(mut k)
     let start = c.wet.now
     let end = start + dt.to_f64()
     let t = start

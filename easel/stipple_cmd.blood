@@ -34,7 +34,7 @@ fn Studio.stipple_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: p
     let seed = s.seed_of(l, o)?
     let dips = s.board_dips([pile.clone()], sp.mix_jitter)
     let note = s.pass_begin(l, o, mask, bounds, "stipple")?
-    sp.plan_bytes = s.plan_bytes()
+    sp.plan_bytes = s.plan_bytes(s.canvas.contact_bytes())
     let rec = std.mem.take(mut s.frames)
     let deadline = s.paint_deadline()
     let r: Result<(), paint.PaintError> = try s.canvas.stipple_with_deadline(mut s.p.piles, mask, sp, seed, mut dips, deadline) { c => frames_passed(mut rec, c) }

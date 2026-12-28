@@ -22,6 +22,13 @@ pub fn ContactCache.new() -> ContactCache { ContactCache { w: 0, h: 0, r: 0, gen
 @inline priv fn contact_rm(r: u64) -> u64 { umax(div_ceil(3 * r, 2), 1) }
 @inline priv fn contact_rb(r: u64) -> u64 { umax(r / 3, 1) }
 
+/// A checkpoint discards contact even when pigment pages survive.
+/// The first local refresh still allocates a base for the entire canvas.
+pub fn Canvas.contact_bytes(c: Canvas) -> u64 {
+    let n = c.wet.vol.len()
+    if c.contact.base.len() == n { 0 } else { n * std.mem.size_of<f32>() }
+}
+
 /// Brings `base` up to date with the canvas's height field, whose edits count up in `gen`.
 pub fn ContactCache.refresh(mut c: ContactCache, height: [f32], gen: u64, w: u64, h: u64, px_mm: f32) needs { std.tasks.Tasks } {
     c.refresh_area(height, gen, w, h, px_mm, .None)
@@ -37,7 +44,7 @@ fn ContactCache.refresh_area(mut c: ContactCache, height: [f32], gen: u64, w: u6
         c.r = r
         c.block = umax(2 * halo, CONTACT_BLOCK_MIN)
         c.stale = Vec.filled(div_ceil(w, c.block) * div_ceil(h, c.block), true)
-        c.base = Vec.filled(w * h, 0.0)
+        if c.base.len() != w * h { c.base = Vec.filled(w * h, 0.0) }
         c.whole = false
     } else if c.gen is .Some(g) && g == gen {
         if c.complete { return }

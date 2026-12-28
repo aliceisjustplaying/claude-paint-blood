@@ -94,7 +94,7 @@ fn Studio.pass_begin(mut s: Studio, l: lua.Lua, o: lua.Value, mask: paint.Mask, 
         names.push("$k=")
         if k == "clip" { clip = .Some(s.mask_of(v)?) }
     }
-    s.verb_begin(.Pass)?
+    s.begin_contact(.Pass)?
     s.drying_pass(mask, clip, bounds, verb)
     s.edit()?
     PassNote { options: std.text.join(names, "/"), clip, marks: s.canvas.tally.strokes + s.canvas.tally.touches }
@@ -186,9 +186,9 @@ fn Studio.edge_value(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: paint.M
     }
 }
 /// Planning precedes the first wet stroke, so its storage isn't in RSS yet.
-fn Studio.plan_bytes(s: Studio) -> u64 needs { std.sys.Fs } {
+fn Studio.plan_bytes(s: Studio, contact: u64) -> u64 needs { std.sys.Fs } {
     if s.worker_bytes == 0 { return paint.DEFAULT_PLAN_BYTES }
-    s.room().saturating_sub(s.canvas.wet.plane_bytes())
+    s.room().saturating_sub(s.canvas.wet.plane_bytes() + contact)
 }
 
 /// Works `whole` as `o` says. `preset` is the hand when `o` names none: "" or "blend".
@@ -329,7 +329,7 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
     let verb: str = if preset == "blend" { "blend" } else { "work" }
     let note = s.pass_begin(l, o, mask, bounds, verb)?
     // The recorders come out of the studio while the canvas is lent.
-    h.plan_bytes = s.plan_bytes()
+    h.plan_bytes = s.plan_bytes(s.canvas.contact_bytes())
     let rec = std.mem.take(mut s.frames)
     let deadline = s.paint_deadline()
     let r: Result<(), paint.PaintError> = try s.canvas.work_with_deadline(mut s.p.piles, mask, h, seed, mut dips, deadline) { c => frames_passed(mut rec, c) }

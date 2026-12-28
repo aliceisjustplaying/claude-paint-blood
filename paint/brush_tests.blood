@@ -377,3 +377,41 @@ test "clear medium among empty pigments keeps its own drying clock" {
         assert test_canvas_bytes(c) == test_canvas_bytes(e)
     }
 }
+
+test "headroom for a restored contact base is charged once" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(256, 1.0, [0.8; 3], .None, Switches {})
+        let a = test_held(Tool.round_sable(8.0), 2, 0x2040a0, 0.0)
+        let t = Touch { at: pt(500.0, 500.0) }
+        c.press(mut a, t, .Open)?
+        assert c.contact_bytes() == 0 && !c.wet.pages.is_empty()
+        let d: Canvas = keep.from_bytes(keep.bytes(c))?
+        assert !d.wet.pages.is_empty() && d.contact_bytes() == 4 * d.px.len()
+        d.press(mut a, t, .Open)?
+        assert d.contact_bytes() == 0
+    }
+}
+
+test "an idle clock expands with the first mark and saves like a flat clock" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(256)
+        c.wait(0.0)?
+        c.wait(3.0)?
+        assert c.fits() && c.wet.dry.len() == 1
+        let d = c.clone()
+        d.wet.dry = Vec.filled(d.px.len(), DRY_FRESH)
+        assert keep.shares(c.wet, 7) == keep.shares(d.wet, 7)
+        assert test_canvas_bytes(c) == test_canvas_bytes(d)
+        let r = Rect.of(228, 233, 232, 241)
+        assert c.wet.reserve_mark(c.f.w, r) && d.wet.reserve_mark(d.f.w, r)
+        let at = 237 * c.f.w + 230
+        c.wet.dry[c.wet.clock_slot(at)].cure = 0.25
+        d.wet.dry[at].cure = 0.25
+        assert c.wet.clock_at(0).cure == 0.0
+        assert keep.bytes(c.wet) == keep.bytes(d.wet)
+        c.wet.open_plane()
+        d.wet.open_plane()
+        assert c.wet.dry.len() == c.px.len()
+        assert keep.bytes(c.wet) == keep.bytes(d.wet)
+    }
+}

@@ -86,7 +86,7 @@ fn Studio.rag_wipe_command(mut s: Studio, l: lua.Lua, i: u64) needs { std.tasks.
             let seed = s.seed_of(l, o)?
             s.verb_begin(.Pass)?
             s.edit()?
-            let pass = paint.RagPass { pressure: pr[0], angle, passes: passes.to_u32(), refold, seed, graded: s.tubes.calls_agree, plan_bytes: s.plan_bytes(), deadline: s.paint_deadline() }
+            let pass = paint.RagPass { pressure: pr[0], angle, passes: passes.to_u32(), refold, seed, graded: s.tubes.calls_agree, plan_bytes: s.plan_bytes(0), deadline: s.paint_deadline() }
             // The recorders come out of the studio while the canvas is lent.
             let rec = std.mem.take(mut s.frames)
             let r: Result<(u64, u64), paint.PaintError> = try s.canvas.rag_region(mut s.p.tools.rags.at[i].v, m, pass) { c => frames_passed(mut rec, c) }

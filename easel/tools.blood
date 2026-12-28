@@ -76,7 +76,7 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
                 clip = s.clip_mask(field(l, o, "clip"))?
             }
             let tool = s.p.tools.brushes.at[i].v.tool
-            s.start_verb(.Marks, 0) { f => f.touch_bounds(tool, t) }?
+            s.start_verb(.Marks, s.canvas.contact_bytes()) { f => f.touch_bounds(tool, t) }?
             s.edit()?
             s.canvas.press(mut s.p.tools.brushes.at[i].v, t, clip_through(clip))?
             s.verb_end(.Marks)?
@@ -95,7 +95,7 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
             let force = num_in(l, o, "force", 0.6, 0.0, 1.0, "spatter: force is how hard the flick is, 0 to 1")?
             let clip = s.clip_mask(field(l, o, "clip"))?
             let sp = paint.Spatter { at: paint.pt(at.0, at.1), toward: paint.pt(to.0, to.1), spread, force, seed: s.next_u64() }
-            s.verb_begin(.Marks)?
+            s.begin_contact(.Marks)?
             s.edit()?
             let landed = s.canvas.spatter(mut s.p.tools.brushes.at[i].v, sp, clip_through(clip))?
             s.verb_end(.Marks)?
