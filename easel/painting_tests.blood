@@ -119,6 +119,20 @@ test "physical studio mode allows physical tools and refuses non-physical helper
         assert q.run("print(varnish ~= nil and cracks ~= nil and relief ~= nil)")?.out == "true\n"
     }
 }
+test "plain saves match the preview without preparing the relief map" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = Session.new(96, paint.Palette.cobalt_box(), true, true, true, "/nonexistent")?
+        q.replay = true
+        let _ = q.run("$TEST_CANVAS; p = pile{{'cobalt blue', 1}}; b = brush('flat', 16); b:load(p, 0.9); b:rule({120,240},{840,240})")?
+        let plain = q.s.picture_to_save(.None)
+        assert q.s.optics.is_empty()
+        let light = GALLERY_LIGHT
+        let lit = picture_exact(q.s.canvas.seen_lit(light.0, light.1, 1.0), q.s.canvas.f.w)
+        q.s.prepare(true)
+        assert q.s.picture_to_save(.None).rgb == plain.rgb
+        assert q.s.picture_to_save(.Some(light)).rgb == lit.rgb
+    }
+}
 test "b:rule matches b:stroke with ruler=true and k:reload wipes before loading" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let a = Session.new(96, paint.Palette.cobalt_box(), true, true, true, "/nonexistent")?

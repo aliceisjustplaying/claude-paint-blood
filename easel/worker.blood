@@ -305,14 +305,23 @@ fn Worker.write_checkpoint(mut w: Worker, id: Identity) needs { std.tasks.Tasks,
     w.saved_done = w.q.log.len()
     w.saved_at = std.perf.now_ns()
 }
+/// A plain save after a wake or reopen needs no relief map or lamp.
+fn Studio.picture_to_save(mut s: Studio, light: Option<(f32, f32)>) -> Picture needs { std.tasks.Tasks } {
+    let w = s.canvas.f.w
+    if light is .Some(l) {
+        s.prepare(false)
+        if s.optics[0].prepared_light(l.0, l.1) is .Some(px) { return picture_exact(px, w) }
+        return picture_exact(s.optics[0].seen_lit(l.0, l.1, 1.0), w)
+    }
+    if s.optics.is_empty() { plain_picture(s.canvas) } else { picture_exact(s.optics[0].color(), w) }
+}
 /// What a closed session leaves: the picture, a save that can be finished, and what they are of.
 fn Worker.save_live(mut w: Worker) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { Trouble } {
     let png = "${w.dir()}/live.png"
     let txt = "${w.dir()}/live.txt"
     let ckpt = "${w.dir()}/live.ckpt"
     if !w.q.s.has_canvas { remove_quiet(txt); remove_quiet(png); remove_quiet(ckpt); return "" }
-    w.q.s.prepare(false)
-    let picture = picture_exact(w.q.s.optics[0].color(), w.q.s.canvas.f.w).png()?
+    let picture = w.q.s.picture_to_save(.None).png()?
     let build = fnv1a(read_file(w.h.exe)?)
     // Until all of it is written the last save stays as it was. What it is of goes first and comes last.
     let save = w.q.staged_state(w.q.program(w.name), ckpt) catch { Trouble { msg } => fail trouble("the save file couldn't be written: $msg") }
@@ -482,8 +491,7 @@ fn Worker.save_picture(mut w: Worker, args: [str]) -> str needs { std.tasks.Task
     if gallery && lit { fail trouble("save: --light and --gallery are two lights; give one") }
     let p = in_studio_png(w.h, if path is .Some(q) { join(w.h.root, q) } else { "${w.dir()}/${w.name}.png" })?
     if !w.q.s.has_canvas { fail trouble("no canvas yet") }
-    w.q.s.prepare(false)
-    deliver_prepared(w.q.s.optics[0], p, light)?
+    w.q.s.picture_to_save(light).deliver(p)?
     "$p\n"
 }
 /// Where a picture may be saved: a PNG in the studio, not through a link.

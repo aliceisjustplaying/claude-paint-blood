@@ -40,13 +40,26 @@ fn srgb_steps() -> Vec<f32> {
     let k = table[((c * 65535.0).to_u32() & 65535).to_u64()]
     if c >= steps[k.to_u64()] { k + 1 } else { k }
 }
-/// The canvas's pixels as a picture, each channel worked out exactly.
+enum Pixels { Canvas(view paint.Canvas), Prepared([[f32; 3]]) }
+/// Encode a plain canvas directly, without allocating a second float image.
+fn plain_picture(c: paint.Canvas) -> Picture needs { std.tasks.Tasks } {
+    picture_pixels(c.f.w, c.f.h, .Canvas(c))
+}
 pub fn picture_exact(px: [[f32; 3]], w: u64) -> Picture needs { std.tasks.Tasks } {
-    let h = px.len() / w
+    picture_pixels(w, px.len() / w, .Prepared(px))
+}
+@inline(always)
+fn picture_pixels(w: u64, h: u64, source: Pixels) -> Picture needs { std.tasks.Tasks } {
     let rgb: Vec<u8> = Vec.filled(w * h * 3, 0)
     let table = srgb_table()
     let steps = srgb_steps()
-    std.tasks.par_for_chunks_mut(mut rgb, w * 3) { y, row => for x in 0..w { let p = px[y * w + x]; for q in 0..3 { row[x * 3 + q] = srgb8_of(p[q], table, steps) } } }
+    std.tasks.par_for_chunks_mut(mut rgb, w * 3) { y, row =>
+        for x in 0..w {
+            let i = y * w + x
+            let p = match source { .Canvas(c) => c.seen_at(i), .Prepared(px) => px[i] }
+            for q in 0..3 { row[x * 3 + q] = srgb8_of(p[q], table, steps) }
+        }
+    }
     Picture { w, h, rgb }
 }
 /// The same through a table: what looks and frames use.
@@ -221,18 +234,15 @@ fn tiff_orientation(b: [u8], at: u64) -> u64 {
 
 /// The canvas as seen, or lit on its relief from `light` (azimuth, elevation).
 pub fn seen_for(c: paint.Canvas, light: Option<(f32, f32)>) -> Vec<[f32; 3]> needs { std.tasks.Tasks } { if light is .Some(l) { c.seen_lit(l.0, l.1, 1.0) } else { c.seen() } }
-/// The same from optics worked out before.
-pub fn deliver_prepared(o: paint.PreparedOptics, path: str, light: Option<(f32, f32)>) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
-    let w = o.frame().w
-    let png = (if light is .Some(l) { picture_exact(o.seen_lit(l.0, l.1, 1.0), w) } else { picture_exact(o.color(), w) }).png()?
+fn Picture.deliver(p: Picture, path: str) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    let png = p.png()?
     ensure_parent(path)?
     std.sys.Fs.write(path, png) catch { e => fail path_trouble(path, e) }
 }
 /// Writes the canvas at full size.
 pub fn deliver(c: paint.Canvas, path: str, light: Option<(f32, f32)>) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
-    let png = picture_exact(seen_for(c, light), c.f.w).png()?
-    ensure_parent(path)?
-    std.sys.Fs.write(path, png) catch { e => fail path_trouble(path, e) }
+    let p = if light is .Some(l) { picture_exact(c.seen_lit(l.0, l.1, 1.0), c.f.w) } else { plain_picture(c) }
+    p.deliver(path)?
 }
 
 test "pictures survive PNG and come out of JPEG close; EXIF turns them" {
