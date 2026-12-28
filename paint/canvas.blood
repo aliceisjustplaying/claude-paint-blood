@@ -187,11 +187,11 @@ pub fn Canvas.ground_finish(mut c: Canvas, absorbent: f32) {
 /// Moves the wet planes out for a stroke. Give them back with `close_surf`.
 pub fn Canvas.open_surf(mut c: Canvas) -> Surf needs { std.tasks.Tasks } {
     c.wet.open_plane()
-    c.take_surf()
+    c.take_surf(.None)
 }
-priv fn Canvas.take_surf(mut c: Canvas) -> Surf needs { std.tasks.Tasks } {
+priv fn Canvas.take_surf(mut c: Canvas, need: Option<Rect>) -> Surf needs { std.tasks.Tasks } {
     let px_mm = c.px_mm()
-    if c.on.early_brush { c.contact.refresh_whole(c.height, c.surf_gen, c.f.w, c.f.h, px_mm) } else { c.contact.refresh(c.height, c.surf_gen, c.f.w, c.f.h, px_mm) }
+    if c.on.early_brush { c.contact.refresh_whole(c.height, c.surf_gen, c.f.w, c.f.h, px_mm) } else { c.contact.refresh_area(c.height, c.surf_gen, c.f.w, c.f.h, px_mm, need) }
     Surf {
         w: c.f.w, h: c.f.h, ox: c.f.x0, oy: c.f.y0, fw: c.f.full_w, fh: c.f.full_h, scale: c.f.scale, frame: c.f.rect(),
         vol: std.mem.take(mut c.wet.vol), lat: std.mem.take(mut c.wet.lat), hide: std.mem.take(mut c.wet.hide),
@@ -242,7 +242,8 @@ priv fn Canvas.mark(mut c: Canvas, limit: Option<Rect>, apply: (mut Surf, Under,
         if c.wet.reserve_mark(c.f.w, b) { local = r.meet(c.f.rect()) }
     }
     if local.is_none() { c.wet.open_plane() }
-    let whole = c.take_surf()
+    let need: Option<Rect> = if local is .Some(r) { c.f.clip(r) } else { .None }
+    let whole = c.take_surf(need)
     let sf = Surf.window_of(whole)
     if local is .Some(r) { sf.checkout_pages(mut whole, r, c.wet.pages) }
     else { std.mem.swap(mut sf, mut whole) }
