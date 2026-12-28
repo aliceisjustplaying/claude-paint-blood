@@ -642,12 +642,12 @@ pub fn World.view(move world: World, f: Frame) -> View needs { std.tasks.Tasks }
         }
     }
     let light = world.light()
+    form.start_light(light)
     let a = form.area
     let px = form.px.view_of()
     std.tasks.par_for_chunks_mut(mut form.cast, a.w) { j, row =>
         form_cast_row(mut row, px, a, j, { x, y, s => world.cast(world.bodies[body_of[s.part.to_u64()]].spot.world([x, y, s.z]), to_world(s.n)) })
     }
-    form.lit = .Some(light)
     let cw = world.cast_width(f)
     let ground_cast: Vec<f32> = Vec.filled(cw * f.h, 0.0)
     std.tasks.par_for_chunks_mut(mut ground_cast, cw) { y, row =>

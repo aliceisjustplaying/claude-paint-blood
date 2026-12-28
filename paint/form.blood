@@ -380,7 +380,7 @@ pub struct Form {
     pub f: Frame
     area: Frame
     pub px: Vec<FormPx>
-    pub cast: Vec<f32>
+    pub cast: Vec<f32>  // empty until the form is lit
     pub lit: Option<Light> = .None
     pub parts: u32 = 0
 }
@@ -389,7 +389,7 @@ pub fn Form.new(f: Frame) -> Form { Form.in_window(f, Frame.new(f.w, f.h, f.scal
 /// `area` is in the pixel coordinates of `f`.
 pub fn Form.in_window(f: Frame, area: Frame) -> Form {
     let n = area.w * area.h
-    Form { f, area, px: Vec.filled(n, FORM_NONE), cast: Vec.filled(n, 0.0) }
+    Form { f, area, px: Vec.filled(n, FORM_NONE), cast: [] }
 }
 
 @inline
@@ -437,11 +437,18 @@ pub fn Form.add(mut fo: Form, s: Solid, at: f32, per_z: f32) -> u32 needs { std.
     id
 }
 
+// A checkpoint should not materialize a screenful of zeroes for every
+// unlit form. All three lighting paths write every cast sample.
+fn Form.start_light(mut fo: Form, l: Light) {
+    if fo.cast.is_empty() { fo.cast = Vec.filled(fo.px.len(), 0.0) }
+    fo.lit = .Some(l)
+}
+
 /// Lights the form, with the shadows its parts cast.
 pub fn Form.light(mut fo: Form, l: Light) needs { std.tasks.Tasks } {
     let f = fo.f
     let a = fo.area
-    fo.lit = .Some(l)
+    fo.start_light(l)
     let flat = (l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1]).sqrt()
     if flat < 1e-3 {
         for c in mut fo.cast { c = 0.0 }
@@ -493,9 +500,9 @@ pub fn Form.light(mut fo: Form, l: Light) needs { std.tasks.Tasks } {
 /// Lights the form, with `cast` saying how far each place is in shadow, 0 to 1.
 pub fn Form.light_given(mut fo: Form, l: Light, cast: (f32, f32, Sample) -> f32 from {}) needs { std.tasks.Tasks } {
     let a = fo.area
+    fo.start_light(l)
     let px = fo.px.view_of()
     std.slice.chunks_mut_each(mut fo.cast, a.w) { j, row => form_cast_row(mut row, px, a, j, cast) }
-    fo.lit = .Some(l)
 }
 fn form_cast_row(mut row: [f32], px: [FormPx], a: Frame, j: u64, cast: (f32, f32, Sample) -> f32 from {}) {
     let y = a.uy(j)
@@ -648,7 +655,11 @@ test "a ball is lit from its light's side and shades what is behind it" {
         let fo = Form.new(Frame.new(200, 200, 0.2))
         let wall = fo.add(.Body(Sdf.block([500.0, 500.0, -200.0], [900.0, 900.0, 40.0], 2.0)), 0.0, 0.0)
         let ball = fo.add(.Body(Sdf.ellipsoid([500.0, 500.0, 0.0], [150.0, 150.0, 150.0])), 3.0, 0.5)
+        assert fo.cast.is_empty()
+        fo = keep.from_bytes(keep.bytes(fo))?
+        assert fo.cast.is_empty() && fo.shade(500.0, 500.0).cast == 0.0
         fo.light(Light.new(-1.0, -1.0, 1.0))
+        assert fo.cast.len() == fo.px.len()
         assert fo.part(500.0, 500.0) == ball && fo.part(100.0, 100.0) == wall && fo.part(20.0, 20.0) == 0
         assert fo.shade(420.0, 420.0).value > fo.shade(590.0, 590.0).value + 0.3
         assert fo.shade(760.0, 760.0).cast > 0.8 && fo.shade(200.0, 200.0).cast < 0.1
