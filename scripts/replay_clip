@@ -211,7 +211,7 @@ fi
 
 awk -v fps="$fps" '{ print } /^file / { print "option framerate " fps }' "$list" > "$list.tmp" && mv "$list.tmp" "$list"
 ffmpeg -loglevel error -y -threads 1 -f concat -safe 0 -i "$list" -filter_threads 1 \
-  -vf "fps=$fps,scale='min($width,iw)':-2:flags=lanczos,format=yuv420p" \
+  -vf "fps=$fps,scale='trunc(min($width,iw)/2)*2':-2:flags=lanczos,format=yuv420p" \
   -c:v libx264 -threads:v "$encoderthreads" -crf 23 -preset slow -movflags +faststart "$out"
 ffprobe -v error -show_entries format=duration,size:stream=width,height,nb_frames -of compact "$out" >&2
 got=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$out")

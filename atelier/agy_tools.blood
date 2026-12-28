@@ -1111,8 +1111,9 @@ priv fn ag_mean_abs_diff_png(a_path: str, b_path: str) -> f64 needs { std.sys.Fs
     sum.to_f64() / pa.len().to_f64()
 }
 
-priv fn ag_concat_entry(name: str) -> str {
-    let escaped = name.replace("'", "'\\''")
+priv fn ag_concat_entry(dir: str, name: str) -> str {
+    let full = if name.starts_with("/") { name.clone() } else { ag_join_path(dir, name) }
+    let escaped = full.replace("'", "'\\''")
     "file '$escaped'\n"
 }
 
@@ -1120,7 +1121,8 @@ priv fn ag_pace_frames_dir(dir: str, out_opt: Option<str>, length: f64, max_hold
     if length <= hold {
         fail err("replay_pace: --length must exceed the $hold s final hold")
     }
-    let tsv = read_text_or_fail(ag_join_path(dir, "frames.tsv"))?
+    let abs_dir = std.sys.Fs.resolve(dir) catch { _ => dir.clone() }
+    let tsv = read_text_or_fail(ag_join_path(abs_dir, "frames.tsv"))?
     let lines = tsv.lines()
     let ms_files: Vec<str> = []
     let ms_hand: Vec<f64> = []
@@ -1142,7 +1144,7 @@ priv fn ag_pace_frames_dir(dir: str, out_opt: Option<str>, length: f64, max_hold
     let n = ms_files.len()
     let c: Vec<f64> = [0.0]
     for i in 1..n {
-        let diff = ag_mean_abs_diff_png(ag_join_path(dir, ms_files[i - 1]), ag_join_path(dir, ms_files[i]))?
+        let diff = ag_mean_abs_diff_png(ag_join_path(abs_dir, ms_files[i - 1]), ag_join_path(abs_dir, ms_files[i]))?
         c.push(diff)
     }
     let cs = c.clone()
@@ -1163,8 +1165,8 @@ priv fn ag_pace_frames_dir(dir: str, out_opt: Option<str>, length: f64, max_hold
     }
     let ch_den = if ch_sum > 1e-12 { ch_sum } else { 1e-12 }
     let hd_den = if hand_sum > 1e-12 { hand_sum } else { 1e-12 }
-    let w: Vec<f64> = [0.0]
-    for i in 0..(n - 2) {
+    let w: Vec<f64> = []
+    for i in 0..(n - 1) {
         w.push((1.0 - floor) * ch[i] / ch_den + floor * hd[i] / hd_den)
     }
     let w_sum: f64 = 0.0
@@ -1182,28 +1184,42 @@ priv fn ag_pace_frames_dir(dir: str, out_opt: Option<str>, length: f64, max_hold
         if (k2 - k).abs() < 1e-9 { break }
         k = k2
     }
-    let out_txt = ""
+    let shown_files: Vec<str> = []
+    let shown_fr: Vec<u64> = []
     let carry: f64 = 0.0
-    let shown: u64 = 0
+    let used_fr: u64 = 0
     for i in 0..(n - 1) {
         let dur = if w[i] * k < max_hold { w[i] * k } else { max_hold }
         carry += dur * fps.to_f64()
         if carry + 1e-6 >= min_frames.to_f64() {
             let fr = (carry + 1e-6).floor().to_u64()
             carry -= fr.to_f64()
-            let sec = fr.to_f64() / fps.to_f64()
-            out_txt.push(ag_concat_entry(ms_files[i]))
-            out_txt.push("duration $sec\n")
-            shown += 1
+            shown_files.push(ms_files[i].clone())
+            shown_fr.push(fr)
+            used_fr += fr
         }
     }
-    let last_line = ag_concat_entry(ms_files[n - 1])
+    let target_fr = (want * fps.to_f64()).round().to_u64()
+    if !shown_fr.is_empty() && used_fr < target_fr {
+        let last_idx = shown_fr.len() - 1
+        shown_fr[last_idx] += target_fr - used_fr
+    } else if shown_fr.is_empty() && target_fr > 0 {
+        shown_files.push(ms_files[0].clone())
+        shown_fr.push(target_fr)
+    }
+    let out_txt = ""
+    for i in 0..shown_files.len() {
+        let sec = shown_fr[i].to_f64() / fps.to_f64()
+        out_txt.push(ag_concat_entry(abs_dir, shown_files[i]))
+        out_txt.push("duration $sec\n")
+    }
+    let last_line = ag_concat_entry(abs_dir, ms_files[n - 1])
     let hold_main = hold - 2.0 / fps.to_f64()
     let one_fr = 1.0 / fps.to_f64()
     out_txt.push("${last_line}duration $hold_main\n${last_line}duration $one_fr\n$last_line")
-    let dest = out_opt ?? ag_join_path(dir, "concat.txt")
+    let dest = out_opt ?? ag_join_path(abs_dir, "concat.txt")
     write_text_atomic(dest, out_txt)?
-    say_err("$n moments, ${shown + 1} shown, pace dynamic -> $dest")
+    say_err("$n moments, ${shown_files.len() + 1} shown, pace dynamic -> $dest")
 }
 
 // ── Watch helpers (`harness/agy/watch.py`) ──────────────────────────────────

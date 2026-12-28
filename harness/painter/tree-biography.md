@@ -21,5 +21,13 @@ behind one another, and where gaps interrupt the rhythm. Simply
 jittering the angles of the same small fork leaves the underlying
 mechanical pattern intact.
 
+Let the picture's light decide how the wood reads—catching light along
+one side, merging into shade, or standing in crisp silhouette against sky
+or mist—rather than giving every limb equal emphasis. In leaf, foliage
+sits behind the limbs as well as in front, so branches disappear and
+re-emerge while you still feel their direction and taper underneath. Bare
+or dead, far more of the skeleton stays exposed, so crossing limbs and
+shifts of value carry that depth on their own.
+
 In a group of trees or a wood, let overlapping forms and shifting
 intervals suggest depth continuing beyond the individual trees you draw.

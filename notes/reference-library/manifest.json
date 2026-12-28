@@ -33,11 +33,11 @@
     "id": "tree-character",
     "title": "Giving a tree individual character",
     "source": "harness/painter/tree-biography.md",
-    "sha256": "98fd636d00fd88f52c49d727afc21a62f1ec9cad7b99562cbbc6648f12790da8",
+    "sha256": "17eb6aa99770800f4ab5a8ff60ae829d67df95f8fee549bbee033bef5d3e08f2",
     "lines": [
       [
         1,
-        25
+        33
       ]
     ],
     "keywords": [
