@@ -45,7 +45,7 @@ pub fn Lua.tab_create(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) 
     let h = l.arg_int_or(2, 0, host)?
     if n < 0 || n > 2147483647 { fail l.arg_error(1, "out of range") }
     if h < 0 || h > 2147483647 { fail l.arg_error(2, "out of range") }
-    l.can_use(n.to_u64() * 9 + h.to_u64() * 24)?
+    l.can_use(table_bytes(n.to_u64(), hash_slots(h.to_u32())))?
     let t = l.sized_table(n.to_u32(), h.to_u32())
     l.give(.Table(t))
 }
@@ -62,6 +62,7 @@ pub fn Lua.tab_insert(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) 
     if (pos - 1).to_u64() >= e.to_u64() { fail l.arg_error(2, "position out of bounds") }
     let i = e
     while i > pos {
+        l.spend(host)?
         let v = l.geti(1, i - 1, host)?
         l.seti(1, i, v, host)?
         i -= 1
@@ -77,6 +78,7 @@ pub fn Lua.tab_remove(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) 
     let r = l.geti(1, pos, host)?
     l.push(r)
     while pos < size {
+        l.spend(host)?
         let v = l.geti(1, pos + 1, host)?
         l.seti(1, pos, v, host)?
         pos += 1
@@ -100,6 +102,7 @@ pub fn Lua.tab_move(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) ->
         if !up && tt != 1 { up = !l.equal(l.a(1), l.a(5), host)? }
         let i: i64 = if up { 0 } else { n - 1 }
         while i >= 0 && i < n {
+            l.spend(host)?
             let v = l.geti(1, f + i, host)?
             l.seti(tt, t + i, v, host)?
             i += if up { 1 } else { -1 }
@@ -114,12 +117,14 @@ pub fn Lua.tab_concat(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) 
     last = l.arg_int_or(4, last, host)?
     let out: Vec<u8> = []
     while i <= last {
+        l.spend(host)?
         let v = l.geti(1, i, host)?
-        if !l.append_text(mut out, v) {
+        if !l.append_checked(mut out, v)? {
             let t = if is_host(v) { "userdata" } else { v.type_name() }
             fail l.lib_error("invalid value ($t) at index $i in table for 'concat'")
         }
         if i == last { break }
+        l.can_use(out.len() + l.ss.len_of(sep))?
         out.push_bytes(l.ss.get(sep))
         i += 1
     }
@@ -154,6 +159,7 @@ pub fn Lua.tab_unpack(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) 
 
 @inline
 priv fn Lua.sort_less(mut l: Lua, a: Value, b: Value, f: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) -> bool fails { LuaError } {
+    l.spend(host)?
     if f is .Nil { return l.less(a, b, false, host)? }
     let at = l.top
     l.push(f)
@@ -174,9 +180,10 @@ priv fn Lua.sort_part(mut l: Lua, lo0: i64, up0: i64, rnd0: u32, f: Value, host:
     let up = up0
     let rnd = rnd0
     while lo < up {
+        // The next lookup can call __index and collect the first result.
         let a = l.geti(1, lo, host)?
-        let b = l.geti(1, up, host)?
         l.push(a)
+        let b = l.geti(1, up, host)?
         l.push(b)
         if l.sort_less(b, a, f, host)? { l.set_two(lo, b, up, a, host)? }
         l.top -= 2
@@ -187,8 +194,8 @@ priv fn Lua.sort_part(mut l: Lua, lo0: i64, up0: i64, rnd0: u32, f: Value, host:
             p = ((rnd ^ lo.to_u32() ^ up.to_u32()).to_i64()) % (r4 * 2) + (lo + r4)
         }
         a = l.geti(1, p, host)?
-        b = l.geti(1, lo, host)?
         l.push(a)
+        b = l.geti(1, lo, host)?
         l.push(b)
         if l.sort_less(a, b, f, host)? {
             l.set_two(p, b, lo, a, host)?
@@ -228,12 +235,14 @@ priv fn Lua.sort_part(mut l: Lua, lo0: i64, up0: i64, rnd0: u32, f: Value, host:
                 b = l.geti(1, j, host)?
                 l.push(b)
             }
-            l.top -= 2
+            // Either write can call __newindex and trigger collection.
             if j < i {
                 l.set_two(up - 1, a, i, pivot, host)?
+                l.top -= 2
                 break
             }
             l.set_two(i, b, j, a, host)?
+            l.top -= 2
         }
         l.top -= 1
         let n: i64 = 0

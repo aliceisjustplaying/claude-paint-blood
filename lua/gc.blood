@@ -2,7 +2,7 @@
 namespace lua
 
 @inline(always)
-pub fn Lua.maybe_gc(mut l: Lua) fails { LuaError } { if l.used + l.ss.made > l.gc_at { l.gc_now()? } }
+pub fn Lua.maybe_gc(mut l: Lua) fails { LuaError } { if l.used + l.ss.made > l.gc_at || l.used() > l.limits.max_bytes { l.gc_now()? } }
 @cold
 priv fn Lua.gc_now(mut l: Lua) fails { LuaError } {
     l.gc()
@@ -20,7 +20,10 @@ pub fn Lua.out_of_memory(mut l: Lua) fails { LuaError } {
     fail LuaError { value: .Str(l.ss.intern("not enough memory")), message: "", traceback: "", kind: .Memory }
 }
 /// Refuses `n` more bytes if they would pass the limit.
-pub fn Lua.can_use(mut l: Lua, n: u64) fails { LuaError } { if l.used + n.to_i64() > l.limits.max_bytes.to_i64() { l.out_of_memory()? } }
+pub fn Lua.can_use(mut l: Lua, n: u64) fails { LuaError } {
+    let have = l.used()
+    if have > l.limits.max_bytes || n > l.limits.max_bytes - have { l.out_of_memory()? }
+}
 
 priv struct Marks { strs: Vec<bool>, tabs: Vec<bool>, fns: Vec<bool>, ups: Vec<bool>, protos: Vec<bool>, errs: Vec<bool>, todo: Vec<Value>, users: Set<u64>, live: Vec<Value> }
 @inline
@@ -115,6 +118,7 @@ priv fn Lua.sweep(mut l: Lua, mut m: Marks) {
     l.walks.retain { w => m.tabs[w.t] }
     l.metas.retain { t => m.tabs[t] }
     let used: i64 = 0
+    for w in l.walks { used += w.bytes() }
     for i in 0..l.tabs.len() {
         if l.tabs[i].serial == 0 { continue }
         if !m.tabs[i] {
@@ -142,7 +146,7 @@ priv fn Lua.sweep(mut l: Lua, mut m: Marks) {
             continue
         }
         used += 48 + c.n.to_i64() * 8
-        if c.proto < PROTO_PAIRS {
+        if c.proto >= PROTO_PAIRS { used += l.iters[c.up].bytes() } else {
             l.fns[i].up = ups.len().to_u32()
             for k in c.up..c.up + c.n { ups.push(l.fnups[k]) }
         }
@@ -162,7 +166,7 @@ priv fn Lua.sweep(mut l: Lua, mut m: Marks) {
         if l.errs[i].live && !m.errs[i] {
             l.errs[i] = ErrObj { kind: .Plain, message: "", inner: "", traces: [], live: false }
             l.free_errs.push(i.to_u32())
-        }
+        } else if l.errs[i].live { used += l.errs[i].bytes() }
     }
     for i in 0..l.protos.len() {
         if l.protos[i].live && !m.protos[i] {
@@ -185,7 +189,10 @@ priv fn Lua.sweep(mut l: Lua, mut m: Marks) {
     l.ss.rehash(l.ss.tab.len())
     if l.ss.dead > 65536 && l.ss.dead * 2 > l.ss.data.len() { l.ss.pack() }
     l.ss.made = 0
-    l.used = used + l.code.len().to_i64() * 5 + l.consts.len().to_i64() * 16 + l.stack.len().to_i64() * 16
+    used += ((l.consts.len() + l.stack.len()) * std.mem.size_of<Value>()).to_i64()
+    used += ((l.code.len() + l.lines.len()) * 4).to_i64()
+    for p in l.protos { used += p.bytes() }
+    l.used = used
 }
 priv fn Lua.frame_ups(l: Lua, f: Frame) -> u32 { if l.stack[f.func] is .Fn(c) { l.fns[c].up } else { f.ub } }
 priv fn Strings.pack(mut ss: Strings) {

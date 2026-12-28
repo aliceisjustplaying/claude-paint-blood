@@ -68,7 +68,7 @@ pub fn Canvas.peak_mobility_and_tau(c: Canvas, solvent: [u64]) -> (f32, f64, f64
             if s <= 0.0 || h + s <= 0.0 { continue }
             let tau = evaporation_tau_min(h)
             if tau > t_hi { t_hi = tau }
-            let fl: f32 = if timed { drying_fluid(c.wet.dry[i].cure) } else { 1.0 }
+            let fl: f32 = if timed { drying_fluid(c.wet.clock_at(i).cure) } else { 1.0 }
             let m = spread_mm2_min(s / (h + s)) * fl * thin_film(h + s)
             if m > 0.0 {
                 if m > m_hi { m_hi = m }
@@ -183,8 +183,8 @@ priv fn FlowCells.at(g: FlowCells, x: u64, y: u64) -> Option<u64> {
     if lo < g.indices.len() && g.indices[lo] == want { .Some(lo) } else { .None }
 }
 @inline(always) priv fn FlowCells.packed(g: FlowCells, c: Canvas, i: u64) -> f32 { if g.drain { fclamp(c.wet.hide[i][7], 0.0, 1.0) } else { 0.0 } }
-@inline(always) priv fn FlowCells.cure(g: FlowCells, c: Canvas, i: u64) -> f32 { if g.timed { c.wet.dry[i].cure } else { 0.0 } }
-@inline(always) priv fn FlowCells.th(g: FlowCells, c: Canvas, i: u64) -> f32 { if g.timed { c.wet.dry[i].th } else { 0.0 } }
+@inline(always) priv fn FlowCells.cure(g: FlowCells, c: Canvas, i: u64) -> f32 { if g.timed { c.wet.clock_at(i).cure } else { 0.0 } }
+@inline(always) priv fn FlowCells.th(g: FlowCells, c: Canvas, i: u64) -> f32 { if g.timed { c.wet.clock_at(i).th } else { 0.0 } }
 
 /// What cell `k` gives its neighbours left, right, above and below.
 priv fn FlowCells.outflow(g: FlowCells, c: Canvas, k: u64) -> [f32; 4] {
@@ -362,7 +362,7 @@ pub fn Canvas.spread_banded(mut c: Canvas, mut z: FlowScratch, dt: f32, mut solv
     if solvent.len() == 0 || dt <= 0.0 { return }
     let w = c.f.w
     let h = c.f.h
-    if c.wet.lat.len() != w * h { c.wet.lat = Vec.from_fn(w * h) { _ => Latent.empty() } }
+    c.wet.open_plane()
     let drain = c.on.drain
     let soaks = drain && c.absorb_any
     let timed = c.wet.dry.len() > 0

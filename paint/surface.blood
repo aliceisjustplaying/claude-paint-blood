@@ -306,7 +306,7 @@ priv fn Canvas.settle_raise(mut c: Canvas, rect: Rect, old: [f32], add: [f32], o
             if add[i] > 0.0 { c.height[(rect.y0 + y) * c.f.w + rect.x0 + x] = old[i] + out[i] }
         }
     }
-    c.surf_gen += 1
+    c.raised(rect, add)
 }
 /// The surface with its wet paint and solvent on, in um.
 pub fn Canvas.wet_surface(c: Canvas) -> Vec<f32> needs { std.tasks.Tasks } {

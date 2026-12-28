@@ -119,9 +119,10 @@ pub fn Terrain.at(t: Terrain, x: f32, z: f32) -> f32 {
     }
 }
 
-/// A mask painted into the world at a depth, so that things can be in front of it or behind.
+/// A mask painted into the world at a depth, so that things can be in front of it or behind. The world has only
+/// the mask's number: its owner keeps the pixels once, however many worlds show them.
 @derive(keep.Keep)
-pub struct WorldLayer { pub name: str, pub mask: Mask, pub depth: LayerDepth }
+pub struct WorldLayer { pub name: str, pub mask: u32, pub depth: LayerDepth }
 @derive(keep.Keep, Copy)
 pub enum LayerDepth { At(f32), Ground }
 
@@ -533,7 +534,7 @@ pub fn World.line(w: World, pts: [Pt]) -> Vec<Pt> {
 /// `n` spots going away in even steps.
 pub fn World.recede(w: World, start: Pt, step: Pt, n: u64) -> Vec<Spot> { Vec.from_fn(n) { i => w.spot_at(start.x + step.x * i.to_f32(), start.y + step.y * i.to_f32()) } }
 
-pub fn World.layer(mut w: World, name: str, move mask: Mask, depth: LayerDepth) -> u64 {
+pub fn World.layer(mut w: World, name: str, mask: u32, depth: LayerDepth) -> u64 {
     w.layers.push(WorldLayer { name: name.clone(), mask, depth })
     w.layers.len() - 1
 }
@@ -544,23 +545,34 @@ pub fn World.layer_named(w: World, name: str) -> Option<u64> {
     found
 }
 
-/// Adds body `b` to a form where it is nearer than what is there, and not past `depth` or under the
-/// surface when a depth for every pixel is given.
+/// Only visible bodies need form pixels. Ground and sky still span the view.
+pub fn World.form_area(w: World, f: Frame) -> Frame {
+    let box: Option<Rect> = .None
+    for b in w.bodies {
+        if !b.visible { continue }
+        let r = form_box(f, sdf_bounds(b.sdf))
+        if !r.is_empty() { box = bounds_union(box, .Some(r)) }
+    }
+    Frame.new(f.w, f.h, f.scale).window(box ?? Rect.of(0, 0, 1, 1))
+}
+
+/// Adds a body where it is nearer than what is there and above the surface.
 priv fn World.add_to_form(w: World, mut fo: Form, b: u64, depth: Vec<f32>) -> u32 needs { std.tasks.Tasks } {
     fo.parts += 1
     fo.lit = .None
     let id = fo.parts
     let f = fo.f
-    let r = form_box(f, sdf_bounds(w.bodies[b].sdf))
-    if r.is_empty() { return id }
-    std.tasks.par_for_chunks_mut(mut fo.px[r.y0 * f.w..r.y1 * f.w], f.w) { j, row =>
-        let y = mask_mid(f, r.y0 + j)
+    let a = fo.area
+    let .Some(r) = a.clip(form_box(f, sdf_bounds(w.bodies[b].sdf))) else { return id }
+    std.tasks.par_for_chunks_mut(mut fo.px[r.y0 * a.w..r.y1 * a.w], a.w) { j, row =>
+        let y = a.uy(r.y0 + j)
+        let start = (a.y0 + r.y0 + j) * f.w + a.x0
         for i in r.x0..r.x1 {
-            let x = mask_mid(f, i)
-            if depth.len() > 0 && !w.sees(x, y) { continue }
+            let x = a.ux(i)
+            if !w.sees(x, y) { continue }
             let .Some(h) = w.bodies[b].sdf.hit_z(x, y, w.bodies[b].front, w.bodies[b].back) else { continue }
             let p = w.bodies[b].spot.world([x, y, h.z])
-            if depth.len() > 0 && !(p[2] <= depth[(r.y0 + j) * f.w + i] + 0.005 && p[1] >= w.surface(p[0], p[2]) - 0.002) { continue }
+            if !(p[2] <= ground_value(f, depth, start + i) + 0.005 && p[1] >= w.surface(p[0], p[2]) - 0.002) { continue }
             if row[i].part == 0 || p[2] < row[i].dist { row[i] = FormPx { z: h.z, n: h.n, dist: p[2], part: id, facet: h.facet } }
         }
     }
@@ -596,13 +608,31 @@ pub struct View {
     depths: Option<Depths>
 }
 
+/// A flat ground plane across the whole view is at one depth per row.
+/// A cropped horizon still needs individual pixels for the invisible sides.
+priv fn World.depth_width(w: World, f: Frame) -> u64 {
+    if w.ground.is_none() && mask_mid(f, 0) >= w.view[0] && mask_mid(f, f.w - 1) < w.view[0] + w.view[2] { 1 } else { f.w }
+}
+priv fn World.cast_width(w: World, f: Frame) -> u64 {
+    if w.bodies.is_empty() || !w.sun.up() { w.depth_width(f) } else { f.w }
+}
+pub fn World.view_bytes(w: World, f: Frame) -> u64 {
+    let a = w.form_area(f)
+    f.h * (w.depth_width(f) + w.cast_width(f)) * 4 + a.w * a.h * (std.mem.size_of<FormPx>() + 4)
+}
+@inline
+priv fn ground_slot(f: Frame, n: u64, i: u64) -> u64 { if n == f.h { i / f.w } else { i } }
+@inline
+priv fn ground_value(f: Frame, plane: Vec<f32>, i: u64) -> f32 { plane[ground_slot(f, plane.len(), i)] }
+
 pub fn World.view(move world: World, f: Frame) -> View needs { std.tasks.Tasks } {
-    let depth: Vec<f32> = Vec.filled(f.w * f.h, 0.0)
+    let dw = world.depth_width(f)
+    let depth: Vec<f32> = Vec.filled(dw * f.h, 0.0)
     let steps = world.sight_steps()
-    std.tasks.par_for_chunks_mut(mut depth, f.w) { y, row =>
+    std.tasks.par_for_chunks_mut(mut depth, dw) { y, row =>
         for x in 0..row.len() { row[x] = if world.sight(mask_mid(f, x), mask_mid(f, y), steps) is .Some(p) { p[2] } else { std.f32.INFINITY } }
     }
-    let form = Form.new(f)
+    let form = Form.in_window(f, world.form_area(f))
     let parts: Vec<u32> = Vec.filled(world.bodies.len(), 0)
     let body_of: Vec<u64> = [NO_BODY]
     for i in 0..world.bodies.len() {
@@ -612,14 +642,20 @@ pub fn World.view(move world: World, f: Frame) -> View needs { std.tasks.Tasks }
         }
     }
     let light = world.light()
-    form.light_given(light, { x, y, s => world.cast(world.bodies[body_of[s.part.to_u64()]].spot.world([x, y, s.z]), to_world(s.n)) })
-    let ground_cast: Vec<f32> = Vec.filled(f.w * f.h, 0.0)
-    std.tasks.par_for_chunks_mut(mut ground_cast, f.w * 2) { c, part =>
-        for i in 0..part.len() {
-            let k = c * f.w * 2 + i
-            if !depth[k].is_finite() { continue }
-            let p = world.ground_pt(mask_mid(f, k % f.w), depth[k])
-            part[i] = world.cast(p, world.ground_normal(p[0], p[2]))
+    form.start_light(light)
+    let a = form.area
+    let px = form.px.view_of()
+    std.tasks.par_for_chunks_mut(mut form.cast, a.w) { j, row =>
+        form_cast_row(mut row, px, a, j, { x, y, s => world.cast(world.bodies[body_of[s.part.to_u64()]].spot.world([x, y, s.z]), to_world(s.n)) })
+    }
+    let cw = world.cast_width(f)
+    let ground_cast: Vec<f32> = Vec.filled(cw * f.h, 0.0)
+    std.tasks.par_for_chunks_mut(mut ground_cast, cw) { y, row =>
+        for x in 0..row.len() {
+            let z = ground_value(f, depth, y * f.w + x)
+            if !z.is_finite() { continue }
+            let p = world.ground_pt(mask_mid(f, x), z)
+            row[x] = world.cast(p, world.ground_normal(p[0], p[2]))
         }
     }
     View { world, f, form, light, depth, ground_cast, parts, body_of, depths: .None }
@@ -643,21 +679,21 @@ pub fn View.at(v: View, x: f32, y: f32) -> Point {
     }
     if !v.world.sees(x, y) { return Point { what: .Off, at: [0.0; 3], n: [0.0, 0.0, 1.0], dist: std.f32.INFINITY, shade: Shade {} } }
     let i = v.f.index(x, y)
-    let z = v.depth[i]
+    let z = ground_value(v.f, v.depth, i)
     if !z.is_finite() { return Point { what: .Sky, at: v3_along(v.world.eye_pos(), v.world.ray(x, y), v.world.far), n: [0.0, 0.0, 1.0], dist: std.f32.INFINITY, shade: Shade {} } }
     let at = v.world.ground_pt(x, z)
     if v.world.water is .Some(a) {
         if v.world.is_water(at[0], at[2]) {
             let n = to_form(a.normal(at[0], at[2]))
-            return Point { what: .Water, at, n, dist: z, shade: v.light.shade(n, v.ground_cast[i]) }
+            return Point { what: .Water, at, n, dist: z, shade: v.light.shade(n, ground_value(v.f, v.ground_cast, i)) }
         }
     }
     let n = to_form(v.world.ground_normal(at[0], at[2]))
-    Point { what: .Ground, at, n, dist: z, shade: v.light.shade(n, v.ground_cast[i]) }
+    Point { what: .Ground, at, n, dist: z, shade: v.light.shade(n, ground_value(v.f, v.ground_cast, i)) }
 }
 /// How far what is seen at a place is in shadow.
-pub fn View.cast(v: View, x: f32, y: f32) -> f32 { if v.form.sample(x, y) is .Some(s) { s.shade.cast } else { v.ground_cast[v.f.index(x, y)] } }
-pub fn View.ground_depth(v: View, x: f32, y: f32) -> f32 { v.depth[v.f.index(x, y)] }
+pub fn View.cast(v: View, x: f32, y: f32) -> f32 { if v.form.sample(x, y) is .Some(s) { s.shade.cast } else { ground_value(v.f, v.ground_cast, v.f.index(x, y)) } }
+pub fn View.ground_depth(v: View, x: f32, y: f32) -> f32 { ground_value(v.f, v.depth, v.f.index(x, y)) }
 
 /// `g` of what is seen at each pixel.
 pub fn View.mask(v: View, g: Point -> f32 from {}) -> Mask needs { std.tasks.Tasks } {
@@ -719,7 +755,7 @@ priv fn View.mirror_from(v: View, x: f32, y: f32, p: [f32; 3], water: Water) -> 
 /// What the water at a canvas point mirrors; none where there is no water.
 pub fn View.mirror(v: View, x: f32, y: f32) -> Option<Mirror> {
     let .Some(water) = v.world.water else { return .None }
-    let z = v.depth[v.f.index(x, y)]
+    let z = ground_value(v.f, v.depth, v.f.index(x, y))
     if !z.is_finite() || v.form.sample(x, y) is .Some(_) { return .None }
     let p = v.world.ground_pt(x, z)
     if v.world.is_water(p[0], p[2]) { .Some(v.mirror_from(x, y, p, water)) } else { .None }
@@ -743,41 +779,47 @@ pub struct Seen { pub d: f32, pub c: f32, pub th: Thing }
 @derive(keep.Keep)
 struct DepthPatch { r: Rect, cov: Vec<f32>, dep: Vec<f32> }
 @derive(keep.Keep)
-struct DepthLayer { cov: Vec<f32>, depth: LayerDepth }
+struct DepthLayer { mask: u64, depth: LayerDepth }
 /// Everything at every pixel in order of depth.
 @derive(keep.Keep)
-pub struct Depths { pub f: Frame, surface: Vec<f32>, seen: Vec<bool>, water: Vec<bool>, bodies: Vec<DepthPatch>, layers: Vec<DepthLayer> }
+pub struct Depths { pub f: Frame, surface: Vec<f32>, seen: Vec<bool>, water: Vec<bool>, bodies: Vec<DepthPatch>, layers: Vec<DepthLayer>, covers: Vec<Vec<f32>> }
 
-/// Works out the view's depths, once.
-pub fn View.need_depths(mut v: View) needs { std.tasks.Tasks } {
-    if v.depths is .Some(_) { return }
-    let d = Depths.new(v)
+/// Works out the view's depths. `covers` are the masks of its world's layers, in order.
+pub fn View.make_depths(mut v: View, move covers: Vec<Mask>) needs { std.tasks.Tasks } {
+    let slots = Vec.from_fn(covers.len()) { i => i }
+    v.mapped_depths(move covers, slots)
+}
+/// Each layer keeps its own name and distance, even when it shares a mask.
+pub fn View.mapped_depths(mut v: View, move covers: Vec<Mask>, slots: [u64]) needs { std.tasks.Tasks } {
+    let d = Depths.new(v, move covers, slots)
     v.depths = .Some(move d)
 }
-priv fn Depths.new(v: View) -> Depths needs { std.tasks.Tasks } {
+priv fn Depths.new(v: View, move covers: Vec<Mask>, slots: [u64]) -> Depths needs { std.tasks.Tasks } {
     let w = v.world
     let f = v.f
     let n = f.w * f.h
-    let seen: Vec<bool> = Vec.filled(n, false)
-    for i in 0..n { seen[i] = w.sees(mask_mid(f, i % f.w), mask_mid(f, i / f.w)) }
-    let water: Vec<bool> = Vec.filled(n, false)
+    // The visibility of a flat, uncropped surface is the same across a row too.
+    let width = v.depth.len() / f.h
+    let seen = Vec.from_fn(v.depth.len()) { i => w.sees(mask_mid(f, i % width), mask_mid(f, i / width)) }
+    let water: Vec<bool> = []
     if w.water is .Some(_) {
-        std.tasks.par_for_chunks_mut(mut water, f.w) { y, row =>
+        water = Vec.filled(v.depth.len(), false)
+        std.tasks.par_for_chunks_mut(mut water, width) { y, row =>
             for x in 0..row.len() {
-                let z = v.depth[y * f.w + x]
+                let z = v.depth[y * width + x]
                 if z.is_finite() { row[x] = w.is_water((mask_mid(f, x) - w.cx) * z / w.focal, z) }
             }
         }
     }
     let bodies: Vec<DepthPatch> = []
     for b in w.bodies { bodies.push(if b.visible { w.patch(b, f) } else { DepthPatch { r: Rect.of(0, 0, 0, 0), cov: [], dep: [] } }) }
-    let layers: Vec<DepthLayer> = []
-    for l in w.layers {
-        let same = l.mask.f.w == f.w && l.mask.f.h == f.h
-        let cov = if same { l.mask.data.clone() } else { Vec.from_fn(n) { i => l.mask.sample(mask_mid(f, i % f.w), mask_mid(f, i / f.w)) } }
-        layers.push(DepthLayer { cov, depth: l.depth })
+    let layers = Vec.from_fn(slots.len()) { i => DepthLayer { mask: slots[i], depth: w.layers[i].depth } }
+    let pixels: Vec<Vec<f32>> = []
+    for m in move covers {
+        let same = m.f.w == f.w && m.f.h == f.h
+        pixels.push(if same { m.data } else { Vec.from_fn(n) { i => m.sample(mask_mid(f, i % f.w), mask_mid(f, i / f.w)) } })
     }
-    Depths { f, surface: v.depth.clone(), seen, water, bodies, layers }
+    Depths { f, surface: v.depth.clone(), seen, water, bodies, layers, covers: move pixels }
 }
 /// How far away a body is at a canvas point; not a number where it isn't, or is under the surface.
 priv fn World.probe(w: World, b: Body, x: f32, y: f32) -> f32 {
@@ -785,14 +827,36 @@ priv fn World.probe(w: World, b: Body, x: f32, y: f32) -> f32 {
     let p = b.spot.world([x, y, h.z])
     if p[1] >= w.surface(p[0], p[2]) - 0.002 { p[2] } else { std.f32.NAN }
 }
-priv fn World.patch(w: World, b: Body, f: Frame) -> DepthPatch needs { std.tasks.Tasks } {
+/// Before the view builds a depth map, include each visible body's patch
+/// and the largest temporary pair of sampling buffers.
+pub fn View.depth_bytes(v: View) -> u64 { v.depth_bytes_for(v.world.layers.len()) }
+pub fn View.depth_bytes_for(v: View, masks: u64) -> u64 {
+    if v.depths is .Some(_) { return 0 }
+    let bytes = v.depth.len() * (if v.world.water.is_some() { 6 } else { 5 }) + v.f.w * v.f.h * masks * 4 + v.world.layers.len() * std.mem.size_of<DepthLayer>()
+    let largest: u64 = 0
+    for b in v.world.bodies {
+        if !b.visible { continue }
+        let r = v.world.patch_bounds(b, v.f)
+        if r.is_empty() { continue }
+        let n = r.w() * r.h()
+        bytes += 8 * n
+        largest = umax(largest, n)
+    }
+    bytes + 12 * largest
+}
+priv fn World.patch_bounds(w: World, b: Body, f: Frame) -> Rect {
     let q = sdf_bounds(b.sdf)
     let v = w.view
     let x0 = umin(fmax(fmax(q[0], v[0]).floor() * f.scale, 0.0).to_u64(), f.w).saturating_sub(1)
     let y0 = umin(fmax(fmax(q[1], v[1]).floor() * f.scale, 0.0).to_u64(), f.h).saturating_sub(1)
     let x1 = umin(umin(fmax(fmin(q[2], v[0] + v[2]) * f.scale, 0.0).to_u64(), f.w) + 2, f.w)
     let y1 = umin(umin(fmax(fmin(q[3], v[1] + v[3]) * f.scale, 0.0).to_u64(), f.h) + 2, f.h)
-    let r = Rect.of(x0, y0, x1, y1)
+    Rect.of(x0, y0, x1, y1)
+}
+priv fn World.patch(w: World, b: Body, f: Frame) -> DepthPatch needs { std.tasks.Tasks } {
+    let r = w.patch_bounds(b, f)
+    let x0 = r.x0
+    let y0 = r.y0
     if r.is_empty() { return DepthPatch { r: Rect.of(0, 0, 0, 0), cov: [], dep: [] } }
     let pw = r.w()
     let ph = r.h()
@@ -834,10 +898,11 @@ priv fn World.patch(w: World, b: Body, f: Frame) -> DepthPatch needs { std.tasks
 /// What pixel `i`'s line of sight meets, nearest first. Nothing outside the world's view.
 pub fn Depths.stack(d: Depths, i: u64, mut out: Vec<Seen>) {
     out.clear()
-    if !d.seen[i] { return }
+    let at = ground_slot(d.f, d.surface.len(), i)
+    if !d.seen[at] { return }
     let x = i % d.f.w
     let y = i / d.f.w
-    let s = d.surface[i]
+    let s = d.surface[at]
     for b in 0..d.bodies.len() {
         let r = d.bodies[b].r
         if x >= r.x0 && y >= r.y0 && x < r.x1 && y < r.y1 {
@@ -846,7 +911,7 @@ pub fn Depths.stack(d: Depths, i: u64, mut out: Vec<Seen>) {
         }
     }
     for l in 0..d.layers.len() {
-        let c = d.layers[l].cov[i]
+        let c = d.covers[d.layers[l].mask][i]
         if c > 1e-4 {
             let z = match d.layers[l].depth {
                 .At(z) => z
@@ -855,7 +920,7 @@ pub fn Depths.stack(d: Depths, i: u64, mut out: Vec<Seen>) {
             seen_put(mut out, Seen { d: z, c: fmin(c, 1.0), th: .Layer(l) })
         }
     }
-    seen_put(mut out, Seen { d: s, c: 1.0, th: if !s.is_finite() { .Sky } else if d.water[i] { .Water } else { .Ground } })
+    seen_put(mut out, Seen { d: s, c: 1.0, th: if !s.is_finite() { .Sky } else if !d.water.is_empty() && d.water[at] { .Water } else { .Ground } })
 }
 /// Puts one after those no further away.
 priv fn seen_put(mut out: Vec<Seen>, s: Seen) {
@@ -949,7 +1014,7 @@ priv fn Depths.ask(d: Depths, a: DepthAsk) -> Mask needs { std.tasks.Tasks } {
         let buf: Vec<Seen> = Vec.with_capacity(8)
         for i in 0..part.len() {
             let k = c * d.f.w * 8 + i
-            if !d.seen[k] { continue }
+            if !d.seen[ground_slot(d.f, d.seen.len(), k)] { continue }
             d.stack(k, mut buf)
             part[i] = fclamp(a.of(buf), 0.0, 1.0)
         }
@@ -968,10 +1033,9 @@ pub fn Depths.behind(d: Depths, move sel: Vec<Pick>) -> Mask needs { std.tasks.T
 pub fn Depths.at_depth(d: Depths, z: f32) -> Mask needs { std.tasks.Tasks } { d.ask(.Nearer(z)) }
 
 /// Shadows of the picked bodies on the ground and water, `soft` times as soft at their edges, less
-/// what stands in front.
-pub fn View.soft_shadows(mut v: View, soft: f32, by: Vec<Pick>) -> Mask needs { std.tasks.Tasks } {
+/// what stands in front. Needs the view's depths.
+pub fn View.soft_shadows(v: View, soft: f32, by: Vec<Pick>) -> Mask needs { std.tasks.Tasks } {
     if !v.world.sun.up() { return Mask.empty(v.f) }
-    v.need_depths()
     let .Some(d) = v.depths else { return Mask.empty(v.f) }
     view_shadows(v, d, v.world.penumbra * fmax(soft, 0.05), v.world.casters(by))
 }
@@ -982,8 +1046,8 @@ priv fn view_shadows(v: View, d: Depths, k: f32, by: Vec<bool>) -> Mask needs { 
         let buf: Vec<Seen> = Vec.with_capacity(8)
         for q in 0..part.len() {
             let i = c * f.w * 2 + q
-            let z = v.depth[i]
-            if !d.seen[i] || !z.is_finite() { continue }
+            let z = ground_value(v.f, v.depth, i)
+            if !d.seen[ground_slot(d.f, d.seen.len(), i)] || !z.is_finite() { continue }
             d.stack(i, mut buf)
             let t: f32 = 1.0
             for e in buf {
@@ -997,9 +1061,8 @@ priv fn view_shadows(v: View, d: Depths, k: f32, by: Vec<bool>) -> Mask needs { 
     }
     m
 }
-/// How much sky the picked bodies hide from what is seen, within `reach` meters.
-pub fn View.occlusion(mut v: View, reach: f32, by: Vec<Pick>) -> Mask needs { std.tasks.Tasks } {
-    v.need_depths()
+/// How much sky the picked bodies hide from what is seen, within `reach` meters. Needs the view's depths.
+pub fn View.occlusion(v: View, reach: f32, by: Vec<Pick>) -> Mask needs { std.tasks.Tasks } {
     let .Some(d) = v.depths else { return Mask.empty(v.f) }
     view_occlusion(v, d, reach, v.world.casters(by))
 }
@@ -1010,7 +1073,7 @@ priv fn view_occlusion(v: View, d: Depths, reach: f32, by: Vec<bool>) -> Mask ne
         let buf: Vec<Seen> = Vec.with_capacity(8)
         for q in 0..part.len() {
             let i = c * f.w * 2 + q
-            if !d.seen[i] { continue }
+            if !d.seen[ground_slot(d.f, d.seen.len(), i)] { continue }
             d.stack(i, mut buf)
             part[q] = v.occluded(i, buf, reach, by)
         }
@@ -1025,8 +1088,9 @@ priv fn View.occluded(v: View, i: u64, buf: Vec<Seen>, reach: f32, by: Vec<bool>
         let share = e.c * t
         if share > 1e-4 {
             if e.th is .Ground | .Water {
-                if v.depth[i].is_finite() {
-                    let p = v.world.ground_pt(x, v.depth[i])
+                let z = ground_value(v.f, v.depth, i)
+                if z.is_finite() {
+                    let p = v.world.ground_pt(x, z)
                     out += share * v.world.sky_occlusion(p, v.world.ground_normal(p[0], p[2]), reach, by, .None, false)
                 }
             } else if e.th is .Body(b) && v.parts[b] != 0 {
@@ -1054,10 +1118,30 @@ priv fn scene_test_world() -> World {
     w.place(b, Sdf.ellipsoid(b.p(0.0, 1.0, 0.0), b.size(1.0, 1.0, 1.0)))
     w
 }
+test "two layers sharing coverage keep their own positions in the stack" {
+    provide { std.tasks.PoolTasks } {
+        let f = Frame.new(20, 15, 0.02)
+        let w = World.new([0.0, 0.0, 1000.0, 750.0], 300.0, 1.6)
+        let _ = w.layer("far", 12, .At(5.0))
+        let _ = w.layer("absent", 17, .At(1.0))
+        let _ = w.layer("near", 12, .At(2.0))
+        let v = (move w).view(f)
+        v.mapped_depths([Mask.empty(f), Mask.full(f)], [1, 0, 1])
+        let .Some(d) = v.depths else { assert false; return }
+        let line = d.at(500.0, 100.0)
+        assert d.covers.len() == 2 && line.len() == 3
+        assert line[0].th == Thing.Layer(2) && line[1].th == Thing.Layer(0) && line[2].th == Thing.Sky
+    }
+}
 test "bodies stand where they are put, cast shadows away from the sun and hide what is behind" {
     provide { std.tasks.PoolTasks } {
         let f = Frame.new(200, 150, 0.2)
         let v = (scene_test_world()).view(f)
+        assert v.depth.len() == f.h && v.ground_cast.len() == f.w * f.h
+        assert v.form.px.len() < f.w * f.h / 4 && v.form.area.x0 > 0
+        let plain = (World.new([0.0, 0.0, 1000.0, 750.0], 300.0, 1.6)).view(f)
+        assert plain.depth.len() == f.h && plain.ground_cast.len() == f.h
+        assert plain.form.px.len() == 1 && plain.at(500.0, 700.0).what == What.Ground
         let w = v.world.clone()
         let a = w.spot_at(-1.0, 8.0)
         assert v.at(a.x, a.y - a.m(0.7)).what == What.Body(0) && v.at(500.0, 100.0).what == What.Sky && v.at(500.0, 700.0).what == What.Ground
@@ -1065,9 +1149,11 @@ test "bodies stand where they are put, cast shadows away from the sun and hide w
         let shade = w.spot_at(-2.2, 7.4)
         let lit = w.spot_at(0.6, 8.6)
         assert v.cast(shade.x, shade.y) > 0.9 && v.cast(lit.x, lit.y) < 0.1
+        v.make_depths([])
         let soft = v.soft_shadows(1.0, [.Body(0)])
         assert soft.sample(shade.x, shade.y) > 0.9 && soft.sample(a.x, a.y - a.m(0.7)) == 0.0
         if v.depths is .Some(d) {
+            assert d.seen.len() == f.h && d.water.is_empty()
             assert d.visible([.Body(0)]).sample(a.x, a.y - a.m(0.7)) == 1.0 && d.behind([.Body(0)]).sample(a.x, a.y - a.m(0.7)) == 0.0 && d.behind([.Body(1)]).sample(a.x, a.y - a.m(0.7)) == 1.0
             assert d.at_depth(5.0).sample(a.x, a.y - a.m(0.7)) == 1.0 && d.at_depth(20.0).sample(a.x, a.y - a.m(0.7)) == 0.0
         } else { assert false }

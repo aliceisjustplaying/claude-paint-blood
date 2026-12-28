@@ -1,5 +1,4 @@
-/// What Blood's `std.sys` has no call for: waiting on one socket for so long and no longer, and how many names a file
-/// has. Nothing else here calls the C library.
+/// POSIX socket polling, link counts and worker limits. Only this file calls the C library.
 namespace easel
 
 const POLL_READ: i16 = 1
@@ -50,4 +49,45 @@ fn link_count(path: str) -> u64 needs { std.sys.FsSys } fails { Trouble } {
     let st = std.sys.CStat { words: [0; 18] }
     let _ = std.sys.FsSys.lstat(path, mut st) catch { std.os.Errno { code } => { if code == std.os.ENOENT { return 0 }; fail path_trouble(path, std.sys.io_of(code, path)) } }
     std.sys.stat_nlink(st)
+}
+
+@derive(Copy)
+@repr(C)
+struct ResourceLimit { cur: u64, max: u64 }
+extern service LimitSys {
+    fn getrlimit(resource: i32, mut limit: ResourceLimit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(resource: i32, limit: ResourceLimit) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn mallopt(option: i32, value: i32) -> i32 = "mallopt"
+}
+
+/// Blood tunes glibc for reuse when the first large vector is allocated.
+/// A session lives across paintings. Return large buffers to the OS on
+/// release so their writable mappings stop counting toward RLIMIT_DATA.
+fn worker_heap() needs { LimitSys, std.sys.Env } {
+    if std.os.target() is .Linux {
+        if (set_var("GLIBC_TUNABLES") ?? "").contains("glibc.malloc.") { return }
+        let mmap_threshold: i32 = -3
+        let trim_threshold: i32 = -1
+        // A mask's temporary buffers can be much smaller than the canvas.
+        // Give these mappings back too after a large edit rolls back.
+        if set_var("MALLOC_MMAP_THRESHOLD_").is_none() { let _ = LimitSys.mallopt(mmap_threshold, 128 * 1024) }
+        if set_var("MALLOC_TRIM_THRESHOLD_").is_none() { let _ = LimitSys.mallopt(trim_threshold, 128 * 1024) }
+    }
+}
+
+const LINUX_RLIMIT_DATA: i32 = 2
+const LINUX_RLIMIT_AS: i32 = 9
+/// Last resort in the disposable worker only. Linux counts writable heap mappings
+/// against RLIMIT_DATA. Address space includes large, untouched allocator reservations.
+fn limit_worker(requested: u64) -> u64 needs { LimitSys } fails { Trouble } {
+    if !std.os.linux() { return requested }
+    let data = ResourceLimit { cur: 0, max: 0 }
+    let space = ResourceLimit { cur: 0, max: 0 }
+    try {
+        let _ = LimitSys.getrlimit(LINUX_RLIMIT_DATA, mut data)?
+        let _ = LimitSys.getrlimit(LINUX_RLIMIT_AS, mut space)?
+        data.cur = paint.umin(data.cur, paint.umin(space.cur, requested))
+        let _ = LimitSys.setrlimit(LINUX_RLIMIT_DATA, data)?
+    } catch { std.os.Errno { code } => fail trouble("cannot set the easel worker memory limit (OS error $code)") }
+    data.cur
 }

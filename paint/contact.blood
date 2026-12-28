@@ -12,54 +12,75 @@ pub struct ContactCache {
     gen: Option<u64>
     block: u64
     stale: Vec<bool>
-    seen: Vec<f32>
+    complete: bool = false
     pub base: Vec<f32>
     /// Whether `base` came from `refresh_whole`.
     whole: bool
 }
-pub fn ContactCache.new() -> ContactCache { ContactCache { w: 0, h: 0, r: 0, gen: .None, block: CONTACT_BLOCK_MIN, stale: [], seen: [], base: [], whole: false } }
+pub fn ContactCache.new() -> ContactCache { ContactCache { w: 0, h: 0, r: 0, gen: .None, block: CONTACT_BLOCK_MIN, stale: [], base: [], whole: false } }
 
 @inline priv fn contact_rm(r: u64) -> u64 { umax(div_ceil(3 * r, 2), 1) }
 @inline priv fn contact_rb(r: u64) -> u64 { umax(r / 3, 1) }
 
-priv struct ContactPatch { r: Rect, level: Vec<f32> }
+/// A checkpoint discards contact even when pigment pages survive.
+/// The first local refresh still allocates a base for the entire canvas.
+pub fn Canvas.contact_bytes(c: Canvas) -> u64 {
+    let n = c.wet.vol.len()
+    if c.contact.base.len() == n { 0 } else { n * std.mem.size_of<f32>() }
+}
 
 /// Brings `base` up to date with the canvas's height field, whose edits count up in `gen`.
 pub fn ContactCache.refresh(mut c: ContactCache, height: [f32], gen: u64, w: u64, h: u64, px_mm: f32) needs { std.tasks.Tasks } {
+    c.refresh_area(height, gen, w, h, px_mm, .None)
+}
+/// A small stroke reads only the blocks under its window. Each block
+/// still takes its full border from the original height field.
+fn ContactCache.refresh_area(mut c: ContactCache, height: [f32], gen: u64, w: u64, h: u64, px_mm: f32, need: Option<Rect>) needs { std.tasks.Tasks } {
     let r = umax((1.5 / px_mm).round().to_u64(), 1)
     let halo = contact_rm(r) + contact_rb(r)
-    if c.w != w || c.h != h || c.r != r || c.seen.len() != w * h {
+    if c.w != w || c.h != h || c.r != r || c.base.len() != w * h {
         c.w = w
         c.h = h
         c.r = r
         c.block = umax(2 * halo, CONTACT_BLOCK_MIN)
         c.stale = Vec.filled(div_ceil(w, c.block) * div_ceil(h, c.block), true)
-        c.seen = height.to_vec()
-        c.base = Vec.filled(w * h, 0.0)
+        if c.base.len() != w * h { c.base = Vec.filled(w * h, 0.0) }
         c.whole = false
     } else if c.gen is .Some(g) && g == gen {
-        return
+        if c.complete { return }
     } else {
-        contact_mark(mut c, height, halo)
+        // Changes with no known bounds, such as a new support.
+        std.slice.fill(mut c.stale, true)
     }
     c.gen = .Some(gen)
-    let bw = div_ceil(w, c.block)
-    let todo: Vec<Rect> = []
-    for k in 0..c.stale.len() {
-        if !c.stale[k] { continue }
-        c.stale[k] = false
-        let x0 = (k % bw) * c.block
-        let y0 = (k / bw) * c.block
-        todo.push(Rect.of(x0, y0, umin(x0 + c.block, w), umin(y0 + c.block, h)))
+    c.complete = need.is_none()
+    let area = need ?? Rect.of(0, 0, w, h)
+    let b = c.block
+    let bw = div_ceil(w, b)
+    let x0 = area.x0 / b
+    let x1 = div_ceil(area.x1, b)
+    let y0 = area.y0 / b
+    let y1 = div_ceil(area.y1, b)
+    let stale = c.stale.view_of()
+    // Repeated marks on clean blocks need no worker tasks.
+    while y0 < y1 {
+        let x = x0
+        while x < x1 && !stale[y0 * bw + x] { x += 1 }
+        if x < x1 { break }
+        y0 += 1
     }
-    let patches = std.tasks.par_map_dynamic(todo, 1) { q => ContactPatch { r: q, level: contact_block(height, w, h, q, contact_rm(r), contact_rb(r)) } }
-    for p in patches {
-        let rw = p.r.w()
-        for y in p.r.y0..p.r.y1 {
-            let at = (y - p.r.y0) * rw
-            for x in 0..rw { c.base[y * w + p.r.x0 + x] = p.level[at + x] }
+    if y0 == y1 { return }
+    // Each worker owns a band of the result. Blocks read their borders
+    // from height, so no intermediate image or serial copy is needed.
+    std.tasks.par_for_chunks_mut(mut c.base[y0 * b * w..umin(y1 * b, h) * w], b * w) { row, band =>
+        let y = y0 + row
+        for x in x0..x1 {
+            if !stale[y * bw + x] { continue }
+            let tile = Rect.of(x * b, y * b, umin((x + 1) * b, w), umin((y + 1) * b, h))
+            contact_block(height, w, h, tile, contact_rm(r), contact_rb(r), mut band)
         }
     }
+    for y in y0..y1 { for x in x0..x1 { c.stale[y * bw + x] = false } }
 }
 /// The same worked out over the whole canvas at once, as the reference's early brushes had it: its running
 /// sums start at the canvas's edge, not a block's, and round otherwise.
@@ -89,27 +110,46 @@ priv fn contact_lines(src: [f32], n: u64, lines: u64, step: u64, apart: u64, r: 
     for i in 0..lines { for k in 0..n { all[i * apart + k * step] = done[i][k] } }
     all
 }
-priv fn contact_mark(mut c: ContactCache, height: [f32], halo: u64) {
-    let w = c.w
-    let b = c.block
-    let bw = div_ceil(w, b)
-    let bh = div_ceil(c.h, b)
-    let found: Vec<Option<Rect>> = Vec.filled(bw * bh, .None)
-    for y in 0..c.h {
-        for x in 0..w {
+/// A large drying box can contain very little new paint. Only
+/// invalidate a block if paint rose in its footprint or its border.
+priv fn raised_in(add: [f32], area: Rect, block: Rect) -> bool {
+    let .Some(hit) = area.meet(block) else { return false }
+    let row = area.w()
+    for y in hit.y0..hit.y1 {
+        let start = (y - area.y0) * row + hit.x0 - area.x0
+        let end = start + hit.w()
+        let i = start
+        while i + 8 <= end {
+            if (std.simd.f32x8.load_slice(add, i) > std.simd.f32x8.splat(0.0)).bitmask() != 0 { return true }
+            i += 8
+        }
+        while i < end {
+            if add[i] > 0.0 { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+/// A surface edit can affect contact just outside the changed area.
+fn Canvas.raised(mut c: Canvas, rect: Rect, add: [f32]) {
+    let previous = c.surf_gen
+    c.surf_gen += 1
+    if c.contact.whole || c.contact.gen != .Some(previous) { return }
+    let b = c.contact.block
+    let halo = contact_rm(c.contact.r) + contact_rb(c.contact.r)
+    let w = div_ceil(c.contact.w, b)
+    let h = div_ceil(c.contact.h, b)
+    for y in rect.y0.saturating_sub(halo) / b..umin(div_ceil(rect.y1 + halo, b), h) {
+        for x in rect.x0.saturating_sub(halo) / b..umin(div_ceil(rect.x1 + halo, b), w) {
             let i = y * w + x
-            if c.seen[i].to_bits() != height[i].to_bits() {
-                c.seen[i] = height[i]
-                bounds_grow(mut found[(y / b) * bw + x / b], Rect.of(x, y, x + 1, y + 1))
-            }
+            if c.contact.stale[i] { continue }
+            let tile = Rect.of((x * b).saturating_sub(halo), (y * b).saturating_sub(halo), (x + 1) * b + halo, (y + 1) * b + halo)
+            c.contact.stale[i] = raised_in(add, rect, tile)
         }
     }
-    for f in found {
-        let .Some(r) = f else { continue }
-        for by in r.y0.saturating_sub(halo) / b..umin(div_ceil(r.y1 + halo, b), bh) {
-            for bx in r.x0.saturating_sub(halo) / b..umin(div_ceil(r.x1 + halo, b), bw) { c.stale[by * bw + bx] = true }
-        }
-    }
+    c.contact.complete = false
+    c.contact.gen = .Some(c.surf_gen)
 }
 
 /// The first index of `win` not below `v`.
@@ -150,7 +190,7 @@ priv fn contact_median(src: [f32], at: u64, step: u64, n: u64, r: u64, mut win: 
         win[to] = come
     }
 }
-priv fn contact_block(height: [f32], w: u64, h: u64, r: Rect, rm: u64, rb: u64) -> Vec<f32> {
+priv fn contact_block(height: [f32], w: u64, h: u64, r: Rect, rm: u64, rb: u64, mut band: [f32]) {
     let hl = rm + rb
     let x0 = r.x0.saturating_sub(hl)
     let y0 = r.y0.saturating_sub(hl)
@@ -178,18 +218,91 @@ priv fn contact_block(height: [f32], w: u64, h: u64, r: Rect, rm: u64, rb: u64) 
             acc += med[row + umin(x + rb + 1, ww - 1)] - med[row + x.saturating_sub(rb)]
         }
     }
-    let rw = r.w()
-    let out: Vec<f32> = Vec.filled(rw * r.h(), 0.0)
     for x in r.x0 - x0..r.x1 - x0 {
         let acc: f32 = 0.0
         for k in 0..2 * rb + 1 { acc += tmp[umin(k.saturating_sub(rb), wh - 1) * ww + x] }
         for y in 0..wh {
             let at = y + y0
             if at >= r.y0 && at < r.y1 {
-                out[(at - r.y0) * rw + x + x0 - r.x0] = fclamp(0.5 + (height[at * w + x0 + x] - acc / n) / (2.0 * TOOTH_UM), -0.2, 1.3)
+                band[(at - r.y0) * w + x + x0] = fclamp(0.5 + (height[at * w + x0 + x] - acc / n) / (2.0 * TOOTH_UM), -0.2, 1.3)
             }
             acc += tmp[umin(y + rb + 1, wh - 1) * ww + x] - tmp[y.saturating_sub(rb) * ww + x]
         }
     }
-    out
+}
+
+test "contact blocks filled on demand stay current when a neighbour changes" {
+    provide { std.tasks.PoolTasks } {
+        let w: u64 = 171
+        let h: u64 = 124
+        let height = Vec.from_fn(w * h) { i => (i % 7).to_f32() }
+        let c = ContactCache.new()
+        c.refresh_area(height, 1, w, h, 0.5, .Some(Rect.of(63, 24, 64, 34)))
+        assert !c.stale[0] && c.stale[1]
+        height[27 * w + 64] = 220.0
+        c.refresh_area(height, 2, w, h, 0.5, .Some(Rect.of(169, 123, 171, 124)))
+        assert c.stale[0]
+        c.refresh(height, 2, w, h, 0.5)
+        let full = ContactCache.new()
+        full.refresh(height, 2, w, h, 0.5)
+        assert c.base == full.base
+    }
+}
+
+test "bounded surface edits invalidate contact across block boundaries" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(192, 1.0, [0.5; 3], .None, Switches {})
+        c.contact.refresh(c.height, c.surf_gen, 192, 192, 0.5)
+        let add: Vec<f32> = Vec.filled(192 * 192, 0.0)
+        for y in 54..75 { for x in 64..72 {
+            c.height[y * 192 + x] = 50.0
+            add[y * 192 + x] = 50.0
+        } }
+        c.raised(Rect.of(0, 0, 192, 192), add)
+        assert c.contact.stale[0] && c.contact.stale[4] && !c.contact.stale[8]
+        // A second, offset rectangle must keep stale neighbours from
+        // the first edit and find a change in the final partial vector.
+        let small: Vec<f32> = Vec.filled(13 * 3, 0.0)
+        small[38] = 20.0
+        c.height[181 * 192 + 186] = 20.0
+        c.raised(Rect.of(174, 179, 187, 182), small)
+        assert c.contact.stale[0] && c.contact.stale[8] && !c.contact.stale[2]
+        c.contact.refresh(c.height, c.surf_gen, 192, 192, 0.5)
+        let full = ContactCache.new()
+        full.refresh(c.height, c.surf_gen, 192, 192, 0.5)
+        assert c.contact.base == full.base
+    }
+}
+
+test "dense brush marks need only local contact after drying" {
+    provide { std.tasks.PoolTasks } {
+        let crop = Crop { x0: 100.0, y0: 200.0, x1: 700.0, y1: 800.0, margin: 0.0 }
+        let c = Canvas.new(320, 1.0, [0.8; 3], .Some(crop), Switches {})
+        for i in 0..c.height.len() { c.height[i] = ((11 * i + 7 * (i / c.f.w)) % 89).to_f32() }
+        c.wet.open_plane()
+        let d = c.clone()
+        let a = Held.new(Tool.round_sable(8.0), 2)
+        a.load(Paint.body([0.1, 0.2, 0.5]), 0.8)
+        let b = a.clone()
+        let g = Gesture.line(pt(95.0, 230.0), pt(210.0, 280.0))
+        d.contact.refresh(d.height, d.surf_gen, d.f.w, d.f.h, c.px_mm())
+        c.drag(mut a, g, .Open)?
+        d.drag(mut b, g, .Open)?
+        assert !c.contact.stale[0] && c.contact.stale[8]
+        assert c.wet_total() > 0.0 && keep.bytes(c.wet) == keep.bytes(d.wet)
+        c.dry()
+        d.dry()
+        assert c.contact.stale[0]
+        d.contact.refresh(d.height, d.surf_gen, d.f.w, d.f.h, c.px_mm())
+        let t = Touch { at: pt(300.0, 400.0) }
+        for _ in 0..2 {
+            c.press(mut a, t, .Open)?
+            d.press(mut b, t, .Open)?
+        }
+        assert !c.contact.stale[0] && !c.contact.stale[4] && c.contact.stale[8]
+        assert keep.bytes(c.wet) == keep.bytes(d.wet) && keep.bytes(a) == keep.bytes(b)
+        let sf = c.open_surf()
+        assert c.contact.complete && c.contact.base == d.contact.base
+        c.close_surf(move sf, .None)
+    }
 }

@@ -109,7 +109,14 @@ pub fn Studio.frames_chunk_end(mut s: Studio, n: u64, identity: Identity, galler
     }
 }
 /// The finished picture.
-pub fn Studio.frames_finish(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs } { if s.has_canvas { for r in mut s.frames { r.write(s.canvas, 0, "final", .None) } } }
+pub fn Studio.frames_finish(mut s: Studio) needs { std.tasks.Tasks, std.sys.Fs } {
+    if !s.has_canvas || s.frames.is_empty() { return }
+    let gallery: Option<Picture> = .None
+    if s.optics.try_pop() is .Some(o) {
+        gallery = .Some(picture_of(o.into_lit(GALLERY_LIGHT.0, GALLERY_LIGHT.1), s.canvas.f.w))
+    }
+    for r in mut s.frames { r.write(s.canvas, 0, "final", gallery) }
+}
 fn Recorder.write(mut r: Recorder, c: paint.Canvas, ticks: u64, kind: str, gallery: Option<Picture>) needs { std.tasks.Tasks, std.sys.Fs } {
     if r.err is .Some(_) { return }
     let done: Result<(), Trouble> = try r.try_write(c, ticks, kind, gallery)

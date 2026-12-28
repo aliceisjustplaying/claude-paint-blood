@@ -65,13 +65,18 @@ fn take_session(h: House, mut args: Vec<str>) -> Option<str> needs { std.sys.Env
     name
 }
 
-fn dispatch() needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys } fails { Trouble } {
+fn dispatch() needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, LimitSys } fails { Trouble } {
     let h = House.load()?
     let args = std.os.args()
     let who = take_session(h, mut args)?
     if args.is_empty() { say("${usage(h)}\n"); return }
     let cmd = args[0].clone()
     let rest = args.slice(1, args.len())
+    // The standalone renderer is also used for large offline exports. It
+    // opts in explicitly, while a live replay check is always bounded.
+    if cmd == "check-log" || (cmd == "run" && set_var("EASEL_MEMORY_MIB").is_some()) {
+        h.worker_bytes = limit_worker(worker_budget()?)?
+    }
     if cmd == "open" { open_session(h, rest)? }
     else if cmd == "serve" { serve(h, rest)? }
     else if cmd == "session" && rest.len() == 1 { work(h, rest[0])? }
@@ -89,7 +94,7 @@ fn dispatch() needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.FsSys,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, LimitSys } {
         try { dispatch()? } catch { Trouble { msg } => { log_line(msg); return 1 } }
     }
     0

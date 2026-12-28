@@ -3,6 +3,28 @@ namespace easel
 
 const TEST_TOOLS: str = "p = pile{{\"lead white\", 1}, {\"yellow ochre\", 0.3}}; q = pile{{\"cobalt blue\", 1}, medium=0.2}; b = brush('flat', 40); k = knife{width=30}; m = rect(300, 300, 200, 150)"
 
+test "checking a long log sees changes past the first read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("log-parts")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let text = "-- "
+        for _ in 0..5000 { text.push("verdigris and ochre ") }
+        q.log.push(Chunk { src: text, mark_effects: 0 })
+        let before = q.program("test")
+        q.log.push(Chunk { src: "name='café'", mark_effects: 0 })
+        let after = q.program("test")
+        assert after.len() > 65536 && after.starts_with(before)
+        assert !q.matches_log("test", before) && !q.matches_log("test", "$after\n")
+        assert q.matches_log("test", after)
+        let p = join(t.path(), "committed.lua")
+        write_atomic(p, std.bytes.of_str(after))?
+        assert file_hash(p)? == fnv1a(std.bytes.of_str(after))
+        write_atomic(p, std.bytes.of_str(before))?
+        assert file_hash(p)? != fnv1a(std.bytes.of_str(after))
+    }
+}
+
 test "chance follows the painting's own generator" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let q = test_session(false, "/nonexistent")?
@@ -97,6 +119,20 @@ test "physical studio mode allows physical tools and refuses non-physical helper
         assert q.run("print(varnish ~= nil and cracks ~= nil and relief ~= nil)")?.out == "true\n"
     }
 }
+test "plain saves match the preview without preparing the relief map" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = Session.new(96, paint.Palette.cobalt_box(), true, true, true, "/nonexistent")?
+        q.replay = true
+        let _ = q.run("$TEST_CANVAS; p = pile{{'cobalt blue', 1}}; b = brush('flat', 16); b:load(p, 0.9); b:rule({120,240},{840,240})")?
+        let plain = q.s.picture_to_save(.None)
+        assert q.s.optics.is_empty()
+        let light = GALLERY_LIGHT
+        let lit = picture_exact(q.s.canvas.seen_lit(light.0, light.1, 1.0), q.s.canvas.f.w)
+        q.s.prepare(true)
+        assert q.s.picture_to_save(.None).rgb == plain.rgb
+        assert q.s.picture_to_save(.Some(light)).rgb == lit.rgb
+    }
+}
 test "b:rule matches b:stroke with ruler=true and k:reload wipes before loading" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let a = Session.new(96, paint.Palette.cobalt_box(), true, true, true, "/nonexistent")?
@@ -188,4 +224,48 @@ test "infinite-loop and deadline guards stop native, wait, pure-Lua and mark loo
         let _ = q.run("for i = 1, 5 do k:scrape({{100, 300}, {500, 300}}) end")?
         assert q.s.mark_effects == 5
     }
+}
+
+test "a worker dying during publication cannot cause a saved stroke to be repeated" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("publication")?
+        defer std.test.TempDir.close_quiet(move t)
+        let log = join(t.path(), "paint.lua")
+        let witness = join(t.path(), "committed.lua")
+        let pending = with_ext(witness, "pending")
+        let state = Publication.Saving(fnv1a("first\nsecond\n"))
+        // No witness, old pair, unfinished append, complete append and final rename.
+        assert state.checked(log, witness) == state
+        write_atomic(log, "first\n")?
+        write_atomic(witness, "first\n")?
+        assert state.checked(log, witness) is .Unchanged
+        write_atomic(pending, "first\nsecond\n")?
+        write_atomic(log, "first\nseco")?
+        assert state.checked(log, witness) == state
+        write_atomic(log, "first\nsecond\n")?
+        assert state.checked(log, witness) is .Kept
+        remove_quiet(pending)
+        assert state.checked(log, witness) == state
+        write_atomic(witness, "first\nsecond\n")?
+        assert state.checked(log, witness) is .Kept
+    }
+}
+
+test "scratch notifications leave the main painting identity intact" {
+    let report = Hearing.new()
+    report.scratch = true
+    report.log_hash = 42
+    report.chunks = 10
+    let h = hex_of(87)
+    report.buf.push_str("Psaving\t$h\n")
+    assert report.reply().is_none() && report.publication == Publication.Saving(87)
+    report.buf.push_str("Pkept\t2\t$h\n")
+    assert report.reply().is_none() && report.publication is .Kept
+    assert report.log_hash == 42 && report.chunks == 10
+    report.scratch = false
+    report.buf.push_str("Pchunk\t11\n")
+    assert report.reply().is_none() && report.publication is .Unchanged
+    report.buf.push_str("Pkept\t11\t$h\n")
+    assert report.reply().is_none() && report.publication is .Kept
+    assert report.log_hash == 87 && report.chunks == 11
 }

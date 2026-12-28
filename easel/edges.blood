@@ -27,7 +27,7 @@ fn Studio.lose(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.F
     if !(o is .Nil) { check_keys(l, o, ["pile", "where", "tool", "reach", "load", "pressure", "angle", "every", "seed"], "lose")? }
     s.need_canvas()?
     let tv = field(l, o, "tool")
-    let tool = if tv is .Nil { paint.Tool.filbert(4.0) } else { s.tool_of(l, tv)? }
+    let tool = if tv is .Nil { paint.Tool.filbert(4.0) } else { s.tool_of(mut l, tv)? }
     tool.validate()?
     let w = tool.width
     let seed = s.seed_of(l, o)?
@@ -59,9 +59,9 @@ fn Studio.lose(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.F
         held.wipe(0.9)
         held.load(thinned(s.tubes.remix(pile.mix, jitter, mut own).laid(pile.medium), pile.thinner ?? 0.0), load)
         s.trip(pile.mix.color)?
-        s.verb_begin(.Marks)?
-        s.edit()?
-        s.canvas.drag(mut held, paint.Gesture { pts, p0: pressure.0, p1: pressure.1, attack: 0.25, release: 0.6, swell: [] }, .Open)?
+        let g = paint.Gesture { pts, p0: pressure.0, p1: pressure.1, attack: 0.25, release: 0.6, swell: [] }
+        s.begin_stroke(tool, g)?
+        s.canvas.drag(mut held, g, .Open)?
         s.verb_end(.Marks)?
     }
     l.ret(.Int(n.to_i64()))

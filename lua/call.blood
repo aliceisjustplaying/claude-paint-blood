@@ -16,7 +16,10 @@ priv fn Lua.grow_stack(mut l: Lua, n: u64) fails { LuaError } {
     let want = l.top + n + 8
     if want > MAX_STACK {
         // some room is left for handling the error
-        if l.stack.len() < MAX_STACK + 1000 { l.stack_to(MAX_STACK + 1000) }
+        if l.stack.len() < MAX_STACK + 1000 {
+            l.can_use((MAX_STACK + 1000 - l.stack.len()) * std.mem.size_of<Value>())?
+            l.stack_to(MAX_STACK + 1000)
+        }
         if want > MAX_STACK + 1000 { fail thrown(.Str(l.ss.intern("error in error handling"))) }
         if !l.overflowing {
             l.overflowing = true
@@ -24,10 +27,13 @@ priv fn Lua.grow_stack(mut l: Lua, n: u64) fails { LuaError } {
         }
         return
     }
-    l.stack_to(umax(want, umin(l.stack.len() * 3 / 2, MAX_STACK)))
+    let size = umax(want, umin(l.stack.len() * 3 / 2, MAX_STACK))
+    l.can_use((size - l.stack.len()) * std.mem.size_of<Value>())?
+    l.stack_to(size)
 }
 priv fn Lua.stack_to(mut l: Lua, n: u64) {
     let more = n - l.stack.len()
+    l.used += (more * std.mem.size_of<Value>()).to_i64()
     l.stack.reserve(more)
     for _ in 0..more { l.stack.push(.Nil) }
 }
@@ -110,7 +116,7 @@ pub fn Lua.next_serial(mut l: Lua) -> u64 {
 }
 pub fn Lua.new_table(mut l: Lua) -> u32 {
     let serial = l.next_serial()
-    l.used += 72
+    l.used += std.mem.size_of<Table>().to_i64()
     if l.free_tabs.try_pop() is .Some(i) {
         l.tabs[i] = Table.new(serial)
         return i
@@ -122,7 +128,7 @@ pub fn Lua.sized_table(mut l: Lua, asize: u32, hsize: u32) -> u32 {
     let t = l.new_table()
     if asize > 0 || hsize > 0 {
         l.tabs[t].resize(l.ss, asize, hsize)
-        l.used += l.tabs[t].bytes() - 72
+        l.used += l.tabs[t].bytes() - std.mem.size_of<Table>().to_i64()
     }
     t
 }
@@ -281,7 +287,7 @@ pub fn Lua.raw_set(mut l: Lua, t: u32, k: Value, v: Value) fails { LuaError } {
     let d = l.tabs[t].set(mut l.ss, k, v)
     if d != 0 {
         l.used += d
-        if l.used > l.limits.max_bytes.to_i64() { l.over_limit()? }
+        if l.used() > l.limits.max_bytes { l.over_limit()? }
     }
 }
 
@@ -332,6 +338,18 @@ pub fn Lua.append_text(l: Lua, mut out: Vec<u8>, v: Value) -> bool {
     }
     true
 }
+/// Check the total before copying a potentially large component.
+@inline
+fn Lua.append_checked(mut l: Lua, mut out: Vec<u8>, v: Value) -> bool fails { LuaError } {
+    if v is .Str(s) {
+        l.can_use(out.len() + l.ss.len_of(s))?
+        out.push_bytes(l.ss.get(s))
+        return true
+    }
+    if !l.append_text(mut out, v) { return false }
+    l.can_use(out.len())?
+    true
+}
 /// Joins the top `n` values into one, leaving it in the first one's place.
 pub fn Lua.concat(mut l: Lua, n: u64, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
     let total = n
@@ -353,9 +371,9 @@ pub fn Lua.concat(mut l: Lua, n: u64, host: (mut Lua, Ask) -> Result<(), LuaErro
             while took < total && (l.stack[top - took - 1] is .Str(_) | .Int(_) | .Num(_)) { took += 1 }
             let buf = std.mem.take(mut l.buf)
             buf.clear()
-            for i in 0..took { let _ = l.append_text(mut buf, l.stack[top - took + i]) }
+            for i in 0..took { let _ = l.append_checked(mut buf, l.stack[top - took + i])? }
             l.stack[top - took] = .Str(l.ss.intern(buf))
-            l.buf = move buf
+            if buf.cap() <= 65536 { l.buf = move buf }
         }
         total -= took - 1
         l.top = top - took + 1
@@ -511,7 +529,9 @@ pub fn Lua.close_failed(mut l: Lua, level: u64, move err: LuaError, host: (mut L
         l.tbc.truncate(l.tbc.len() - 1)
         let v = l.stack[at]
         let f = l.tm_of(v, TM_CLOSE)
-        l.top = at + 2
+        // The closer can discard its own argument before collection.
+        l.top = at + 1
+        l.push(e.value)
         let r = try l.close_one(f, v, e.value, host)
         if r is .Err(_) {
             l.cur = keep
@@ -579,6 +599,7 @@ pub fn Lua.host_error(mut l: Lua, e: LuaError) -> LuaError {
     if e.value is .User { kind, id } && kind == ERROR_KIND && id < l.errs.len() { o = l.errs[id].clone() }
     o.traces.push(move trace)
     if e.kind == .Memory { return LuaError { value: .Str(l.ss.intern("not enough memory")), message: "", traceback: "", kind: .Memory } }
+    l.used += o.bytes()
     let at = l.errs.len().to_u32()
     if l.free_errs.try_pop() is .Some(i) {
         l.errs[i] = move o
@@ -586,14 +607,23 @@ pub fn Lua.host_error(mut l: Lua, e: LuaError) -> LuaError {
     } else { l.errs.push(move o) }
     LuaError { kind: if e.kind == .Stopped { .Stopped } else { .Runtime }, ..thrown(.User { kind: ERROR_KIND, id: at }) }
 }
+fn ErrObj.bytes(o: ErrObj) -> i64 {
+    let total = std.mem.size_of<ErrObj>() + o.message.len() + o.inner.len() + o.traces.cap() * std.mem.size_of<str>()
+    for trace in o.traces { total += trace.len() }
+    total.to_i64()
+}
 priv fn err_prefix(k: ErrKind) -> str { match k { .Runtime | .Stopped => "runtime error: ", .Syntax => "syntax error: ", .Memory => "memory error: ", .Plain => "" } }
 /// The text `tostring` gives for a host's error, as mlua writes it.
 pub fn ErrObj.text(o: ErrObj) -> str {
     let s = "${err_prefix(o.kind)}${o.message}"
+    o.append_trace(mut s)
+    s
+}
+fn ErrObj.append_trace(o: ErrObj, mut s: str) {
     if o.inner.len() > 0 { s.push("\n${o.inner}") }
     s.push("\n")
     let n = o.traces.len()
-    if n == 0 { return s }
+    if n == 0 { return }
     let full = o.traces[0].trim()
     if n > 1 {
         let last = o.traces[n - 1].trim()
@@ -604,12 +634,11 @@ pub fn ErrObj.text(o: ErrObj) -> str {
             s.push(">")
             s.push(full[at..])
             s.push("\n")
-            return s
+            return
         }
     }
     s.push(full)
     s.push("\n")
-    s
 }
 /// The whole text of an error that reached the host: kind, message and traceback, as mlua writes it.
 pub fn LuaError.text(e: LuaError) -> str {
@@ -622,19 +651,27 @@ pub fn LuaError.text(e: LuaError) -> str {
 pub fn Lua.to_host(mut l: Lua, e: LuaError, host: (mut Lua, Ask) -> Result<(), LuaError>) -> LuaError {
     if e.value is .User { kind, id } && kind == ERROR_KIND {
         let o = l.errs[id]
-        let t = o.text()
-        let head = umin(err_prefix(o.kind).len() + o.message.len(), t.len())
-        let rest: view str = t[head..]
+        let rest = ""
+        o.append_trace(mut rest)
         let from: u64 = 0
         while from < rest.len() && ch_space(rest.byte(from)) { from += 1 }
         if rest[from..].starts_with("stack traceback:") { from = umin(from + 17, rest.len()) }
-        return LuaError { value: e.value, message: o.message.clone(), traceback: rest[from..].trim(), kind: if e.kind == .Stopped { .Stopped } else { o.kind } }
+        return LuaError { value: e.value, message: diagnostic_text(o.message), traceback: rest[from..].trim(), kind: if e.kind == .Stopped { .Stopped } else { o.kind } }
     }
     let trace = l.trace(true)
     if e.value is .Nil { return LuaError { value: .Nil, message: "<no error object>", traceback: trace[17..].clone(), kind: e.kind } }
-    let msg = if e.value is .Str(s) { l.lossy(s) } else {
+    let msg = if e.value is .Str(s) { l.diagnostic(s) } else {
         if l.cur.is_lua() { l.top = umax(l.top, l.cur.top.to_u64()) }
-        try { l.to_text(e.value, host)? } catch { LuaError { .. } => "(error object is a ${e.value.type_name()} value)" }
+        try { let id = l.show(e.value, host)?; l.diagnostic(id) } catch { LuaError { .. } => "(error object is a ${e.value.type_name()} value)" }
     }
     LuaError { value: .Nil, message: move msg, traceback: trace[17..].clone(), kind: e.kind }
+}
+
+/// Bound text crossing the host boundary. Lua still sees the original error value.
+fn Lua.diagnostic(l: Lua, id: u32) -> str {
+    diagnostic_text(l.ss.get(id))
+}
+fn diagnostic_text(bytes: [u8]) -> str {
+    if bytes.len() <= 65536 { return std.text.from_utf8_lossy(bytes) }
+    "${std.text.from_utf8_lossy(bytes[..65536])}... (error message truncated)"
 }

@@ -35,7 +35,9 @@ pub fn Things.show_outline(t: Things, id: u32) -> str fails { lua.LuaError } {
     "outline(${o.lines.len()} line(s), ${if o.lines.len() > 0 && o.lines[0].closed { "closed" } else { "open" }}, length ${fixed(o.length().to_f64(), 0)}, ${o.strokes.len()} strokes, $corners corners, scale ${fixed(o.scale.to_f64(), 0)})"
 }
 /// `{{x, y}, ...}`.
-pub fn pts_table(mut l: lua.Lua, pts: [paint.Pt]) -> lua.Value {
+pub fn pts_table(mut l: lua.Lua, pts: [paint.Pt]) -> lua.Value fails { lua.LuaError } {
+    // Every native point becomes a separate Lua table plus its entry.
+    l.can_use(pts.len() * (std.mem.size_of<lua.Table>() + 4 * std.mem.size_of<lua.Value>()))?
     let t = l.table(pts.len(), 0)
     let mark = l.temps_mark()
     for i in 0..pts.len() {
@@ -46,15 +48,27 @@ pub fn pts_table(mut l: lua.Lua, pts: [paint.Pt]) -> lua.Value {
     t
 }
 
-fn Studio.outlines(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+fn Studio.hold_outline(mut s: Studio, mut l: lua.Lua, move o: paint.Outline) needs { std.sys.Fs } {
+    let count: u64 = 0
+    for line in o.lines { count += line.pts.len() }
+    for stroke in o.strokes { count += stroke.pts.len() }
+    s.fresh_bytes = s.fresh_bytes.saturating_add(count * 24)
+    let v = s.held.outlines.give(mut l, OUTLINE, move o)
+    l.ret(v)
+    if count > 4096 { s.bound_lua(mut l, 0) }
+}
+fn Studio.outlines(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     if n < 20 {
-        let o = if n == 0 { s.outline_command(l)? } else { s.body_command(l)? }
-        let v = s.held.outlines.give(mut l, OUTLINE, move o)
-        l.ret(v)
+        check_expansion(l, l.arg(0), if n == 0 { "outline" } else { "body_of" })?
+        s.make_room(mut l, 0)
+        let bytes = paint.umin(s.room(), paint.DEFAULT_PLAN_BYTES)
+        let o = if n == 0 { s.outline_command(l, bytes)? } else { s.body_command(l, bytes)? }
+        s.hold_outline(mut l, move o)
         return
     }
     let id = self_id(l, OUTLINE)?
     if n < 30 {
+        s.mask_room(mut l, 2)?
         let m = s.outline_mask(l, id, n)?
         let v = s.give_mask(mut l, move m)
         l.ret(v)
@@ -64,28 +78,29 @@ fn Studio.outlines(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Task
         30 | 31 => {
             let d = arg_f32(l, 1)?
             let k = opt_f32(l, 2)? ?? 0.4
-            let o = s.held.outline(id)?.offset(if n == 30 { -d } else { d }, k)
-            let v = s.held.outlines.give(mut l, OUTLINE, move o)
-            l.ret(v)
+            s.make_room(mut l, 0)
+            let bytes = paint.umin(s.room(), paint.DEFAULT_PLAN_BYTES)
+            let o = s.held.outline(id)?.offset(if n == 30 { -d } else { d }, k, bytes)?
+            s.hold_outline(mut l, move o)
         }
         32 => {
             let i = (opt_arg_whole(l, 1, "usize")? ?? 1).saturating_sub(1)
             let o = s.held.outline(id)?
             if i >= o.lines.len() { fail bad("path: this outline has ${o.lines.len()} line(s)") }
-            let v = pts_table(mut l, o.lines[i].pts)
+            let v = pts_table(mut l, o.lines[i].pts)?
             l.ret(v)
         }
         33 => {
             let t = l.table(0, 0)
             let o = s.held.outline(id)?
-            for i in 0..o.lines.len() { let v = pts_table(mut l, o.lines[i].pts); l.set_int(t, i.to_i64() + 1, v) }
+            for i in 0..o.lines.len() { let v = pts_table(mut l, o.lines[i].pts)?; l.set_int(t, i.to_i64() + 1, v) }
             l.ret(t)
         }
         34 => {
             let pts: Vec<paint.Pt> = []
             let o = s.held.outline(id)?
             if o.lines.len() > 0 { for c in o.lines[0].corners { pts.push(o.lines[0].pts[c]) } }
-            let v = pts_table(mut l, pts)
+            let v = pts_table(mut l, pts)?
             l.ret(v)
         }
         35 => {
@@ -93,7 +108,7 @@ fn Studio.outlines(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Task
             let o = s.held.outline(id)?
             for i in 0..o.strokes.len() {
                 let q = l.table(0, 2)
-                let v = pts_table(mut l, o.strokes[i].pts)
+                let v = pts_table(mut l, o.strokes[i].pts)?
                 l.set_str(q, "pts", v)
                 v = f32s_table(mut l, o.strokes[i].pressure)
                 l.set_str(q, "pressure", v)
@@ -194,7 +209,7 @@ fn marked_points(l: lua.Lua, o: lua.Value) -> (Vec<paint.Pt>, Vec<bool>) fails {
                 marks.push(match m {
                     .Nil => false
                     .Bool(b) => { any = true; b }
-                    .Str(_) => { any = true; l.text_of(m).starts_with("c") }
+                    .Str(_) => { any = true; l.bytes_of(m).starts_with(b"c") }
                     _ => fail bad("outline point $i: a third element marks a corner (\"c\" or true), got ${m.kind_name()}")
                 })
                 i += 1
@@ -227,14 +242,14 @@ fn marked_points(l: lua.Lua, o: lua.Value) -> (Vec<paint.Pt>, Vec<bool>) fails {
     }
     (pts, corners)
 }
-fn Studio.outline_command(mut s: Studio, l: lua.Lua) -> paint.Outline fails { lua.LuaError } {
+fn Studio.outline_command(mut s: Studio, l: lua.Lua, bytes: u64) -> paint.Outline fails { lua.LuaError, paint.PaintError } {
     let o = arg_table(l, 0)?
     check_keys(l, o, OUTLINE_KEYS, "outline")?
     let (pts, corners) = marked_points(l, o)?
     if pts.len() < 2 { fail bad("outline: needs at least two points") }
     let (ch, scale) = hand_of(l, o, pts, "firm")?
     let closed = is_closed(l, o, pts.len())
-    paint.Outline.draw(pts, corners, closed, ch, s.seed_of(l, o)?, .Some(scale))
+    paint.Outline.draw(pts, corners, closed, ch, s.seed_of(l, o)?, .Some(scale), bytes)?
 }
 fn widths_in(l: lua.Lua, v: lua.Value, n: u64, what: str) -> Vec<f32> fails { lua.LuaError } {
     let w: Vec<f32> = match v {
@@ -248,7 +263,7 @@ fn widths_in(l: lua.Lua, v: lua.Value, n: u64, what: str) -> Vec<f32> fails { lu
     for x in w { if x.is_nan() || x <= 0.0 { fail bad("$what: widths must be > 0") } }
     w
 }
-fn Studio.body_command(mut s: Studio, l: lua.Lua) -> paint.Outline needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.body_command(mut s: Studio, l: lua.Lua, bytes: u64) -> paint.Outline needs { std.tasks.Tasks } fails { lua.LuaError, paint.PaintError } {
     let o = arg_table(l, 0)?
     check_keys(l, o, BODY_KEYS, "body_of")?
     let spine = points(l, field(l, o, "spine"))?
@@ -281,7 +296,7 @@ fn Studio.body_command(mut s: Studio, l: lua.Lua) -> paint.Outline needs { std.t
     }
     let (ch, scale) = hand_of(l, o, all, "soft")?
     let blend = paint.fmax(num(l, o, "blend")? ?? 0.8, 0.0)
-    paint.Outline.body(bones, blend, ch, s.seed_of(l, o)?, .Some(scale), s.tubes.limbs_join_nearest)
+    paint.Outline.body(bones, blend, ch, s.seed_of(l, o)?, .Some(scale), s.tubes.limbs_join_nearest, bytes)?
 }
 
 /// Calls a thing's method by name, as Lua would.
@@ -319,7 +334,7 @@ fn Studio.outline_paint(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.task
         l.set_str(q, "swell", v)
         l.set_str(q, "shake", .Num(g.shake.to_f64()))
         if !(clip is .Nil) { l.set_str(q, "clip", clip) }
-        let pts = pts_table(mut l, g.pts)
+        let pts = pts_table(mut l, g.pts)?
         s.call_method(mut l, b, "stroke", pts, q)?
         l.temps_release(mark)
         n += 1

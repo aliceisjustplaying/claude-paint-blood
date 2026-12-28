@@ -88,6 +88,7 @@ fn Studio.worlds(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks,
         }
     } else if n < 80 { s.view_reading(mut l, n)? }
     else {
+        s.mask_room(mut l, 2)?
         let m = if n < 100 { s.view_mask(mut l, n)? } else { s.depth_mask(mut l, n)? }
         let v = s.give_mask(mut l, move m)
         l.ret(v)
@@ -139,11 +140,12 @@ fn Studio.world_command(mut s: Studio, mut l: lua.Lua) -> paint.World needs { st
     let l0 = (0.25f32).ln()
     let du = 2.0 * half / 256.0
     let dl = (paint.fmax(w.far, 1.0).ln() - l0) / 256.0
+    s.allocate(mut l, 257 * 257 * 4, "a world ground grid")?
     let h: Vec<f32> = Vec.with_capacity(257 * 257)
     for j in 0..257 {
         let z = (l0 + j.to_f32() * dl).exp()
         for i in 0..257 {
-            let v = s.call(mut l, g, [.Num(((-half + i.to_f32() * du) * z).to_f64()), .Num(z.to_f64())])?
+            let v = s.sample_at(mut l, g, [.Num(((-half + i.to_f32() * du) * z).to_f64()), .Num(z.to_f64())])?
             h.push(as_f32(l, v)?)
         }
     }
@@ -159,6 +161,15 @@ fn Things.spot_in(t: Things, v: lua.Value) -> paint.Spot fails { lua.LuaError } 
 fn Studio.give_spot(mut s: Studio, mut l: lua.Lua, q: paint.Spot) -> lua.Value { s.held.spots.give(mut l, SPOT, q) }
 fn pt_table(mut l: lua.Lua, p: paint.Pt) -> lua.Value { l.sequence([.Num(p.x.to_f64()), .Num(p.y.to_f64())]) }
 
+/// A placement produces another world. Its masks are shared, its ground
+/// grid and every body are copied.
+fn world_bytes(w: paint.World) -> u64 fails { lua.LuaError } {
+    let bytes = std.mem.size_of<paint.World>()
+    if w.ground is .Some(.Grid(g)) { bytes += g.h.len() * 4 }
+    for b in w.bodies { bytes += std.mem.size_of<paint.Body>() + body_bytes(b.sdf, 0)? }
+    for layer in w.layers { bytes += 2 * std.mem.size_of<paint.WorldLayer>() + layer.name.len() }
+    bytes
+}
 fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     let id = self_id(l, WORLD)?
     match n {
@@ -167,6 +178,8 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
         21 => { let v = if s.held.world(id)?.sun_canvas() is .Some(p) { pt_table(mut l, p) } else { lua.Value.Nil }; l.ret(v) }
         22 | 23 => {
             let spot = s.held.spot_in(l.arg(1))?
+            let bytes = world_bytes(s.held.world(id)?)? + s.held.solid_bytes(l.arg(2))?
+            s.allocate(mut l, bytes, "a copy of the world")?
             let b = s.held.standing_body(l.arg(2))?
             let w = s.held.world(id)?.to_owned()
             let k = if n == 22 { w.place(spot, move b) } else { w.proxy(spot, move b) }
@@ -177,13 +190,13 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
         24 => {
             let nv = l.arg(1)
             if !(nv is .Str(_)) { fail bad("layer(name, mask, depth): name is a string, got ${nv.kind_name()}") }
-            let name = l.text_of(nv)
+            let name = paint_name(l, nv)?
             for taken in ["sky", "ground", "land", "water", "surface", "bodies", "layers"] { if name == taken { fail bad("layer name ${quoted(name)} is taken (it names a part of the world)") } }
-            let m = s.mask_of(l.arg(2))?
+            let m = s.held.mask_id(l.arg(2))?
             let depth = s.held.layer_depth(l, s.held.world(id)?, l.arg(3))?
-            s.make_room(mut l, m.data.len() * 4)
+            s.allocate(mut l, world_bytes(s.held.world(id)?)? + name.len(), "a world layer")?
             let w = s.held.world(id)?.to_owned()
-            let k = w.layer(name, move m, depth)
+            let k = w.layer(name, m, depth)
             let v = s.held.worlds.give(mut l, WORLD, move w)
             l.ret(v)
             l.ret(.Int(k.to_i64() + 1))
@@ -194,18 +207,19 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
             let ws: Vec<f32> = []
             if is_fn(wv) {
                 for i in 0..65 {
-                    let v = s.call(mut l, wv, [.Num((i.to_f32() / 64.0).to_f64())])?
+                    let v = s.sample_at(mut l, wv, [.Num((i.to_f32() / 64.0).to_f64())])?
                     ws.push(as_f32(l, v)?)
                 }
             } else { ws = Vec.filled(65, only_f32(wv)?) }
             let shape = s.held.world(id)?.ribbon(pts, { t => ws[paint.umin((paint.fclamp(t, 0.0, 1.0) * 64.0).round().to_u64(), 64)] })
+            s.mask_room(mut l, 2)?
             let m = paint.Mask.from_shape(s.frame()?, move shape)
             let v = s.give_mask(mut l, move m)
             l.ret(v)
         }
         26 => {
             let line = s.held.world(id)?.line(points(l, l.arg(1))?)
-            let v = pts_table(mut l, line)
+            let v = pts_table(mut l, line)?
             l.ret(v)
         }
         27 => {
@@ -213,14 +227,18 @@ fn Studio.world_method(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.
             let step = list_arg(l, 2)?
             let k = arg_whole(l, 3, "usize")?
             if start.len() < 2 || step.len() < 2 { fail bad("recede({X, Z}, {dX, dZ}, n)") }
-            let t = l.table(0, 0)
+            l.can_use(k.saturating_mul(std.mem.size_of<lua.Value>()))?
+            let stride = std.mem.size_of<paint.Spot>() + 2 * std.mem.size_of<Slot<paint.Spot>>() + std.mem.size_of<lua.Value>()
+            s.allocate(mut l, k * stride, "a row of world positions")?
+            let t = l.table(k, 0)
             let all = s.held.world(id)?.recede(paint.pt(start[0], start[1]), paint.pt(step[0], step[1]), k)
             for i in 0..all.len() { let v = s.give_spot(mut l, all[i]); l.set_int(t, i.to_i64() + 1, v) }
             l.ret(t)
         }
         28 => {
             let f = s.frame()?
-            s.make_room(mut l, f.w * f.h * 40)
+            let pixels = s.held.world(id)?.view_bytes(f)
+            s.allocate(mut l, pixels + world_bytes(s.held.world(id)?)?, "a view")?
             let w = s.held.world(id)?.to_owned()
             let v = s.held.views.give(mut l, VIEW, (move w).view(f))
             if v is .User { id: made, .. } { s.p.view = made }
@@ -283,7 +301,7 @@ fn bodies_in(l: lua.Lua, v: lua.Value, n: u64) -> Vec<u64> fails { lua.LuaError 
     }
 }
 
-fn Studio.view_reading(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.view_reading(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let id = self_id(l, VIEW)?
     if n == 64 {
         let b = arg_whole(l, 1, "usize")?.saturating_sub(1)

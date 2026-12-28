@@ -9,22 +9,67 @@ const PACK_MAGIC: [u8; 8] = b"EASELBL1"
 
 /// Parts of a state, each a list of shares (`keep.shares`).
 struct Pack { facts: Vec<u8>, parts: Vec<Vec<Vec<u8>>> }
-fn Pack.staged(p: Pack, path: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Trouble } {
+/// Keep only a batch of compressed shares beside the live painting. The
+/// sizes go before the data on disk, so fill their slots once they are known.
+fn stage_part<T: keep.Keep>(f: std.sys.AtomicFile, mut sizes: std.bytes.Bytes, part: T, n: u64, batch: u64) needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    sizes.push_u32_le(n.to_u32())
+    let at: u64 = 0
+    while at < n {
+        let end = paint.umin(at + batch, n)
+        for share in keep.shares_as(part, at, end, n, false) {
+            sizes.push_u64_le(share.len())
+            f.write_all(share)?
+        }
+        at = end
+    }
+}
+/// Read the staging file back in small pieces for the checksum, after the
+/// directory is complete. A failed write or read leaves the old save intact.
+fn finish_pack(f: std.sys.AtomicFile, offset: u64, sizes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(f.temp_path(), .ReadWriteNoFollow, 0)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, offset, sizes)?
+    let sum = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(fd, mut buf, STEP)? > 0 {
+        sum.update(buf)
+        buf.consume(buf.len())
+    }
+    f.write_all(sum.finish())?
+}
+fn stage_parts(path: str, facts: [u8], counts: [u64], write: (std.sys.AtomicFile, mut std.bytes.Bytes) -> Result<(), std.sys.IoError>) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Trouble } {
     let head = std.bytes.Bytes.new()
     head.push_bytes(PACK_MAGIC)
-    head.push_u64_le(p.facts.len())
-    head.push_bytes(p.facts)
-    head.push_u32_le(p.parts.len().to_u32())
-    for part in p.parts { head.push_u32_le(part.len().to_u32()); for s in part { head.push_u64_le(s.len()) } }
-    let sum = std.crypto.Sha256.new()
-    sum.update(head)
-    easel.staged(path) { f => try {
+    head.push_u64_le(facts.len())
+    head.push_bytes(facts)
+    head.push_u32_le(counts.len().to_u32())
+    let directory = counts.len() * 4
+    for n in counts { directory += n * 8 }
+    staged(path) { f => try {
         f.write_all(head)?
-        for part in p.parts { for s in part { sum.update(s); f.write_all(s)? } }
-        f.write_all(sum.finish())?
+        let space: Vec<u8> = Vec.filled(directory, 0)
+        f.write_all(space)?
+        let sizes = std.bytes.Bytes.new()
+        write(f, mut sizes)?
+        assert sizes.len() == directory
+        finish_pack(f, head.len(), sizes)?
     } }?
 }
-fn Pack.write(p: Pack, path: str) needs { std.sys.Fs } fails { Trouble } { publish(p.staged(path)?, path)? }
+fn Session.stage_pack(q: Session, path: str, facts: [u8], checkpoint: bool) -> std.sys.AtomicFile needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    let counts: Vec<u64> = if checkpoint { [1, 1, SHARES] } else { [1] }
+    if q.s.has_canvas { counts.push(SHARES) }
+    let batch: u64 = if q.s.worker_bytes > 0 && q.s.worker_bytes < 512 * MIB { 1 } else { 4 }
+    stage_parts(path, facts, counts) { f, sizes => try {
+        if checkpoint {
+            let code = if q.hidden.is_empty() { q.l.to_bytes() } else { q.whole_lua().to_bytes() }
+            if code.len() > lua.MAX_STATE_BYTES { fail std.sys.io(.Invalid, "Lua replay state larger than 2 GiB") }
+            stage_part(f, mut sizes, code, 1, batch)?
+        }
+        stage_part(f, mut sizes, q.s.p, 1, batch)?
+        if checkpoint { stage_part(f, mut sizes, q.s.held, SHARES, batch)? }
+        if q.s.has_canvas { stage_part(f, mut sizes, q.s.canvas, SHARES, batch)? }
+    } }?
+}
 /// Bytes taken from a file, or unpacked, at once.
 const STEP: u64 = 1 << 20
 @derive(Copy, Eq) enum Packing { Plain, Zstd, Gzip }
@@ -107,7 +152,7 @@ fn read_saved(path: str) -> Saved needs { std.sys.Fs } fails { Trouble } {
     let s = SaveBytes.new(file)
     let r: Result<Saved, Trouble> = try {
         if std.bytes.starts_with(s.start, b"PAINTC") {
-            let (c, head, tubes) = paint.Canvas.read_state { b => s.more(file, mut b) } catch { paint.PaintError { msg } => fail trouble(msg) }
+            let (c, head, tubes) = paint.Canvas.read_state { b => s.more(file, mut b) } catch { paint.PaintError { msg, .. } => fail trouble(msg) }
             Saved.Canvas { c, head, tubes }
         } else if s.how == .Plain { Saved.Own(unpack(file)?) } else {
             let all: Vec<u8> = []
@@ -144,8 +189,8 @@ struct SaveFacts { kind: str, layout: u64, head: str, log_fnv: u64, chunks: u64,
 
 /// The painting's state, written beside `path`. There must be a canvas.
 pub fn Session.staged_state(q: Session, program: str, path: str) -> std.sys.AtomicFile needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
-    let facts = SaveFacts { kind: "save", layout: STATE_LAYOUT, head: log_head("save", q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge), log_fnv: fnv1a(std.bytes.of_str(program)), chunks: q.log.len(), width: q.s.width }
-    (Pack { facts: keep.bytes(facts), parts: [keep.shares(q.s.p, 1), keep.shares(q.s.canvas, SHARES)] }).staged(path)?
+    let facts = SaveFacts { kind: "save", layout: STATE_LAYOUT, head: log_head("save", q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge), log_fnv: fnv1a(program), chunks: q.log.len(), width: q.s.width }
+    q.stage_pack(path, keep.bytes(facts), false)?
 }
 /// Writes the canvas as the Rust easel does, which can open it: compressed if the path ends in .zst or .gz.
 pub fn Session.save_canvas(q: Session, program: str, path: str) needs { std.sys.Fs } fails { Trouble } {
@@ -160,7 +205,7 @@ const HEAD_FLAGS: [(str, str, u64); 6] = [("carried_paint", "1", 1), ("limbs", "
 const OIL_RELIEF: str = "3d75c28f,3bc49ba6"
 fn canvas_head(q: Session, program: str) -> str {
     let p = q.s.p
-    let h = "easel save 1\nlog_fnv=${hex_pad(fnv1a(std.bytes.of_str(program)), 16)}\nchunks=${q.log.len()}\nbox=${q.s.tubes.name}\nengine=${q.s.tubes.model.engine()}\n"
+    let h = "easel save 1\nlog_fnv=${hex_pad(fnv1a(program), 16)}\nchunks=${q.log.len()}\nbox=${q.s.tubes.name}\nengine=${q.s.tubes.model.engine()}\n"
     for f in HEAD_FLAGS { if get_flag(q.s.tubes, f.2) { h.push("${f.0}=${f.1}\n") } }
     if q.s.tubes.drain { h.push("drain=1\n") }
     if q.s.paper { h.push("paper=1\n") }
@@ -281,17 +326,18 @@ pub fn Identity.new(h: House, source: str, width: u64) -> Identity needs { std.s
         if name.starts_with("PAINT_") || name == "EASEL_BOX" || name == "EASEL_WIDTH" || name == "EASEL_PHYSICAL" { env.push([std.bytes.of_str(name), e.value.view_of().to_vec()]) }
     }
     env.sort_by { a, b => std.Ord.cmp(a[0], b[0]) }
-    Identity { build: sha(read_file(h.exe)?), source: sha(std.bytes.of_str(source)), width, environment: env }
+    Identity { build: sha(read_file(h.exe)?), source: sha(source), width, environment: env }
 }
 /// The same program and settings with this log.
-pub fn Identity.of(id: Identity, source: str, width: u64) -> Identity { Identity { build: id.build.clone(), source: sha(std.bytes.of_str(source)), width, environment: id.environment.clone() } }
+pub fn Identity.of(id: Identity, source: str, width: u64) -> Identity { Identity { build: id.build.clone(), source: sha(source), width, environment: id.environment.clone() } }
 
 /// The log as it was after `done` chunks.
 pub fn source_prefix(source: str, done: u64) -> str fails { Trouble } {
     let chunks = parse_program(source)
     if done == 0 || done > chunks.len() { fail trouble("replay checkpoint: invalid chunk cursor") }
     let head = std.bytes.Bytes.new()
-    for l in source.lines() { if l.trim_start().starts_with(MARK) { break }; head.push_str(l); head.push_byte('\n') }
+    let at: u64 = 0
+    while next_line(source, mut at) is .Some(l) { if l.trim_start().starts_with(MARK) { break }; head.push_str(l); head.push_byte('\n') }
     let out = std.bytes.Bytes.new()
     out.push_str((head.to_str() ?? "").trim_end())
     out.push_byte('\n')
@@ -313,9 +359,7 @@ pub fn Session.write_checkpoint(q: Session, path: str, identity: Identity, diges
     let own: Vec<str> = []
     for g in q.own { own.push(g.name.clone()) }
     let facts = CheckpointFacts { kind: "replay checkpoint", identity: identity.clone(), done: q.log.len(), elapsed: spent, digests: digests.clone(), effects, globals, own, has_canvas: q.s.has_canvas }
-    let p = Pack { facts: keep.bytes(facts), parts: [keep.shares(if q.hidden.is_empty() { q.l.to_bytes() } else { q.whole_lua().to_bytes() }, 1), keep.shares(q.s.p, 1), keep.shares(q.s.held, SHARES)] }
-    if q.s.has_canvas { p.parts.push(keep.shares(q.s.canvas, SHARES)) }
-    p.write(path)?
+    publish(q.stage_pack(path, keep.bytes(facts), true)?, path)?
     log_line("replay checkpoint $path: ${q.log.len()} chunks, ${fixed(elapsed(from), 3)}s write")
 }
 /// What a checkpoint says about itself.
@@ -342,10 +386,9 @@ fn Session.resume_inner(mut q: Session, move p: Pack, chunks: [str], accept: (Id
     q.log = []
     for i in 0..f.done { q.log.push(Chunk { src: chunks[i].clone(), mark_effects: f.effects[i] }) }
     // The globals as they are, with the chunks that set them.
-    let now = q.read_globals()
-    q.globals = now.clone()
-    for g in mut q.globals { for k in f.globals { if k.0 == g.name { g.chunk = k.1; break } } }
+    q.globals = q.read_globals()
+    for k in f.globals { if find_global(q.globals, k.0) is .Some(i) { q.globals[i].chunk = k.1 } }
     q.own = []
-    for g in now { if f.own.contains(g.name) { q.own.push(g.clone()) } }
+    for name in f.own { if find_global(q.globals, name) is .Some(i) { q.own.push(q.globals[i].clone()) } }
     Resumed { done: f.done, elapsed: f.elapsed, identity: f.identity.clone(), digests: f.digests.clone() }
 }

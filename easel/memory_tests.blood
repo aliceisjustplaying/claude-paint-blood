@@ -1,0 +1,499 @@
+namespace easel
+
+test "the Lua heap must fit when a chunk commits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("guard-ceiling")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        q.l.limits.max_bytes = 32 * 1024 * 1024
+        let _ = q.run("a=string.rep('a',18*1024*1024)")?
+        let before = q.log.len()
+        let attempt: Result<Ran, Trouble> = try q.run("b=string.rep('b',8*1024*1024); c=string.rep('c',8*1024*1024)")
+        assert q.l.used() <= q.l.limits.max_bytes
+        assert attempt is .Err(_) && q.log.len() == before
+        let _ = q.run("assert(#a==18*1024*1024 and b==nil and c==nil)")?
+    }
+}
+
+test "covering passes count toward the same live limit as strokes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("guard-pass")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("p=pile{{'lead white',1},{'yellow ochre',0.3}}; m=rect(300,300,200,150)")?
+        let before = q.log.len()
+        q.s.max_chunk_marks = 2
+        let attempt: Result<Ran, Trouble> = try q.run("for i=1,3 do work(m,{tool='flat 40',pile=p,coverage=.1,seed=i}) end")
+        assert attempt is .Err(_) && q.log.len() == before
+        assert q.s.canvas.tally.strokes == 0
+    }
+}
+
+test "a caught canvas setup error leaves a valid retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("guard-canvas")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = Session.new(96, paint.Palette.cobalt_box(), false, false, true, t.path())?
+        let _ = q.run("local o={size=400,aspect=1,linen=15,ground={{pile={{'lead white',1}},um=120,apply='knife'}}}; o[1]=function() end; assert(not pcall(canvas,o))")?
+        assert !q.s.has_canvas && q.s.p.canvas_src.is_none() && q.s.p.setup.is_none()
+        let _ = q.run("canvas{size=400,aspect=1,linen=15,ground={{pile={{'lead white',1}},um=120,apply='knife'}}}; assert(W==1000 and H==1000)")?
+    }
+}
+
+test "print refuses one huge value or many small ones without committing partial work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("kept=7")?
+        let before = q.log.len()
+        for src in ["print(string.rep('x',1100000))", "local p=string.rep('x',4096) for i=1,256 do print(p) end", "tostring=function() return string.rep('x',1100000) end; print(0)"] {
+            let r: Result<Ran, Trouble> = try q.run("kept=0; pcall(function() $src end)")
+            assert r is .Err(e) && e.msg.contains("1 MiB of output") && e.msg.len() < 500
+            assert q.log.len() == before && q.s.out == ""
+        }
+        let ran = q.run("print(kept,'ok')")?
+        assert ran.out == "7\tok\n"
+    }
+}
+
+test "native collection keeps a reachable brush across collection and rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("local b=brush('flat',8); getb=function() return b end")?
+        q.s.fresh_bytes = HOT_BYTES - 1
+        let _ = q.run("local a=brush('flat',9); assert(getb().width==8 and a.width==9)")?
+        assert q.s.fresh_bytes < HOT_BYTES / 2 && q.s.p.tools.brushes.at.len() == 1
+        q.s.fresh_bytes = HOT_BYTES - 1
+        let attempt: Result<Ran, Trouble> = try q.run("getb=nil; brush('round',11); error('undo')")
+        assert attempt is .Err(_)
+        let _ = q.run("assert(getb().width==8)")?
+        assert q.s.p.tools.brushes.at.len() == 1
+    }
+}
+
+test "the configured worker budget respects smaller machines and rejects malformed sizes" {
+    assert memory_setting(16 * 1024 * MIB, .None)? == 12 * 1024 * MIB
+    assert memory_setting(512 * MIB, .Some("900"))? == 384 * MIB
+    assert memory_setting(512 * MIB, .Some("256"))? == 256 * MIB
+    for v in ["0", "7", "-1", "18446744073709551615", "12 GB"] {
+        let r: Result<u64, Trouble> = try memory_setting(512 * MIB, .Some(v.clone()))
+        assert r is .Err(_)
+    }
+}
+test "parallel callback copies and both output buffers share the available bytes" {
+    assert callback_bands(64 * MIB, 16 * MIB, MIB, 8).0 == 3
+    assert callback_bands(40 * MIB, 16 * MIB, MIB, 8).0 == 1
+    assert callback_bands(128 * MIB, 1 * MIB, MIB, 4).0 == 4
+    assert callback_bands(MIB, MIB, std.u64.MAX, 8).0 == 1
+}
+test "oversized native requests inside pcall still undo the chunk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("marker=3; w=world{horizon=300}")?
+        let before = q.log.len()
+        for src in ["uneven(1e18,0,1)", "brush{width=3,bristles=1e18}", "w:recede({0,1},{0,1},1e18)", "noise{kind='plain',octaves=1e18}"] {
+            let r: Result<Ran, Trouble> = try q.run("marker=7; pcall(function() $src end)")
+            assert r is .Err(e) && e.msg.contains("memory")
+            assert q.log.len() == before && !q.stale
+        }
+        let _ = q.run("assert(marker==3 and #uneven(5,0,1)==5)")?
+    }
+}
+
+test "a budget refusal after painting puts back pixels, tools, globals and the log" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("brush-undo")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=31; b=brush('flat',10); b:load(pile{{'yellow ochre',1}},1); start=b:fullness()")?
+        let before = keep.bytes(q.s.canvas)
+        let log = q.program("test")
+        let ceiling = q.l.limits.max_bytes
+        let used = memory_in_use()
+        q.s.worker_bytes = (paint.umax(used.rss, used.data) + 64 * MIB) * 4 / 3
+        let why = refusal(mut q, "marker=0; b:touch(310,420); pcall(brush,{width=3,bristles=1000000})")
+        assert why.contains("brush bristles") && !q.stale
+        assert before == keep.bytes(q.s.canvas) && log == q.program("test")
+        assert q.l.limits.max_bytes == ceiling
+        let _ = q.run("assert(marker==31 and b:fullness()==start); b:touch(310,420)")?
+        assert before != keep.bytes(q.s.canvas) && q.l.limits.max_bytes == ceiling
+    }
+}
+
+test "the supervisor bounds queued payloads and distinguishes memory failures from other exits" {
+    let queue: Vec<Waiting> = [Waiting { conn: -1, req: [1,2,3] }]
+    assert can_queue(queue, 5, 8) && !can_queue(queue, 6, 8)
+    for _ in 1..MAX_WAITING { queue.push(Waiting { conn: -1, req: [] }) }
+    assert !can_queue(queue, 1, MAX_REQUEST)
+    assert worker_stop("trap: arena_out_of_memory in std.Vec").contains("out of memory")
+    assert !worker_stop("").contains("memory")
+    assert worker_stop("trap: check_failed").starts_with("engine panic")
+}
+
+test "a pass refused during planning cannot be caught and partially committed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("plan-undo")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("p=pile{{'lead white',1}}; m=everywhere(); marker=2")?
+        let log = q.program("test")
+        let why = refusal(mut q,"marker=3; pcall(work,m,{tool='flat 8',length=8,coverage=1,pile=p,scrub=1e18})")
+        assert why.contains("memory to plan") && !q.stale && log == q.program("test")
+        let _ = q.run("assert(marker==2); work(m,{tool='flat 40',pile=p,coverage=.1})")?
+        assert q.s.canvas.tally.strokes > 0
+    }
+}
+
+test "repeatedly doubling a body refuses the copy and keeps the previous solids" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("original=body.ellipsoid({1,1,1},{1,1,1}); marker=5")?
+        let used = memory_in_use()
+        q.s.worker_bytes = (paint.umax(used.rss, used.data) + 32 * MIB) * 4 / 3
+        let log = q.program("test")
+        for op in ["b+b", "b:subtract(b)"] {
+            let why = refusal(mut q, "marker=1; local b=original; pcall(function() for i=1,24 do b=$op end end)")
+            assert why.contains("memory") && why.contains("body") && !q.stale
+            assert log == q.program("test") && q.s.held.solids.at.len() == 1
+        }
+        let _ = q.run("assert(marker==5); b=original+original; b:bounds()")?
+    }
+}
+
+test "excessively nested bodies fail before overflowing a renderer stack" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let why = refusal(mut q, "local b=body.ellipsoid({1,1,1},{1,1,1}); pcall(function() for i=1,300 do b=b:facet(i) end end)")
+        assert why.contains("nested too deeply") && !q.stale
+        assert q.s.held.solids.at.is_empty()
+    }
+}
+
+test "the mapped rollback file restores exact pixels and rejects incomplete shares" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("aside-map")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("b=brush('flat',10); b:load(pile{{'yellow ochre',1}},1); b:touch(310,420)")?
+        let before = keep.bytes(q.s.canvas)
+        q.rest()?
+        q.wake()?
+        assert keep.bytes(q.s.canvas) == before
+        q.rest()?
+        write_atomic(q.s.aside, b"partial")?
+        let r: Result<(), Trouble> = try q.wake()
+        assert r is .Err(e) && e.msg.contains("damaged") && q.stale
+    }
+}
+
+test "the Linux data limit includes writable mappings even before they are resident" {
+    let report = "Name:\teasel\nVmRSS:\t  10240 kB\nVmData:\t 100000 kB\nVmStk:\t 132 kB\n"
+    assert starting_threads("${report}Threads:\t1\n", 8) == 90 * MIB
+    assert starting_threads("${report}Threads:\t10\n", 8) == 0
+    assert starting_threads("${report}Threads:\t13\n", 8) == 0
+    assert status_bytes(report, "\nVmRSS:") == 10 * MIB
+    assert status_bytes(report, "\nVmData:") == 100000 * 1024
+    assert status_bytes(report, "\nVmSwap:") == 0
+    assert status_bytes("\nVmData:\tmax", "\nVmData:") == 0
+}
+
+test "after trimming, sparse mappings still leave room for a small correction" {
+    let m = MemoryUse { rss: 224 * MIB, data: 340 * MIB }
+    assert m.room(384 * MIB) == 11 * MIB
+    assert m.room(340 * MIB) == 0
+    m.rss = 288 * MIB
+    assert m.room(384 * MIB) == 0
+    m.data = 0
+    assert m.room(384 * MIB) == 0
+    m.rss = 100 * MIB
+    assert m.room(384 * MIB) == 188 * MIB
+}
+
+test "a batched save has the original bytes and a failed replacement leaves them intact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("save-parts")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = join(t.path(), "live.ckpt")
+        let data: Vec<u64> = Vec.from_fn(20000) { i => i + 1 }
+        let facts = std.bytes.of_str("check")
+        let old = keep.shares(data, SHARES)
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes(PACK_MAGIC)
+        expected.push_u64_le(facts.len())
+        expected.push_bytes(facts)
+        expected.push_u32_le(1)
+        expected.push_u32_le(SHARES.to_u32())
+        for s in old { expected.push_u64_le(s.len()) }
+        for s in old { expected.push_bytes(s) }
+        let digest = sha(expected)
+        expected.push_bytes(digest)
+        for batch in [1u64, 3, 4] {
+            let f = stage_parts(path, facts, [SHARES]) { fd, sizes => try stage_part(fd, mut sizes, data, SHARES, batch) }?
+            publish(move f, path)?
+            assert std.slice.eq(read_file(path)?, expected.view_of())
+        }
+        let r: Result<(), Trouble> = try {
+            let f = stage_parts(path, facts, [SHARES]) { fd, _ => try {
+                fd.write_all(b"partial painting")?
+                fail std.sys.io(.Invalid, path)
+            } }?
+            publish(move f, path)?
+        }
+        assert r is .Err(_) && std.slice.eq(read_file(path)?, expected.view_of())
+    }
+}
+
+test "globals handle caught native errors, sparse tables and NaNs without retaining stale pins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("ok,err=pcall(brush,'unknown',3); assert(not ok); x=0/0; list={1,2,3,a=4}; list[2]=nil; list[1000000]=5; long=string.rep('x',100000)")?
+        let pins = q.l.pins.len()
+        for _ in 0..5 { let _ = q.run("assert(tostring(err) and x ~= x); x=0/0")? }
+        let text = q.show_globals()?
+        assert text.contains("2\terr\terror\n") && text.contains("2\tlist\ttable with 4 entries\n")
+        assert text.contains("(100000 bytes)") && text.len() < 1024
+        assert pins == q.l.pins.len() && pins == q.permanent_pins + q.globals.len()
+        let _ = q.run("err=nil; list=nil; long=nil; x=nil; ok=nil")?
+        assert !q.show_globals()?.contains("\terr\t")
+    }
+}
+
+test "a huge globals listing cannot exhaust the worker or prevent a correction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        let _ = q.run("_G[string.rep('x',1100000)]=7")?
+        let r: Result<str, Trouble> = try q.show_globals()
+        assert r is .Err(e) && e.msg.contains("1 MiB")
+        let _ = q.run("local name=string.rep('x',1100000); assert(_G[name]==7); _G[name]=nil; mark=4")?
+        assert q.show_globals()?.contains("\tmark\tnumber 4")
+    }
+}
+
+test "bounded terrain and curve samples do not consume the main loop allowance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(true, "/nonexistent")?
+        q.s.max_main_ticks = 3
+        q.l.limits.tick_every = 100
+        q.l.budget = 100
+        let _ = q.run("function sample(x) local v=0; for i=1,20 do v=v+i end; return v end")?
+        for src in [
+            "land=terrain{area={0,0,20,20},height=sample}",
+            "sky=above(sample)",
+            "w=world{ground=function(x,z) return 0 end}",
+            "m=w:ribbon({{0,3},{1,12}},sample)"
+        ] {
+            let _ = q.run(src)?
+            assert q.s.in_callback == 0
+        }
+        let _ = q.run("assert(not pcall(above,function(x) error('bad curve') end)); m=everywhere()")?
+        assert q.s.in_callback == 0
+        assert refusal(mut q, "while true do end").contains("infinite loop")
+    }
+}
+
+test "scratch descriptions reject cycles, deep nesting and exponential expansion before painting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = Session.new(96, paint.Palette.cobalt_box(), false, false, true, "/nonexistent")?
+        let setup = "local o={size=400,aspect=1,linen=15,ground={{pile={{'lead white',1}},um=120,apply='knife'}}};"
+        assert refusal(mut q, "$setup o[1]=o; canvas(o)").contains("cycle")
+        assert refusal(mut q, "$setup local a={} for i=1,100 do a={a} end; o[1]=a; canvas(o)").contains("nested")
+        assert refusal(mut q, "$setup local a={} for i=1,24 do a={a,a} end; o[1]=a; pcall(canvas,o)").contains("memory")
+        assert !q.stale && !q.s.has_canvas && q.s.p.canvas_src.is_none() && q.log.is_empty()
+        let _ = q.run("$setup local t={1,2}; o[1]={t,t}; canvas(o)")?
+        assert q.s.has_canvas && q.s.p.canvas_src is .Some(src) && src.contains("{{1, 2}, {1, 2}}")
+    }
+}
+
+test "oversized paint labels and recursive layer and edge lists fail without losing the session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("labels")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; p=pile{{'lead white',1}}; w=world{}; v=w:view(); m=everywhere()")?
+        let before = q.program("test")
+        for src in [
+            "pcall(pile,{{'lead white',1}, name=string.rep(string.char(7),10000)})",
+            "pcall(brush,{[string.rep('x',10000)]=1})",
+            "pcall(brush,string.rep('x',10000),5)"
+        ] {
+            assert refusal(mut q, "marker=5; $src").contains("4096")
+        }
+        let cycle = "marker=1; local a={};a[1]=a;"
+        for op in ["v:visible(a)", "v:behind(a)", "v:front(a)", "a[1]=nil; a.quality=a; work(m,{tool='flat 8',pile=p,edge=a})"] {
+            assert refusal(mut q, "$cycle $op").contains("cycle")
+        }
+        assert refusal(mut q, "local a={} for i=1,20 do a={a,a} end v:visible(a)").contains("memory")
+        assert refusal(mut q, "local t={} for i=1,40000 do t[i]={'lead white',1} end pile(t)").contains("memory")
+        assert q.program("test") == before && !q.stale
+        let ran = q.run("assert(marker==7); print(string.rep('p',10000)); b=brush('flat 4'); b:load(p); b:touch(310,420)")?
+        assert ran.out.len() >= 10000
+    }
+}
+
+test "a saved painting leaves space to undo, display and release retained values" {
+    let m = MemoryUse { rss: 224 * MIB, data: 305 * MIB }
+    assert m.fits_undo(384 * MIB, 32 * MIB, 3 * MIB, 32 * MIB)
+    assert !m.fits_undo(384 * MIB, 40 * MIB, 3 * MIB, 32 * MIB)
+    assert !m.fits_undo(384 * MIB, MIB, 3 * MIB, 64 * MIB)
+    assert !m.can_checkpoint(384 * MIB, 32 * MIB)
+    assert m.can_checkpoint(384 * MIB, 20 * MIB)
+    m.rss = 269 * MIB
+    assert !m.fits_undo(384 * MIB, MIB, 3 * MIB, 32 * MIB)
+    assert m.fits_undo(384 * MIB, MIB, 3 * MIB, 0)
+    assert m.fits_undo(0, MIB, 3 * MIB, 0) && m.can_checkpoint(0, MIB)
+}
+
+test "a scratch canvas reserves room for the parked painting and new native objects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("switch")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        q.other_canvas = 80 * MIB
+        let first = q.return_bytes()
+        assert first > 0 && first < q.other_canvas
+        q.other_canvas = 0
+        let _ = q.run("cached=form{}")?
+        q.s.worker_bytes = 384 * MIB
+        assert q.return_bytes() == 32 * MIB
+        q.s.worker_bytes = 0
+        let _ = q.run("cached=nil")?
+        q.s.worker_bytes = 384 * MIB
+        assert q.return_bytes() == 0
+    }
+}
+
+test "a form dropped before a canvas switch can still be rolled back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("drop-form")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("cached=form{body.ellipsoid({500,400,0},{200,150,100})}; flow=cached:field('fall')")?
+        let old = q.s.before(mut q.l)
+        let back = q.l.snapshot()
+        q.other_canvas = 80 * MIB
+        let full = q.return_bytes()
+        let _ = q.run_inside("cached=nil", 3)?
+        q.l.gc()
+        assert q.return_bytes() == full
+        let _ = q.run_inside("flow=nil", 3)?
+        q.l.gc()
+        assert q.return_bytes() < full && q.s.held.forms.at.len() == 1
+        q.l = move back
+        q.s.restore(move old)?
+        let _ = q.run("assert(cached:sample(500,400) and flow)")?
+        assert q.return_bytes() == full
+    }
+}
+
+test "dropping a large brush under pressure still permits rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("drop-brush")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("cached=brush{width=3, bristles=14000}; kept=rect(100,100,20,20)")?
+        let undo = q.undo_bytes()
+        let old = q.s.before(mut q.l)
+        let back = q.l.snapshot()
+        let _ = q.run_inside("cached=nil; kept=nil", 3)?
+        q.l.gc()
+        q.s.worker_bytes = 1
+        assert !q.can_keep(undo)
+        assert q.undo_bytes() + MIB < undo && q.s.held.masks.at.len() == 1
+        q.s.worker_bytes = 0
+        q.l = move back
+        q.s.restore(move old)?
+        let _ = q.run("assert(kept:area()>0); cached:load(pile{{'yellow ochre',1}},1); cached:touch(500,500)")?
+    }
+}
+
+test "extreme outline samples and Lua point copies respect their budgets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("outline-budget")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; o=outline{{20,30},{60,40},{20,50},open=true}; len=o:length()")?
+        let log = q.program("test")
+        for src in ["outline{{0,0},{1000000000,1},open=true}", "o:offset(1e9)"] {
+            let why = refusal(mut q, "marker=1; pcall(function() $src end)")
+            assert why.contains("outline needs too much memory") && q.program("test") == log
+        }
+        let _ = q.run("assert(marker==7 and len==o:length()); p=outline{{0,0},{16000,1},open=true}")?
+        q.l.limits.max_bytes = q.l.used() + MIB
+        assert refusal(mut q, "marker=3; pcall(function() pts=p:path() end)").contains("memory")
+        let _ = q.run("assert(marker==7 and pts==nil and #o:path()>1)")?
+    }
+}
+
+test "a long brush path refuses before resampling and restores the previous mark" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("brush-path")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; b=brush('round',8); b:load(pile{{'yellow ochre',1}},1); b:touch(500,500); fill=b:fullness()")?
+        let before = keep.bytes(q.s.canvas)
+        let log = q.program("test")
+        for src in ["b:stroke({{1,1},{1e12,1}})", "b:rule({0,0},{1e25,1})"] {
+            let why = refusal(mut q, "marker=1; b:touch(250,300); pcall(function() $src end)")
+            assert why.contains("brush stroke needs too much memory") && q.program("test") == log
+            assert keep.bytes(q.s.canvas) == before && !q.stale
+        }
+        let _ = q.run("assert(marker==7 and fill==b:fullness()); b:stroke({{310,320},{400,450}})")?
+        assert keep.bytes(q.s.canvas) != before
+    }
+}
+
+test "pencil paths refuse impossible sampling inside pcall before changing the drawing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("pencil-budget")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; pen=pencil('4B')")?
+        let log = q.program("test")
+        for src in ["pen:line({{1,1},{1e9,1}})", "pen:rule({1,1},{1e9,1})", "pen:sketch({{1,1},{1e9,1}})"] {
+            let why = refusal(mut q, "marker=1; pcall(function() $src end)")
+            assert why.contains("drawing needs too much memory") && q.program("test") == log
+            assert !q.s.canvas.has_drawing()
+        }
+        let _ = q.run("assert(marker==7); pen:rule({70,100},{320,110})")?
+        assert q.s.canvas.has_drawing() && q.s.drawing_bytes() == 0
+    }
+}
+
+test "a wipe that asks for too many samples restores the rag and the painting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("rag-budget")?
+        defer std.test.TempDir.close_quiet(move t)
+        let q = test_session(true, t.path())?
+        let _ = q.run("marker=7; cloth=rag{width=2}; cloth:dip(0.45); damp=cloth.damp")?
+        let before = keep.bytes(q.s.canvas)
+        let log = q.program("test")
+        for src in ["rag{width=0.1}:wipe(everywhere())", "cloth:wipe({{0,0},{1e9,1}})"] {
+            let why = refusal(mut q, "marker=1; cloth:refold(); pcall(function() $src end)")
+            assert why.contains("wipe: too many samples") && q.program("test") == log
+            assert keep.bytes(q.s.canvas) == before && !q.stale
+        }
+        let _ = q.run("assert(marker==7 and cloth.damp==damp); cloth:wipe({{110,180},{120,189}})")?
+    }
+}
+
+test "an invalid stroke is a catchable argument error before sample budgeting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(false, "/nonexistent")?
+        let ran = q.run("b=brush('round',8); local ok,e=pcall(function() b:rule({0,0},{1e100,1}) end); assert(not ok); print(e)")?
+        assert ran.out.contains("Gesture point") && ran.out.contains("not finite")
+    }
+}
+
+test "only advancing the clock reserves room for solvent flow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(false, "/nonexistent")?
+        let c = paint.Canvas.new(96, 1.0, [0.8; 3], .None, paint.Switches {})
+        c.wet.solv[0] = 0.1
+        c.wet.touch(paint.Rect.of(0, 0, 1, 1))
+        q.s.canvas = move c
+        assert q.s.canvas.hand_owed_secs() == 0.0 && q.s.canvas.wet.needs_plane()
+        q.s.worker_bytes = 1
+        q.s.flush(true)?
+        let r: Result<(), lua.LuaError> = try q.s.require_flow()
+        assert r is .Err(e) && e.message.contains("flowing wet paint")
+    }
+}

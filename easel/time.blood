@@ -31,10 +31,34 @@ pub enum Verb {
 
 /// A tool a laid sheet is modelled for sets `s.dry` first; other marks refuse while one lies on the picture.
 pub fn Studio.verb_begin(mut s: Studio, kind: Verb) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.start_verb(kind, 0) { _ => .None }?
+}
+/// A brush pass, a knife or spatter can need contact even after the
+/// wet plane was restored. A rag only needs the plane itself.
+fn Studio.begin_contact(mut s: Studio, kind: Verb) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.start_verb(kind, s.canvas.contact_bytes()) { _ => .None }?
+}
+fn Studio.begin_stroke(mut s: Studio, tool: paint.Tool, g: paint.Gesture) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    g.validate()?
+    let bytes = g.sample_bytes(s.canvas.f.scale, paint.umin(s.room(), paint.DEFAULT_PLAN_BYTES))?
+    s.start_verb(.Marks, bytes + s.canvas.contact_bytes()) { f => f.stroke_bounds(tool, g) }?
+    s.edit()?
+}
+/// Only compute a second footprint when a small edit can still fit under
+/// pressure and a whole canvas cannot. Passes always need the full plane.
+fn Studio.start_verb(mut s: Studio, kind: Verb, fixed: u64, bounds: paint.Frame -> Option<paint.Rect>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     s.check_deadline()?
-    if kind is .Marks { s.check_mark_limit()? }
     if kind is .Query | .Wait { s.flush(true)? }
     if kind is .Marks | .Pass {
+        s.check_mark_limit()?
+        if !s.dry && s.has_canvas && (s.canvas.wet.needs_plane() || s.canvas.contact_bytes() > 0) {
+            let bytes = s.canvas.wet.plane_bytes()
+            if bytes > 0 && s.room() < bytes + fixed {
+                let f = s.canvas.f
+                if bounds(f) is .Some(r) && f.clip(r) is .Some(b) { bytes = s.canvas.wet.mark_bytes(b) }
+            }
+            s.require_room(bytes + fixed, "the first layer of wet paint")?
+        }
         if !s.dry && s.has_canvas && s.canvas.sheet is .Some(_) {
             fail bad("a sheet of paper lies on the picture: only pastel, the finger, a dry brush (b:dust), a puff (blow), a tap (tap), the eraser and fixative are modeled with one down; lift it first (lift_sheet())")
         }
@@ -68,6 +92,14 @@ fn Studio.tidy(mut s: Studio) needs { std.tasks.Tasks } {
     s.next_trim = now + paint.umax((now - from) * 100, 1_000_000_000)
     s.trimmed_bare = bare
 }
+fn Studio.require_flow(mut s: Studio) needs { std.sys.Fs } fails { lua.LuaError } {
+    // Flow can leave the original stroke's pages when the clock advances.
+    // Other operations may have used the space since that stroke was made.
+    if s.worker_bytes > 0 && s.canvas.wet.needs_plane() && s.canvas.wet.has_solvent(s.canvas.f.w) {
+        s.require_room(s.canvas.wet.plane_bytes(), "flowing wet paint")?
+    }
+}
+
 /// Puts the hand time not yet clocked on the clock, if a `GRAIN_MIN` of it is owed or with `force`.
 pub fn Studio.flush(mut s: Studio, force: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     if !s.has_canvas { return }
@@ -75,6 +107,7 @@ pub fn Studio.flush(mut s: Studio, force: bool) needs { std.tasks.Tasks, std.sys
     if !force && s.canvas.hand_owed_secs() / 60.0 < GRAIN_MIN { return }
     // Nothing owed: reading the clock must not put the canvas aside.
     if s.canvas.tally.secs.to_bits() != s.canvas.tally.clocked.to_bits() {
+        if s.canvas.hand_owed_secs() > 0.0 { s.require_flow()? }
         s.edit()?
         // The recorders come out of the studio while the canvas is lent.
         let rec = std.mem.take(mut s.frames)

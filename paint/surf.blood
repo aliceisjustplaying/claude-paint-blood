@@ -179,14 +179,8 @@ priv fn px_lay_top2_slice(
         let a0 = need / t0
         let m0 = fs[k - 1].lat.mask
         if fs[k].lat.mask == m0 && fs[k].lat.color.more.len() + fs[k - 1].lat.color.more.len() == 0 {
-            let cn = m0.popcount()
-            let w0 = std.simd.f32x4.splat(a0)
-            for q in 0..4 {
-                if 4 * q >= cn { break }
-                let ov = std.simd.f32x4.load_slice(fs[k - 1].lat.color.f, 4 * q)
-                let was = std.simd.f32x4.load_slice(fs[k].lat.color.f, 4 * q)
-                std.simd.f32x4.store_slice(was + (ov - was) * w0, mut fs[k].lat.color.f, 4 * q)
-            }
+            let other = fs[k - 1].lat.color.f
+            blend_lanes(mut fs[k].lat.color.f, other, a0)
         } else {
             lat_color_copy_from(mut scratch.color, mut scratch.mask, fs[k - 1].lat.color, m0)
             lat_color_blend(mut fs[k].lat.color, mut fs[k].lat.mask, scratch.color, scratch.mask, a0)
@@ -471,7 +465,12 @@ pub fn Surf.settle(mut s: Surf, r: Option<Rect>) {
     let .Some(b) = q.meet(s.rect()) else { return }
     for y in b.y0..b.y1 {
         let row = (y - s.oy) * s.w
-        for i in row + b.x0 - s.ox..row + b.x1 - s.ox { if s.lat[i].mask == FILMS_OPEN { films_close(mut s.vol[i], mut s.lat[i], mut s.hide[i]) } }
+        for i in row + b.x0 - s.ox..row + b.x1 - s.ox {
+            if s.lat[i].mask == FILMS_OPEN { films_close(mut s.vol[i], mut s.lat[i], mut s.hide[i]) }
+            // Reuse a stack among the hairs of one stroke. A broad brush can
+            // otherwise leave millions of empty stacks behind as it travels.
+            if s.lat[i].layers.is_empty() && s.lat[i].layers.cap() > 0 { s.lat[i].layers = [] }
+        }
     }
 }
 /// Closes open films inside `r` except those inside `keep` (which the same tile will still touch).
@@ -626,24 +625,60 @@ priv fn surf_copy_row<T: std.Copy>(mut to: Vec<T>, at: u64, from: Vec<T>, i: u64
 }
 priv fn surf_fit<T: std.Clone>(mut v: Vec<T>, n: u64, x: T) { while v.len() < n { v.push(x.clone()) } }
 
+/// Whole rows for dense windows. A single mark can borrow a row
+/// assembled from the pages beneath it.
+priv fn surf_read<T: std.Copy + std.Storable + std.Clone>(mut dst: Vec<T>, at: u64, src: Vec<T>, i: u64, len: u64, n: u64, pages: [u64]) {
+    if src.len() == n { surf_copy_row(mut dst, at, src, i, len) }
+    else { for x in 0..len { dst[at + x] = src[pigment_slot(pages, i + x)].clone() } }
+}
+priv fn surf_write<T: std.Copy + std.Storable + std.Clone>(mut dst: Vec<T>, i: u64, src: Vec<T>, at: u64, len: u64, n: u64, pages: [u64]) {
+    if dst.len() == n { surf_copy_row(mut dst, i, src, at, len) }
+    else { for x in 0..len { dst[pigment_slot(pages, i + x)] = src[at + x].clone() } }
+}
+
 /// Moves rectangle `r` of the canvas out of `whole` into this window. Between tiles a window's
 /// pigments are all empty, so a pixel with none needs no move.
 pub fn Surf.check_out(mut s: Surf, mut whole: Surf, r: Rect) {
+    s.checkout_pages(mut whole, r, [])
+}
+fn Surf.checkout_pages(mut s: Surf, mut whole: Surf, r: Rect, pages: [u64]) {
     s.set_rect(r, whole.dry.len() > 0, whole.absorb.len() > 0)
     for y in 0..s.h {
         let at = y * s.w
         let i = (y + r.y0 - whole.oy) * whole.w + r.x0 - whole.ox
         surf_move_row(mut s, at, whole, i, s.w)
-        for x in 0..s.w { if whole.lat[i + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[i + x]) } }
+        if !whole.dry.is_empty() { surf_read(mut s.dry, at, whole.dry, i, s.w, whole.vol.len(), pages) }
+        surf_read(mut s.hide, at, whole.hide, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.stroke, at, whole.stroke, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.touched, at, whole.touched, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.floor, at, whole.floor, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.laid, at, whole.laid, i, s.w, whole.vol.len(), pages)
+        surf_read(mut s.laid_id, at, whole.laid_id, i, s.w, whole.vol.len(), pages)
+        for x in 0..s.w {
+            let slot = pigment_slot(pages, i + x)
+            if whole.lat[slot].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[slot]) }
+        }
     }
 }
 /// Puts it back.
 pub fn Surf.check_in(mut s: Surf, mut whole: Surf) {
+    s.checkin_pages(mut whole, [])
+}
+fn Surf.checkin_pages(mut s: Surf, mut whole: Surf, pages: [u64]) {
     for y in 0..s.h {
         let at = y * s.w
         let i = (y + s.oy - whole.oy) * whole.w + s.ox - whole.ox
         surf_move_row(mut whole, i, s, at, s.w)
-        for x in 0..s.w { if s.lat[at + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[i + x]) } }
+        if !whole.dry.is_empty() { surf_write(mut whole.dry, i, s.dry, at, s.w, whole.vol.len(), pages) }
+        surf_write(mut whole.hide, i, s.hide, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.stroke, i, s.stroke, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.touched, i, s.touched, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.floor, i, s.floor, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.laid, i, s.laid, at, s.w, whole.vol.len(), pages)
+        surf_write(mut whole.laid_id, i, s.laid_id, at, s.w, whole.vol.len(), pages)
+        for x in 0..s.w {
+            if s.lat[at + x].holds() { std.mem.swap(mut s.lat[at + x], mut whole.lat[pigment_slot(pages, i + x)]) }
+        }
     }
 }
 /// Makes room for `r`, so that `check_out` allocates nothing while others wait for the canvas.
@@ -666,18 +701,11 @@ pub fn Surf.set_rect(mut s: Surf, r: Rect, dry: bool, absorb: bool) {
     if dry { surf_fit(mut s.dry, n, DRY_FRESH) }
     if absorb { surf_fit(mut s.absorb, n, 0.0) }
 }
-/// Every plane but the pigments.
+/// The planes that always have one entry per pixel.
 @inline
 priv fn surf_move_row(mut to: Surf, at: u64, from: Surf, i: u64, n: u64) {
     surf_copy_row(mut to.vol, at, from.vol, i, n)
-    surf_copy_row(mut to.hide, at, from.hide, i, n)
-    surf_copy_row(mut to.stroke, at, from.stroke, i, n)
-    surf_copy_row(mut to.touched, at, from.touched, i, n)
-    surf_copy_row(mut to.floor, at, from.floor, i, n)
     surf_copy_row(mut to.cover, at, from.cover, i, n)
     surf_copy_row(mut to.solv, at, from.solv, i, n)
-    surf_copy_row(mut to.laid, at, from.laid, i, n)
-    surf_copy_row(mut to.laid_id, at, from.laid_id, i, n)
-    if from.dry.len() > 0 { surf_copy_row(mut to.dry, at, from.dry, i, n) }
     if from.absorb.len() > 0 { surf_copy_row(mut to.absorb, at, from.absorb, i, n) }
 }

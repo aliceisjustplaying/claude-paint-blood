@@ -234,8 +234,12 @@ const GUIDE_LIFT: f32 = 0.85
 pub struct GraphiteMark { pub pts: Vec<Pt>, pub pressure: Vec<f32> }
 pub fn GraphiteMark.length(m: GraphiteMark) -> f32 { path_length(m.pts) }
 
+priv fn pencil_samples(bytes: u64) -> SampleBudget {
+    SampleBudget { left: bytes, message: "this drawing needs too much memory. Try shorter lines, fewer passes or wider hatch spacing." }
+}
 /// Points about `step` units apart along a line or the curve through `pts`.
-pub fn resample(pts: [Pt], smooth: bool, step0: f32) -> Vec<Pt> {
+pub fn resample(pts: [Pt], smooth: bool, step0: f32, bytes: u64) -> Vec<Pt> fails { PaintError } {
+    let budget = pencil_samples(bytes)
     if pts.len() < 2 { return pts.to_vec() }
     let step = fmax(step0, 0.01)
     let n = pts.len()
@@ -246,6 +250,8 @@ pub fn resample(pts: [Pt], smooth: bool, step0: f32) -> Vec<Pt> {
         let p2 = pts[i + 1]
         let p3 = pts[umin(i + 2, n - 1)]
         let k = umax((dist(p1, p2) / step).ceil().to_u64(), 1)
+        // A sample also has length, pressure and tremor working arrays.
+        budget.take(k, 48)?
         for j in 1..=k {
             let t = j.to_f32() / k.to_f32()
             out.push(if smooth { pt(path_cr(p0.x, p1.x, p2.x, p3.x, t), path_cr(p0.y, p1.y, p2.y, p3.y, t)) } else { pt(p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t) })
@@ -276,8 +282,8 @@ pub fn pressure_along(profile: [f32], s: [f32]) -> Vec<f32> {
     out
 }
 /// A line as a hand draws it, or along a ruler.
-pub fn hand_line(pts: [Pt], profile: [f32], smooth: bool, ruler: bool, tremor: f32, seed: u64) -> GraphiteMark {
-    let p = resample(pts, smooth && !ruler, 0.25)
+pub fn hand_line(pts: [Pt], profile: [f32], smooth: bool, ruler: bool, tremor: f32, seed: u64, bytes: u64) -> GraphiteMark fails { PaintError } {
+    let p = resample(pts, smooth && !ruler, 0.25, bytes)?
     if !ruler && tremor > 0.0 {
         let s = arclen(p)
         let q = p.clone()
@@ -292,8 +298,10 @@ pub fn hand_line(pts: [Pt], profile: [f32], smooth: bool, ruler: bool, tremor: f
 }
 /// A line felt for with several loose passes.
 @overflow(wrap)
-pub fn sketch_marks(pts: [Pt], pressure: f32, passes: u64, wander: f32, smooth: bool, tremor: f32, seed: u64) -> Vec<GraphiteMark> {
-    let base = resample(pts, smooth, 0.25)
+pub fn sketch_marks(pts: [Pt], pressure: f32, passes: u64, wander: f32, smooth: bool, tremor: f32, seed: u64, bytes: u64) -> Vec<GraphiteMark> fails { PaintError } {
+    let base = resample(pts, smooth, 0.25, bytes)?
+    let budget = pencil_samples(bytes)
+    budget.take(base.len(), 24)?
     let s = arclen(base)
     let out: Vec<GraphiteMark> = []
     let total: f32 = if s.len() > 0 { s[s.len() - 1] } else { 0.0 }
@@ -307,6 +315,7 @@ pub fn sketch_marks(pts: [Pt], pressure: f32, passes: u64, wander: f32, smooth: 
         let a0 = rng.range(-0.04, 0.06) * total
         let a1 = total + rng.range(-0.06, 0.05) * total
         let pieces = 1 + (total / 120.0 * rng.range(0.3, 1.2)).to_u64()
+        budget.take(pieces, 8)?
         let cuts: Vec<f32> = [a0]
         for j in 1..pieces { cuts.push(a0 + (a1 - a0) * (j.to_f32() + rng.range(-0.25, 0.25)) / pieces.to_f32()) }
         cuts.push(a1)
@@ -315,6 +324,8 @@ pub fn sketch_marks(pts: [Pt], pressure: f32, passes: u64, wander: f32, smooth: 
             let hi = cuts[c + 1]
             if hi - lo < 0.5 { continue }
             let n = ((hi - lo) / 0.25).ceil().to_u64() + 1
+            budget.take(1, 2 * std.mem.size_of<GraphiteMark>())?
+            budget.take(n, 24)?
             let p: Vec<Pt> = Vec.with_capacity(n)
             for j in 0..n {
                 let a = lo + (hi - lo) * j.to_f32() / (n - 1).to_f32()
@@ -379,7 +390,8 @@ pub fn project_rect(b: Span4, ca: f32, sa: f32) -> Span4 {
 }
 
 /// Hatching over a mask; `graded` lets the mask's values set the pressure.
-pub fn hatch_marks_graded(m: Mask, angle: f32, spacing0: f32, length0: f32, pressure: f32, graded: bool, seed: u64) -> Vec<GraphiteMark> {
+pub fn hatch_marks_graded(m: Mask, angle: f32, spacing0: f32, length0: f32, pressure: f32, graded: bool, seed: u64, bytes: u64) -> Vec<GraphiteMark> fails { PaintError } {
+    let budget = pencil_samples(bytes)
     let level: f32 = if graded { 0.04 } else { 0.5 }
     let out: Vec<GraphiteMark> = []
     let .Some(bb) = mask_bounds(m, level, 0.0) else { return out }
@@ -421,6 +433,8 @@ pub fn hatch_marks_graded(m: Mask, angle: f32, spacing0: f32, length0: f32, pres
                 if s1 - s0 < 0.4 * spacing { continue }
                 let bow = rng.range(-0.06, 0.06) * (s1 - s0)
                 let k = ((s1 - s0) / 0.25).ceil().to_u64() + 1
+                budget.take(1, 2 * std.mem.size_of<GraphiteMark>())?
+                budget.take(k, 24)?
                 let pts: Vec<Pt> = Vec.with_capacity(k)
                 for i in 0..k {
                     let t = i.to_f32() / (k - 1).to_f32()
@@ -714,7 +728,7 @@ test "erase leaves the guide where paint has sealed the drawing" {
         let c = Canvas.new(160, 1.5, [0.8; 3], .None, Switches {})
         c.set_size_mm(440.0)
         let lead = Lead.pencil("2B") ?? Lead.chalk()
-        assert (c.draw(lead, [hand_line([pt(100.0, 100.0), pt(900.0, 100.0)], [0.6], false, true, 0.0, 5)], 0.0, 9).0 - 352.0).abs() < 0.1
+        assert (c.draw(lead, [hand_line([pt(100.0, 100.0), pt(900.0, 100.0)], [0.6], false, true, 0.0, 5, DEFAULT_PLAN_BYTES)?], 0.0, 9).0 - 352.0).abs() < 0.1
         let f = c.f
         for i in 0..c.px.len() { if f.ux(i % f.w) < 500.0 { c.film[i] += 1.0 } }
         let before = c.drawing_guide()
@@ -737,7 +751,7 @@ test "erase refuses a mask that doesn't fit the canvas, and rubs nothing out" {
         let c = Canvas.new(160, 1.5, [0.8; 3], .None, Switches {})
         c.set_size_mm(440.0)
         let lead = Lead.pencil("2B") ?? Lead.chalk()
-        let _ = c.draw(lead, [hand_line([pt(100.0, 100.0), pt(900.0, 100.0)], [0.6], false, true, 0.0, 5)], 0.0, 9)
+        let _ = c.draw(lead, [hand_line([pt(100.0, 100.0), pt(900.0, 100.0)], [0.6], false, true, 0.0, 5, DEFAULT_PLAN_BYTES)?], 0.0, 9)
         let guide = c.drawing_guide()
         let px = c.px.clone()
         let f = c.f
@@ -767,4 +781,14 @@ test "pastel laid over fixed pastel comes off without a trace" {
     assert (cell.reflectance()[0] - was[0]).abs() > 0.1
     cell.loose = 0.0
     assert cell.reflectance() == was
+}
+
+test "a small hatch budget fits a sparse mask and rejects a dense one" {
+    let f = Frame.new(128, 128, 1.0)
+    let m = Mask.empty(f)
+    for y in 40..48 { for x in 40..48 { m.data[y * 128 + x] = 1.0 } }
+    let small = hatch_marks_graded(m, 0.0, 0.5, 2.0, 0.6, false, 9, 65536)?
+    assert !small.is_empty()
+    let large: Result<Vec<GraphiteMark>, PaintError> = try hatch_marks_graded(Mask.full(f), 0.0, 0.5, 2.0, 0.6, false, 9, 65536)
+    assert large is .Err(e) && e.limited
 }

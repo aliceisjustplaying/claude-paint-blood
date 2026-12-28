@@ -2,6 +2,7 @@
 namespace paint
 
 pub struct Stipple {
+    pub plan_bytes: u64 = DEFAULT_PLAN_BYTES
     pub tool: Tool
     pub pressure: [f32; 2] = [0.4, 0.75]
     pub coverage: Field = .Const(1.0)
@@ -43,7 +44,7 @@ priv fn Stipple.paint_for(s: Stipple, color: [f32; 3], m: Model, mut rng: Rng) -
 }
 
 /// One planned touch. A tile's first of every `dip_every` dips, in the paint wanted at `color_at`.
-priv struct StipplePlan { touch: Touch, rect: Option<Rect>, dips: bool, color_at: Pt, dip: Option<Paint>, dip_seed: u64, want: [f32; 3] }
+priv struct StipplePlan { touch: Touch, rect: Option<Rect>, dips: bool, color_at: Pt, dip_seed: u64, want: [f32; 3] }
 /// Where touches may go: `r` of the mask, at most `most` thick, one draw in each `g` units.
 @derive(Copy)
 priv struct StippleGrid { r: Rect, most: f32, g: f32, inv: f32 }
@@ -149,7 +150,7 @@ priv fn stipple_tile(mask: Mask, sp: Stipple, pts: [Pt], ti: u64, tw: u64, tile:
         let (sa, ca) = exact_sin_cos(a)
         let twist = rng.normal() * sp.twist
         let touch = Touch { at, pressure, drag: pt(ca * len, sa * len), twist, angle: rng.range(0.0, std.f32.TAU) }
-        out.push(StipplePlan { touch, rect: touch_footprint(sp.tool, touch, f.scale, f.w, f.h) ?? .None, dips, color_at, dip: .None, dip_seed: 0, want: [0.0; 3] })
+        out.push(StipplePlan { touch, rect: touch_footprint(sp.tool, touch, f.scale, f.w, f.h) ?? .None, dips, color_at, dip_seed: 0, want: [0.0; 3] })
     }
     out
 }
@@ -180,32 +181,46 @@ pub fn Canvas.stipple_with_deadline<D: Dipper>(mut c: Canvas, mut piles: Piles, 
     let g = fmax((std.f32.PI * r * r / most).sqrt(), 0.3 * inv)
     let clumps = Fbm.new((seed.to_u32() * 2654435761) ^ 0x5717, 3, fmax(sp.clump ?? (sp.tool.width * 4.0), inv))
     let grid = StippleGrid { r: b, most, g, inv }
-    let lines = count_up(((b.y1.to_f32() * inv - b.y0.to_f32() * inv) / g).ceil().to_u64() + 1)
+    let nx = ((b.x1.to_f32() * inv - b.x0.to_f32() * inv) / g).ceil().to_u64().saturating_add(1)
+    let ny = ((b.y1.to_f32() * inv - b.y0.to_f32() * inv) / g).ceil().to_u64().saturating_add(1)
+    check_plan(sp.plan_bytes, nx.saturating_mul(ny), 2 * std.mem.size_of<Pt>())?
+    let lines = count_up(ny)
     let rows = std.tasks.par_map_dynamic(lines, 8) { j => stipple_row(mask, sp, clumps, grid, j, seed) }
 
     let tile = stipple_tile_size(sp, f)?
     let tw = umax((f.width() / tile).ceil().to_u64(), 1)
     let th = umax((f.height() / tile).ceil().to_u64(), 1)
+    deadline.check()?
+    let total: u64 = 0
+    for row in rows { total += row.len() }
+    if total == 0 { return }
+    let per = std.mem.size_of<StipplePlan>() + std.mem.size_of<StippleKey>() + 4 * std.mem.size_of<Pt>()
+    check_plan(sp.plan_bytes, total, per)?
+    let room = sp.plan_bytes - total * per
+    check_plan(room, tw.saturating_mul(th), TILE_BYTES)?
     let spots: Vec<Vec<Pt>> = Vec.filled(tw * th, [])
-    let any = false
     for row in rows { for p in row {
-        any = true
         spots[umin((p.y / tile).to_u64(), th - 1) * tw + umin((p.x / tile).to_u64(), tw - 1)].push(p)
     } }
-    if !any { return }
     let tiles = std.tasks.par_map_dynamic(count_up(tw * th), 1) { t => stipple_tile(mask, sp, spots[t], t, tw, tile, g, seed) }
 
+    deadline.check()?
+    let rects: Vec<Option<Rect>> = Vec.filled(tiles.len(), .None)
+    for t in 0..tiles.len() { for mark in tiles[t] {
+        if mark.rect is .Some(q) { bounds_grow(mut rects[t], q) }
+    } }
+    let serial = pass_mode(room - tw * th * TILE_BYTES, sp.tool, rects, f.rect(), .None)? is .Serial
     let prng = Rng.new(seed ^ 0xD1B)
     let secs: Vec<f64> = Vec.with_capacity(tiles.len())
     let ids: Vec<u32> = Vec.with_capacity(tiles.len())
-    let rects: Vec<Option<Rect>> = Vec.filled(tiles.len(), .None)
     for t in 0..tiles.len() {
         let was = c.tally.secs
         for k in 0..tiles[t].len() {
             c.tally.touch()
-            if tiles[t][k].rect is .Some(q) { bounds_grow(mut rects[t], q) }
             if tiles[t][k].dips {
-                stipple_dip(mut tiles[t][k], sp, c.on.model, mut prng)
+                let at = tiles[t][k].color_at
+                tiles[t][k].want = if sp.pile is .Some(q) { q.pile.color } else { sp.color.at(at.x, at.y) }
+                tiles[t][k].dip_seed = prng.next_u64()
                 piles.trip(mut c.tally, tiles[t][k].want)
             }
         }
@@ -215,10 +230,11 @@ pub fn Canvas.stipple_with_deadline<D: Dipper>(mut c: Canvas, mut piles: Piles, 
     let turns = Rng.new(seed ^ 0xFA5E)
     let pass = Pass { tw, th, order: checkerboard_order(tw, th, mut turns), asked: false, rects: move rects, secs: move secs, ids: move ids, slice: c.hand_slice_secs(), deadline }
     let both = clip_product(mask, sp.limit, sp.clip)
-    c.stipple_paint(move pass, StippleTiles { tiles, sp, seed, clip: clip_of(mask, sp.limit, sp.clip, both), deadline }, mut dip, hook)?
+    let model = c.on.model
+    c.stipple_paint(move pass, serial, StippleTiles { tiles, sp, seed, model, clip: clip_of(mask, sp.limit, sp.clip, both), deadline }, mut dip, hook)?
 }
-priv fn Canvas.stipple_paint<D: Dipper>(mut c: Canvas, move pass: Pass, w: StippleTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
-    c.paint_pass(move pass, dip.takes(), w, { sf, un, t, first, win => stipple_paint_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
+priv fn Canvas.stipple_paint<D: Dipper>(mut c: Canvas, move pass: Pass, serial: bool, w: StippleTiles, mut dip: D, hook: (view Canvas) -> ()) needs { std.tasks.Tasks } fails { PaintError } {
+    c.paint_pass(move pass, serial || dip.takes(), w, { sf, un, t, first, win => stipple_paint_tile(w, mut sf, un, t, first, mut dip, mut win) }, hook)?
 }
 /// Tiles large enough that a touch reaches no further than the next one.
 priv fn stipple_tile_size(sp: Stipple, f: Frame) -> f32 fails { PaintError } {
@@ -231,45 +247,36 @@ priv fn stipple_tile_size(sp: Stipple, f: Frame) -> f32 fails { PaintError } {
     let reach = fmax(fmax(x - r.x0.to_f32(), r.x1.to_f32() - x), fmax(y - r.y0.to_f32(), r.y1.to_f32() - y)) * (1.0 / f.scale)
     fmax(fmax(2.0 * reach + 4.0 * (1.0 / f.scale), sp.tool.width * 12.0), 16.0)
 }
-priv fn stipple_dip(mut p: StipplePlan, sp: Stipple, m: Model, mut prng: Rng) {
-    if sp.pile is .Some(q) {
-        p.want = q.pile.color
-        p.dip_seed = prng.next_u64()
-        let rng = Rng.new(p.dip_seed)
-        let paint = q.palette.remix(q.pile, sp.mix_jitter, mut rng).laid(q.medium)
-        p.dip = .Some(if sp.thinner > 0.0 { paint.with_thinner(sp.thinner) } else { paint })
-    } else {
-        p.want = sp.color.at(p.color_at.x, p.color_at.y)
-        let rng = Rng.new(prng.next_u64())
-        p.dip = .Some(sp.paint_for(p.want, m, mut rng))
-    }
-}
-
-priv struct StippleTiles { tiles: [Vec<StipplePlan>], sp: view Stipple, seed: u64, clip: Clip, deadline: Deadline }
+priv struct StippleTiles { tiles: [Vec<StipplePlan>], sp: view Stipple, seed: u64, model: Model, clip: Clip, deadline: Deadline }
 impl TilePainter for StippleTiles {
-    fn tile(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> Option<Rect> {
+    fn tile(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> TileResult {
         let dip = NoDip {}
         stipple_paint_tile(me, mut sf, un, t, first, mut dip, mut win)
     }
 }
 @overflow(wrap)
-priv fn stipple_paint_tile<D: Dipper>(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut dip: D, mut win: Window) -> Option<Rect> {
+priv fn stipple_paint_tile<D: Dipper>(me: StippleTiles, mut sf: Surf, un: Under, t: u64, first: u32, mut dip: D, mut win: Window) -> TileResult {
     let held = Held.new(me.sp.tool, me.seed ^ 0x5717 ^ (t * 0x9E37_79B9))
     let changed: Option<Rect> = .None
     let id = first
     for p in me.tiles[t] {
-        if me.deadline.expired() { break }
-        if p.dip is .Some(paint) {
+        if me.deadline.stop((id - first).to_u64()) { return TileResult { changed, stopped: true } }
+        if p.dips {
             held.wipe(me.sp.wipe)
             if dip.takes() {
-                let got = dip.dip(held, [Share { i: 0, f: 1.0 }], p.dip_seed)
+                let got = dip.dip(held, [Share { i: 0, f: 1.0 }], if me.sp.pile.is_some() { p.dip_seed } else { 0 })
                 held.load(got, me.sp.load)
             } else {
+                let rng = Rng.new(p.dip_seed)
+                let paint = if me.sp.pile is .Some(q) {
+                    let mix = q.palette.remix(q.pile, me.sp.mix_jitter, mut rng).laid(q.medium)
+                    if me.sp.thinner > 0.0 { mix.with_thinner(me.sp.thinner) } else { mix }
+                } else { me.sp.paint_for(p.want, me.model, mut rng) }
                 held.load(paint, me.sp.load)
             }
         }
         if p.rect.is_some() { changed = bounds_union(changed, touch_on(mut sf, un, mut held, p.touch, me.clip, id, mut win)) }
         id += 1
     }
-    changed
+    TileResult { changed }
 }

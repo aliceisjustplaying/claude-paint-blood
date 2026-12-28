@@ -165,9 +165,19 @@ priv fn Lua.compare_objects(l: Lua, a: Value, b: Value) -> Ordering {
     if x != y { return if x < y { .Less } else { .Greater } }
     s.cmp(t)
 }
+fn Iter.bytes(it: Iter) -> i64 { (std.mem.size_of<Iter>() + it.keys.cap() * std.mem.size_of<Value>()).to_i64() }
+fn Walk.bytes(w: Walk) -> i64 { (std.mem.size_of<Walk>() + w.keys.cap() * std.mem.size_of<Value>()).to_i64() }
+
+/// Both pairs and next snapshot the keys. A sparse table can have many
+/// more slots than live entries.
+fn Lua.iter_keys(mut l: Lua, t: u32) -> Vec<Value> fails { LuaError } {
+    let count = l.tabs[t].arr.len() + l.tabs[t].nodes.len()
+    l.can_use(count * std.mem.size_of<Value>())?
+    l.keys_of(t)
+}
 pub fn Lua.new_iter(mut l: Lua, move it: Iter, proto: u32) -> Value {
     let at = l.iters.len().to_u32()
-    l.used += it.keys.len().to_i64() * 40
+    l.used += it.bytes()
     if l.free_iters.try_pop() is .Some(i) {
         l.iters[i] = move it
         at = i
@@ -197,6 +207,14 @@ pub fn Lua.run_iter(mut l: Lua, c: Closure) -> u64 fails { LuaError } {
 /// A position inside the easel's prelude, which some errors show.
 @cold
 priv fn Lua.prelude_error(mut l: Lua, line: u32, msg: str) -> LuaError { l.throw_text("[string \"prelude.lua\"]:$line: $msg") }
+fn Lua.refresh_walk(mut l: Lua, w: u64, t: u32) fails { LuaError } {
+    l.used -= (l.walks[w].keys.cap() * std.mem.size_of<Value>()).to_i64()
+    l.walks[w].keys = []
+    l.walks[w].at = 0
+    let keys = l.iter_keys(t)?
+    l.used += (keys.cap() * std.mem.size_of<Value>()).to_i64()
+    l.walks[w].keys = move keys
+}
 pub fn Lua.base_next(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -> u64 fails { LuaError } {
     let .Table(t) = l.a(1) else {
         let got = if l.argc() == 0 { "nil" } else { l.shown_type(l.a(1), host) }
@@ -208,19 +226,18 @@ pub fn Lua.base_next(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -
     for i in 0..l.walks.len() { if l.walks[i].t == t { w = i } }
     if w == l.walks.len() {
         if w >= 64 {
+            l.used -= l.walks[0].bytes()
             let _ = l.walks.try_remove(0)
             w -= 1
         }
-        l.walks.push(Walk { t, keys: l.keys_of(t), at: 0 })
-    } else if k is .Nil {
-        l.walks[w].keys = l.keys_of(t)
-        l.walks[w].at = 0
-    }
+        let walk = Walk { t, keys: l.iter_keys(t)?, at: 0 }
+        l.used += walk.bytes()
+        l.walks.push(move walk)
+    } else if k is .Nil { l.refresh_walk(w, t)? }
     let i: u64 = 0
     if !(k is .Nil) {
         if walk_find(l.walks[w], k) is .Some(at) { i = at + 1 } else {
-            l.walks[w].keys = l.keys_of(t)
-            l.walks[w].at = 0
+            l.refresh_walk(w, t)?
             let .Some(at) = walk_find(l.walks[w], k) else { fail l.lib_error("invalid key to 'next'") }
             i = at + 1
         }
@@ -263,7 +280,8 @@ pub fn Lua.base_pairs(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) 
         l.push(.Nil)
         return 3
     }
-    let it = l.new_iter(Iter { keys: l.keys_of(t), a: v, b: .Nil, i: 0, last: 0, done: false }, PROTO_PAIRS)
+    let keys = l.iter_keys(t)?
+    let it = l.new_iter(Iter { keys, a: v, b: .Nil, i: 0, last: 0, done: false }, PROTO_PAIRS)
     l.push(it)
     l.push(v)
     l.push(.Nil)
@@ -531,6 +549,10 @@ pub fn Lua.base_xpcall(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>)
         }
     }
 }
+fn Proto.bytes(p: Proto) -> i64 {
+    let debug = p.ups.len() * std.mem.size_of<UpDesc>() + p.locals.len() * std.mem.size_of<LocVar>() + p.protos.len() * 4
+    (std.mem.size_of<Proto>() + debug).to_i64()
+}
 /// Compiles `source`, a string value; its function, or the error's text.
 pub fn Lua.compile_value(mut l: Lua, src: [u8], name: u32) -> Result<Value, str> {
     let done: Vec<FuncState> = []
@@ -548,7 +570,7 @@ pub fn Lua.compile_value(mut l: Lua, src: [u8], name: u32) -> Result<Value, str>
         l.code.append_copy(f.code)
         l.lines.append_copy(f.lines)
         l.consts.append_copy(f.k)
-        l.used += f.code.len().to_i64() * 5 + f.k.len().to_i64() * 16 + 120
+        l.used += p.bytes() + ((f.code.len() + f.lines.len()) * 4 + f.k.len() * std.mem.size_of<Value>()).to_i64()
         l.protos.push(move p)
     }
     let env = l.new_up(UpVal { at: CLOSED, live: true, v: .Table(l.globals) })
@@ -571,12 +593,16 @@ pub fn Lua.base_load(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -
     let name: u32 = 0
     if chunk is .Str(_) | .Int(_) | .Num(_) {
         let s = l.arg_str(1, host)?
+        l.can_use(l.ss.len_of(s))?
         src.push_bytes(l.ss.get(s))
         name = if l.a(2) is .Nil { s } else { l.arg_str(2, host)? }
     } else {
         name = if l.a(2) is .Nil { l.ss.intern("=(load)") } else { l.arg_str(2, host)? }
         if !(chunk is .Fn(_) | .Native(_)) { fail l.arg_type_error(1, "function", host) }
+        // The default name may have no other reference when the reader collects.
+        l.push(.Str(name))
         while true {
+            l.spend(host)?
             let at = l.top
             l.push(chunk)
             let r = l.guarded(at, 1, .Nil, host)
@@ -596,14 +622,19 @@ pub fn Lua.base_load(mut l: Lua, host: (mut Lua, Ask) -> Result<(), LuaError>) -
                 return 2
             }
             let n = src.len()
-            let _ = l.append_text(mut src, v)
+            let _ = l.append_checked(mut src, v)?
             if src.len() == n { break }
         }
+        l.top -= 1
     }
     let r: Result<Value, str> = .Err("")
     if src.len() > 0 && src[0] == 27 { r = .Err("attempt to load a binary chunk (mode is '$shown')") }
     else if !text { r = .Err("attempt to load a text chunk (mode is '$shown')") }
-    else { r = l.compile_value(src, name) }
+    else {
+        // The compiler holds source, instructions and debug records together.
+        l.can_use(src.len().saturating_mul(16))?
+        r = l.compile_value(src, name)
+    }
     match move r {
         .Ok(f) => {
             if l.argc() >= 4 && f is .Fn(c) {

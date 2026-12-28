@@ -4,7 +4,7 @@ namespace lua
 priv struct TestHost { ticks: u64, line: u64, stop: bool, calls: u64, log: Vec<str> }
 priv fn TestHost.new() -> TestHost { TestHost { ticks: 0, line: 0, stop: false, calls: 0, log: [] } }
 priv fn TestHost.run(mut h: TestHost, mut l: Lua, f: Value, args: [Value]) -> Value fails { LuaError } { l.call(f, args) { k, a => try h.answer(mut k, a) }? }
-/// 1: note(...), 2: fail(text), 3: call(f, ...), 4: thing(), 5: thing.name(), 6: two tables made while Lua runs
+/// 1: note(...), 2: fail(text), 3: call(f, ...), 4: thing(), 5: thing.name(), 6: two tables made while Lua runs, 7: collect now
 priv fn TestHost.answer(mut h: TestHost, mut l: Lua, a: Ask) fails { LuaError } {
     h.calls += 1
     match a {
@@ -23,6 +23,7 @@ priv fn TestHost.answer(mut h: TestHost, mut l: Lua, a: Ask) fails { LuaError } 
             l.set_str(t, "seq", u)
             l.ret(t)
         }
+        .Call(7) => l.gc()
         .Index => if l.text_of(l.arg(1)) == "name" { l.ret(.Native(5)) } else { l.ret(.Nil) }
         .Tick(n) => {
             h.ticks += 1
@@ -79,6 +80,18 @@ test "to_bytes and from_bytes give the same state back, borders and orders inclu
     assert eval(mut m, mut h, probe) == one
     assert Lua.from_bytes(data.view_of()[0..data.len() / 2]) is .None
     assert Lua.from_bytes(b"nonsense") is .None
+}
+test "checkpoint strings above the default message limit round trip" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    assert eval(mut l, mut h, "cache = string.rep('abc', 6000000) return #cache") == "18000000"
+    let bytes = l.to_bytes()
+    assert bytes.len() > bind.MAX_PACK_BYTES
+    let .Some(back) = Lua.from_bytes(bytes) else {
+        assert false
+        return
+    }
+    assert eval(mut back, mut h, "return #cache .. cache:sub(-3)") == "18000000abc"
 }
 test "errors reach the host with text, lines and a traceback, and leave the state usable" {
     let l = test_lua(Limits {})
@@ -182,4 +195,244 @@ test "calling a colour field makes no allocation" {
     }
     assert ok && sum > 3.0
     assert std.perf.heap_allocs() == n
+}
+
+/// Make collection deterministic inside a callback, independent of the heap threshold.
+priv fn collect_during(src: str) -> str {
+    let l = test_lua(Limits {})
+    l.set_global("collect", .Native(7))
+    let h = TestHost.new()
+    eval(mut l, mut h, src)
+}
+
+test "GC roots - proxy reads keep the first item until sort compares both" {
+    let result = collect_during(r#"
+        local w = {}
+        local t = setmetatable({}, {
+          __len = function() return 2 end,
+          __index = function(_, k)
+            if k == 2 then collect() local other = {rank=7} end
+            return {rank=3-k}
+          end,
+          __newindex = function(_, k, v) w[k] = v.rank end
+        })
+        table.sort(t, function(a, b) return a.rank < b.rank end)
+        return table.concat(w, ',')
+    "#)
+    assert result == "1,2"
+}
+
+test "GC roots - a closer may drop its argument without losing the pending error" {
+    let result = collect_during(r#"
+        local mt = {__close=function(_, e)
+          e=nil
+          collect()
+          local another={code='replacement'}
+        end}
+        local ok,why=pcall(function()
+          local guard <close> = setmetatable({}, mt)
+          error({code='original'})
+        end)
+        return why.code
+    "#)
+    assert result == "original"
+}
+
+test "GC roots - a second closer sees the error raised by the first" {
+    let result = collect_during(r#"
+        local mt={__close=function(_,e)
+          e=nil
+          collect()
+          local other={code='unrelated'}
+        end}
+        local ok,why=pcall(function()
+          local a <close> = setmetatable({}, mt)
+          local b <close> = setmetatable({}, {__close=function() error({code='inner'}) end})
+          error({code='outer'})
+        end)
+        return why.code
+    "#)
+    assert result == "inner"
+}
+
+test "GC roots - plain array records survive a collecting comparison" {
+    let result = collect_during(r#"
+        local t = {}
+        for i=1,20 do t[i]={rank=21-i} end
+        table.sort(t, function(a,b) collect() local other={rank=7} return a.rank < b.rank end)
+        for i=1,20 do assert(t[i].rank==i) end
+        return 'ok'
+    "#)
+    assert result == "ok"
+}
+
+test "GC roots - ordinary protected error survives collection after the call" {
+    let result = collect_during(r#"
+        local ok,err=pcall(function() error({code='original'}) end)
+        collect()
+        local other={code='replacement'}
+        assert(not ok)
+        return err.code
+    "#)
+    assert result == "original"
+}
+
+test "GC roots - proxy sort keeps temporary values while collecting on both reads and writes" {
+    let result = collect_during(r#"
+        local w = {1, 6, 4, 5, 2, 3, 7}
+        local t = setmetatable({}, {
+          __len = function() return #w end,
+          __index = function(_, k)
+            collect()
+            local other={rank=9}
+            return {rank=w[k]}
+          end,
+          __newindex = function(_, k, v)
+            collect()
+            local other={rank=8}
+            w[k]=v.rank
+          end
+        })
+        table.sort(t, function(a,b) return a.rank < b.rank end)
+        return table.concat(w, ',')
+    "#)
+    assert result == "1,2,3,4,5,6,7"
+}
+
+test "GC roots - proxy sort keeps an item until both partition writes finish" {
+    let result = collect_during(r#"
+        local w = {1, 6, 4, 5, 2, 3, 7}
+        local t = setmetatable({}, {
+          __len = function() return #w end,
+          __index = function(_, k) return {rank=w[k]} end,
+          __newindex = function(_, k, v)
+            collect()
+            local other={rank=8}
+            w[k]=v.rank
+          end
+        })
+        table.sort(t, function(a,b) return a.rank < b.rank end)
+        return table.concat(w, ',')
+    "#)
+    assert result == "1,2,3,4,5,6,7"
+}
+
+test "table movement yields to the host" {
+    let l = test_lua(Limits { tick_every: 100 })
+    let h = TestHost.new()
+    h.stop = true
+    let result = eval(mut l, mut h, "table.move({},1,20000,1) return 'finished'")
+    assert result == "too long" && h.ticks > 0
+}
+test "concat refuses as soon as the result exceeds the budget" {
+    let l = test_lua(Limits { max_bytes: 1048576 })
+    let h = TestHost.new()
+    let r = try eval_in(mut l, mut h, "local pad=string.rep('x',65536) reads=0 local t=setmetatable({}, {__index=function() reads=reads+1 return pad end}) return table.concat(t,'',1,128)")
+    assert r is .Err(_) && l.capped()
+    let n: i64 = if l.get_global("reads") is .Int(x) { x } else { -1 }
+    assert n > 0 && n <= 17
+}
+test "direct concat honors a small heap before allocating a large result" {
+    let l = test_lua(Limits { max_bytes: 1048576 })
+    let h = TestHost.new()
+    let r = try eval_in(mut l, mut h, "local p=string.rep('x',131072) return p..p..p..p..p..p..p..p..p..p..p..p..p..p..p..p")
+    assert r is .Err(_) && l.capped()
+    assert l.buf.cap() < 1048576
+}
+test "substitution stops before reading every large replacement" {
+    let l = test_lua(Limits { max_bytes: 1048576 })
+    let h = TestHost.new()
+    let r = try eval_in(mut l, mut h, "local pad=string.rep('x',65536) reads=0 return string.gsub(string.rep('i',128),'i',function() reads=reads+1 return pad end)")
+    assert r is .Err(_) && l.capped()
+    let n: i64 = if l.get_global("reads") is .Int(x) { x } else { -1 }
+    assert n > 0 && n <= 17
+}
+
+test "the heap includes rounded hash storage and native array slots before table.create" {
+    for src in ["return table.create(70000)", "return table.create(0,17000)"] {
+        let l = test_lua(Limits { max_bytes: 1048576 })
+        let h = TestHost.new()
+        assert eval(mut l, mut h, src) == "not enough memory"
+        assert l.capped()
+    }
+}
+test "a string built in pieces fits as a whole, including pending strings" {
+    for expr in ["string.format('%s%s%s%s',p,p,p,p)", "string.format('%q%q',p,p)", "string.pack('zzzz',p,p,p,p)", "string.pack('c500000c500000','','')", "string.gsub('aaaa','a',p)"] {
+        let l = test_lua(Limits { max_bytes: 1048576 })
+        let h = TestHost.new()
+        assert eval(mut l, mut h, "local p=string.rep(string.char(10),262144) return $expr") == "not enough memory"
+        assert l.capped()
+    }
+}
+
+test "collection keeps charging live pairs iterators and host error text" {
+    for src in [
+        "local t={} for i=1,4096 do t[i]=i end; local a={} for i=1,40 do a[i]=pairs(t); collect() end",
+        "local text=string.rep('p',65536); local a={} for i=1,40 do local ok,e=pcall(fail,text); a[i]=e; collect() end"
+    ] {
+        let l = test_lua(Limits { max_bytes: 1048576 })
+        let h = TestHost.new()
+        l.set_global("collect", .Native(7))
+        assert eval(mut l, mut h, src) == "not enough memory"
+        assert l.capped()
+        l.clear_capped()
+        l.gc()
+        assert l.used() < 128 * 1024
+        assert eval(mut l, mut h, "return 43") == "43"
+    }
+}
+
+test "next charges its cached key list once and releases it with its table" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    let _ = eval(mut l, mut h, "a={}; for i=1,4096 do a[i]=i end")
+    l.gc()
+    let initial = l.used()
+    let _ = eval(mut l, mut h, "for i=1,32 do next(a) end")
+    let keys = 4096 * std.mem.size_of<Value>()
+    assert l.used() < initial + 2 * keys
+    l.gc()
+    assert l.used() >= initial + keys
+    let _ = eval(mut l, mut h, "a=nil")
+    l.gc()
+    assert l.used() < initial
+}
+
+test "load bounds the accumulated source before asking the reader for more" {
+    let l = test_lua(Limits { max_bytes: 1048576 })
+    let h = TestHost.new()
+    let r = try eval_in(mut l, mut h, "local pad=string.rep(' ',65536); reads=0; return load(function() reads=reads+1; if reads<65 then return pad end end)")
+    assert r is .Err(_) && l.capped()
+    let n: i64 = if l.get_global("reads") is .Int(x) { x } else { -1 }
+    assert n > 0 && n <= 17
+}
+test "load keeps the generated source name across collection in a reader" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    l.set_global("collect", .Native(7))
+    let _ = eval(mut l, mut h, "local first=true; f=assert(load(function() collect(); if first then first=false; return 'return 16' end end))")
+    let info = l.function_info(l.get_global("f"))
+    assert info is .Some(i) && i.0 == "=(load)"
+    assert eval(mut l, mut h, "return f()") == "16"
+}
+
+test "large native errors stay intact inside Lua and cross the host boundary once, bounded" {
+    let l = test_lua(Limits {})
+    let h = TestHost.new()
+    let message = eval(mut l, mut h, "local text=string.rep('x',100000); local ok,e=pcall(fail,text); assert(not ok and tostring(e):find(text,1,true)); error(e)")
+    assert message.len() < 66000 && message.ends_with("(error message truncated)")
+    assert eval(mut l, mut h, "return 43") == "43"
+}
+
+test "undo holds the original string arena through growth of the live one" {
+    let l = test_lua(Limits { tick_every: 1000 })
+    let h = TestHost.new()
+    let _ = eval(mut l, mut h, "v=string.rep('abc',100000); t={v}")
+    let bytes = l.to_bytes()
+    let back = l.snapshot()
+    assert back.to_bytes() == bytes && l.to_bytes() == bytes
+    let _ = eval(mut l, mut h, "v=v..v; t[1]=v")
+    l.gc()
+    assert eval(mut l, mut h, "return #v") == "600000"
+    assert eval(mut back, mut h, "return #t[1] .. v:sub(1,3)") == "300000abc"
 }

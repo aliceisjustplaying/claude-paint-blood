@@ -15,11 +15,14 @@
 /// A `Lua` is plain owned data: `l.clone()` is a snapshot, and assigning it back is a rollback.
 namespace lua
 
+/// Upper bound for the easel's Lua heap and its packed state.
+pub const MAX_STATE_BYTES: u64 = 2147483648
+
 /// The easel runs with `tick_every: 200000`.
 @derive(Copy, bind.Pack)
 pub struct Limits {
     /// Bytes the values may take before a chunk is refused.
-    pub max_bytes: u64 = 2147483648
+    pub max_bytes: u64 = MAX_STATE_BYTES
     /// Loop rounds, jumps and calls between two `Ask.Tick`s; 0 for none.
     pub tick_every: u64 = 10000
 }
@@ -143,6 +146,7 @@ priv fn set_args(mut st: [Value], f: Value, args: [Value]) {
 /// Runs a chunk of a painting, as the easel's prelude does: also fails if a metatable holds `__gc`
 /// or `__mode` afterwards.
 pub fn Lua.run_chunk(mut l: Lua, f: Value, host: (mut Lua, Ask) -> Result<(), LuaError>) fails { LuaError } {
+    for w in l.walks { l.used -= w.bytes() }
     l.walks.clear()
     let was = l.in_chunk
     l.in_chunk = true
@@ -204,6 +208,20 @@ pub fn Lua.set_str(mut l: Lua, t: Value, k: str, v: Value) {
 pub fn Lua.set_int(mut l: Lua, t: Value, i: i64, v: Value) { if t is .Table(h) { l.used += l.tabs[h].set(mut l.ss, .Int(i), v) } }
 /// `#t` without metamethods.
 pub fn Lua.len(mut l: Lua, t: Value) -> u64 { if t is .Table(h) { l.tabs[h].length() } else { 0 } }
+/// Visit only named globals. The array part may have millions of numeric
+/// keys, none of which the studio records as names.
+pub fn Lua.named_globals(l: Lua, visit: (Value, Value) -> ()) {
+    for nd in l.tabs[l.globals].nodes {
+        if nd.key is .Str(_) && !(nd.val is .Nil) { visit(nd.key, nd.val) }
+    }
+}
+/// Count entries without building and sorting a vector of every key.
+pub fn Lua.entry_count(l: Lua, t: u32) -> u64 {
+    let n: u64 = 0
+    for v in l.tabs[t].arr { if !(v is .Nil) { n += 1 } }
+    for nd in l.tabs[t].nodes { if !(nd.val is .Nil) { n += 1 } }
+    n
+}
 /// The keys in the order `pairs` walks them.
 pub fn Lua.keys(l: Lua, t: Value) -> Vec<Value> { if t is .Table(h) { l.keys_of(h) } else { [] } }
 pub fn Lua.metatable(l: Lua, v: Value) -> Value {
@@ -248,18 +266,47 @@ pub fn Lua.unpin(mut l: Lua, v: Value) { if l.pins.find_index({ p => value_same(
 /// The `User` values the last `gc` reached.
 pub fn Lua.live_users(l: Lua) -> [Value] from { l } { l.live }
 pub fn Lua.used(l: Lua) -> u64 { (l.used + l.ss.made).to_u64() }
+/// A snapshot also duplicates vacant arena slots and uncollected string bytes.
+pub fn Lua.copy_bytes(l: Lua) -> u64 {
+    let n = l.used() + l.ss.dead + l.buf.len() + l.fbuf.len()
+    n += l.free_tabs.len() * (std.mem.size_of<Table>() + 4)
+    n += l.free_fns.len() * (std.mem.size_of<Closure>() + 4)
+    n += l.ss.free.len() * (std.mem.size_of<StrObj>() + 4)
+    n += l.free_ups.len() * (std.mem.size_of<UpVal>() + 4)
+    n += l.free_iters.len() * (std.mem.size_of<Iter>() + 4)
+    n += l.free_errs.len() * (std.mem.size_of<ErrObj>() + 4)
+    n += (l.live.len() + l.pins.len() + l.temps.len()) * std.mem.size_of<Value>()
+    n += l.frames.len() * std.mem.size_of<Frame>()
+    n + (l.open.len() + l.tbc.len() + l.metas.len() + l.ss.tab.len()) * 4
+}
+/// A plain clone has no room to intern even the next chunk name. After
+/// rollback that one name could double a large string arena. Copy it once,
+/// with a little room for the first correction.
+pub fn Lua.snapshot(mut l: Lua) -> Lua {
+    let data = std.mem.take(mut l.ss.data)
+    let back = l.clone()
+    back.ss.data = Vec.with_capacity(data.len() + 65536)
+    back.ss.data.push_bytes(data)
+    l.ss.data = move data
+    back
+}
 /// Whether the last failure was the memory limit; cleared by `clear_capped`.
 pub fn Lua.capped(l: Lua) -> bool { l.capped }
 pub fn Lua.clear_capped(mut l: Lua) { l.capped = false }
 
 pub fn Lua.to_bytes(l: Lua) -> Vec<u8> {
     let out = std.buf.new<u8>()
+    // A checkpoint is made beside the live heap. Avoid holding both the
+    // old and the next doubled buffer as the string arena is packed.
+    out.reserve(l.copy_bytes())
     l.pack(mut out)
-    out.view_of().to_vec()
+    Vec { items: move out }
 }
 pub fn Lua.from_bytes(data: [u8]) -> Option<Lua> {
     try {
-        let r = bind.reader(data)?
+        // This is an entire Lua state. The default 16 MiB message limit
+        // rejects valid checkpoints with even one large retained string.
+        let r = bind.reader_with_limit(data, MAX_STATE_BYTES)?
         let l: Lua = bind.Pack.unpack(data, mut r)?
         bind.finished(data, r)?
         .Some(move l)
@@ -294,7 +341,7 @@ priv fn Lua.host_failed(mut l: Lua, at: u64, keep: Frame, frames: u64, depth: u3
     l.overflowing = false
     if !value_same(left.value, e.value) {
         let v = left.value
-        out.message = try { l.to_text(v, host)? } catch { LuaError { message, .. } => "(an error whose text failed: $message)" }
+        out.message = try { let id = l.show(v, host)?; l.diagnostic(id) } catch { LuaError { message, .. } => "(an error whose text failed: $message)" }
     }
     l.last = out.value
     out

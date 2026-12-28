@@ -21,18 +21,33 @@ pub const BASE_NAMES: [Native; 15] = [
 /// Ten years, in minutes.
 const MAX_WAIT_MIN: f64 = 5259600.0
 
+/// Keep space for the actual error, including when a single value is enormous.
+const MAX_OUTPUT: u64 = 1024 * 1024
+const OUTPUT_ERROR: str = "this chunk produced more than 1 MiB of output; print fewer or shorter values. Nothing it did was kept."
+fn Studio.emit(mut s: Studio, text: str) {
+    if s.refusal != "" { return }
+    if text.len() > MAX_OUTPUT - s.out.len() { s.refusal = OUTPUT_ERROR; return }
+    s.out.push(text)
+}
+fn Studio.print_value(mut s: Studio, mut l: lua.Lua, v: lua.Value) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    let f = l.get_global("tostring")
+    let shown = if f is .Native(_) { lua.Value.Str(l.show(v) { k, ask => s.reply(mut k, ask) }?) } else { s.call(mut l, f, [v])? }
+    // Check the byte slice before converting it to text, then check the UTF-8 length too.
+    if l.bytes_of(shown).len() > MAX_OUTPUT - s.out.len() { s.refusal = OUTPUT_ERROR }
+    else if shown is .Str(_) { s.emit(l.text_of(shown)) }
+    else { s.emit(text_from(l, shown)?) }
+    if s.refusal != "" { fail stopped(s.refusal) }
+}
+
 fn Studio.base(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     match id {
         0 => {
             for i in 0..l.nargs() {
-                if i > 0 { s.out.push("\t") }
+                if i > 0 { s.emit("\t") }
                 let v = l.arg(i)
-                // As the script's own `tostring` shows it.
-                let f = l.get_global("tostring")
-                let text = if f is .Native(_) { s.text(mut l, v)? } else { text_from(l, s.call(mut l, f, [v])?)? }
-                s.out.push(text)
+                s.print_value(mut l, v)?
             }
-            s.out.push("\n")
+            s.emit("\n")
         }
         1 => { let v = s.random(l)?; l.ret(v) }
         2 => s.p.rng = paint.Rng.new(arg_u64(l, 0)?).state
@@ -57,15 +72,24 @@ fn Studio.base(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, 
         }
         6 | 7 | 8 => { let _ = s.work_out(mut l, .Call(id))? }
         9 => {
-            let v = paint.uneven(arg_whole(l, 0, "usize")?, arg_f32(l, 1)?, arg_f32(l, 2)?, opt_f32(l, 3)? ?? 0.6, opt_f32(l, 4)? ?? 0.3, (if l.arg(5) is .Nil { 1 } else { arg_whole(l, 5, "u32")? }).to_u32())
+            let n = arg_whole(l, 0, "usize")?
+            let table = n.saturating_mul(std.mem.size_of<lua.Value>())
+            l.can_use(table)?
+            s.require_room(table + n * 8, "uneven samples")?
+            let v = paint.uneven(n, arg_f32(l, 1)?, arg_f32(l, 2)?, opt_f32(l, 3)? ?? 0.6, opt_f32(l, 4)? ?? 0.3, (if l.arg(5) is .Nil { 1 } else { arg_whole(l, 5, "u32")? }).to_u32())
             ret_f32s(mut l, v)
         }
         10 => {
             let m = arg_f64(l, 0)?
             if !(m >= 0.0 && m <= MAX_WAIT_MIN) { fail bad("wait(${rust_f64(m)}): want minutes from 0 to 5259600 (10 years); days are fine: wait(3 * 24 * 60)") }
             s.verb_begin(.Wait)?
+            if m.to_f32() > 0.0 { s.require_flow()? }
             s.edit()?
-            s.canvas.wait_with_deadline(m.to_f32(), paint.Deadline { ns: s.deadline, min: s.limit_min })?
+            s.canvas.wait_with_deadline(m.to_f32(), s.paint_deadline())?
+            if m > 0.0 {
+                let room = s.room()
+                s.canvas.wet.release_dried(room)
+            }
             s.verb_end(.Wait)?
             let v = l.str(time_of_day(s.p.clock))
             l.ret(v)
@@ -150,7 +174,7 @@ fn Studio.palette_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks
                 let v = l.get_int(gone, i)
                 i += 1
                 if v is .Str(_) {
-                    let name = l.text_of(v)
+                    let name = paint_name(l, v)?
                     let on: Vec<str> = []
                     let found = false
                     for h in s.p.board.heaps {

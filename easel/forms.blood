@@ -59,6 +59,8 @@ fn Things.built_z(t: Things, id: u32, part: u32, z: f32) -> f32 fails { lua.LuaE
 pub fn Things.reach(t: Things, mut ids: Set<u32>, since: u32) {
     for q in t.fields.at { if q.id < since || ids.contains(q.id) { let _ = ids.insert(q.v.form) } }
     for q in t.forms.at { if q.id < since || ids.contains(q.id) { if q.v is .OfView(v) { let _ = ids.insert(v) } } }
+    for q in t.views.at { if q.id < since || ids.contains(q.id) { for y in q.v.world.layers { let _ = ids.insert(y.mask) } } }
+    for q in t.worlds.at { if q.id < since || ids.contains(q.id) { for y in q.v.layers { let _ = ids.insert(y.mask) } } }
 }
 pub fn Things.show_solid(t: Things, id: u32) -> str fails { lua.LuaError } {
     let i = t.solids.find(id)?
@@ -81,6 +83,38 @@ fn Things.solid_at(t: Things, v: lua.Value) -> u64 fails { lua.LuaError } {
     let .User { kind, id } = v else { fail bad("want a solid (body.ellipsoid, body.block, terrain{}), got ${v.kind_name()}") }
     if kind != SOLID { fail plain("userdata is not expected type") }
     t.solids.find(id)?
+}
+/// Body operators copy whole subtrees. Combining the same body twice
+/// doubles the storage, even if Lua keeps just one handle to it. Bound
+/// the depth too, since evaluating and saving the result use recursion.
+fn body_bytes(b: paint.Sdf, depth: u64) -> u64 fails { lua.LuaError } {
+    if depth >= 256 { fail stopped("this body is nested too deeply. Combine smaller groups of shapes. Nothing this chunk did was kept.") }
+    let bytes = std.mem.size_of<paint.Sdf>()
+    let parts = match b {
+        .Union { of, .. } => of.view_of()
+        .Inter { of, .. } => of.view_of()
+        .Subtract { of, .. } => of.view_of()
+        .Turn { body, .. } => body.view_of()
+        .Rough { body, .. } => body.view_of()
+        .Facet { body, .. } => body.view_of()
+        _ => return bytes
+    }
+    for p in parts { bytes += body_bytes(p, depth + 1)? }
+    bytes
+}
+fn Things.solid_bytes(t: Things, v: lua.Value) -> u64 fails { lua.LuaError } {
+    if v is .User { kind, id } && kind == SOLID {
+        if t.solids.at[t.solids.find(id)?].v is .Body(b) { return body_bytes(b, 1)? }
+    }
+    0
+}
+fn Studio.body_room(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.sys.Fs } fails { lua.LuaError } {
+    let bytes = std.mem.size_of<paint.Sdf>()
+    if n >= 20 { bytes += s.held.solid_bytes(l.arg(0))? }
+    if n == 21 { bytes += 2 * std.mem.size_of<paint.Sdf>() }
+    if n == 24 || n == 25 { bytes += s.held.solid_bytes(l.arg(1))? }
+    if bytes > 2048 * MIB { fail s.refuse("this body alone would take over 2 GiB of memory. Use fewer shapes. Nothing this chunk did was kept.") }
+    s.allocate(mut l, bytes, "a copy of the body")?
 }
 /// A copy of the body at `i`; `msg` refuses terrain.
 fn Things.body_at(t: Things, i: u64, msg: str) -> paint.Sdf fails { lua.LuaError } { if t.solids.at[i].v is .Body(b) { b.clone() } else { fail bad(msg) } }
@@ -155,6 +189,7 @@ fn SampleTable.fill(q: SampleTable, mut l: lua.Lua, s: paint.Sample, z: f32) fai
 
 fn Studio.forms(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     if n >= 60 {
+        s.mask_room(mut l, 2)?
         let m = s.form_mask(mut l, n)?
         let v = s.give_mask(mut l, move m)
         l.ret(v)
@@ -167,6 +202,7 @@ fn Studio.forms(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
         ret_f32(mut l, paint.aerial(d, arg_f32(l, 1)?))
     } else if n == 4 { s.form_command(mut l)? }
     else {
+        if n != 3 { s.body_room(mut l, n)? }
         let made: paint.Solid = if n == 3 { .Relief(s.terrain(mut l)?) } else if n >= 20 { .Body(s.changed_body(l, n)?) } else { .Body(new_body(l, n)?) }
         let v = s.held.solids.give(mut l, SOLID, move made)
         l.ret(v)
@@ -219,9 +255,10 @@ fn Studio.changed_body(s: Studio, l: lua.Lua, n: u32) -> paint.Sdf fails { lua.L
     }
 }
 /// `body + body` and `body - body`.
-fn Studio.solid_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) fails { lua.LuaError } {
+fn Studio.solid_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.sys.Fs } fails { lua.LuaError } {
     if !(op is .Add | .Sub) { l.decline(); return }
     left_is(l, SOLID, if op is .Add { "__add" } else { "__sub" })?
+    s.body_room(mut l, 24)?
     let b = s.held.body_at(s.held.solid_at(l.arg(0))?, ONLY_BODIES)?
     let o = s.held.other_body(l.arg(1))?
     let v = s.held.solids.give(mut l, SOLID, .Body(if op is .Add { (move b).union(move o, 0.0) } else { (move b).subtract(move o, 0.0) }))
@@ -242,46 +279,60 @@ fn Studio.terrain(mut s: Studio, mut l: lua.Lua) -> paint.Relief needs { std.tas
     let nx = ((area[2] - area[0]) / step).ceil().to_u64().saturating_add(1)
     let ny = ((area[3] - area[1]) / step).ceil().to_u64().saturating_add(1)
     if nx.saturating_mul(ny) > 4001 * 4001 { fail bad("terrain: at most 4001 x 4001 samples (a larger step or a smaller area)") }
+    s.allocate(mut l, nx * ny * 4, "terrain heights")?
     let z: Vec<f32> = Vec.with_capacity(nx * ny)
     for j in 0..ny {
         for i in 0..nx {
-            let v = s.call(mut l, h, [.Num((area[0] + i.to_f32() * step).to_f64()), .Num((area[1] + j.to_f32() * step).to_f64())])?
+            let v = s.sample_at(mut l, h, [.Num((area[0] + i.to_f32() * step).to_f64()), .Num((area[1] + j.to_f32() * step).to_f64())])?
             z.push(if v is .Nil { std.f32.NAN } else { as_f32(l, v)? })
         }
     }
     paint.Relief { area, step, nx: paint.umax(nx, 2), ny: paint.umax(ny, 2), z, facet: (opt_whole(l, o, "facet", "u16")? ?? 0).to_u32() }
 }
-fn Studio.form_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.form_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let o = arg_table(l, 0)?
     let f = s.frame()?
     for k in l.keys(o) {
         if k is .Int(_) { continue }
-        if !(k is .Str(_)) || l.text_of(k) != "light" { fail bad("form{}: a list of {solid, dist=} entries and light={...}") }
+        if !(k is .Str(_)) || !std.slice.eq(l.bytes_of(k), b"light") { fail bad("form{}: a list of {solid, dist=} entries and light={...}") }
     }
-    s.make_room(mut l, f.w * f.h * 28)
-    let form = paint.Form.new(f)
-    let i: i64 = 1
-    while !(l.get_int(o, i) is .Nil) {
-        let e = l.get_int(o, i)
-        i += 1
-        let solid = e
-        let dist: lua.Value = .Nil
-        if e is .Table(_) {
-            check_keys(l, e, ["dist"], "form entry")?
-            solid = item(l, e, 1)
-            dist = field(l, e, "dist")
-        } else if !(e is .User { .. }) { fail bad("form entry: want a solid or {solid, dist=}, got ${e.kind_name()}") }
-        let at = s.held.solid_at(solid)?
-        let (from, per_z) = match dist {
-            .Nil => (0.0f32, 0.0f32)
-            .Table(_) => (item_f32(l, dist, 1)?, opt_item_f32(l, dist, 2)? ?? 0.0)
-            _ => (only_f32(dist)?, 0.0f32)
-        }
+    // Find the bounds before allocating. A collection can move the solids, so
+    // resolve their handles again when filling the form.
+    let box: Option<paint.Rect> = .None
+    let end: i64 = 1
+    while !(l.get_int(o, end) is .Nil) {
+        let (at, _, _) = s.held.form_entry(l, l.get_int(o, end))?
+        let r = paint.form_box(f, s.held.solids.at[at].v.bounds())
+        if !r.is_empty() { box = paint.bounds_union(box, .Some(r)) }
+        end += 1
+    }
+    let area = paint.Frame.new(f.w, f.h, f.scale).window(box ?? paint.Rect.of(0, 0, 1, 1))
+    // Pixels, cast shadows and the temporary depth plane used for lighting.
+    s.allocate(mut l, area.w * area.h * (std.mem.size_of<paint.FormPx>() + 8) + std.mem.size_of<paint.Form>(), "a form")?
+    let form = paint.Form.in_window(f, area)
+    for i in 1..end {
+        let (at, from, per_z) = s.held.form_entry(l, l.get_int(o, i))?
         let _ = form.add(s.held.solids.at[at].v, from, per_z)
     }
     if opt_part(l, o, "light")? is .Some(t) { form.light(light_in(l, t)?) }
     let v = s.held.forms.give(mut l, FORM, .Own(move form))
     l.ret(v)
+}
+fn Things.form_entry(t: Things, l: lua.Lua, e: lua.Value) -> (u64, f32, f32) fails { lua.LuaError } {
+    let solid = e
+    let dist: lua.Value = .Nil
+    if e is .Table(_) {
+        check_keys(l, e, ["dist"], "form entry")?
+        solid = item(l, e, 1)
+        dist = field(l, e, "dist")
+    } else if !(e is .User { .. }) { fail bad("form entry: want a solid or {solid, dist=}, got ${e.kind_name()}") }
+    let at = t.solid_at(solid)?
+    let (from, per_z) = match dist {
+        .Nil => (0.0f32, 0.0f32)
+        .Table(_) => (item_f32(l, dist, 1)?, opt_item_f32(l, dist, 2)? ?? 0.0)
+        _ => (only_f32(dist)?, 0.0f32)
+    }
+    (at, from, per_z)
 }
 /// A number that isn't text.
 pub fn only_f32(v: lua.Value) -> f32 fails { lua.LuaError } { match v { .Num(n) => n.to_f32(), .Int(n) => n.to_f32(), _ => fail bad("want a number, got ${v.kind_name()}") } }

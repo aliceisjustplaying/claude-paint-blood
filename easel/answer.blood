@@ -26,6 +26,14 @@ pub const DRY: u32 = 3072
 pub fn Studio.call(mut s: Studio, mut l: lua.Lua, f: lua.Value, args: [lua.Value]) -> lua.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     l.call(f, args) { k, ask => s.reply(mut k, ask) }?
 }
+/// A finite sampling loop belongs to the easel. Time and memory limits
+/// still apply, and a sample cannot allocate a full-canvas mask.
+fn Studio.sample_at(mut s: Studio, mut l: lua.Lua, f: lua.Value, args: [lua.Value]) -> lua.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    s.in_callback += 1
+    let r: Result<lua.Value, lua.LuaError> = try s.call(mut l, f, args)
+    s.in_callback -= 1
+    r?
+}
 /// Runs a whole chunk of the painting.
 pub fn Studio.run_chunk(mut s: Studio, mut l: lua.Lua, f: lua.Value) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     l.run_chunk(f) { k, ask => s.reply(mut k, ask) }?
@@ -38,6 +46,7 @@ fn Studio.reply(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) -> Result<(), lua.L
 }
 
 pub fn Studio.answer(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if s.refusal != "" { fail stopped(s.refusal) }
     match ask {
         .Call(id) => s.native(mut l, id)?
         .Index => s.index(mut l)?
@@ -48,14 +57,21 @@ pub fn Studio.answer(mut s: Studio, mut l: lua.Lua, ask: lua.Ask) needs { std.ta
         .Name => if l.arg(0) is .User { kind, .. } { let v = l.str(KINDS[kind.to_u64()]); l.ret(v) } else { l.decline() }
         .Tick(line) => {
             s.check_tick()?
+            s.require_room(1, "the running script")?
+            s.bound_lua(mut l, 0)
             if s.live { s.report_line(line) }
         }
     }
+    if s.refusal != "" { fail stopped(s.refusal) }
 }
 
 fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     s.native_calls += 1
-    if (s.native_calls & 255) == 0 { s.check_deadline()? }
+    if (s.native_calls & 255) == 0 {
+        s.check_deadline()?
+        s.require_room(1, "the running script")?
+        s.bound_lua(mut l, 0)
+    }
     try {
         match id >> 8 {
             0 => s.base(mut l, id)?
@@ -81,8 +97,9 @@ fn Studio.native(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks
             }
             fail lua.LuaError { value, message, traceback, kind }
         }
-        paint.PaintError { msg } => {
+        paint.PaintError { msg, limited } => {
             s.dry = false
+            if limited { fail s.refuse(msg) }
             s.check_deadline()?
             fail bad(msg)
         }
@@ -97,7 +114,7 @@ fn Studio.work_out(s: Studio, mut l: lua.Lua, ask: lua.Ask) -> bool fails { lua.
         .Index => {
             let .User { kind, .. } = l.arg(0) else { return false }
             if kind != MASK && kind != NOISE && kind != WORLEY { return false }
-            let .Some(m) = method_of(kind, l.text_of(l.arg(1))) else { return false }
+            let .Some(m) = method_of(kind, paint_name(l, l.arg(1))?) else { return false }
             l.ret(.Native(m))
         }
         // smoothstep, lerp and clamp
@@ -131,31 +148,42 @@ fn Studio.work_out(s: Studio, mut l: lua.Lua, ask: lua.Ask) -> bool fails { lua.
     }
     true
 }
+/// The joined result and the individual bands coexist. Each band also needs
+/// its own interpreter and a little space to run. One band means run in place.
+fn callback_bands(room: u64, copy: u64, n: u64, threads: u64) -> (u64, u64) {
+    let free = room.saturating_sub(n.saturating_mul(2 * std.mem.size_of<f32>()))
+    let width = paint.umin(threads, free / (copy + MIB))
+    if width < 2 { return (1, 0) }
+    (width, (free / width - copy) / 4)
+}
 /// Calls `f` `n` times, with the first `count` of what `args` gives, on every thread at once. None if a call may change
 /// anything, fails or gives no number: nothing has happened then, and they are to be made in order.
-fn Studio.call_apart(s: Studio, l: lua.Lua, f: lua.Value, n: u64, count: u64, args: u64 -> [lua.Value; 2] from {}) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
-    let width = std.tasks.Tasks.width()
-    if width < 2 || n < 4096 { return .None }
+fn Studio.call_apart(s: Studio, l: lua.Lua, f: lua.Value, n: u64, count: u64, args: u64 -> [lua.Value; 2] from {}) -> Option<Vec<f32>> needs { std.tasks.Tasks, std.sys.Fs } {
+    let threads = std.tasks.Tasks.width()
+    if threads < 2 || n < 4096 { return .None }
+    let (width, growth) = callback_bands(s.room(), l.copy_bytes(), n, threads)
+    if width < 2 { return .None }
     let out: Vec<f32> = Vec.with_capacity(n)
     let failed = std.sync.Atomic.new<bool>(false)
     scope {
         let bands = Vec.new_linear()
-        for k in 0..width { bands.push_linear(fork { call_band(s, l, f, n * k / width, n * (k + 1) / width, count, args, failed) }) }
+        for k in 0..width { bands.push_linear(fork { call_band(s, l, f, n * k / width, n * (k + 1) / width, count, args, failed, growth) }) }
         bands.drain_with({ move t => out.append_copy(std.tasks.Task.join_ok(move t)) })
     }
     if out.len() == n { .Some(move out) } else { .None }
 }
 /// One thread's share of the calls; none if one failed here or, by `failed`, on another thread. A call may loop until an
 /// earlier one has set something, so the others must stop too.
-fn call_band(s: Studio, l: lua.Lua, f: lua.Value, from: u64, to: u64, count: u64, args: u64 -> [lua.Value; 2] from {}, failed: std.sync.Atomic<bool>) -> Vec<f32> {
+fn call_band(s: Studio, l: lua.Lua, f: lua.Value, from: u64, to: u64, count: u64, args: u64 -> [lua.Value; 2] from {}, failed: std.sync.Atomic<bool>, growth: u64) -> Vec<f32> {
     let k = l.apart()
+    k.limits.max_bytes = paint.umin(k.limits.max_bytes, k.used() + growth)
     let out: Vec<f32> = Vec.with_capacity(to - from)
     for i in from..to {
         let a = args(i)
         let v: Result<lua.Value, lua.LuaError> = try k.call(f, a[0..count]) { q, ask => try { if (ask is .Tick(_) && failed.load(.Relaxed)) || !s.work_out(mut q, ask)? { fail bad("not in a call apart") } } }
         match v { .Ok(.Num(x)) => out.push(x.to_f32()), .Ok(.Int(x)) => out.push(x.to_f64().to_f32()), _ => { failed.store(true, .Relaxed); return [] } }
     }
-    if k.serial == l.serial { out } else { [] }
+    if k.serial == l.serial && !k.capped() { out } else { [] }
 }
 
 /// The command a kind of thing runs for a method's name.
@@ -212,7 +240,7 @@ fn find_name(names: [Native], name: str) -> Option<u32> {
 
 fn Studio.index(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks } fails { lua.LuaError } {
     let .User { kind, id } = l.arg(0) else { l.decline(); return }
-    let key = l.text_of(l.arg(1))
+    let key = paint_name(l, l.arg(1))?
     if kind == BRUSH && key == "dust" && !s.paper { l.ret(.Nil); return }
     if method_of(kind, key) is .Some(m) { l.ret(.Native(m)); return }
     // Fields.
@@ -270,7 +298,7 @@ pub fn Studio.describe_user(s: Studio, kind: u32, id: u32) -> str fails { lua.Lu
         _ => ""
     }
 }
-fn Studio.operate(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.tasks.Tasks } fails { lua.LuaError } {
+fn Studio.operate(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.tasks.Tasks, std.sys.Fs } fails { lua.LuaError } {
     let mine: u32 = if l.arg(0) is .User { kind, .. } { kind } else if l.arg(1) is .User { kind, .. } { kind } else { 0 }
     match mine {
         MASK => s.mask_op(mut l, op)?
@@ -456,25 +484,67 @@ pub fn opt_text(l: lua.Lua, t: lua.Value, k: str) -> Option<str> fails { lua.Lua
 }
 pub fn text_from(l: lua.Lua, v: lua.Value) -> str fails { lua.LuaError } {
     match v {
-        .Str(_) => l.text_of(v)
+        .Str(_) => paint_name(l, v)?
         .Int(n) => "$n"
         .Num(_) => { let b: Vec<u8> = []; let _ = l.append_text(mut b, v); std.text.from_utf8(b) ?? "" }
         _ => fail unfit(l, v, "String")
     }
 }
-/// Refuses an option nobody reads.
+/// Labels and option names may be copied, quoted and echoed in every
+/// subsequent palette summary. Reject oversized ones before converting them.
+fn short_name(bytes: [u8]) -> str fails { lua.LuaError } {
+    if bytes.len() > 4096 { fail stopped("a painting name or option exceeds 4096 bytes. Use a shorter name. Nothing this chunk did was kept.") }
+    std.text.from_utf8_lossy(bytes)
+}
+fn paint_name(l: lua.Lua, v: lua.Value) -> str fails { lua.LuaError } { short_name(l.bytes_of(v))? }
+/// Refuse the first unknown option in the same order as pairs, without
+/// sorting or even visiting the array part of a large list.
 pub fn check_keys(l: lua.Lua, t: lua.Value, allowed: [str], what: str) fails { lua.LuaError } {
-    for k in l.keys(t) {
-        if !(k is .Str(_)) { continue }
-        let name = l.text_of(k)
+    let .Table(h) = t else { return }
+    let unknown: Option<u32> = .None
+    for nd in l.tabs[h].nodes {
+        if nd.val is .Nil { continue }
+        let .Str(key) = nd.key else { continue }
+        let name = paint_name(l, nd.key)?
         let known = false
-        for a in allowed { if a == name { known = true; break } }
-        if !known {
-            let all: Vec<str> = []
-            for a in allowed { all.push(a.clone()) }
-            fail bad("$what: unknown option ${quoted(name)} (options: ${std.text.join(all, ", ")})")
-        }
+        for a in allowed { if name == a { known = true; break } }
+        if known { continue }
+        if unknown is .Some(k) && l.ss.compare(key, k) >= 0 { continue }
+        unknown = .Some(key)
     }
+    if unknown is .Some(k) {
+        let name = l.text_of(.Str(k))
+        fail bad("$what: unknown option ${quoted(name)} (options: ${std.text.join(allowed.to_vec(), ", ")})")
+    }
+}
+
+/// A tiny Lua graph can expand into a huge native list or scratch script.
+/// Count repeated subtrees once per occurrence, with room for numbers,
+/// separators and escapes. Only an ancestor is a cycle.
+fn check_expansion(l: lua.Lua, v: lua.Value, what: str) fails { lua.LuaError } {
+    let path: Vec<u32> = []
+    let left = MIB
+    check_branch(l, v, what, mut path, mut left)?
+}
+fn check_branch(l: lua.Lua, v: lua.Value, what: str, mut path: Vec<u32>, mut left: u64) fails { lua.LuaError } {
+    let cost = match v {
+        .Str(_) => 4 * l.bytes_of(v).len()
+        .Table(t) => 32 * (1 + l.tabs[t].arr.len() + 2 * l.tabs[t].nodes.len())
+        _ => 0
+    }
+    if cost > left { fail stopped("$what: expanding this table needs too much memory. Use a smaller table. Nothing this chunk did was kept.") }
+    left -= cost
+    let .Table(t) = v else { return }
+    if path.contains(t) { fail bad("$what: this table contains a cycle. Remove the reference back to an enclosing table.") }
+    if path.len() >= 32 { fail bad("$what: tables are nested too deeply") }
+    path.push(t)
+    for x in l.tabs[t].arr { check_branch(l, x, what, mut path, mut left)? }
+    for nd in l.tabs[t].nodes {
+        if nd.val is .Nil { continue }
+        check_branch(l, nd.key, what, mut path, mut left)?
+        check_branch(l, nd.val, what, mut path, mut left)?
+    }
+    let _ = path.try_pop()
 }
 /// `{{x, y}, ...}` or `{x1, y1, x2, y2, ...}`.
 pub fn points(l: lua.Lua, v: lua.Value) -> Vec<paint.Pt> fails { lua.LuaError } {

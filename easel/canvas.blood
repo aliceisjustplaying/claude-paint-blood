@@ -11,6 +11,13 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
     let mm = check_range(mm0, 50.0, 5000.0, "canvas: size is the canvas width in mm, 50 to 5000")?
     let .Some(aspect0) = num(l, o, "aspect")? else { fail bad("canvas: aspect= (width / height)\n$CANVAS_HELP") }
     let aspect = check_range(aspect0, 0.2, 5.0, "canvas: aspect is width / height, between 0.2 and 5")?
+    check_expansion(l, o, "canvas")?
+    let (frame, _) = paint.canvas_layout_fit(s.width, aspect, s.long_edge, .None)
+    // The base channels take 100 bytes per pixel. Ground preparation also needs scratch.
+    let startup = if s.worker_bytes > 0 && std.os.linux() {
+        starting_threads(read_file_text("/proc/self/status") ?? "", std.tasks.Tasks.width())
+    } else { 0 }
+    s.require_room(frame.w * frame.h * 160 + startup, "the canvas and ground")?
     let seed = opt_whole(l, o, "seed", "u64")? ?? 1
     let sty = s.style.clone()
     sty.name = "oil"
@@ -47,6 +54,7 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
             s.prepare_ground(sty, aspect, seed)?
         }
     }
+    let source = "canvas${lua_text(l, o)?}"
     let h = c.f.height()
     s.p.seed = seed
     s.p.clock0 = c.clock()
@@ -59,7 +67,7 @@ fn Studio.canvas_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks,
     s.has_canvas = true
     s.optics = []
     s.frames_begin()
-    s.p.canvas_src = .Some("canvas${lua_text(l, o)?}")
+    s.p.canvas_src = .Some(source)
     s.p.setup = .Some("size=${plain_num(mm)}, aspect=${rust_f32(aspect)}, $support, seed=$seed")
     let tall: lua.Value = if h == h.floor() { .Int(h.to_i64()) } else { .Num(h.to_f64()) }
     l.set_global("W", .Int(1000))

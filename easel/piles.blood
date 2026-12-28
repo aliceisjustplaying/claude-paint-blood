@@ -31,6 +31,7 @@ fn Studio.piles(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
         1 => {
             let t = arg_table(l, 0)?
             check_keys(l, t, ["name"], "mix")?
+            check_expansion(l, t, "mix")?
             s.need_canvas()?
             let parts: Vec<paint.Share> = []
             let (w_sum, medium, solvent, thinner, oil): (f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0)
@@ -94,6 +95,7 @@ fn Studio.pile_field(mut s: Studio, mut l: lua.Lua, id: u32, key: str) -> lua.Va
 }
 /// Tube parts as `{{"name", parts}, ...}`: by index, merged, and as given.
 fn Studio.tube_parts(s: Studio, l: lua.Lua, t: lua.Value, what: str, list: bool) -> (Vec<paint.Share>, Vec<(str, f32)>) fails { lua.LuaError } {
+    check_expansion(l, t, what)?
     let parts: Vec<paint.Share> = []
     let given: Vec<(str, f32)> = []
     let i: i64 = 1

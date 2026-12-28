@@ -27,7 +27,8 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
     if n == 0 {
         let w = opt_f32(l, 1)?
         let a = l.arg(0)
-        let t = if a is .Str(_) && w is .Some(v) { tool_named(l.text_of(a), v)? } else { s.tool_of(l, a)? }
+        let t = if a is .Str(_) && w is .Some(v) { tool_named(paint_name(l, a)?, v)? } else { s.read_tool(l, a)? }
+        s.brush_room(mut l, t)?
         let seed = s.auto_seed()
         let v = s.p.tools.brushes.give(mut l, BRUSH, paint.Held.new(t, seed))
         l.ret(v)
@@ -74,7 +75,8 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
                 if num(l, o, "angle")? is .Some(v) { t.angle = v }
                 clip = s.clip_mask(field(l, o, "clip"))?
             }
-            s.verb_begin(.Marks)?
+            let tool = s.p.tools.brushes.at[i].v.tool
+            s.start_verb(.Marks, s.canvas.contact_bytes()) { f => f.touch_bounds(tool, t) }?
             s.edit()?
             s.canvas.press(mut s.p.tools.brushes.at[i].v, t, clip_through(clip))?
             s.verb_end(.Marks)?
@@ -93,7 +95,7 @@ fn Studio.tools(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
             let force = num_in(l, o, "force", 0.6, 0.0, 1.0, "spatter: force is how hard the flick is, 0 to 1")?
             let clip = s.clip_mask(field(l, o, "clip"))?
             let sp = paint.Spatter { at: paint.pt(at.0, at.1), toward: paint.pt(to.0, to.1), spread, force, seed: s.next_u64() }
-            s.verb_begin(.Marks)?
+            s.begin_contact(.Marks)?
             s.edit()?
             let landed = s.canvas.spatter(mut s.p.tools.brushes.at[i].v, sp, clip_through(clip))?
             s.verb_end(.Marks)?
@@ -136,8 +138,8 @@ pub fn Studio.clip_mask(s: Studio, v: lua.Value) -> Option<paint.Mask> fails { l
 }
 pub fn clip_through(m: Option<paint.Mask>) -> paint.Clip { if m is .Some(q) { .Mask(q.data) } else { .Open } }
 fn Studio.drag_brush(mut s: Studio, i: u64, g: paint.Gesture, clip: Option<paint.Mask>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
-    s.verb_begin(.Marks)?
-    s.edit()?
+    let tool = s.p.tools.brushes.at[i].v.tool
+    s.begin_stroke(tool, g)?
     s.canvas.drag(mut s.p.tools.brushes.at[i].v, g, clip_through(clip))?
     s.verb_end(.Marks)?
 }
@@ -353,7 +355,7 @@ fn Studio.brush_dust(mut s: Studio, mut l: lua.Lua, i: u64) needs { std.tasks.Ta
     s.dry = true
     s.verb_begin(.Pass)?
     s.edit()?
-    paint.knife_check_path(pts, s.canvas.f.scale) catch { paint.PaintError { msg } => fail bad("b:dust: $msg") }
+    paint.knife_check_path(pts, s.canvas.f.scale) catch { paint.PaintError { msg, .. } => fail bad("b:dust: $msg") }
     let w_mm = tool.width * s.canvas.mm_per_unit
     let (v, secs) = s.canvas.dust_pastel(tool.mark_width(press), tip, pts, mut s.p.tools.brushes.at[i].v.pastel_mg, paint.BRUSH_HOLDS_MG_MM3 * w_mm * 2.0 * 0.3 * w_mm)
     s.canvas.tally.secs += secs.to_f64()
@@ -374,28 +376,40 @@ fn Studio.show_brush(s: Studio, id: u32) -> str fails { lua.LuaError } {
     let h = s.p.tools.brushes.at[s.p.tools.brushes.find(id)?].v
     "brush(${kind_text(h.tool.kind)} ${rust_f32(h.tool.width)}, ${fixed((100.0 * h.fullness()).to_f64(), 0)}% full)"
 }
-fn words_of(s: str) -> Vec<str> {
+fn tool_words(s: [u8]) -> Vec<str> fails { lua.LuaError } {
     let out: Vec<str> = []
     let from: u64 = 0
     for i in 0..=s.len() {
-        if i < s.len() && s.byte(i) != ' ' && (s.byte(i) < 9 || s.byte(i) > 13) { continue }
-        if i > from { out.push(s[from..i].clone()) }
+        if i < s.len() && s[i] != ' ' && (s[i] < 9 || s[i] > 13) { continue }
+        if i > from {
+            out.push(short_name(s[from..i])?)
+            if out.len() == 2 { break }
+        }
         from = i + 1
     }
     out
 }
 /// A tool as painters name one: a brush, "filbert 8", or a table.
-pub fn Studio.tool_of(s: Studio, l: lua.Lua, v: lua.Value) -> paint.Tool fails { lua.LuaError } {
+pub fn Studio.tool_of(mut s: Studio, mut l: lua.Lua, v: lua.Value) -> paint.Tool needs { std.sys.Fs } fails { lua.LuaError } {
+    let t = s.read_tool(l, v)?
+    s.brush_room(mut l, t)?
+    t
+}
+fn Studio.brush_room(mut s: Studio, mut l: lua.Lua, t: paint.Tool) needs { std.sys.Fs } fails { lua.LuaError } {
+    let bytes = t.bristles.saturating_mul(std.mem.size_of<paint.Bristle>())
+    if bytes > 2048 * MIB { fail s.refuse("one brush would take over 2 GiB of memory. Use fewer bristles. Nothing this chunk did was kept.") }
+    s.allocate(mut l, bytes, "brush bristles")?
+}
+fn Studio.read_tool(s: Studio, l: lua.Lua, v: lua.Value) -> paint.Tool fails { lua.LuaError } {
     match v {
         .User { kind, id } => {
             if kind != BRUSH { fail plain("userdata is not expected type") }
             s.p.tools.brushes.at[s.p.tools.brushes.find(id)?].v.tool
         }
         .Str(_) => {
-            let text = l.text_of(v)
-            let words = words_of(text)
+            let words = tool_words(l.bytes_of(v))?
             if words.len() > 1 { if parse_num(words[1]) is .Some(w) { return tool_named(words[0], w.to_f32())? } }
-            fail bad("tool ${quoted(text)}: want \"kind width\", e.g. \"filbert 8\"")
+            fail bad("tool ${quoted(paint_name(l, v)?)}: want \"kind width\", e.g. \"filbert 8\"")
         }
         .Table(_) => {
             if s.tubes.calls_agree { check_keys(l, v, TOOL_KEYS, "brush")? }
@@ -422,7 +436,7 @@ pub fn Studio.tool_of(s: Studio, l: lua.Lua, v: lua.Value) -> paint.Tool fails {
 }
 /// Fails if no brush could be made so.
 fn check_tool(t: paint.Tool) fails { lua.LuaError } {
-    t.validate() catch { paint.PaintError { msg } => fail bad(if msg.starts_with("invalid tool") { "$msg (${tool_text(t)})" } else { msg }) }
+    t.validate() catch { paint.PaintError { msg, .. } => fail bad(if msg.starts_with("invalid tool") { "$msg (${tool_text(t)})" } else { msg }) }
 }
 fn tool_text(t: paint.Tool) -> str {
     let kind = match t.kind { .Round => "Round", .Flat => "Flat", .Filbert => "Filbert", .Fan => "Fan", .Rigger => "Rigger", .Blender => "Blender" }
@@ -446,7 +460,7 @@ pub fn orient_of(l: lua.Lua, v: lua.Value) -> Option<paint.Orient> fails { lua.L
     match v {
         .Nil => .None
         .Str(_) => {
-            let w = l.text_of(v)
+            let w = paint_name(l, v)?
             if w == "across" { .Some(.Across) } else if w == "along" { .Some(.Along) } else { fail bad("orient ${quoted(w)}: \"across\", \"along\" or an angle") }
         }
         .Num(n) => .Some(.Fixed(n.to_f32()))

@@ -10,7 +10,11 @@ const ASIDE_SHARES: u64 = 32
 const ASIDE_AT_ONCE: u64 = 8
 
 /// A file in the session's folder, which nothing else reads. It is removed when it has served.
-pub struct CanvasSnapshot { path: str, sizes: Vec<u64> }
+pub struct CanvasSnapshot {
+    path: str, sizes: Vec<u64>
+    /// Space released while resting, needed when switching back from scratch.
+    released: u64 = 0
+}
 
 pub fn CanvasSnapshot.take(c: paint.Canvas, path: str) -> CanvasSnapshot needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let from = std.perf.now_ns()
@@ -31,13 +35,8 @@ pub fn CanvasSnapshot.take(c: paint.Canvas, path: str) -> CanvasSnapshot needs {
 /// Reads it and removes the file.
 pub fn CanvasSnapshot.put_back(move s: CanvasSnapshot) -> paint.Canvas needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let from = std.perf.now_ns()
-    let fd = std.sys.Fs.open(s.path, .Read) catch { e => fail path_trouble(s.path, e) }
-    let shares: Vec<Vec<u8>> = []
-    let at: u64 = 0
-    let r: Result<(), std.sys.IoError> = try { for n in s.sizes { shares.push(std.sys.Fs.read_exact_at(fd, at, n)?); at += n } }
-    std.sys.Fs.close_quiet(move fd)
-    if r is .Err(e) { fail path_trouble(s.path, e) }
-    let c: paint.Canvas = keep.from_shares(move shares) catch { keep.Bad { .. } => fail trouble("${s.path} is damaged") }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.path)) catch { e => fail path_trouble(s.path, e) }
+    let c: paint.Canvas = keep.from_file(move map, s.sizes) catch { keep.Bad { .. } => fail trouble("${s.path} is damaged") }
     remove_quiet(s.path)
     log_line("canvas put back: ${secs_since(from)}s")
     c

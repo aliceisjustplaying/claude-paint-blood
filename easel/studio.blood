@@ -136,6 +136,8 @@ pub struct Studio {
     pub long_edge: bool
     /// A painter is at the easel: not a replay.
     pub live: bool
+    /// Zero outside a supervised session.
+    pub worker_bytes: u64 = 0
     pub tubes: paint.Palette
     /// How this studio paints when a pass doesn't say: `s.style.body()`, `s.style.mix_jitter`.
     pub style: paint.Style
@@ -156,6 +158,8 @@ pub struct Studio {
     pub aside: str
     /// What the chunk has said so far.
     pub out: str
+    /// A resource refusal aborts the whole chunk even through a protected call or a failing closer.
+    refusal: str
     pub mark_effects: u64
     pub feedback: Feedback
     /// When the chunk must stop (monotonic ns), and the limit in minutes for the message.
@@ -200,7 +204,7 @@ pub fn Studio.new(width: u64, move tubes: paint.Palette, aside: str) -> Studio {
             piles: paint.Piles.new(), board, view: 0, pencil_meta: 0, tools: Tools { brushes: Arena.new(), knives: Arena.new(), rags: Arena.new() }
         }
         held: Things { piles: Arena.new(), masks: Arena.new(), noises: Arena.new(), worleys: Arena.new(), solids: Arena.new(), forms: Arena.new(), fields: Arena.new(), worlds: Arena.new(), spots: Arena.new(), views: Arena.new(), outlines: Arena.new() }
-        has_canvas: false, canvas: no_canvas_yet(), optics: [], rollback: .Idle, next_trim: 0, trimmed_bare: true, aside: aside.clone(), frames: [], progress: Progress {}, out: "", mark_effects: 0, feedback: Feedback {}
+        has_canvas: false, canvas: no_canvas_yet(), optics: [], rollback: .Idle, next_trim: 0, trimmed_bare: true, aside: aside.clone(), frames: [], progress: Progress {}, out: "", refusal: "", mark_effects: 0, feedback: Feedback {}
         deadline: 0, limit_min: 0, in_callback: 0, native_calls: 0, main_ticks: 0, max_main_ticks: MAX_MAIN_TICKS, max_chunk_marks: MAX_CHUNK_MARKS, fresh_bytes: 0, since: 0, field_secs: 0.0, dry: false
     }
 }
@@ -211,6 +215,7 @@ pub fn Studio.begin(mut s: Studio, n: u64) {
     s.p.rng = paint.Rng.new(mixseed(s.p.seed, n, 0xC0FFEE)).state
     s.mark_effects = 0
     s.out = ""
+    s.refusal = ""
     s.feedback = Feedback {}
     s.in_callback = 0
     s.native_calls = 0
@@ -294,13 +299,17 @@ pub fn Studio.restore(mut s: Studio, move b: Before) needs { std.tasks.Tasks, st
         s.canvas = CanvasSnapshot.put_back(move snap)?
     }
 }
-/// Forgets what Lua no longer reaches. While a chunk runs, what it could still give back must stay: pass
-/// the serial it began at (`Before.serial`), or 0 between chunks.
-pub fn Studio.sweep(mut s: Studio, live: [lua.Value], since: u32) {
+fn Studio.live_ids(s: Studio, live: [lua.Value], since: u32) -> Set<u32> {
     let ids: Set<u32> = Set.new()
     for v in live { if v is .User { id, .. } { let _ = ids.insert(id) } }
     if s.p.view > 0 { let _ = ids.insert(s.p.view) }
     s.held.reach(mut ids, since)
+    ids
+}
+/// Forgets what Lua no longer reaches. While a chunk runs, what it could still give back must stay: pass
+/// the serial it began at (`Before.serial`), or 0 between chunks.
+pub fn Studio.sweep(mut s: Studio, live: [lua.Value], since: u32) {
+    let ids = s.live_ids(live, since)
     s.p.tools.brushes.sweep(ids, 0)
     s.p.tools.knives.sweep(ids, 0)
     s.p.tools.rags.sweep(ids, 0)
@@ -317,14 +326,20 @@ pub fn Studio.sweep(mut s: Studio, live: [lua.Value], since: u32) {
     s.held.outlines.sweep(ids, since)
 }
 
-/// Call before making something of this many bytes: lets go of what is out of reach once much has been made.
-pub fn Studio.make_room(mut s: Studio, mut l: lua.Lua, bytes: u64) {
-    s.fresh_bytes += bytes
-    if s.fresh_bytes <= HOT_BYTES { return }
+/// Only collect at a boundary where no native arena indices are held.
+pub fn Studio.make_room(mut s: Studio, mut l: lua.Lua, bytes: u64) needs { std.sys.Fs } {
+    s.fresh_bytes = s.fresh_bytes.saturating_add(bytes)
+    let threshold = if s.worker_bytes == 0 { HOT_BYTES } else { paint.umin(HOT_BYTES, s.worker_bytes / 16) }
+    if s.fresh_bytes <= threshold && (bytes < MIB || bytes <= s.room()) { return }
     s.fresh_bytes = 0
     l.gc()
-    let live = l.live_users().to_vec()
-    s.sweep(live, s.since)
+    s.sweep(l.live_users(), s.since)
+}
+
+fn Studio.allocate(mut s: Studio, mut l: lua.Lua, bytes: u64, what: str) needs { std.sys.Fs } fails { lua.LuaError } {
+    s.make_room(mut l, bytes)
+    s.require_room(bytes, what)?
+    if bytes >= MIB { s.bound_lua(mut l, bytes) }
 }
 
 // ---- errors

@@ -85,7 +85,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     let f = c.f
     let n = f.w * f.h
     let w: view Wet = c.wet
-    let painted = w.lat.len() == n
+    let painted = !w.lat.is_empty()
     let width = c.on.model.width()
     let layers = false
     let pigments = false
@@ -113,16 +113,16 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     put_plane<E>(mut b, c.film, put)?
     put_plane<E>(mut b, w.vol, put)?
     put_each<E>(mut b, n, { b, i => {
-        let col: [f32; 52] = if painted { w.lat[i].to_array() } else { [0.0; 52] }
+        let col: [f32; 52] = if painted { w.pigment(i).to_array() } else { [0.0; 52] }
         for k in 0..width { b.push_u32_le(col[k].to_bits()) }
     } }, put)?
-    put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.hide[i][0..5]) }, put)?
-    put_each<E>(mut b, n, { b, i => b.push_u32_le(w.stroke[i]) }, put)?
-    put_each<E>(mut b, n, { b, i => b.push_u32_le(w.touched[i]) }, put)?
+    put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.properties(i)[0..5]) }, put)?
+    put_each<E>(mut b, n, { b, i => b.push_u32_le(w.last_stroke(i)) }, put)?
+    put_each<E>(mut b, n, { b, i => b.push_u32_le(w.last_touch(i)) }, put)?
     put_u64s(mut b, [w.now.to_bits(), w.mark.to_u64()])
     put_rect(mut b, w.tacky)
     b.push_u64_le(if w.dry.is_empty() { 0 } else { 1 })
-    put_each<E>(mut b, w.dry.len(), { b, i => put_f32s(mut b, w.dry[i].all()) }, put)?
+    put_each<E>(mut b, w.clock_len(), { b, i => put_f32s(mut b, w.clock_at(i).all()) }, put)?
     b.push_u32_le(c.ground_um.to_bits())
     put_plane<E>(mut b, w.cover, put)?
     if c.drawing is .Some(d) { put_drawing<E>(mut b, d, put)? } else { b.push_u64_le(0) }
@@ -135,17 +135,17 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     put_plane<E>(mut b, w.solv, put)?
     if c.on.drain {
         put_u64s(mut b, [DRAIN_SECTION, 1, if c.soak.is_some() { 1 } else { 0 }])
-        put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.hide[i][5..10]) }, put)?
+        put_each<E>(mut b, n, { b, i => put_f32s(mut b, w.properties(i)[5..10]) }, put)?
     }
     if c.soak is .Some(s) { put_soak<E>(mut b, s, put)? }
     if c.paper is .Some(p) { put_paper<E>(mut b, p, c.micro, put)? }
     if c.sheet is .Some(s) { put_sheet<E>(mut b, s, put)? }
-    if pigments { put_each<E>(mut b, n, { b, i => put_shares(mut b, w.lat[i].parts) }, put)? }
+    if pigments { put_each<E>(mut b, n, { b, i => put_shares(mut b, w.pigment(i).parts) }, put)? }
     if backing { b.push_u64_le(if layers { 1 } else { 0 }) }
     if layers {
         put_each<E>(mut b, n, { b, i => {
-            b.push_u64_le(w.lat[i].layers.len())
-            for l in w.lat[i].layers {
+            b.push_u64_le(w.pigment(i).layers.len())
+            for l in w.pigment(i).layers {
                 b.push_u32_le(l.share.to_bits())
                 put_f32s(mut b, l.lat.to_array()[0..width])
                 put_f32s(mut b, l.hide)
@@ -278,8 +278,16 @@ pub fn Canvas.fits(c: Canvas) -> bool {
     if !frame_ok(f) { return false }
     let n = f.w * f.h
     let w: view Wet = c.wet
-    for v in [c.px.len(), c.height.len(), c.film.len(), c.gloss.len(), c.absorb.len(), w.vol.len(), w.hide.len(), w.stroke.len(), w.touched.len(), w.floor.len(), w.cover.len(), w.solv.len(), w.laid.len(), w.laid_id.len()] { if v != n { return false } }
-    for v in [w.lat.len(), w.dry.len(), c.skin.top.len()] { if v != 0 && v != n { return false } }
+    for v in [c.px.len(), c.height.len(), c.film.len(), c.gloss.len(), c.absorb.len(), w.vol.len(), w.cover.len(), w.solv.len()] { if v != n { return false } }
+    for len in [w.hide.len(), w.stroke.len(), w.touched.len(), w.floor.len(), w.laid.len(), w.laid_id.len()] {
+        if len != n && len != umax(1, w.lat.len()) { return false }
+    }
+    if !w.pages.is_empty() {
+        if w.pages.len() != div_ceil(n, PIGMENT_PAGE) || w.lat.is_empty() { return false }
+        for g in w.pages { if g > 0 && g + PIGMENT_PAGE > w.lat.len() { return false } }
+    } else if !w.lat.is_empty() && w.lat.len() != n { return false }
+    if !w.dry.is_empty() && w.dry.len() != n && w.dry.len() != umax(1, w.lat.len()) { return false }
+    if !c.skin.top.is_empty() && c.skin.top.len() != n { return false }
     for row in c.backing { if row.pages.len() != div_ceil(f.w, BACKING_GROUP) { return false } }
     if !(c.backing.is_empty() || c.backing.len() == f.h) || c.micro.len() != (if c.paper.is_some() { n } else { 0 }) { return false }
     if c.drawing is .Some(d) { if d.cells.len() != n || d.guide.len() != f.full_w * f.full_h || (d.guide_floor ?? d.guide).len() != d.guide.len() { return false } }
@@ -338,18 +346,21 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
     c.height = r.f32s(n, "height", more)?
     c.film = r.f32s(n, "film", more)?
     c.wet.vol = r.f32s(n, "wet paint", more)?
-    // No pigment anywhere is written as nothing but zeros, and kept as nothing.
+    // Pigments are written in flat rows. Reserve only the pages that hold paint.
     c.wet.lat = []
     for y in 0..f.h {
         let row = r.f32s(width * f.w, "pigment", more)?
-        if c.wet.lat.is_empty() {
-            let any: u32 = 0
-            for v in row { any |= v.to_bits() }
-            if any == 0 { continue }
-            rag_ready(mut c)
+        let any: u32 = 0
+        for v in row { any |= v.to_bits() }
+        if any == 0 { continue }
+        for x in 0..f.w {
+            let p = Latent.from_color(color_at(row[width * x..width * (x + 1)]))
+            if p.mask == 0 { continue }
+            let slot = restore_slot(mut c.wet.lat, mut c.wet.pages, n, y * f.w + x)
+            c.wet.lat[slot] = move p
         }
-        for x in 0..f.w { c.wet.lat[y * f.w + x] = Latent.from_color(color_at(row[width * x..width * (x + 1)])) }
     }
+    restore_medium(mut c.wet.lat, mut c.wet.pages, c.wet.vol)
     let hide = r.f32s(5 * n, "paint's hiding", more)?
     c.wet.hide = Vec.from_fn(n) { i => {
         let h = HIDE_NONE
@@ -457,14 +468,18 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
 
     if pigments { for i in 0..n {
         let parts = r.shares(mut tubes, more)?
-        if !parts.is_empty() { rag_ready(mut c); c.wet.lat[i].parts = move parts }
+        if !parts.is_empty() {
+            let slot = restore_slot(mut c.wet.lat, mut c.wet.pages, n, i)
+            c.wet.lat[slot].parts = move parts
+        }
     } }
     if (if kind == 21 { r.flag("films", more)? } else { kind == 20 }) {
         if !pigments { fail damaged("films") }
-        rag_ready(mut c)
         for i in 0..n {
             let share: f32 = 0.0
             let count = r.up_to(1 << 20, "films", more)?
+            if count == 0 { continue }
+            let slot = restore_slot(mut c.wet.lat, mut c.wet.pages, n, i)
             for _ in 0..count {
                 let v = r.f32s(width + 11, "films", more)?
                 let hide: [f32; 10] = [0.0; 10]
@@ -473,9 +488,9 @@ pub fn Canvas.read_state(more: (mut Vec<u8>) -> ()) -> (Canvas, str, u64) fails 
                 lat.parts = r.shares(mut tubes, more)?
                 share += v[0]
                 if !(v[0] > 0.0) { fail damaged("films") }
-                c.wet.lat[i].layers.push(Layer { share: v[0], lat, hide })
+                c.wet.lat[slot].layers.push(Layer { share: v[0], lat, hide })
             }
-            if count > 0 && (share - 1.0).abs() > 1e-4 { fail damaged("films") }
+            if (share - 1.0).abs() > 1e-4 { fail damaged("films") }
         }
     }
     if kind == 21 {

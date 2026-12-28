@@ -1,7 +1,7 @@
 /// Masks Lua holds. The newest stay as pixels; older ones pack their flat stretches.
 namespace easel
 
-/// Bytes of masks kept as pixels.
+/// Start checking which handles are still live after this much new storage.
 pub const HOT_BYTES: u64 = 100663296
 const BLOCK: u64 = 64
 
@@ -14,23 +14,43 @@ enum MaskStore {
 const FLAT: u32 = 0xFFFF_FFFF
 
 @derive(keep.Keep)
-pub struct MaskBox { pub f: paint.Frame, store: MaskStore, area: Option<f64> }
+pub struct MaskBox { pub f: paint.Frame, store: MaskStore, area: Option<f64>, incompressible: bool = false }
 pub fn MaskBox.new(move m: paint.Mask) -> MaskBox {
     let paint.Mask { f, data } = move m
     MaskBox { f, store: .Dense(move data), area: .None }
 }
 pub fn MaskBox.is_packed(b: MaskBox) -> bool { b.store is .Packed { .. } }
+/// A flat block stays flat when inverted, including the last partial one.
+fn MaskBox.inverted(b: MaskBox) -> MaskBox {
+    let store = match b.store {
+        .Dense(d) => MaskStore.Dense(Vec.from_fn(d.len()) { i => 1.0 - d[i] })
+        .Packed { blocks, pixels } => {
+            let index = Vec.from_fn(blocks.len()) { i =>
+                let q = blocks[i]
+                if q.0 == FLAT { (FLAT, (1.0 - f32.from_bits(q.1)).to_bits()) } else { q }
+            }
+            MaskStore.Packed { blocks: index, pixels: Vec.from_fn(pixels.len()) { i => 1.0 - pixels[i] } }
+        }
+    }
+    MaskBox { f: b.f, store, area: .None }
+}
 /// A copy to change.
 pub fn MaskBox.pixels(b: MaskBox) -> paint.Mask {
     match b.store {
         .Dense(d) => paint.Mask { f: b.f, data: d.clone() }
         .Packed { blocks, pixels } => {
             let n = b.f.w * b.f.h
-            let data: Vec<f32> = Vec.with_capacity(n)
+            let data: Vec<f32> = Vec.filled(n, 0.0)
+            let at: u64 = 0
             for q in blocks {
-                let len = paint.umin(BLOCK, n - data.len())
-                if q.0 == FLAT { let v = f32.from_bits(q.1); for _i in 0..len { data.push(v) } }
-                else { for i in q.0.to_u64()..q.0.to_u64() + len { data.push(pixels[i]) } }
+                let to = paint.umin(at + BLOCK, n)
+                if q.0 == FLAT {
+                    if q.1 != 0 { std.slice.fill(mut data[at..to], f32.from_bits(q.1)) }
+                } else {
+                    let src = q.0.to_u64()
+                    let _ = std.slice.copy_from(mut data[at..to], pixels[src..src + (to - at)])
+                }
+                at = to
             }
             paint.Mask { f: b.f, data }
         }
@@ -55,9 +75,12 @@ pub fn MaskBox.area(b: MaskBox) -> f64 {
     sum / (b.f.scale.to_f64() * b.f.scale.to_f64())
 }
 fn MaskBox.pack(mut b: MaskBox) {
+    // Lua masks are immutable. If a scan failed, creating the next mask
+    // cannot make this one any easier to pack.
+    if b.incompressible { return }
     let .Dense(d) = b.store else { return }
-    let blocks: Vec<(u32, u32)> = []
-    let pixels: Vec<f32> = []
+    let blocks: Vec<(u32, u32)> = Vec.with_capacity(paint.div_ceil(d.len(), BLOCK))
+    let used: u64 = 0
     let at: u64 = 0
     while at < d.len() {
         let to = paint.umin(at + BLOCK, d.len())
@@ -68,20 +91,38 @@ fn MaskBox.pack(mut b: MaskBox) {
         if flat { blocks.push((FLAT, first)) }
         else {
             // A noisy mask is smaller as it is.
-            if pixels.len() + to - at > d.len() * 3 / 4 { return }
-            blocks.push((pixels.len().to_u32(), 0))
-            for i in at..to { pixels.push(d[i]) }
+            if used + to - at > d.len() * 3 / 4 { b.incompressible = true; return }
+            blocks.push((used.to_u32(), 0))
+            used += to - at
         }
         at = to
+    }
+    // Allocate the nonuniform values once and only for a mask we will keep packed.
+    let pixels: Vec<f32> = Vec.filled(used, 0.0)
+    for k in 0..blocks.len() {
+        if blocks[k].0 == FLAT { continue }
+        let start = k * BLOCK
+        let dest = blocks[k].0.to_u64()
+        let _ = std.slice.copy_from(mut pixels[dest..used], d[start..paint.umin(start + BLOCK, d.len())])
     }
     b.store = .Packed { blocks, pixels }
 }
 
+/// A transform can have its inputs and its dense result resident together.
+fn Studio.mask_room(mut s: Studio, mut l: lua.Lua, planes: u64) needs { std.sys.Fs } fails { lua.LuaError } {
+    let bytes = s.canvas.px.len() * 4
+    s.make_room(mut l, bytes)
+    s.require_room(planes * bytes, "a mask")?
+    if bytes >= MIB { s.bound_lua(mut l, bytes) }
+}
 /// Gives a mask to Lua: `l.ret(s.give_mask(mut l, m))`.
 pub fn Studio.give_mask(mut s: Studio, mut l: lua.Lua, move m: paint.Mask) -> lua.Value {
-    s.make_room(mut l, m.data.len() * 4)
-    let v = s.held.masks.give(mut l, MASK, MaskBox.new(move m))
-    s.cool_masks(HOT_BYTES)
+    s.give_stored(mut l, MaskBox.new(move m))
+}
+fn Studio.give_stored(mut s: Studio, mut l: lua.Lua, move m: MaskBox) -> lua.Value {
+    let v = s.held.masks.give(mut l, MASK, move m)
+    // Start packing older masks after one large canvas or a handful of smaller ones.
+    s.cool_masks(16 * MIB)
     v
 }
 /// Packs all but the newest `limit` bytes of masks.
@@ -96,9 +137,11 @@ pub fn Studio.cool_masks(mut s: Studio, limit: u64) {
         if total > limit && (k > 0 || limit == 0) && bytes >= 65536 { s.held.masks.at[i].v.pack() }
     }
 }
-/// The mask a value holds, copied. The painter is told what else to give.
-pub fn Studio.mask_of(s: Studio, v: lua.Value) -> paint.Mask fails { lua.LuaError } {
-    if v is .User { kind, id } { if kind == MASK { return s.held.masks.at[s.held.masks.find(id)?].v.pixels() } }
+/// The mask a value holds, copied.
+pub fn Studio.mask_of(s: Studio, v: lua.Value) -> paint.Mask fails { lua.LuaError } { s.held.masks.at[s.held.masks.find(s.held.mask_id(v)?)?].v.pixels() }
+/// The number of the mask a value holds. The painter is told what else to give.
+fn Things.mask_id(t: Things, v: lua.Value) -> u32 fails { lua.LuaError } {
+    if v is .User { kind, id } { if kind == MASK { let _ = t.masks.find(id)?; return id } }
     fail bad("want a mask, got ${v.kind_name()}; use rect(100,100,200,200) or convert a drawn outline with o:mask() (closed), o:below()/o:above() (open), or o:band(10). Call the method: o.mask is not a mask")
 }
 /// A mask to paint through: 0 to 1.
@@ -120,6 +163,8 @@ test "a packed mask reads the same" {
     b.pack()
     assert b.is_packed() && b.area() == area
     let same = true
+    let inv = b.inverted()
+    assert inv.is_packed() && inv.pixels().data == m.clone().invert().data
     let back = b.pixels()
     for i in 0..m.data.len() { if back.data[i].to_bits() != m.data[i].to_bits() || b.px(i).to_bits() != m.data[i].to_bits() { same = false } }
     assert same
@@ -165,7 +210,8 @@ pub const WORLEY_METHODS: [Native; 1] = [Native { name: "at", id: MASKS + 70 }]
 fn Studio.masks(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     match n {
         1 => {
-            let v = s.held.noises.give(mut l, NOISE, noise_of(l, opt_table(l, 0)?)?)
+            let noise = s.noise_of(mut l, opt_table(l, 0)?)?
+            let v = s.held.noises.give(mut l, NOISE, move noise)
             l.ret(v)
         }
         2 => {
@@ -188,6 +234,12 @@ fn Studio.masks(mut s: Studio, mut l: lua.Lua, n: u32) needs { std.tasks.Tasks, 
             l.ret(.Num(a))
         }
         _ => {
+            s.mask_room(mut l, if n < 20 { 1 } else { 3 })?
+            if n == 22 {
+                let id = self_id(l, MASK)?
+                s.forbid_in_callback("mask:invert")?
+                return s.invert_mask(mut l, id)?
+            }
             let m = if n < 20 { s.shape_mask(mut l, n)? } else { s.changed_mask(mut l, n)? }
             let v = s.give_mask(mut l, move m)
             l.ret(v)
@@ -266,10 +318,6 @@ pub fn Studio.frame(s: Studio) -> paint.Frame fails { lua.LuaError } {
 fn Studio.changed_mask(mut s: Studio, mut l: lua.Lua, n: u32) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     let id = self_id(l, MASK)?
     match n {
-        22 => {
-            s.forbid_in_callback("mask:invert")?
-            s.pixels_of(id)?.invert()
-        }
         23 => {
             let r = arg_f32(l, 1)?
             s.forbid_in_callback("mask:blur")?
@@ -375,14 +423,17 @@ pub fn Studio.curve_of(mut s: Studio, mut l: lua.Lua, v: lua.Value, w: f32) -> V
     let out: Vec<paint.Pt> = Vec.with_capacity(251)
     for i in 0..251 {
         let x = w * i.to_f32() / 250.0
-        let y = s.call(mut l, v, [.Num(x.to_f64())])?
+        let y = s.sample_at(mut l, v, [.Num(x.to_f64())])?
         out.push(paint.pt(x, as_f32(l, y)?))
     }
     out
 }
 @overflow(wrap)
-fn noise_of(l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource fails { lua.LuaError } {
-    let .Some(o) = t else { return .Fbm { n: paint.Fbm.new(1, 4, 200.0) } }
+fn Studio.noise_of(mut s: Studio, mut l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource needs { std.sys.Fs } fails { lua.LuaError } {
+    let .Some(o) = t else {
+        s.allocate(mut l, 4 * std.mem.size_of<paint.Perlin>(), "noise octaves")?
+        return .Fbm { n: paint.Fbm.new(1, 4, 200.0) }
+    }
     check_keys(l, o, ["seed", "octaves", "period", "persistence", "kind", "warp", "stretch"], "noise")?
     let seed = (opt_whole(l, o, "seed", "u32")? ?? 1).to_u32()
     let octaves = opt_whole(l, o, "octaves", "usize")? ?? 4
@@ -403,24 +454,46 @@ fn noise_of(l: lua.Lua, t: Option<lua.Value>) -> paint.NoiseSource fails { lua.L
     }
     let stretch: Option<paint.Aniso> = if pair(l, o, "stretch")? is .Some(p) { .Some(paint.Aniso.new(p.0, p.1)) } else { .None }
     if kind == "fbm" {
+        s.allocate(mut l, paint.uclamp(octaves, 1, 32) * std.mem.size_of<paint.Perlin>(), "noise octaves")?
         let n = paint.Fbm.new(seed, octaves, period)
         if keep is .Some(p) { n.set_persistence(p) }
         return .Fbm { n, warp, stretch }
     }
+    let bytes = octaves.saturating_mul(std.mem.size_of<paint.Perlin>())
+    if bytes > 2048 * MIB { fail s.refuse("the noise tables would take over 2 GiB of memory. Use fewer octaves. Nothing this chunk did was kept.") }
+    s.allocate(mut l, bytes, "noise octaves")?
     let n = paint.Octaves.new(seed, octaves, period, if kind == "ridged" { .Ridged } else if kind == "billow" { .Billow } else { .Plain })
     if keep is .Some(p) { n.persistence = p.to_f32() }
     .Octaves { n, warp, stretch }
 }
+fn Studio.invert_mask(mut s: Studio, mut l: lua.Lua, id: u32) fails { lua.LuaError } {
+    let m = s.held.masks.at[s.held.masks.find(id)?].v.inverted()
+    let v = s.give_stored(mut l, move m)
+    l.ret(v)
+}
 /// `mask + mask`, `mask * mask`, `mask - mask`, `-mask`.
-fn Studio.mask_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) fails { lua.LuaError } {
+fn Studio.mask_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.sys.Fs } fails { lua.LuaError } {
     let (name, meta) = match op { .Add => ("mask + mask", "__add"), .Mul => ("mask * mask", "__mul"), .Sub => ("mask - mask", "__sub"), .Unm => ("-mask", "__unm"), _ => { l.decline(); return } }
     left_is(l, MASK, meta)?
     s.forbid_in_callback(name)?
-    let a = s.mask_of(l.arg(0))?
-    let m = if op is .Unm { a.invert() } else {
-        let b = s.mask_of(l.arg(1))?
-        match op { .Add => a.union(b), .Mul => a.mul(b), _ => a.subtract(b) }
+    s.mask_room(mut l, 3)?
+    if op is .Unm {
+        let id = s.held.mask_id(l.arg(0))?
+        return s.invert_mask(mut l, id)?
     }
+    let a = s.mask_of(l.arg(0))?
+    let b = s.mask_of(l.arg(1))?
+    let m = match op { .Add => a.union(b), .Mul => a.mul(b), _ => a.subtract(b) }
     let v = s.give_mask(mut l, move m)
     l.ret(v)
+}
+
+test "an uncompressible mask keeps its samples and is only tried once" {
+    let f = paint.Frame.new(70, 5, 0.07)
+    let m = paint.Mask { f, data: Vec.from_fn(f.w * f.h) { i => i.to_f32() / 350.0 } }
+    let b = MaskBox.new(move m)
+    b.pack()
+    assert b.incompressible && !b.is_packed()
+    b.pack()
+    for i in 0..350 { assert b.px(i) == i.to_f32() / 350.0 }
 }

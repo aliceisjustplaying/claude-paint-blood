@@ -181,12 +181,21 @@ priv fn rag_pad(pieces: [RagSeg], q: RagStep, x: f32, y: f32) -> RagExpo {
     if o.pad <= 0.0 { RAG_AWAY } else { RagExpo { pad: o.pad, cloth: o.cloth / o.pad, rim: o.rim / o.pad, press: o.press / o.pad } }
 }
 
-pub struct RagPass { pub pressure: f32, pub angle: f32, pub passes: u32, pub refold: Option<f32>, pub seed: u64, pub graded: bool }
+pub struct RagPass {
+    pub pressure: f32, pub angle: f32, pub passes: u32, pub refold: Option<f32>, pub seed: u64, pub graded: bool
+    pub plan_bytes: u64 = DEFAULT_PLAN_BYTES
+    pub deadline: Deadline = Deadline {}
+}
+/// A narrow rag can take billions of samples even along a two-point path.
+priv fn check_wipe_samples(n: f64) fails { PaintError } {
+    if !n.is_finite() || n > SMUDGE_MAX_SAMPLES {
+        fail PaintError { limited: true, msg: "wipe: too many samples in one pass. Try a wider rag, a smaller mask or a shorter path." }
+    }
+}
 
 /// Brings the pigment plane up, which stays empty until paint is laid.
 fn rag_ready(mut c: Canvas) {
-    let n = c.f.w * c.f.h
-    if c.wet.lat.len() != n { c.wet.lat = Vec.from_fn(n) { _ => Latent.empty() } }
+    c.wet.open_plane()
 }
 /// Takes volume and its share of the solvent off a pixel. Returns the solvent, in coats.
 priv fn rag_take(mut w: Wet, i: u64, take: f32) -> f32 {
@@ -248,7 +257,7 @@ priv fn rag_contact(mut c: Canvas, mut rag: Rag, bbox: Span4, pressure: f32, tou
             if v <= 1e-6 { continue }
             let q = expo(f.ux(x), f.uy(y))
             if q.pad * q.cloth <= 0.0 { continue }
-            let fl: f32 = if timed { fmax(drying_fluid(c.wet.dry[i].cure), 0.0).sqrt() } else { 1.0 }
+            let fl: f32 = if timed { fmax(drying_fluid(c.wet.clock_at(i).cure), 0.0).sqrt() } else { 1.0 }
             if fl <= 0.0 { continue }
             let j = (y - g.y0) * bw + (x - g.x0)
             let reach = if q.press < 1.0 { RAG_SAG_UM * (0.25 + 1.5 * p * q.press) * (1.0 + RAG_DAMP_REACH * d) } else { reach0 }
@@ -410,7 +419,9 @@ priv fn rag_keep(c: Canvas, mut rag: Rag, move pl: RagPool) {
 }
 
 /// Wipes along a path. Returns the mm3 lifted.
-pub fn Canvas.rag_wipe(mut c: Canvas, mut rag: Rag, pts: [Pt], pressure: [f32], seed: u64) -> f64 { rag_wipe_in(mut c, mut rag, pts, pressure, seed, .None) }
+pub fn Canvas.rag_wipe(mut c: Canvas, mut rag: Rag, pts: [Pt], pressure: [f32], seed: u64, deadline: Deadline) -> f64 fails { PaintError } {
+    rag_wipe_in(mut c, mut rag, pts, pressure, seed, .None, deadline)?
+}
 
 priv fn rag_pressure(pressure: [f32], t: f32) -> f32 {
     let n = pressure.len()
@@ -420,7 +431,7 @@ priv fn rag_pressure(pressure: [f32], t: f32) -> f32 {
     let i = umin(x.to_u64(), n - 2)
     pressure[i] + (pressure[i + 1] - pressure[i]) * (x - i.to_f32())
 }
-priv fn rag_wipe_in(mut c: Canvas, mut rag: Rag, pts: [Pt], pressure: [f32], seed: u64, clip: Option<view Mask>) -> f64 {
+priv fn rag_wipe_in(mut c: Canvas, mut rag: Rag, pts: [Pt], pressure: [f32], seed: u64, clip: Option<view Mask>, deadline: Deadline) -> f64 fails { PaintError } {
     if pts.len() == 0 { return 0.0 }
     let len: f32 = 0.0
     for i in 1..pts.len() { len += (pts[i].x - pts[i - 1].x).hypot(pts[i].y - pts[i - 1].y) }
@@ -449,6 +460,7 @@ priv fn rag_wipe_in(mut c: Canvas, mut rag: Rag, pts: [Pt], pressure: [f32], see
     let w = rag.width
     let r0 = 0.5 * w
     let n = fmax((len / (0.5 * r0)).ceil(), 1.0).to_u64()
+    check_wipe_samples(n.to_f64())?
     let sl = len / n.to_f32()
     let touch = RagTouch { secs: sl * mmu / RAG_MM_S.to_f32(), slip_mm: sl * mmu }
     let pool: Option<RagPool> = if c.on.rag_lift { .None } else { .Some(rag_pool(c, rag, (len * mmu).to_f64() / RAG_MM_S)) }
@@ -456,6 +468,7 @@ priv fn rag_wipe_in(mut c: Canvas, mut rag: Rag, pts: [Pt], pressure: [f32], see
     let first: u64 = 0
     let pieces: Vec<RagSeg> = []
     for k in 0..n {
+        if k > 0 && k % 256 == 0 { deadline.check()? }
         let s0 = len * k.to_f32() / n.to_f32()
         let s1 = if k + 1 == n { len } else { len * (k + 1).to_f32() / n.to_f32() }
         let sm = 0.5 * (s0 + s1)
@@ -538,14 +551,15 @@ pub fn Canvas.rag_region(mut c: Canvas, mut rag: Rag, m: Mask, o: RagPass, hook:
     let full: u64 = 0
     for pass in 0..std.num.max(o.passes, 1) {
         let ang = o.angle + (if pass == 0 { 0.0 } else { rng.range(-0.18, 0.18) })
-        let plan = rag_plan_region(m, rag.width, ang, if pass % 2 == 1 { 0.5 } else { 0.0 }, o.graded, mut rng)
+        let plan = rag_plan_region(m, rag.width, ang, if pass % 2 == 1 { 0.5 } else { 0.0 }, o, mut rng)?
         for k in 0..plan.len() {
+            if o.deadline.stop(k) { fail o.deadline.reason() }
             if o.refold is .Some(lim) { if rag.load > lim { rag.refold(mut c.tally) } }
             let p = fclamp(o.pressure * (1.0 + 0.1 * rng.normal()), 0.0, 1.0)
             let a = p * rng.range(0.8, 0.95)
             let b = p * rng.range(0.85, 1.0)
             if rag.load >= RAG_FULL { full += 1 }
-            let _ = rag_wipe_in(mut c, mut rag, plan[k], [a, p, b], rag_seed(o.seed, pass, k), if c.on.rag_lift { .Some(m) } else { .None })
+            let _ = rag_wipe_in(mut c, mut rag, plan[k], [a, p, b], rag_seed(o.seed, pass, k), if c.on.rag_lift { .Some(m) } else { .None }, o.deadline)?
             n += 1
             if c.hand_slice_secs() is .Some(slice) {
                 let owed = c.hand_owed_secs()
@@ -557,11 +571,12 @@ pub fn Canvas.rag_region(mut c: Canvas, mut rag: Rag, m: Mask, o: RagPass, hook:
 }
 
 /// The wipes that cover a mask, back and forth.
-pub fn rag_plan_region(m: Mask, w: f32, ang: f32, shift: f32, graded: bool, mut rng: Rng) -> Vec<Vec<Pt>> {
+pub fn rag_plan_region(m: Mask, w: f32, ang: f32, shift: f32, o: RagPass, mut rng: Rng) -> Vec<Vec<Pt>> fails { PaintError } {
+    let budget = SampleBudget { left: o.plan_bytes, message: "wipe: too many strokes to fit in memory. Use a wider rag or a smaller mask." }
     let f = m.f
     let out: Vec<Vec<Pt>> = []
     let cut: f32 = 0.5
-    if graded {
+    if o.graded {
         let most: f32 = 0.0
         for v in m.data { most = fmax(most, v) }
         cut = 0.5 * fmin(most, 1.0)
@@ -586,9 +601,15 @@ pub fn rag_plan_region(m: Mask, w: f32, ang: f32, shift: f32, graded: bool, mut 
     let du = 0.125 * w
     let narrow = e.y1 - e.y0 < 0.6 * w
     let v = if narrow { 0.5 * (e.y0 + e.y1) } else { e.y0 + 0.3 * w + shift * gap }
+    let across = (e.x1 - e.x0).to_f64() / du.to_f64() + 3.0
+    // Even the largest random gap must fit. Check the actual rows too.
+    let rows = fmax(1.0, (e.y1 - v - 0.2 * w) / (1.3 * gap))
+    check_wipe_samples(across * rows.to_f64())?
     let row: u64 = 0
     let runs: Vec<Pt> = []
     while (narrow && row == 0) || (!narrow && v <= e.y1 - 0.2 * w) {
+        check_wipe_samples(across * (row + 1).to_f64())?
+        if o.deadline.stop(row) { fail o.deadline.reason() }
         runs.clear()
         let start: Option<f32> = .None
         let u = e.x0 - du
@@ -619,6 +640,8 @@ pub fn rag_plan_region(m: Mask, w: f32, ang: f32, shift: f32, graded: bool, mut 
             let bow = w * rng.range(-0.08, 0.08)
             let vv = v + w * 0.08 * rng.normal()
             let k = fclamp(((ub - ua) / w).ceil(), 2.0, 12.0).to_u64()
+            budget.take(1, 2 * std.mem.size_of<Vec<Pt>>())?
+            budget.take(k + 1, std.mem.size_of<Pt>())?
             let pts: Vec<Pt> = Vec.with_capacity(k + 1)
             for j in 0..=k {
                 let t = j.to_f32() / k.to_f32()
@@ -647,7 +670,7 @@ test "a rag lifts wet paint and takes it in" {
         let unit = (COAT_UM * c.mm_per_unit * c.mm_per_unit / 1000.0).to_f64()
         let r = Rag.new(80.0, 7)
         r.dip(0.5, c.now_min(), mut c.tally)
-        let mm3 = c.rag_wipe(mut r, [pt(250.0, 500.0), pt(900.0, 500.0)], [0.6], 11)
+        let mm3 = c.rag_wipe(mut r, [pt(250.0, 500.0), pt(900.0, 500.0)], [0.6], 11, Deadline {})?
         assert mm3 > 0.0 && r.load > 0.0
         assert (before * unit - c.wet_total() * unit - mm3).abs() < 1e-3 * before * unit
         assert r.damp_at(c.now_min() + 3.1) < 0.26 && r.damp_at(100.0) == 0.0
@@ -680,4 +703,36 @@ test "rag_local_max is the largest within its reach" {
         }
     }
     assert wrong == 0
+}
+
+test "the rag planner accounts for each wipe and observes the deadline" {
+    let m = Mask.full(Frame.new(80, 80, 1.0))
+    let pass = RagPass { pressure: 0.6, angle: 0.0, passes: 1, refold: .None, seed: 8, graded: false, plan_bytes: 64 }
+    let rng = Rng.new(8)
+    let low: Result<Vec<Vec<Pt>>, PaintError> = try rag_plan_region(m, 10.0, 0.0, 0.0, pass, mut rng)
+    assert low is .Err(e) && e.limited && e.msg.contains("memory")
+    pass.plan_bytes = DEFAULT_PLAN_BYTES
+    pass.deadline = Deadline { ns: 1 }
+    let timed: Result<Vec<Vec<Pt>>, PaintError> = try rag_plan_region(m, 10.0, 0.0, 0.0, pass, mut rng)
+    assert timed is .Err(e) && e.msg.contains("stopped")
+    pass.deadline = Deadline {}
+    assert !rag_plan_region(m, 10.0, 0.0, 0.0, pass, mut rng)?.is_empty()
+}
+
+test "a rag lifts the same aged paint from paged and flat clocks" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(360, 1.0, [0.8; 3], .None, Switches {})
+        let h = Held.new(Tool.round_sable(8.0), 2)
+        h.load(Paint.body(hex_rgb(0x2040a0)), 0.8)
+        c.press(mut h, Touch { at: pt(500.0, 500.0) }, .Open)?
+        c.wait(11.0)?
+        assert !c.wet.dry.is_empty() && c.wet.dry.len() < c.wet.vol.len()
+        let flat = c.clone()
+        flat.wet.open_plane()
+        let a = Rag.new(80.0, 7)
+        let b = a.clone()
+        let lifted = flat.rag_blot(mut b, 500.0, 500.0, 0.9, 11)
+        assert lifted > 0.0 && c.rag_blot(mut a, 500.0, 500.0, 0.9, 11) == lifted
+        assert keep.bytes(c.wet) == keep.bytes(flat.wet)
+    }
 }

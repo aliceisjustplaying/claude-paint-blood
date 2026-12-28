@@ -363,8 +363,29 @@ priv fn bristle_box(x0: f32, y0: f32, x1: f32, y1: f32, pad: f32, w: u64, h: u64
 }
 /// Pixels a stroke could reach. The outer `None` means the numbers were not finite.
 pub fn stroke_footprint(tool: Tool, pts: [Pt], shake: f32, scale: f32, w: u64, h: u64) -> Option<Option<Rect>> {
-    if pts.len() == 0 { return .Some(.None) }
-    path_footprint(tool, stroke_path(pts, scale), shake, scale, w, h)
+    trace_stroke(tool, pts, shake, scale, w, h).1
+}
+/// Sample once. The same footprint bounds both contact and paint.
+fn trace_stroke(tool: Tool, pts: [Pt], shake: f32, scale: f32, w: u64, h: u64) -> (Vec<Pt>, Option<Option<Rect>>) {
+    if pts.len() == 0 { return ([], .Some(.None)) }
+    let path = stroke_path(pts, scale)
+    let limit = path_footprint(tool, path, shake, scale, w, h)
+    (move path, limit)
+}
+/// Two distant control points can imply billions of pixels. Budget the
+/// scaled controls, resampled curve (including growth) and arc lengths
+/// before either the stroke bounds or the brush builds that curve.
+pub fn Gesture.sample_bytes(g: Gesture, scale: f32, bytes: u64) -> u64 fails { PaintError } {
+    let b = SampleBudget { left: bytes, message: "this brush stroke needs too much memory to sample. Try a shorter path." }
+    b.take(g.pts.len(), std.mem.size_of<Pt>())?
+    let stride = 3 * std.mem.size_of<Pt>() + std.mem.size_of<f32>()
+    b.take(if g.pts.len() == 1 { 2 } else { 1 }, stride)?
+    for i in 1..g.pts.len() {
+        let a = g.pts[i - 1]
+        let z = g.pts[i]
+        b.take(dense_steps(pt(a.x * scale, a.y * scale), pt(z.x * scale, z.y * scale)), stride)?
+    }
+    bytes - b.left
 }
 /// The path in pixels, resampled.
 pub fn stroke_path(pts: [Pt], s: f32) -> Vec<Pt> {
@@ -412,10 +433,14 @@ priv struct Across { q: f32, i: u64 }
 
 /// Drags a held brush along a gesture. Returns the window pixels it may have changed.
 pub fn drag_on(mut sf: Surf, un: Under, mut held: Held, g: Gesture, clip: Clip, id: u32, mut win: Window) -> Option<Rect> {
+    let (path, limit) = trace_stroke(held.tool, g.pts, g.shake, sf.scale, sf.fw, sf.fh)
+    drag_path(mut sf, un, mut held, g, clip, id, mut win, path, limit ?? .None)
+}
+fn drag_path(mut sf: Surf, un: Under, mut held: Held, g: Gesture, clip: Clip, id: u32, mut win: Window,
+             path: [Pt], limit: Option<Rect>) -> Option<Rect> {
     let bounds: Option<Rect> = .None
-    if g.pts.len() == 0 { return bounds }
+    if path.len() == 0 { return bounds }
     let s = sf.scale
-    let path = stroke_path(g.pts, s)
     let arc = arclen(path)
     let last = path.len() - 1
     let total = arc[last]
@@ -426,8 +451,7 @@ pub fn drag_on(mut sf: Surf, un: Under, mut held: Held, g: Gesture, clip: Clip, 
     let step = fmax(rb, 1.25)
     let nsteps = umax((total / step).ceil().to_u64(), 1)
     let bend_len = tool.length * (0.25 + 0.75 * (1.0 - tool.stiffness))
-    let lim = Rect.of(0, 0, 0, 0)
-    if path_footprint(tool, path, g.shake, s, sf.fw, sf.fh) is .Some(.Some(r)) { lim = r }
+    let lim = limit ?? Rect.of(0, 0, 0, 0)
     let nb = held.bristles.len()
     let tip: u64 = 0
     for i in 0..nb {

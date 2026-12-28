@@ -2,9 +2,13 @@
 namespace easel
 
 fn journal_entry(clock: f64, text: str) -> str {
-    let lines = text.trim_end().lines()
-    let s = "- ${time_of_day(clock)}: ${if lines.is_empty() { "" } else { lines[0].trim_end() }}\n"
-    for i in 1..lines.len() { if lines[i].trim() == "" { s.push("\n") } else { s.push("  ${lines[i].trim_end()}\n") } }
+    let body = text.trim_end()
+    let at: u64 = 0
+    let first = if next_line(body, mut at) is .Some(line) { line.trim_end() } else { "" }
+    let s = "- ${time_of_day(clock)}: $first\n"
+    while next_line(body, mut at) is .Some(line) {
+        if line.trim() == "" { s.push("\n") } else { s.push("  ${line.trim_end()}\n") }
+    }
     s
 }
 /// Adds an entry to `notes/journal.md`, whole or not at all, one writer at a time.
@@ -18,11 +22,23 @@ pub fn append_note(h: House, clock: f64, text: str) -> str needs { std.sys.Fs, s
     let r: Result<(), Trouble> = try {
         std.sys.Fs.lock(fd, .Exclusive) catch { e => fail path_trouble(lock, e) }
         let real = normalized(p)?
-        let b = std.bytes.Bytes.new()
-        if there(real) { b.push_bytes(read_file(real)?) }
-        if b.len() > 0 { if b.view_of()[b.len() - 1] != '\n' { b.push_byte('\n') } }
-        b.push_str(journal_entry(clock, text))
-        write_atomic(real, b)?
+        let old = there(real)
+        let next = staged(real) { f => try {
+            if old {
+                let prior = std.sys.Fs.open(real, .Read)?
+                defer std.sys.Fs.close_quiet(move prior)
+                let b = std.bytes.Bytes.new()
+                let newline = true
+                while std.sys.Fs.read_some_max(prior, mut b, 65536)? > 0 {
+                    f.write_all(b)?
+                    newline = b.view_of()[b.len() - 1] == '\n'
+                    b.consume(b.len())
+                }
+                if !newline { f.write_all(b"\n")? }
+            }
+            f.write_all(journal_entry(clock, text))?
+        } }?
+        publish(move next, real)?
     }
     std.sys.Fs.close_quiet(move fd)
     if r is .Err(e) { fail trouble(e.msg) }

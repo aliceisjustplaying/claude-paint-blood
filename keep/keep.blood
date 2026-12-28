@@ -65,72 +65,101 @@ pub fn Out.finish(move o: Out) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move o.done)
 }
 
-struct Stream { data: Vec<u8>, at: u64, raw: Vec<u8>, pos: u64 }
-fn Stream.refill(mut s: Stream) fails { Bad } {
-    if s.at + 8 > s.data.len() { fail Bad { at: s.at } }
-    let n = le32(s.data, s.at)
-    let packed = le32(s.data, s.at + 4)
-    let from = s.at + 8
-    if n > FRAME + 64 || packed > s.data.len() - from { fail Bad { at: s.at } }
+/// Plain frames point into the share or the mapped file. Only compressed
+/// frames use a heap buffer. A rollback can have 32 open frames at once.
+struct Stream { data: Vec<u8>, at: u64, end: u64, raw: Vec<u8>, pos: u64, stop: u64 = 0 }
+@inline fn Stream.bytes(s: Stream, file: [u8]) -> [u8] from { s, file } {
+    if !s.raw.is_empty() { return s.raw.view_of() }
+    if !file.is_empty() { return file }
+    s.data.view_of()
+}
+@cold fn Stream.next_frame(mut s: Stream, file: [u8]) fails { Bad } {
+    let at = s.at
+    if s.pos != s.stop || at + 8 > s.end { fail Bad { at } }
+    let data = if file.is_empty() { s.data.view_of() } else { file }
+    let n = le32(data, at)
+    let packed = le32(data, at + 4)
+    let from = at + 8
+    if n == 0 || n > FRAME + 64 || packed > s.end - from { fail Bad { at } }
     s.raw.clear()
     if packed == 0 {
-        if n == 0 || n > s.data.len() - from { fail Bad { at: from } }
-        s.raw.push_bytes(s.data.view_of()[from..from + n])
-        s.at = from + n
+        if n > s.end - from { fail Bad { at: from } }
+        s.pos = from
+        s.stop = from + n
+        s.at = s.stop
+    } else {
+        let got = std.compress.zstd.decompress_into(data[from..from + packed], n, mut s.raw) catch { _ => fail Bad { at: from } }
+        if got != n { fail Bad { at: from } }
         s.pos = 0
-        return
+        s.stop = n
+        s.at = from + packed
     }
-    let got = std.compress.zstd.decompress_into(s.data.view_of()[from..from + packed], n, mut s.raw) catch { _ => fail Bad { at: from } }
-    if got != n || n == 0 { fail Bad { at: from } }
-    s.at = from + packed
-    s.pos = 0
 }
 @inline fn le32(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24) }
 
 /// What the tasks wrote, read back in order.
-pub struct In { streams: Vec<Stream>, cur: u64, depth: u64 }
-pub fn In.new(move shares: Vec<Vec<u8>>) -> In {
-    let streams: Vec<Stream> = []
-    for data in move shares { streams.push(Stream { data, at: 0, raw: [], pos: 0 }) }
-    In { streams, cur: 0, depth: 0 }
-}
+pub linear struct In { streams: Vec<Stream>, cur: u64, depth: u64, file: Option<std.ReadMap> }
 /// Makes sure the next `n` bytes are there. A value never straddles two frames.
-@inline fn Stream.need(mut s: Stream, n: u64) fails { Bad } {
-    if s.pos + n > s.raw.len() { s.next_frame()? }
+@inline fn Stream.need(mut s: Stream, file: [u8], n: u64) fails { Bad } {
+    if s.pos + n <= s.stop { return }
+    s.next_frame(file)?
+    if s.pos + n > s.stop { fail Bad { at: s.at } }
 }
-@cold fn Stream.next_frame(mut s: Stream) fails { Bad } {
-    if s.pos != s.raw.len() { fail Bad { at: s.at } }
-    s.refill()?
+@inline fn Stream.take1(mut s: Stream, file: [u8]) -> u8 fails { Bad } {
+    s.need(file, 1)?
+    let v = s.bytes(file)[s.pos]
+    s.pos += 1
+    v
 }
-@inline fn Stream.take1(mut s: Stream) -> u8 fails { Bad } { s.need(1)?; let v = s.raw[s.pos]; s.pos += 1; v }
-@inline fn Stream.take4(mut s: Stream) -> u32 fails { Bad } {
-    s.need(4)?
-    if s.raw.len() < s.pos + 4 { fail Bad { at: s.at } }
-    let v = std.bytes.load_u32_le(s.raw, s.pos)
+@inline fn Stream.take4(mut s: Stream, file: [u8]) -> u32 fails { Bad } {
+    s.need(file, 4)?
+    let v = std.bytes.load_u32_le(s.bytes(file), s.pos)
     s.pos += 4
     v
 }
-@inline fn Stream.take8(mut s: Stream) -> u64 fails { Bad } {
-    s.need(8)?
-    if s.raw.len() < s.pos + 8 { fail Bad { at: s.at } }
-    let v = std.bytes.load_u64_le(s.raw, s.pos)
+@inline fn Stream.take8(mut s: Stream, file: [u8]) -> u64 fails { Bad } {
+    s.need(file, 8)?
+    let v = std.bytes.load_u64_le(s.bytes(file), s.pos)
     s.pos += 8
     v
 }
-@inline pub fn In.b1(mut r: In) -> u8 fails { Bad } { r.streams[r.cur].take1()? }
-@inline pub fn In.b4(mut r: In) -> u32 fails { Bad } { r.streams[r.cur].take4()? }
-@inline pub fn In.b8(mut r: In) -> u64 fails { Bad } { r.streams[r.cur].take8()? }
+@inline pub fn In.b1(mut r: In) -> u8 fails { Bad } {
+    if r.file is .Some(m) { return r.streams[r.cur].take1(m.view_of())? }
+    r.streams[r.cur].take1(b"")?
+}
+@inline pub fn In.b4(mut r: In) -> u32 fails { Bad } {
+    if r.file is .Some(m) { return r.streams[r.cur].take4(m.view_of())? }
+    r.streams[r.cur].take4(b"")?
+}
+@inline pub fn In.b8(mut r: In) -> u64 fails { Bad } {
+    if r.file is .Some(m) { return r.streams[r.cur].take8(m.view_of())? }
+    r.streams[r.cur].take8(b"")?
+}
 pub fn In.tag(mut r: In) -> u64 fails { Bad } { r.b1()?.to_u64() }
+pub fn In.new(move shares: Vec<Vec<u8>>) -> In {
+    let streams: Vec<Stream> = []
+    for data in move shares { streams.push(Stream { end: data.len(), data, at: 0, raw: [], pos: 0 }) }
+    In { streams, cur: 0, depth: 0, file: .None }
+}
 /// Fails unless every byte was read.
 pub fn In.finish(move r: In) fails { Bad } {
-    for s in r.streams { if s.at != s.data.len() || s.pos != s.raw.len() { fail Bad { at: s.at } } }
+    let incomplete: Option<u64> = .None
+    for s in r.streams { if s.at != s.end || s.pos != s.stop { incomplete = .Some(s.at); break } }
+    In.close(move r)?
+    if incomplete is .Some(at) { fail Bad { at } }
+}
+
+fn In.close(move r: In) fails { Bad } {
+    let In { file, .. } = move r
+    if move file is .Some(map) { std.ReadMap.close(move map) catch { _ => fail Bad { at: 0 } } }
 }
 
 /// The shares of a value, one a task.
 pub fn shares<T: Keep>(x: T, n: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } { shares_as(x, 0, n, n, false) }
 /// Shares `from..to` of `n`, not compressed: quicker, for what is soon read back or thrown away.
 pub fn plain_shares<T: Keep>(x: T, from: u64, to: u64, n: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } { shares_as(x, from, to, n, true) }
-fn shares_as<T: Keep>(x: T, from: u64, to: u64, n: u64, plain: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+/// A bounded batch of a larger set of shares, in the same file format.
+pub fn shares_as<T: Keep>(x: T, from: u64, to: u64, n: u64, plain: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
     let each: Vec<u64> = Vec.from_fn(to - from) { i => from + i }
     std.tasks.par_map_dynamic(each, 1) { i => {
         let o = Out.new(i, n)
@@ -140,9 +169,24 @@ fn shares_as<T: Keep>(x: T, from: u64, to: u64, n: u64, plain: bool) -> Vec<Vec<
     } }
 }
 pub fn from_shares<T: Keep>(move shares: Vec<Vec<u8>>) -> T fails { Bad } {
-    if shares.is_empty() { fail Bad { at: 0 } }
-    let r = In.new(move shares)
-    let x: T = Keep.load(mut r)?
+    read_streams(In.new(move shares))?
+}
+/// Reads adjacent shares from the mapping. Plain frames need no heap copy.
+pub fn from_file<T: Keep>(move map: std.ReadMap, sizes: [u64]) -> T fails { Bad } {
+    let bytes = map.view_of().len()
+    let r = In { streams: [], cur: 0, depth: 0, file: .Some(move map) }
+    let at: u64 = 0
+    for n in sizes {
+        if n > bytes - at { In.close(move r)?; fail Bad { at } }
+        r.streams.push(Stream { data: [], at, end: at + n, raw: [], pos: 0 })
+        at += n
+    }
+    if at != bytes { In.close(move r)?; fail Bad { at } }
+    read_streams(move r)?
+}
+fn read_streams<T: Keep>(move r: In) -> T fails { Bad } {
+    if r.streams.is_empty() { In.close(move r)?; fail Bad { at: 0 } }
+    let x: T = Keep.load(mut r) catch { Bad { at } => { In.close(move r)?; fail Bad { at } } }
     In.finish(move r)?
     x
 }
@@ -209,69 +253,85 @@ impl<A: Keep, B: Keep, C: Keep> Keep for (A, B, C) {
 /// Fewer repeats than this aren't worth a count.
 const RUN: u64 = 8
 /// Elements `lo..hi`: how many follow, how often the last of them comes again, and those that follow; and so on.
-fn save_runs<T: Keep>(x: [T], lo: u64, hi: u64, mut out: Out) {
+fn save_runs<T: Keep>(x: [T], lo: u64, hi: u64, slot: u64 -> (u64, u64), mut out: Out) {
     let i = lo
     while i < hi {
         let from = i
         let more: u64 = 0
         i += 1
         while i < hi {
-            if !x[i].same(x[i - 1]) { i += 1; continue }
-            let r: u64 = 1
-            while i + r < hi && x[i + r].same(x[i - 1]) { r += 1 }
+            let prev = slot(i - 1).0
+            let r: u64 = 0
+            while r < hi - i {
+                let (at, span) = slot(i + r)
+                if !x[at].same(x[prev]) { break }
+                r += std.num.min(std.num.max(span, 1), hi - i - r)
+            }
             if r >= RUN { more = r; break }
-            i += r
+            i += std.num.max(r, 1)
         }
         out.b8(i - from)
         out.b8(more)
-        for k in from..i { x[k].save(mut out) }
+        for k in from..i { x[slot(k).0].save(mut out) }
         i += more
     }
 }
-fn load_runs<T: Keep>(mut x: Vec<T>, end: u64, mut r: In) fails { Bad } {
-    while x.len() < end {
-        let n = r.b8()?
-        let more = r.b8()?
-        if n == 0 || n > end - x.len() || more > end - x.len() - n { fail Bad { at: 0 } }
-        for _i in 0..n { x.push(Keep.load(mut r)?) }
-        for _i in 0..more {
-            let t = x[x.len() - 1].twin()?
-            x.push(move t)
-        }
+/// Write a logical vector in order. The lookup gives a storage slot and
+/// how many consecutive indices use that slot, including the first one.
+pub fn save_indexed<T: Keep>(x: [T], n: u64, slot: u64 -> (u64, u64), mut out: Out) {
+    out.b8(n)
+    if out.depth == 0 && n * std.mem.size_of<T>() >= SHARED {
+        out.depth = 1
+        save_runs(x, n * out.share / out.shares, n * (out.share + 1) / out.shares, slot, mut out)
+        out.depth = 0
+    } else {
+        for i in 0..n { x[slot(i).0].save(mut out) }
     }
 }
+
+/// Read the runs following a vector's length. Each run starts at `at` and
+/// contains `count` values, the last followed by `more` copies of itself.
+pub fn read_runs<T>(mut r: In, n: u64, read: (mut In, u64, u64, u64) -> () fails E) fails { Bad, E } {
+    if n > 1 << 33 { fail Bad { at: 0 } }
+    if r.depth > 0 || n * std.mem.size_of<T>() < SHARED {
+        read(mut r, 0, n, 0)?
+        return
+    }
+    r.depth = 1
+    let at: u64 = 0
+    let shares = r.streams.len()
+    for s in 0..shares {
+        r.cur = s
+        let end = n * (s + 1) / shares
+        while at < end {
+            let count = r.b8()?
+            let more = r.b8()?
+            if count == 0 || count > end - at || more > end - at - count { fail Bad { at: 0 } }
+            read(mut r, at, count, more)?
+            at += count + more
+        }
+    }
+    r.cur = 0
+    r.depth = 0
+}
+
 /// A long list is shared out; a short one is walked by every task, for the long lists inside it.
 impl<T: Keep> Keep for Vec<T> {
     fn same(a: Vec<T>, b: Vec<T>) -> bool { false }
     fn twin(x: Vec<T>) -> Vec<T> fails { Bad } { no_twin(x)? }
-    fn save(x: Vec<T>, mut out: Out) {
-        let n = x.len()
-        out.b8(n)
-        if out.depth == 0 && n * std.mem.size_of<T>() >= SHARED {
-            out.depth = 1
-            save_runs(x, n * out.share / out.shares, n * (out.share + 1) / out.shares, mut out)
-            out.depth = 0
-        } else {
-            for v in x { v.save(mut out) }
-        }
-    }
+    fn save(x: Vec<T>, mut out: Out) { save_indexed(x, x.len(), { i => (i, 1) }, mut out) }
     fn load(mut r: In) -> Vec<T> fails { Bad } {
         let n = r.b8()?
         let size = std.mem.size_of<T>()
         if n > 1 << 33 { fail Bad { at: 0 } }
         let x: Vec<T> = Vec.with_capacity(if n * size < 1 << 30 { n } else { 0 })
-        if r.depth == 0 && n * size >= SHARED {
-            r.depth = 1
-            let shares = r.streams.len()
-            for s in 0..shares {
-                r.cur = s
-                load_runs(mut x, n * (s + 1) / shares, mut r)?
+        read_runs<T>(mut r, n) { r, _, count, more =>
+            for _i in 0..count { x.push(Keep.load(mut r)?) }
+            for _i in 0..more {
+                let t = x[x.len() - 1].twin()?
+                x.push(move t)
             }
-            r.cur = 0
-            r.depth = 0
-        } else {
-            for _i in 0..n { x.push(Keep.load(mut r)?) }
-        }
+        }?
         x
     }
 }
@@ -331,4 +391,23 @@ test "a value comes back the same from one task and from many" {
         let r: Result<Outer, Bad> = try from_bytes(move cut)
         assert r.is_err()
     }
+}
+
+test "plain frames stay in place and cannot borrow bytes from the next share" {
+    let o = Out.new(0, 1)
+    o.b4(77)
+    o.frame()
+    o.plain = true
+    o.b8(12345678)
+    o.frame()
+    o.b1(9)
+    let buf = Out.finish(move o)
+    let s = Stream { data: [], at: 0, end: buf.len(), raw: [], pos: 0 }
+    assert s.take4(buf)? == 77 && s.raw.len() == 4
+    assert s.take8(buf)? == 12345678 && s.raw.is_empty()
+    assert s.take1(buf)? == 9 && s.at == buf.len()
+    let short = Stream { data: [], at: 0, end: buf.len() - 1, raw: [], pos: 0 }
+    assert short.take4(buf)? == 77 && short.take8(buf)? == 12345678
+    let bad: Result<u8, Bad> = try short.take1(buf)
+    assert bad.is_err()
 }

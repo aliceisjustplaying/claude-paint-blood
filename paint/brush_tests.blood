@@ -38,10 +38,10 @@ test "bad numbers are refused in words" {
         let c = test_canvas(60)
         let h = Held.new(Tool { pickup: 2.0, ..Tool.filbert(9.0) }, 1)
         let said: str = ""
-        try { c.drag(mut h, Gesture.line(pt(1.0, 1.0), pt(9.0, 9.0)), .Open)? } catch { PaintError { msg } => { said = msg } }
+        try { c.drag(mut h, Gesture.line(pt(1.0, 1.0), pt(9.0, 9.0)), .Open)? } catch { PaintError { msg, .. } => { said = msg } }
         assert said.starts_with("invalid tool: want pickup in 0..=1")
         let small = Mask.empty(Frame.new(9, 9, 0.009))
-        try { c.work(small, test_work(c), 1)? } catch { PaintError { msg } => { said = msg } }
+        try { c.work(small, test_work(c), 1)? } catch { PaintError { msg, .. } => { said = msg } }
         assert said == "mask 9x9 does not match canvas 60x60 (build masks with canvas.frame())"
         assert c.wet_total() == 0.0
     }
@@ -173,8 +173,259 @@ test "work_with_deadline stops immediately when deadline has passed" {
         let said = ""
         try {
             c.work_with_deadline(mut piles, all, test_work(c), 1, mut dip, Deadline { ns: 1, min: 10 }) { _ => {} }?
-        } catch { PaintError { msg } => { said = msg } }
+        } catch { PaintError { msg, .. } => { said = msg } }
         assert said.contains("ran longer than 10 minutes")
         assert c.wet_total() == 0.0
+    }
+}
+
+test "work and stipple refuse excessive plans before laying any paint" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(96)
+        let m = Mask.full(c.f)
+        let h = test_work(c)
+        h.plan_bytes = 32768
+        let r: Result<(), PaintError> = try c.work(m, h, 5)
+        assert r is .Err(e) && e.limited
+        h.plan_bytes = DEFAULT_PLAN_BYTES
+        h.scrub = std.u64.MAX
+        let huge: Result<(), PaintError> = try c.work(m, h, 5)
+        assert huge is .Err(e) && e.limited
+        let sp = Stipple.new(Tool.stippler(0.1))
+        sp.plan_bytes = 32768
+        let piles = Piles.new()
+        let dip = NoDip {}
+        let dots: Result<(), PaintError> = try c.stipple_with(mut piles, m, sp, 5, mut dip, { _ => () })
+        assert dots is .Err(e) && e.limited
+        assert c.tally.touches == 0 && c.tally.strokes == 0 && c.wet.lat.is_empty()
+    }
+}
+
+test "a pass with room for one brush keeps its stroke order and pixels" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(52)
+        let d = test_canvas(52)
+        let m = Mask.full(c.f)
+        let h = test_work(c)
+        h.tool = Tool { bristles: 400, ..Tool.filbert(50.0) }
+        h.coverage = 0.4
+        h.length = [60.0, 100.0]
+        c.work(m, h, 5)?
+        let one = 2 * h.tool.bristles * std.mem.size_of<Bristle>()
+        h.plan_bytes = one + one / 2
+        d.work(m, h, 5)?
+        assert c.tally.strokes > 0 && c.tally.strokes == d.tally.strokes
+        assert c.seen() == d.seen()
+    }
+}
+
+/// Mimic a worker that noticed memory pressure while holding a tile. The
+/// coordinator must fail even when the pressure has gone by the time it joins.
+@derive(Copy)
+priv struct StopInTile {}
+impl TilePainter for StopInTile {
+    fn tile(me: StopInTile, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> TileResult {
+        TileResult { changed: .None, stopped: true }
+    }
+}
+test "a stop inside a tile returns all surface planes before failing the pass" {
+    provide { std.tasks.PoolTasks } {
+        for serial in [true, false] {
+            let c = test_canvas(64)
+            let pass = Pass {
+                tw: 2, th: 1, order: [0,1], asked: false, ids: [1,1], secs: [1.0,1.0], slice: .None,
+                rects: [.Some(Rect.of(0,0,32,64)), .Some(Rect.of(32,0,64,64))]
+            }
+            let r: Result<(), PaintError> = try c.paint_pass(move pass, serial, StopInTile {},
+                { _, _, _, _, _ => TileResult { changed: .None, stopped: true } }, { _ => () })
+            assert r is .Err(e) && e.limited && e.msg.contains("memory")
+            assert c.wet.lat.len() == 4096 && c.wet.vol.len() == 4096
+            assert c.wet_total() == 0.0
+        }
+    }
+}
+
+test "the stroke pipeline fits two small windows without reserving two whole tiles" {
+    provide { std.tasks.PoolTasks } {
+        let frame = Rect.of(0, 0, 1000, 1000)
+        let rects: [Option<Rect>; 3] = [.Some(frame); 3]
+        let tool = Tool.filbert(50.0)
+        let fixed = 3 * 2 * tool.bristles * std.mem.size_of<Bristle>() + 3 * 3 * 8
+        let bytes = fixed + 2 * 800 * 2 * (std.mem.size_of<Latent>() + 96)
+        assert pass_mode(bytes - 1, tool, rects, frame, .Some(800))? is .Serial
+        assert pass_mode(bytes, tool, rects, frame, .None)? is .Serial
+        if std.tasks.Tasks.width() >= 2 {
+            assert pass_mode(bytes, tool, rects, frame, .Some(800))? is .Strokes(2)
+            assert pass_mode(DEFAULT_PLAN_BYTES, tool, rects, frame, .Some(800))? is .Tiles
+        } else {
+            assert pass_mode(DEFAULT_PLAN_BYTES, tool, rects, frame, .Some(800))? is .Serial
+        }
+    }
+}
+
+priv fn test_canvas_bytes(c: Canvas) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    c.write_state<PaintError>("") { data => out.push_bytes(data) }
+    out.into_vec()
+}
+
+test "small brush marks use pages and save the same pixels as a full plane" {
+    provide { std.tasks.PoolTasks } {
+        let crop = Crop { x0: 100.0, y0: 150.0, x1: 840.0, y1: 880.0, margin: 0.0 }
+        let c = Canvas.new(321, 1.0, [0.8; 3], .Some(crop), Switches {})
+        let d = c.clone()
+        d.wet.open_plane()
+        let a = test_held(Tool.round_sable(8.0), 2, 0x2040a0, 0.0)
+        let b = a.clone()
+        let tiny = Rect.of(20, 20, 22, 22)
+        let first = c.wet.mark_bytes(tiny)
+        assert first < c.wet.plane_bytes() && c.wet.mark_bytes(c.f.rect()) == c.wet.plane_bytes()
+        let t = Touch { at: pt(500.0, 500.0) }
+        c.press(mut a, t, .Open)?
+        d.press(mut b, t, .Open)?
+        assert c.wet_total() > 0.0 && c.wet.lat.len() < c.px.len() / 8
+        assert c.wet.hide.len() == c.wet.lat.len() && d.wet.hide.len() == d.px.len()
+        assert c.wet.stroke.len() == c.wet.lat.len() && c.wet.floor.len() == c.wet.lat.len()
+        assert c.wet.laid.len() == c.wet.lat.len() && c.wet.touched.len() == c.wet.lat.len()
+        let full = c.wet.plane_bytes()
+        assert c.wet.mark_bytes(tiny) < first
+        assert c.wet.mark_bytes(Rect.of(10, 10, 30, 30)) < full / 4
+        assert c.wet.mark_bytes(c.f.rect()) == full
+        assert test_canvas_bytes(c) == test_canvas_bytes(d)
+        let packed = keep.bytes(c.wet)
+        assert packed == keep.bytes(d.wet)
+        // A task can start or end in the middle of an untouched page.
+        assert keep.shares(c.wet, 7) == keep.shares(d.wet, 7)
+        c.wet = keep.from_bytes(move packed)?
+        assert c.fits() && c.wet.lat.len() < c.px.len() / 8
+        assert c.wet.hide.len() == c.wet.lat.len()
+        let saved = test_canvas_bytes(c)
+        let (shared, _, _) = Canvas.read_state { b => if b.is_empty() { b = std.mem.take(mut saved) } }?
+        assert shared.fits() && shared.wet.lat.len() < c.px.len() / 8
+        assert test_canvas_bytes(shared) == test_canvas_bytes(d)
+        let g = Gesture.line(pt(490.0, 480.0), pt(530.0, 510.0))
+        c.drag(mut a, g, .Open)?
+        d.drag(mut b, g, .Open)?
+        c.wait(14.0 * 1440.0)?
+        d.wait(14.0 * 1440.0)?
+        assert c.seen() == d.seen()
+        assert test_canvas_bytes(c) == test_canvas_bytes(d)
+        c.wet.open_plane()
+        assert keep.bytes(c.wet) == keep.bytes(d.wet)
+    }
+}
+
+test "a saved stroke can outlive every colored pixel in its page" {
+    let w = Wet.new(8192)
+    w.open_plane()
+    w.stroke[4901] = 9
+    w.floor[4901] = 0.125
+    w.laid[4901] = 0.25
+    let r: Wet = keep.from_bytes(keep.bytes(w))?
+    assert r.last_stroke(4901) == 9 && r.last_touch(4901) == 0
+    assert keep.bytes(w) == keep.bytes(r)
+    assert r.reserve_mark(128, Rect.of(5, 6, 9, 10))
+    assert keep.bytes(w) == keep.bytes(r)
+    r.forget_laid()
+    r.open_plane()
+    assert r.floor[4901] == 0.125 && r.laid[4901] == 0.0 && r.laid_id[4901] == 0
+    assert r.touched.len() == 8192 && r.laid_id.len() == 8192
+}
+
+test "a small mark keeps a small drying clock across a wait, save and second mark" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(360, 1.0, [0.8; 3], .None, Switches {})
+        let d = c.clone()
+        d.wet.open_plane()
+        let a = test_held(Tool.round_sable(8.0), 2, 0x2040a0, 0.0)
+        let b = a.clone()
+        for x in [810.0f32, 180.0] {
+            let t = Touch { at: pt(x, x) }
+            c.press(mut a, t, .Open)?
+            d.press(mut b, t, .Open)?
+            c.wait(11.0)?
+            d.wait(11.0)?
+            assert c.fits() && c.wet.dry.len() == c.wet.lat.len() && c.wet.dry.len() < c.px.len() / 8
+            assert keep.shares(c.wet, 7) == keep.shares(d.wet, 7)
+            assert test_canvas_bytes(c) == test_canvas_bytes(d)
+            c.wet = keep.from_bytes(keep.bytes(c.wet))?
+            assert c.fits() && c.wet.clock_at(1) == DRY_FRESH
+        }
+        c.wet.open_plane()
+        assert c.wet.dry == d.wet.dry
+    }
+}
+
+test "clear medium among empty pigments keeps its own drying clock" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(128, 1.0, [0.8; 3], .None, Switches {})
+        let sf = c.open_surf()
+        let p = Paint.body(hex_rgb(0x2040a0))
+        for i in 0..32 { sf.lay(i, 0.6, p.latent(), p.prop(), 0.0, 0.0) }
+        sf.lay(199, 0.6, Latent.empty(), HIDE_NONE, 0.0, 0.0)
+        c.close_surf(move sf, .Some(Rect.of(0, 0, 128, 2)))
+        let d: Canvas = keep.from_shares(keep.shares(c, 7))?
+        let saved = test_canvas_bytes(c)
+        let (e, _, _) = Canvas.read_state { b => if b.is_empty() { b = std.mem.take(mut saved) } }?
+        let small = c.clone()
+        small.wet.release_dried(std.u64.MAX)
+        assert small.wet.lat.len() == 1 + 2 * PIGMENT_PAGE
+        c.wait(11.0)?
+        d.wait(11.0)?
+        e.wait(11.0)?
+        small.wait(11.0)?
+        assert c.wet.clock_at(199).cure > 0.0 && d.wet.clock_at(2000) == DRY_FRESH
+        assert keep.bytes(c.wet) == keep.bytes(d.wet) && keep.bytes(c.wet) == keep.bytes(small.wet)
+        assert test_canvas_bytes(c) == test_canvas_bytes(e)
+    }
+}
+
+test "headroom for a restored contact base is charged once" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(256, 1.0, [0.8; 3], .None, Switches {})
+        let a = test_held(Tool.round_sable(8.0), 2, 0x2040a0, 0.0)
+        let t = Touch { at: pt(500.0, 500.0) }
+        c.press(mut a, t, .Open)?
+        assert c.contact_bytes() == 0 && !c.wet.pages.is_empty()
+        let d: Canvas = keep.from_bytes(keep.bytes(c))?
+        assert !d.wet.pages.is_empty() && d.contact_bytes() == 4 * d.px.len()
+        d.press(mut a, t, .Open)?
+        assert d.contact_bytes() == 0
+    }
+}
+
+test "an idle clock expands with the first mark and saves like a flat clock" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(256)
+        c.wait(0.0)?
+        c.wait(3.0)?
+        assert c.fits() && c.wet.dry.len() == 1
+        let d = c.clone()
+        d.wet.dry = Vec.filled(d.px.len(), DRY_FRESH)
+        assert keep.shares(c.wet, 7) == keep.shares(d.wet, 7)
+        assert test_canvas_bytes(c) == test_canvas_bytes(d)
+        let r = Rect.of(228, 233, 232, 241)
+        assert c.wet.reserve_mark(c.f.w, r) && d.wet.reserve_mark(d.f.w, r)
+        let at = 237 * c.f.w + 230
+        c.wet.dry[c.wet.clock_slot(at)].cure = 0.25
+        d.wet.dry[at].cure = 0.25
+        assert c.wet.clock_at(0).cure == 0.0
+        assert keep.bytes(c.wet) == keep.bytes(d.wet)
+        c.wet.open_plane()
+        d.wet.open_plane()
+        assert c.wet.dry.len() == c.px.len()
+        assert keep.bytes(c.wet) == keep.bytes(d.wet)
+    }
+}
+
+test "settling a stroke returns only the spent film stacks inside its bounds" {
+    provide { std.tasks.PoolTasks } {
+        let c = test_canvas(32)
+        let sf = c.open_surf()
+        for i in 0..3 { sf.lat[i].layers = Vec.with_capacity(4) }
+        sf.lat[1].layers.push(Layer { share: 1.0, lat: FlatLat.empty(), hide: HIDE_NONE })
+        sf.settle(.Some(Rect.of(0, 0, 2, 1)))
+        assert sf.lat[0].layers.cap() == 0
+        assert sf.lat[1].layers.len() == 1 && sf.lat[2].layers.cap() >= 4
     }
 }

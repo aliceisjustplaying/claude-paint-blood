@@ -14,10 +14,14 @@ pub struct Session {
     pub limit_min: u64
     globals: Vec<Global>
     own: Vec<Global>
+    /// Pins installed at setup. The current globals occupy the suffix.
+    permanent_pins: u64
     /// Chunks in the save this session began from.
     pub chunks_before: u64
     /// The canvas, while it is put away to save memory.
     resting: Option<CanvasSnapshot>
+    /// Room to switch back to the other canvas in this worker.
+    other_canvas: u64 = 0
     /// Something couldn't be put back: the painting must be built again from its log.
     pub stale: bool
     /// Commands kept from this session's painter. Checkpoints have them, for the scripts that go on from there.
@@ -39,9 +43,10 @@ pub fn Session.new(width: u64, move tubes: paint.Palette, paper: bool, physical:
         install(mut l, physical)?
         s.install_dry(mut l)?
     } catch { lua.LuaError { message, .. } => fail trouble(message) }
-    let q = Session { l, s, log: [], replay: false, limit_min: chunk_limit(width), globals: [], own: [], chunks_before: 0, resting: .None, stale: false, hidden: [] }
+    let q = Session { l, s, log: [], replay: false, limit_min: chunk_limit(width), globals: [], own: [], permanent_pins: 0, chunks_before: 0, resting: .None, stale: false, hidden: [] }
     q.own = q.read_globals()
     for g in q.own { q.l.pin(g.v) }
+    q.permanent_pins = q.l.pins.len()
     q
 }
 
@@ -60,45 +65,76 @@ fn Session.whole_lua(q: Session) -> lua.Lua {
     l
 }
 
+/// Use the same spelling when writing the log and checking it in place.
+fn Session.log_parts(q: Session, name: str, emit: (str) -> ()) {
+    emit(log_head(name, q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge))
+    for i in 0..q.log.len() { emit("\n$MARK ${i + 1}\n"); emit(q.log[i].src); emit("\n") }
+}
+fn Session.matches_log(q: Session, name: str, text: str) -> bool {
+    let at: u64 = 0
+    let matches = true
+    q.log_parts(name) { part => {
+        if matches && text[at..].starts_with(part) { at += part.len() } else { matches = false }
+    } }
+    matches && at == text.len()
+}
 /// The log as text, which replays to this painting.
 pub fn Session.program(q: Session, name: str) -> str {
-    let s = std.bytes.Bytes.new()
-    s.push_str(log_head(name, q.s.tubes, q.s.width, q.s.paper, q.s.physical, q.s.long_edge))
-    for i in 0..q.log.len() { s.push_str("\n$MARK ${i + 1}\n"); s.push_str(q.log[i].src); s.push_byte('\n') }
-    s.to_str() ?? ""
+    let s = ""
+    q.log_parts(name) { part => s.push(part) }
+    s
 }
 
 /// Runs a chunk and adds it to the log. The error is for the painter.
 pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let src = src0.trim_end()
-    let lines = src.lines()
-    for l in lines { if l.trim_start().starts_with(MARK) { fail trouble("a chunk can't contain a line starting with ${quoted(MARK)} (it separates chunks in the log)") } }
+    // Never materialize one string per line of an untrusted request.
+    let lines: u64 = 0
+    let at: u64 = 0
+    while next_line(src, mut at) is .Some(line) {
+        if line.trim_start().starts_with(MARK) { fail trouble("a chunk can't contain a line starting with ${quoted(MARK)} (it separates chunks in the log)") }
+        lines += 1
+    }
     if src.trim() == "" { fail trouble("empty chunk") }
     q.wake() catch { Trouble { msg } => fail trouble("the canvas couldn't be brought back: $msg") }
     let had_canvas = q.s.has_canvas
+    let undo = if q.replay || q.s.worker_bytes == 0 { 0 } else { q.undo_bytes() }
+    // Give the script room to grow before fixing its temporary Lua ceiling.
+    if q.s.worker_bytes > 0 && q.s.room() < undo + q.s.worker_bytes / 4 { q.s.release_idle() }
+    if !q.s.fits_undo(undo, src.len() * 16, 0) { fail trouble(q.s.memory_error("the script and its undo state")) }
     // What a failure puts back. A replay that fails is over.
-    let before: Vec<(Before, lua.Lua)> = if q.replay { [] } else { [(q.s.before(mut q.l), q.l.clone())] }
+    let before: Vec<(Before, lua.Lua)> = if q.replay { [] } else { [(q.s.before(mut q.l), q.l.snapshot())] }
     let n = q.chunks_before + q.log.len() + 1
     q.s.begin(n)
     q.s.live = !q.replay
-    if q.s.live { q.s.report_begin(lines.len()) }
+    if q.s.live { q.s.report_begin(lines) }
     let from = std.perf.now_ns()
     q.s.limit_min = q.limit_min
     q.s.deadline = if q.replay { 0 } else { from + q.limit_min * 60_000_000_000 }
     if q.s.live && had_canvas { q.s.rollback = .Armed }
     q.l.clear_capped()
+    let ceiling = q.l.limits.max_bytes
+    q.s.bound_lua(mut q.l, 0)
     let r: Result<Vec<Global>, Trouble> = try {
         let g = q.run_inside(src, n)?
         // Even if the script caught it.
-        if q.l.capped() { fail trouble("the chunk asked for more memory than a painting may hold (2 GiB), so nothing it did was kept") }
+        q.l.gc()
+        if q.l.capped() || q.l.used() > q.l.limits.max_bytes {
+            let size = if ceiling == lua.MAX_STATE_BYTES { "2 GiB" } else { "${ceiling / MIB} MiB" }
+            fail trouble("the chunk asked for more memory than a painting may hold ($size), so nothing it did was kept")
+        }
+        if !q.can_keep(undo) { fail trouble(q.s.memory_error("the painting and its undo state")) }
         if q.s.deadline > 0 && std.perf.now_ns() > q.s.deadline { fail trouble("the chunk ran longer than ${q.s.limit_min} minutes and was stopped; nothing it did was kept") }
         g
     }
+    if q.l.limits.max_bytes < ceiling && (q.l.capped() || q.l.used() > q.l.limits.max_bytes) { r = .Err(trouble(q.s.memory_error("Lua values"))) }
+    q.l.limits.max_bytes = ceiling
     q.s.deadline = 0
     let secs = elapsed(from)
     q.s.finish_feedback()
+    if q.s.refusal != "" { r = .Err(trouble(q.s.refusal)); q.s.out = "" }
     if r is .Err(e) {
-        let out = q.s.out.clone()
+        let out = std.mem.take(mut q.s.out)
         let why = e.msg.clone()
         if before.try_pop() is .Some(b) {
             let (small, back) = move b
@@ -109,36 +145,75 @@ pub fn Session.run(mut q: Session, src0: str) -> Ran needs { std.tasks.Tasks, st
             } }
         }
         q.collect()
+        if q.s.worker_bytes > 0 && (q.s.refusal != "" || q.s.room() < q.s.worker_bytes / 4) { q.s.release_idle() }
         fail trouble("$out$why")
     }
     if std.mem.replace(mut q.s.rollback, Rollback.Idle) is .Saved(snap) { remove_quiet(snap.path) }
-    if r is .Ok(g) { q.globals = g.clone() }
-    q.collect()
+    if move r is .Ok(g) { q.globals = move g }
+    q.s.sweep(q.l.live_users(), 0)
     q.log.push(Chunk { src, mark_effects: q.s.mark_effects + if !had_canvas && q.s.has_canvas { 1 } else { 0 } })
-    Ran { out: q.s.out.clone(), secs }
+    Ran { out: std.mem.take(mut q.s.out), secs }
 }
 fn Session.run_inside(mut q: Session, src: str, n: u64) -> Vec<Global> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
-    let f = q.l.load(std.bytes.of_str(src), "chunk $n") catch { lua.LuaError { message, .. } => fail trouble("syntax error: $message") }
+    let f = q.l.load(src, "chunk $n") catch { lua.LuaError { message, .. } => fail trouble("syntax error: $message") }
     let r: Result<(), lua.LuaError> = try q.s.run_chunk(mut q.l, f)
     if r is .Err(e) { fail trouble(if e.kind is .Memory { "memory error: ${e.message}" } else if e.kind is .Stopped { e.message.clone() } else if e.kind is .Plain { located(e.message, e.traceback) ?? e.message.clone() } else { clean_error(e.message, e.traceback) }) }
     if q.s.has_canvas { if q.s.canvas.sheet is .Some(_) { fail trouble("runtime error: the chunk ended with a sheet laid on the picture: lift it (lift_sheet()) in the chunk that laid it") } }
     q.s.flush(true) catch { lua.LuaError { message, .. } => fail trouble("runtime error: $message") }
-    q.next_globals(n)
+    q.next_globals(n)?
 }
 /// Frees what the chunk left behind.
 fn Session.collect(mut q: Session) {
     q.l.gc()
-    let live = q.l.live_users().to_vec()
-    q.s.sweep(live, 0)
+    q.s.sweep(q.l.live_users(), 0)
 }
 
 // ---- resting: the canvas out of memory while nobody paints
 
+fn Session.parked_bytes(q: Session) -> u64 {
+    if q.resting is .Some(snap) { snap.released + q.undo_bytes() } else { 0 }
+}
+/// Loading new native objects from a checkpoint can touch previously empty
+/// pages. Leave room for those pages without blocking edits that release them.
+fn Session.return_bytes(q: Session) -> u64 {
+    if q.replay { return 0 }
+    let margin: u64 = 0
+    let live = q.l.live_users()
+    for v in live {
+        if v is .User { id, .. } && id >= q.s.since {
+            margin = paint.umin(32 * MIB, q.s.worker_bytes / 12)
+            break
+        }
+    }
+    // Only one canvas is resident at a time. Count the difference, using a
+    // lower bound on what putting the active canvas aside will release.
+    if q.other_canvas == 0 { return margin }
+    let c = q.s.canvas
+    let planes = (c.px.len() * 3 + c.wet.hide.len() * 10 + c.wet.vol.len() + c.height.len() + c.film.len() + c.absorb.len() + c.gloss.len()) * 4
+    let need = q.other_canvas.saturating_sub(planes + c.wet.lat.len() * std.mem.size_of<paint.Latent>())
+    // The undo state still owns old forms. A successful edit that drops
+    // them frees their pixels before the parked canvas can return. Credit
+    // only that future switch, never the running chunk or its undo copy.
+    if need > 0 && (!q.s.held.forms.at.is_empty() || !q.s.held.views.at.is_empty()) {
+        let kept = q.s.live_ids(live, 0)
+        for b in q.s.held.forms.at {
+            if !kept.contains(b.id) && b.v is .Own(f) { need = need.saturating_sub(f.px.len() * std.mem.size_of<paint.FormPx>()) }
+        }
+        for v in q.s.held.views.at {
+            if !kept.contains(v.id) { need = need.saturating_sub(v.v.form.px.len() * std.mem.size_of<paint.FormPx>()) }
+        }
+    }
+    margin + need
+}
 pub fn Session.rest(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     if q.resting is .Some(_) || !q.s.has_canvas { return }
-    q.resting = .Some(CanvasSnapshot.take(q.s.canvas, q.s.aside)?)
+    let before = memory_in_use()
+    let snap = CanvasSnapshot.take(q.s.canvas, q.s.aside)?
     q.s.canvas = no_canvas_yet()
-    q.s.optics = []
+    q.s.release_idle()
+    let after = memory_in_use()
+    snap.released = paint.umax(before.rss.saturating_sub(after.rss), before.data.saturating_sub(after.data))
+    q.resting = .Some(move snap)
 }
 pub fn Session.wake(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let was = std.mem.replace(mut q.resting, Option<CanvasSnapshot>.None)
@@ -149,8 +224,7 @@ pub fn Session.wake(mut q: Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys
 
 fn Session.read_globals(q: Session) -> Vec<Global> {
     let out: Vec<Global> = []
-    let g = q.l.globals()
-    for k in q.l.keys(g) { if k is .Str(_) { out.push(Global { name: q.l.text_of(k), v: q.l.get(g, k), chunk: 0 }) } }
+    q.l.named_globals { k, v => out.push(Global { name: q.l.text_of(k), v, chunk: 0 }) }
     out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
     out
 }
@@ -166,15 +240,24 @@ fn same_value(a: lua.Value, b: lua.Value) -> bool {
 }
 /// The globals now, each with the chunk that set it. They are pinned, so that a value replaced later can't lend its
 /// number to a new one before it is compared.
-fn Session.next_globals(mut q: Session, n: u64) -> Vec<Global> {
+fn Session.next_globals(mut q: Session, n: u64) -> Vec<Global> needs { std.sys.Fs } fails { Trouble } {
+    if q.s.worker_bytes > 0 {
+        let bytes: u64 = 0
+        q.l.named_globals { k, _ => {
+            bytes += 2 * std.mem.size_of<Global>() + std.mem.size_of<lua.Value>() + 3 * q.l.bytes_of(k).len()
+        } }
+        if !q.s.fits(bytes) { fail trouble(q.s.memory_error("global names")) }
+    }
     let now = q.read_globals()
     for g in mut now {
         g.chunk = n
         if find_global(q.globals, g.name) is .Some(i) { if same_value(q.globals[i].v, g.v) { g.chunk = q.globals[i].chunk; continue } }
         if find_global(q.own, g.name) is .Some(i) { if same_value(q.own[i].v, g.v) { g.chunk = 0 } }
     }
+    // No interpreter calls or collection between dropping the old pins and
+    // installing the new ones. Removing by value missed NaNs and took O(n²).
+    q.l.pins.truncate(q.permanent_pins)
     for g in now { q.l.pin(g.v) }
-    for g in q.globals { q.l.unpin(g.v) }
     now
 }
 fn is_name(k: str) -> bool {
@@ -186,11 +269,29 @@ fn is_name(k: str) -> bool {
     true
 }
 /// One a line: the chunk that set it, its name, what it holds.
-pub fn Session.show_globals(q: Session) -> str {
-    let last: u64 = 0
-    for g in q.globals { last = paint.umax(last, g.chunk) }
+pub fn Session.show_globals(q: Session) -> str fails { Trouble } {
+    let why = "the globals listing exceeds 1 MiB. Inspect specific values with print or remove unneeded globals."
+    let order: Vec<u64> = []
+    let bytes: u64 = 0
+    for i in 0..q.globals.len() {
+        let g = q.globals[i]
+        if g.chunk == 0 || !is_name(g.name) { continue }
+        bytes += g.name.len() + 4
+        if bytes > MAX_OUTPUT { fail trouble(why) }
+        order.push(i)
+    }
+    order.sort_by { a, b => {
+        let ca = q.globals[a].chunk
+        let cb = q.globals[b].chunk
+        if ca == cb { std.Ord.cmp(a, b) } else { std.Ord.cmp(ca, cb) }
+    } }
     let s = ""
-    for c in 1..last + 1 { for g in q.globals { if g.chunk == c && is_name(g.name) { s.push("$c\t${g.name}\t${q.describe(g.v)}\n") } } }
+    for i in order {
+        let g = q.globals[i]
+        let line = "${g.chunk}\t${g.name}\t${q.describe(g.v)}\n"
+        if line.len() > MAX_OUTPUT - s.len() { fail trouble(why) }
+        s.push(line)
+    }
     s
 }
 fn Session.describe(q: Session, v: lua.Value) -> str {
@@ -200,16 +301,21 @@ fn Session.describe(q: Session, v: lua.Value) -> str {
         .Int(i) => "number $i"
         .Num(x) => "number ${rust_f64(x)}"
         .Str(_) => {
-            let t = q.l.text_of(v)
+            let bytes = q.l.bytes_of(v)
+            // A preview of even a very large Lua string needs just 40 scalars.
+            let t = std.text.from_utf8_lossy(bytes[..paint.umin(bytes.len(), 65536)])
             let n: u64 = 0
             let head = ""
             for c in t.chars() { n += 1; if n <= 40 { push_char(mut head, c) } }
-            if n <= 60 { "string ${quoted(t)}" } else { "string ${quoted(head)}… ($n characters)" }
+            if bytes.len() > 65536 { "string ${quoted(head)}… (${bytes.len()} bytes)" }
+            else if n <= 60 { "string ${quoted(t)}" } else { "string ${quoted(head)}… ($n characters)" }
         }
-        .Table(_) => { let n = q.l.keys(v).len(); "table with $n ${if n == 1 { "entry" } else { "entries" }}" }
+        .Table(t) => { let n = q.l.entry_count(t); "table with $n ${if n == 1 { "entry" } else { "entries" }}" }
         .Fn(_) => { if q.l.function_info(v) is .Some(i) { if i.0.starts_with("chunk ") { return "function (${i.0}, line ${i.1})" } }; "function" }
         .Native(_) => "function (the easel's)"
         .User { kind, id } => {
+            if kind == lua.ERROR_KIND { return "error" }
+            if kind.to_u64() >= USER_WORDS.len() { return "userdata" }
             let own = q.s.describe_user(kind, id) ?? ""
             if own.is_empty() { own = USER_WORDS[kind.to_u64()] }
             if kind == PILE {

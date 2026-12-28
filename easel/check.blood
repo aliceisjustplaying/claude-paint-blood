@@ -7,10 +7,16 @@ struct CheckInput { log: str, seen: Vec<[f32; 3]>, height: Vec<f32>, has_canvas:
 
 fn Worker.check_input(mut w: Worker) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     w.ready()?
-    for sc in mut w.scratch { sc.q.rest()? }
-    w.q.wake()?
+    w.wake_main()?
     let c = CheckInput { log: w.q.program(w.name), seen: if w.q.s.has_canvas { w.q.s.canvas.seen() } else { [] }, height: if w.q.s.has_canvas { w.q.s.canvas.height.clone() } else { [] }, has_canvas: w.q.s.has_canvas }
-    (Pack { facts: std.bytes.of_str("check"), parts: [keep.shares(c, SHARES)] }).write("${w.dir()}/check.input")?
+    // Only the canvas leaves memory. Charge everything still resident here
+    // against the check process, including the studio and its Lua state.
+    w.q.rest()?
+    let spare = w.h.worker_bytes.saturating_sub(memory_in_use().rss)
+    if spare < 64 * MIB { fail trouble("the easel needs more memory to check the log alongside this session") }
+    let path = "${w.dir()}/check.input"
+    let staged = stage_parts(path, keep.bytes(spare), [SHARES]) { f, sizes => try stage_part(f, mut sizes, c, SHARES, 4) }?
+    publish(move staged, path)?
 }
 
 /// A check under way for a client.
@@ -31,18 +37,28 @@ fn CheckJob.start(h: House, name: str, conn: i32) -> Option<CheckJob> needs { st
         }
     }
 }
-/// Stops it: a newer check, or the end of the session.
-fn CheckJob.stop(j: CheckJob) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
-    let _: Result<(), std.os.Errno> = try std.sys.Process.kill(j.pid.to_u64(), 9)
-    reply_to(j.conn, false, "check stopped")
+/// Reap a cancelled check before the worker brings its own canvas back.
+fn CheckJob.cancel(j: CheckJob) needs { std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    let sent: Result<(), std.os.Errno> = try std.sys.Process.kill(j.pid.to_u64(), 9)
+    if sent is .Err(e) && e.code != std.os.ESRCH { log_line("couldn't stop replay check ${j.pid} (OS error ${e.code})") }
+    let st = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let r: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(j.pid.to_i32(), mut st, 0)
+        if r is .Err(e) && e.code == std.os.EINTR { continue }
+        return
+    }
+}
+fn CheckJob.stop(j: CheckJob) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+    j.cancel()
+    reply_to(j.conn, false, "check stopped to make room for the live painting. Retry the check when the easel is idle.")
     close_raw(j.conn)
     remove_quiet(j.out)
-    log_line("check ${secs_since(j.from)}s stopped (a newer check, or close)")
+    log_line("check ${secs_since(j.from)}s stopped to release the canvas")
 }
 /// Passes its answer on once it has one. True then, and when nobody waits any more.
 fn CheckJob.finished(j: CheckJob, h: House) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
     if client_gone(j.conn) {
-        let _: Result<(), std.os.Errno> = try std.sys.Process.kill(j.pid.to_u64(), 9)
+        j.cancel()
         close_raw(j.conn)
         remove_quiet(j.out)
         log_line("check ${secs_since(j.from)}s abandoned (the client went away)")
@@ -72,14 +88,17 @@ fn reaped(pid: u32) -> bool needs { std.sys.ProcSys } {
 }
 
 /// `easel check-log <file>`: the process itself. Its answer goes to standard output.
-pub fn check_log(h: House, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+pub fn check_log(h: House, path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, LimitSys } fails { Trouble } {
     let from = std.perf.now_ns()
     let p = read_pack(path)?
+    let spare: u64 = keep.from_bytes(std.mem.take(mut p.facts)) catch { keep.Bad { .. } => fail trouble("invalid check input") }
+    let budget = limit_worker(paint.umin(h.worker_bytes, spare))?
     let want: CheckInput = part_of(mut p, 0)?
     remove_quiet(path)
     let chunks = parse_program(want.log)
     let r: Result<bool, Trouble> = try {
         let q = Session.new(h.width_for("", .Some(want.log.clone()))?, h.box_for(.Some(want.log.clone()))?, logged_paper(want.log), logged_physical(want.log), logged_long_edge(want.log), "/nonexistent")?
+        q.s.worker_bytes = budget
         q.replay = true
         for i in 0..chunks.len() { let _ = q.run(chunks[i]) catch { Trouble { msg } => fail trouble("replay failed at chunk ${i + 1}: $msg") } }
         if want.has_canvas != q.s.has_canvas { false } else if !want.has_canvas { true } else { canvases_match(want.seen, want.height, q.s.canvas.seen(), q.s.canvas.height) }

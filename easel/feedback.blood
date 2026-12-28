@@ -30,7 +30,7 @@ pub fn Studio.drying_pass(mut s: Studio, mask: paint.Mask, clip: Option<paint.Ma
         if s.feedback.lines < 3 {
             let setting = w[1] * 100.0 / total
             let tacky = w[2] * 100.0 / total
-            s.out.push("$verb: ${fixed(setting + tacky, 0)}% of this pass went onto setting or tacky paint (setting ${fixed(setting, 0)}%, tacky ${fixed(tacky, 0)}%).\n")
+            s.emit("$verb: ${fixed(setting + tacky, 0)}% of this pass went onto setting or tacky paint (setting ${fixed(setting, 0)}%, tacky ${fixed(tacky, 0)}%).\n")
             s.feedback.lines += 1
         } else { omitted = true }
     }
@@ -40,7 +40,7 @@ pub fn Studio.drying_pass(mut s: Studio, mask: paint.Mask, clip: Option<paint.Ma
         let i = f.index(x, y)
         if mask.data[i] * through(clip, i) <= 0.0 || stage_index(s.canvas.drying_at(x, y)) != stage_index(stage) { continue }
         if s.feedback.lines < 3 {
-            s.out.push("$verb: the paint at ${rust_f32(x)},${rust_f32(y)} was ${stage_name(stage)} when this pass went over it (drying() said so earlier in this chunk).\n")
+            s.emit("$verb: the paint at ${rust_f32(x)},${rust_f32(y)} was ${stage_name(stage)} when this pass went over it (drying() said so earlier in this chunk).\n")
             s.feedback.lines += 1
         } else if stage is .Setting | .Tacky { omitted = true }
     }
@@ -49,7 +49,7 @@ pub fn Studio.drying_pass(mut s: Studio, mask: paint.Mask, clip: Option<paint.Ma
 pub fn stage_index(s: paint.Stage) -> u64 { match s { .Open => 0, .Setting => 1, .Tacky => 2, .Dry => 3 } }
 /// At the chunk's end.
 pub fn Studio.finish_feedback(mut s: Studio) {
-    if s.feedback.omitted > 0 { s.out.push("(and ${s.feedback.omitted} more passes on setting or tacky paint)\n") }
+    if s.feedback.omitted > 0 { s.emit("(and ${s.feedback.omitted} more passes on setting or tacky paint)\n") }
 }
 /// After a pass that made `marks`. `options` names what narrowed `original` to `mask`: "visible=/clip=".
 pub fn Studio.pass_feedback(mut s: Studio, original: paint.Mask, mask: paint.Mask, clip: Option<paint.Mask>, options: str, verb: str, marks: u64) {
@@ -62,10 +62,10 @@ pub fn Studio.pass_feedback(mut s: Studio, original: paint.Mask, mask: paint.Mas
         if options.is_empty() { if kept >= 25.0 * scale2 { return } } else { total += paint.fmax(original.data[i], 0.0).to_f64() }
     }
     let area = kept / scale2
-    if marks == 0 && kept == 0.0 { s.out.push("$verb: nothing to paint: the mask covers 0 sq units (m:area() is 0), so this pass laid no paint.\n") }
-    else if marks == 0 && area < 25.0 { s.out.push("$verb: almost nothing to paint: the mask covers only ${fixed(area, 0)} sq units, so this pass laid almost no paint.\n") }
+    if marks == 0 && kept == 0.0 { s.emit("$verb: nothing to paint: the mask covers 0 sq units (m:area() is 0), so this pass laid no paint.\n") }
+    else if marks == 0 && area < 25.0 { s.emit("$verb: almost nothing to paint: the mask covers only ${fixed(area, 0)} sq units, so this pass laid almost no paint.\n") }
     if !options.is_empty() && total > 0.0 && kept < total * 0.05 {
-        s.out.push("$verb: $options kept ${fixed(100.0 * kept / total, 0)}% of the mask to paint (${fixed(area, 0)} of its ${fixed(total / scale2, 0)} sq units).\n")
+        s.emit("$verb: $options kept ${fixed(100.0 * kept / total, 0)}% of the mask to paint (${fixed(area, 0)} of its ${fixed(total / scale2, 0)} sq units).\n")
     }
 }
 test "questions about one place keep the last answer" {

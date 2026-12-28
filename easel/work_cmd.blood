@@ -94,7 +94,7 @@ fn Studio.pass_begin(mut s: Studio, l: lua.Lua, o: lua.Value, mask: paint.Mask, 
         names.push("$k=")
         if k == "clip" { clip = .Some(s.mask_of(v)?) }
     }
-    s.verb_begin(.Pass)?
+    s.begin_contact(.Pass)?
     s.drying_pass(mask, clip, bounds, verb)
     s.edit()?
     PassNote { options: std.text.join(names, "/"), clip, marks: s.canvas.tally.strokes + s.canvas.tally.touches }
@@ -155,10 +155,14 @@ fn lend<T>(v: Option<T>) -> Option<view T> from { v } { if v is .Some(q) { .Some
 const EDGE_KEYS: [str; 8] = ["found", "soft", "lost", "period", "seed", "quality", "waver", "reach"]
 /// How lost the edge of `whole` is at each place: 0 found, 1 lost. `b` is where a function is asked.
 pub fn Studio.edge_quality(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: paint.Mask, b: [f32; 4], seed: u64) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if v is .Table(_) { check_expansion(l, v, "edge")? }
+    s.edge_value(mut l, v, whole, b, seed)?
+}
+fn Studio.edge_value(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: paint.Mask, b: [f32; 4], seed: u64) -> paint.Mask needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
     let f = whole.f
     match v {
         .Str(_) => {
-            let w = l.text_of(v)
+            let w = paint_name(l, v)?
             let q: f32 = if w == "found" || w == "crisp" || w == "hard" { 0.0 } else if w == "firm" { 0.25 } else if w == "soft" { 0.5 } else if w == "loose" { 0.75 } else if w == "lost" { 1.0 }
                 else { fail bad("edge ${quoted(w)}: \"found\", \"firm\", \"soft\", \"loose\" or \"lost\" (or a number 0..1, a function, a mask or a table)") }
             paint.Mask { f, data: Vec.filled(f.w * f.h, q) }
@@ -167,7 +171,7 @@ pub fn Studio.edge_quality(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: p
         .Table(_) => {
             check_keys(l, v, EDGE_KEYS, "edge")?
             let own = field(l, v, "quality")
-            if !(own is .Nil) { return s.edge_quality(mut l, own, whole, b, seed)? }
+            if !(own is .Nil) { return s.edge_value(mut l, own, whole, b, seed)? }
             let found = num_or(l, v, "found", 0.0)?
             let soft = num_or(l, v, "soft", 0.0)?
             let lost = num_or(l, v, "lost", 0.0)?
@@ -181,6 +185,12 @@ pub fn Studio.edge_quality(mut s: Studio, mut l: lua.Lua, v: lua.Value, whole: p
         }
     }
 }
+/// Planning precedes the first wet stroke, so its storage isn't in RSS yet.
+fn Studio.plan_bytes(s: Studio, contact: u64) -> u64 needs { std.sys.Fs } {
+    if s.worker_bytes == 0 { return paint.DEFAULT_PLAN_BYTES }
+    s.room().saturating_sub(s.canvas.wet.plane_bytes() + contact)
+}
+
 /// Works `whole` as `o` says. `preset` is the hand when `o` names none: "" or "blend".
 fn Studio.work(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, o: lua.Value, preset: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
     check_keys(l, o, WORK_KEYS, "work")?
@@ -220,7 +230,7 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
         if hand == "glaze" { h.film = .Some(paint.Style.GLAZE_FILM) } else if hand == "scumble" { h.film = .Some(paint.Style.SCUMBLE_FILM) }
     }
     let tv = field(l, o, "tool")
-    if !(tv is .Nil) { h.tool = s.tool_of(l, tv)? }
+    if !(tv is .Nil) { h.tool = s.tool_of(mut l, tv)? }
     let longest = paint.fmax(h.length[1], h.length[0])
     if pair(l, o, "length")? is .Some(p) { h.length = [p.0, p.1] }
     let (b, bounds) = support(mask, paint.fmax(h.length[1], longest) + h.tool.width * 2.0)
@@ -262,7 +272,7 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
     let sv = field(l, o, "scale_at")
     if !(sv is .Nil) { h.scale_at = .Some(s.scalar_field(mut l, sv, b, "scale_at")?) }
     let cv = field(l, o, "cut_in")
-    if !(cv is .Nil) { h.cut_in = .Some(s.tool_of(l, cv)?) }
+    if !(cv is .Nil) { h.cut_in = .Some(s.tool_of(mut l, cv)?) }
     if pair(l, o, "pressure")? is .Some(p) { h.pressure = [p.0, p.1] }
     if orient_of(l, field(l, o, "orient"))? is .Some(a) { h.orient = a }
     if dips_of(l, o, h.dip_every, h.load, h.wipe)? is .Some(d) { h.set_dips(d.0, d.1, d.2) }
@@ -297,7 +307,7 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
     if num(l, o, "mix_jitter")? is .Some(v) { h.mix_jitter = v }
     let ov = field(l, o, "order")
     if ov is .Str(_) {
-        let w = l.text_of(ov)
+        let w = paint_name(l, ov)?
         h.order = .Some(if w == "passages" { .Passages } else if w == "scatter" { .Scatter } else if w == "down" { .Sweep(std.f32.HALF_PI) } else if w == "across" { .Sweep(0.0) }
             else { fail bad("order ${quoted(w)}: \"passages\", \"scatter\", \"down\", \"across\" or a sweep angle") })
     } else if !(ov is .Nil) { h.order = .Some(.Sweep(plain_f32(ov)?)) }
@@ -319,10 +329,11 @@ fn Studio.work_over(mut s: Studio, mut l: lua.Lua, whole: paint.Mask, mask: pain
     let verb: str = if preset == "blend" { "blend" } else { "work" }
     let note = s.pass_begin(l, o, mask, bounds, verb)?
     // The recorders come out of the studio while the canvas is lent.
+    h.plan_bytes = s.plan_bytes(s.canvas.contact_bytes())
     let rec = std.mem.take(mut s.frames)
-    let deadline = paint.Deadline { ns: s.deadline, min: s.limit_min }
+    let deadline = s.paint_deadline()
     let r: Result<(), paint.PaintError> = try s.canvas.work_with_deadline(mut s.p.piles, mask, h, seed, mut dips, deadline) { c => frames_passed(mut rec, c) }
     s.frames = move rec
-    if r is .Err(e) { fail bad(e.msg) }
+    if r is .Err(e) { if e.limited { fail s.refuse(e.msg) }; fail bad(e.msg) }
     s.pass_end(note, whole, mask, verb, dips)?
 }

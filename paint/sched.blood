@@ -38,11 +38,76 @@ pub fn sweep_down(tw: u64, th: u64) -> Vec<u64> {
 
 /// A wall-clock deadline (`ns` from `std.perf.now_ns()`, or `0` for none).
 @derive(Copy)
-pub struct Deadline { pub ns: u64 = 0, pub min: u64 = 0 }
+pub struct Deadline { pub ns: u64 = 0, pub min: u64 = 0, pub rss_limit: u64 = 0 }
 @inline
 pub fn Deadline.expired(d: Deadline) -> bool { d.ns > 0 && std.perf.now_ns() > d.ns }
+/// Wet layers grow while painting. Sample at stroke boundaries, never per
+/// bristle or pixel, and let every task return its window before failing.
+fn Deadline.pressure(d: Deadline) -> bool {
+    d.rss_limit > 0 && (std.perf.rss_bytes() ?? 0) >= d.rss_limit
+}
+@inline fn Deadline.stop(d: Deadline, i: u64) -> bool {
+    d.expired() || (i & 15 == 0 && d.pressure())
+}
+fn Deadline.reason(d: Deadline) -> PaintError {
+    if d.expired() { return PaintError { msg: "the chunk ran longer than ${d.min} minutes and was stopped; nothing it did was kept" } }
+    PaintError { limited: true, msg: "this pass needs more memory for wet paint. Cover a smaller area or let the paint dry first. Nothing this chunk did was kept." }
+}
 pub fn Deadline.check(d: Deadline) fails { PaintError } {
-    if d.expired() { fail PaintError { msg: "the chunk ran longer than ${d.min} minutes and was stopped; nothing it did was kept" } }
+    if d.expired() || d.pressure() { fail d.reason() }
+}
+
+/// A standalone pass has a finite planning limit too. The live easel passes
+/// what remains of its worker budget after the canvas and undo state.
+pub const DEFAULT_PLAN_BYTES: u64 = 2147483648
+/// Tile lists, rectangles, counts, order and scheduling scratch.
+const TILE_BYTES: u64 = 160
+/// A tile worker can hold an entire group of strokes. A pipeline worker
+/// only checks out one stroke at a time and must never take a whole tile.
+@derive(Copy)
+enum PassMode { Serial, Tiles, Strokes(u64) }
+
+/// One brush and its replacement must always fit. The stroke pipeline also
+/// retains a brush per active tile, even when fewer workers are painting.
+fn pass_mode(bytes: u64, tool: Tool, rects: [Option<Rect>], frame: Rect, stroke_pixels: Option<u64>) -> PassMode needs { std.tasks.Tasks } fails { PaintError } {
+    let stride = 2 * std.mem.size_of<Bristle>()
+    check_plan(bytes, tool.bristles, stride)?
+    if std.tasks.Tasks.width() < 2 { return .Serial }
+    let largest: u64 = 0
+    let count: u64 = 0
+    for rect in rects {
+        if rect is .Some(r) && r.meet(frame) is .Some(b) {
+            count += 1
+            largest = umax(largest, b.w() * b.h())
+        }
+    }
+    let workers = umin(count, std.tasks.Tasks.width())
+    if workers < 2 { return .Serial }
+    let brushes = if stroke_pixels.is_some() { count } else { workers }
+    let cost = brushes.saturating_mul(tool.bristles * stride)
+    let graph = count.saturating_mul(count).saturating_mul(8)
+    // Keep room for geometric growth of all window planes.
+    let pixels = bytes.saturating_sub(cost).saturating_sub(graph) / (2 * (std.mem.size_of<Latent>() + 96))
+    if largest <= pixels / workers { return .Tiles }
+    if stroke_pixels is .Some(n) && n > 0 && n <= pixels / 2 {
+        return .Strokes(umin(workers, pixels / n))
+    }
+    .Serial
+}
+fn check_plan(bytes: u64, count: u64, stride: u64) fails { PaintError } {
+    if count > bytes / stride {
+        fail PaintError { limited: true, msg: "this pass needs too much memory to plan. Try a wider brush, fewer marks or a smaller area." }
+    }
+}
+
+/// A short list of points can imply billions of samples. Charge each
+/// subdivision before extending a vector, across all spans and strokes.
+struct SampleBudget { left: u64, message: str }
+fn SampleBudget.take(mut b: SampleBudget, count: u64, stride: u64) fails { PaintError } {
+    if count > b.left / stride {
+        fail PaintError { limited: true, msg: b.message.clone() }
+    }
+    b.left -= count * stride
 }
 
 /// A pass laid out in tiles.
@@ -92,13 +157,32 @@ impl Dipper for NoDip {
 
 /// What a pass does in a tile when many are painted at once: paints tile `t`, whose strokes are
 /// numbered from `first`, on a surface that holds its rectangle, and says what changed.
-pub trait TilePainter { fn tile(me: Self, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> Option<Rect>; }
+@derive(Copy)
+pub struct TileResult { pub changed: Option<Rect>, pub stopped: bool = false }
+pub trait TilePainter { fn tile(me: Self, mut sf: Surf, un: Under, t: u64, first: u32, mut win: Window) -> TileResult; }
 
 /// Paints a pass: many tiles at once with `apart`, or one at a time in order with `serial`, which
 /// does the same and may also keep count of paint.
 @overflow(wrap)
 pub fn Canvas.paint_pass<P: TilePainter + std.Shareable>(
-    mut c: Canvas, move pass: Pass, in_order: bool, apart: P, serial: (mut Surf, Under, u64, u32, mut Window) -> Option<Rect>, hook: (view Canvas) -> (),
+    mut c: Canvas, move pass: Pass, in_order: bool, apart: P, serial: (mut Surf, Under, u64, u32, mut Window) -> TileResult, hook: (view Canvas) -> (),
+) needs { std.tasks.Tasks } fails { PaintError } {
+    let width = std.tasks.Tasks.width()
+    c.paint_batches(move pass, serial,
+        { tiles => if in_order { 1 } else { umin(width, tiles_apart(tiles)) } },
+        { tiles, n, move sf, un, deadline => tiles_run(tiles, n, move sf, un, apart, deadline) },
+        hook)?
+}
+
+/// Every kind of pass numbers its strokes in the same order, observes the
+/// same deadline and pauses for the drying clock at the same boundaries.
+/// Only the work to run on one worker or on several depends on the brush.
+@overflow(wrap)
+fn Canvas.paint_batches(
+    mut c: Canvas, move pass: Pass, serial: (mut Surf, Under, u64, u32, mut Window) -> TileResult,
+    worker_count: ([Tile]) -> u64,
+    together: ([Tile], u64, move Surf, Under, Deadline) -> (Surf, Option<Rect>, bool),
+    hook: (view Canvas) -> (),
 ) needs { std.tasks.Tasks } fails { PaintError } {
     let deadline = pass.deadline
     let order = if pass.slice.is_some() && !pass.asked { sweep_down(pass.tw, pass.th) } else { std.mem.take(mut pass.order) }
@@ -124,24 +208,26 @@ pub fn Canvas.paint_pass<P: TilePainter + std.Shareable>(
         let sf = c.open_surf()
         let win = std.mem.replace(mut c.win, Window.new())
         let dirty: Option<Rect> = .None
-        let timed_out = false
-        let workers = if in_order { 1 } else { umin(std.tasks.Tasks.width(), tiles_apart(tiles)) }
+        let stopped = false
+        let workers = worker_count(tiles)
         if workers < 2 {
             for q in tiles {
-                if deadline.expired() { timed_out = true; break }
-                let b = serial(mut sf, c.reads(), q.t, q.first, mut win)
-                sf.settle(b)
-                dirty = bounds_union(dirty, b)
+                if deadline.expired() { stopped = true; break }
+                let result = serial(mut sf, c.reads(), q.t, q.first, mut win)
+                sf.settle(result.changed)
+                dirty = bounds_union(dirty, result.changed)
+                if result.stopped { stopped = true; break }
             }
         } else {
-            let (back, changed, expired) = tiles_run(tiles, workers, move sf, c.reads(), apart, deadline)
+            let (back, changed, expired) = together(tiles, workers, move sf, c.reads(), deadline)
             sf = move back
             dirty = changed
-            timed_out = expired
+            stopped = expired
         }
         c.win = move win
         c.close_surf(move sf, dirty)
-        if timed_out { deadline.check()? }
+        if stopped { fail deadline.reason() }
+        deadline.check()?
         if b + 1 < batches.len() { c.hand_pass(batches[b].secs, hook)? }
     }
 }
@@ -214,10 +300,11 @@ pub fn tiles_run<P: TilePainter + std.Shareable>(tiles: [Tile], workers: u64, mo
             let q = tiles[k]
             mine[0].set_rect(q.r, dry, absorb)
             tile_check_out(canvas, mut mine[0], q.r)
-            let b = painter.tile(mut mine[0], un, q.t, q.first, mut win)
-            mine[0].settle(b)
+            let result = painter.tile(mut mine[0], un, q.t, q.first, mut win)
+            mine[0].settle(result.changed)
             tile_check_in(canvas, mut mine[0])
-            mine[0].dirty = bounds_union(mine[0].dirty, b)
+            mine[0].dirty = bounds_union(mine[0].dirty, result.changed)
+            if result.stopped { aborted.store(true, .Release); queue.close(); break }
             tile_done(graph, k, queue)
         }
     }
