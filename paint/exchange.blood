@@ -604,6 +604,11 @@ priv fn exchange_gather_pass<M: Gathering>(
             let j = (ny - g.oy) * g.w + nx - g.ox
             let cell = (ny - g.r.y0) * rw + (nx - g.r.x0)
             if cell >= cn || j >= n { continue }
+            // Even the whole footprint cannot add to a full destination.
+            // Only shortcut a stroke ID that is already up to date.
+            if film is .Some(f) && g.id >= f.from && laid_id[j] == g.id && laid_buf[j] >= g.cap && receptive.is_none() && clip_let_by(clip, ny * g.fw + nx) <= 1.0 {
+                continue
+            }
             // On a thin glaze most neighbours have no room left. Give a
             // destination an accumulator only once something actually moves.
             let fresh = stamp[cell] != g.generation
