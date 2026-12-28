@@ -14,7 +14,7 @@ enum MaskStore {
 const FLAT: u32 = 0xFFFF_FFFF
 
 @derive(keep.Keep)
-pub struct MaskBox { pub f: paint.Frame, store: MaskStore, area: Option<f64> }
+pub struct MaskBox { pub f: paint.Frame, store: MaskStore, area: Option<f64>, incompressible: bool = false }
 pub fn MaskBox.new(move m: paint.Mask) -> MaskBox {
     let paint.Mask { f, data } = move m
     MaskBox { f, store: .Dense(move data), area: .None }
@@ -55,6 +55,9 @@ pub fn MaskBox.area(b: MaskBox) -> f64 {
     sum / (b.f.scale.to_f64() * b.f.scale.to_f64())
 }
 fn MaskBox.pack(mut b: MaskBox) {
+    // Lua masks are immutable. If a scan failed, creating the next mask
+    // cannot make this one any easier to pack.
+    if b.incompressible { return }
     let .Dense(d) = b.store else { return }
     let blocks: Vec<(u32, u32)> = []
     let pixels: Vec<f32> = []
@@ -68,7 +71,7 @@ fn MaskBox.pack(mut b: MaskBox) {
         if flat { blocks.push((FLAT, first)) }
         else {
             // A noisy mask is smaller as it is.
-            if pixels.len() + to - at > d.len() * 3 / 4 { return }
+            if pixels.len() + to - at > d.len() * 3 / 4 { b.incompressible = true; return }
             blocks.push((pixels.len().to_u32(), 0))
             for i in at..to { pixels.push(d[i]) }
         }
@@ -441,4 +444,14 @@ fn Studio.mask_op(mut s: Studio, mut l: lua.Lua, op: lua.Op) needs { std.sys.Fs 
     }
     let v = s.give_mask(mut l, move m)
     l.ret(v)
+}
+
+test "an uncompressible mask keeps its samples and is only tried once" {
+    let f = paint.Frame.new(70, 5, 0.07)
+    let m = paint.Mask { f, data: Vec.from_fn(f.w * f.h) { i => i.to_f32() / 350.0 } }
+    let b = MaskBox.new(move m)
+    b.pack()
+    assert b.incompressible && !b.is_packed()
+    b.pack()
+    for i in 0..350 { assert b.px(i) == i.to_f32() / 350.0 }
 }
