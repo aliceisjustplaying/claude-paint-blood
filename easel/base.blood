@@ -85,6 +85,10 @@ fn Studio.base(mut s: Studio, mut l: lua.Lua, id: u32) needs { std.tasks.Tasks, 
             s.verb_begin(.Wait)?
             s.edit()?
             s.canvas.wait_with_deadline(m.to_f32(), s.paint_deadline())?
+            if m > 0.0 {
+                let room = s.room()
+                s.canvas.wet.release_dried(room)
+            }
             s.verb_end(.Wait)?
             let v = l.str(time_of_day(s.p.clock))
             l.ret(v)

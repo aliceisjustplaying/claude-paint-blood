@@ -958,6 +958,31 @@ fn restore_slot(mut lat: Vec<Latent>, mut pages: Vec<u64>, n: u64, i: u64) -> u6
     pigment_slot(pages, i)
 }
 
+/// A wait can leave just a few traces outside the drying rectangle. The
+/// rectangle alone cannot tell us whether they can all be discarded.
+pub fn Wet.release_dried(mut w: Wet, room: u64) {
+    if w.needs_plane() { return }
+    let n = w.lat.len()
+    let groups = div_ceil(n, PIGMENT_PAGE)
+    // Keep this optional compaction small even if the worker is nearly full.
+    let limit = umin(n / 64, room.saturating_sub(groups * 16) / (2 * std.mem.size_of<Latent>()))
+    if limit == 0 { return }
+    let live: Vec<u64> = []
+    for i in 0..n {
+        if w.lat[i].is_nothing() { continue }
+        if 1 + (live.len() + 1) * PIGMENT_PAGE > limit { return }
+        live.push(i)
+    }
+    let old = std.mem.take(mut w.lat)
+    w.pages = Vec.filled(groups, 0)
+    w.lat = Vec.with_capacity(1 + live.len() * PIGMENT_PAGE)
+    w.lat.push(Latent.empty())
+    for i in live {
+        let at = restore_slot(mut w.lat, mut w.pages, n, i)
+        w.lat[at] = std.mem.replace(mut old[i], Latent.empty())
+    }
+}
+
 /// Allow two partial pages per scan line. A bigger footprint goes straight
 /// to the flat plane, so that even a resize and a temporary window fit.
 fn Wet.mark_slots(w: Wet, r: Rect) -> u64 {
@@ -1107,6 +1132,20 @@ pub fn Wet.trim(mut w: Wet, row: u64) needs { std.tasks.Tasks } {
         for x in x0..umin(x1, part.len()) { part[x].trim() }
     }
 }
+test "a dried plane releases the empty pixels and keeps every trace" {
+    let n: u64 = 10_007
+    let w = Wet.new(n)
+    w.open_plane()
+    for i in [3u64, 5, n - 1] { w.lat[i] = Latent.from_color([0.125; 52]) }
+    let full = keep.bytes(w)
+    w.release_dried(0)
+    assert w.lat.len() == n
+    w.release_dried(std.u64.MAX)
+    assert w.lat.len() == 1 + 2 * PIGMENT_PAGE && keep.bytes(w) == full
+    w.open_plane()
+    assert w.lat.len() == n && keep.bytes(w) == full
+}
+
 test "trimming a canvas's films changes none of them" {
     provide { std.tasks.PoolTasks } {
         let w = Wet.new(12)
