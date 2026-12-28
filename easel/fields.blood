@@ -65,8 +65,9 @@ pub fn Studio.angle_field(mut s: Studio, mut l: lua.Lua, v: lua.Value, b: [f32; 
     if is_fn(v) { return .Angle(s.sample(mut l, v, b, true, "angle")?) }
     if v is .User { kind, id } && kind == FIELD {
         let q = s.held.fields.at[s.held.fields.find(id)?].v
-        s.require_room(s.canvas.px.len() * 28, "a form's direction field")?
-        return .Form(paint.FormAngles { form: s.held.form(q.form)?.to_owned(), way: q.way, span: q.span })
+        let form = s.held.form(q.form)?
+        s.require_room(form.px.len() * (std.mem.size_of<paint.FormPx>() + 4), "a form's direction field")?
+        return .Form(paint.FormAngles { form: form.to_owned(), way: q.way, span: q.span })
     }
     s.scalar_field(mut l, v, b, "angle")?
 }

@@ -374,9 +374,32 @@ pub fn fall_angle(n: [f32; 3]) -> f32 {
 pub struct FormPx { pub z: f32, pub n: [f32; 3], pub dist: f32, pub part: u32, pub facet: u32 }
 pub const FORM_NONE: FormPx = FormPx { z: -std.f32.INFINITY, n: [0.0, 0.0, 1.0], dist: 0.0, part: 0, facet: 0 }
 
+/// The form is sampled in `f`. Only its solids' bounding window holds pixels.
 @derive(keep.Keep)
-pub struct Form { pub f: Frame, pub px: Vec<FormPx>, pub cast: Vec<f32>, pub lit: Option<Light> = .None, pub parts: u32 = 0 }
-pub fn Form.new(f: Frame) -> Form { Form { f, px: Vec.filled(f.w * f.h, FORM_NONE), cast: Vec.filled(f.w * f.h, 0.0) } }
+pub struct Form {
+    pub f: Frame
+    area: Frame
+    pub px: Vec<FormPx>
+    pub cast: Vec<f32>
+    pub lit: Option<Light> = .None
+    pub parts: u32 = 0
+}
+pub fn Form.new(f: Frame) -> Form { Form.in_window(f, Frame.new(f.w, f.h, f.scale)) }
+
+/// `area` is in the pixel coordinates of `f`.
+pub fn Form.in_window(f: Frame, area: Frame) -> Form {
+    let n = area.w * area.h
+    Form { f, area, px: Vec.filled(n, FORM_NONE), cast: Vec.filled(n, 0.0) }
+}
+
+@inline
+priv fn form_slot(area: Frame, i: u64) -> Option<u64> {
+    if area.is_whole() { return .Some(i) }
+    let x = i % area.full_w
+    let y = i / area.full_w
+    if x < area.x0 || x >= area.x0 + area.w || y < area.y0 || y >= area.y0 + area.h { return .None }
+    .Some((y - area.y0) * area.w + x - area.x0)
+}
 
 /// The pixels a box covers, a little over.
 pub fn form_box(f: Frame, b: [f32; 4]) -> Rect {
@@ -391,8 +414,8 @@ pub fn Form.add(mut fo: Form, s: Solid, at: f32, per_z: f32) -> u32 needs { std.
     fo.lit = .None
     let id = fo.parts
     let f = fo.f
-    let r = form_box(f, s.bounds())
-    if r.is_empty() { return id }
+    let a = fo.area
+    let .Some(r) = a.clip(form_box(f, s.bounds())) else { return id }
     let front: f32 = 0.0
     let back: f32 = 0.0
     if s is .Body(b) {
@@ -400,10 +423,10 @@ pub fn Form.add(mut fo: Form, s: Solid, at: f32, per_z: f32) -> u32 needs { std.
         front = hi[2] + 1.0
         back = lo[2] - 1.0
     }
-    std.tasks.par_for_chunks_mut(mut fo.px[r.y0 * f.w..r.y1 * f.w], f.w) { j, row =>
-        let y = mask_mid(f, r.y0 + j)
+    std.tasks.par_for_chunks_mut(mut fo.px[r.y0 * a.w..r.y1 * a.w], a.w) { j, row =>
+        let y = a.uy(r.y0 + j)
         for i in r.x0..r.x1 {
-            let x = mask_mid(f, i)
+            let x = a.ux(i)
             let hit = match s {
                 .Body(b) => b.hit_z(x, y, front, back)
                 .Relief(g) => g.hit(x, y)
@@ -417,6 +440,7 @@ pub fn Form.add(mut fo: Form, s: Solid, at: f32, per_z: f32) -> u32 needs { std.
 /// Lights the form, with the shadows its parts cast.
 pub fn Form.light(mut fo: Form, l: Light) needs { std.tasks.Tasks } {
     let f = fo.f
+    let a = fo.area
     fo.lit = .Some(l)
     let flat = (l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1]).sqrt()
     if flat < 1e-3 {
@@ -437,13 +461,13 @@ pub fn Form.light(mut fo: Form, l: Light) needs { std.tasks.Tasks } {
     let px = fo.px.view_of()
     let wide = f.width()
     let high = f.height()
-    std.tasks.par_for_chunks_mut(mut fo.cast, f.w) { j, row =>
-        let y = mask_mid(f, j)
+    std.tasks.par_for_chunks_mut(mut fo.cast, a.w) { j, row =>
+        let y = a.uy(j)
         for i in 0..row.len() {
-            let me = px[j * f.w + i]
+            let me = px[j * a.w + i]
             row[i] = 0.0
             if me.part == 0 { continue }
-            let x = mask_mid(f, i)
+            let x = a.ux(i)
             let z0 = me.z + 0.3
             let t = step * 1.5
             let dark: f32 = 0.0
@@ -452,7 +476,7 @@ pub fn Form.light(mut fo: Form, l: Light) needs { std.tasks.Tasks } {
                 let qx = x + sx * t
                 let qy = y + sy * t
                 if (rise >= 0.0 && ray > top) || qx < 0.0 || qy < 0.0 || qx >= wide || qy >= high { break }
-                let q = f.index(qx, qy)
+                let .Some(q) = form_slot(a, f.index(qx, qy)) else { break }
                 let over = zs[q] - ray
                 let soft = l.penumbra * t + 0.3
                 if over > -soft && over < l.thickness && (l.across_parts || px[q].part == me.part) {
@@ -477,24 +501,29 @@ priv fn form_cast_all(fo: Form, cast: (f32, f32, Sample) -> f32 from {}) -> Vec<
     let data: Vec<f32> = Vec.with_capacity(fo.px.len())
     scope {
         let bands = Vec.new_linear()
-        for b in 0..div_ceil(fo.f.h, 4) { bands.push_linear(fork { form_cast_band(fo, b * 4 * fo.f.w, cast) }) }
+        for b in 0..div_ceil(fo.area.h, 4) { bands.push_linear(fork { form_cast_band(fo, b * 4 * fo.area.w, cast) }) }
         bands.drain_with({ move t => data.append_copy(std.tasks.Task.join_ok(move t)) })
     }
     data
 }
 priv fn form_cast_band(fo: Form, from: u64, cast: (f32, f32, Sample) -> f32 from {}) -> Vec<f32> {
-    let w = fo.f.w
+    let w = fo.area.w
     let v: Vec<f32> = Vec.filled(umin(fo.px.len() - from, 4 * w), 0.0)
     for i in 0..v.len() {
         let k = from + i
-        if fo.sample_i(k) is .Some(s) { v[i] = fclamp(cast(mask_mid(fo.f, k % w), mask_mid(fo.f, k / w), s), 0.0, 1.0) }
+        if fo.sample_local(k) is .Some(s) { v[i] = fclamp(cast(fo.area.ux(k % w), fo.area.uy(k / w), s), 0.0, 1.0) }
     }
     v
 }
 
-/// What pixel `i` shows.
+/// What pixel `i` of the full frame shows.
 @inline
 pub fn Form.sample_i(fo: Form, i: u64) -> Option<Sample> {
+    let .Some(k) = form_slot(fo.area, i) else { return .None }
+    fo.sample_local(k)
+}
+@inline
+priv fn Form.sample_local(fo: Form, i: u64) -> Option<Sample> {
     let p = fo.px[i]
     if p.part == 0 { return .None }
     .Some(Sample { part: p.part, facet: p.facet, z: p.z, n: p.n, dist: p.dist, shade: if fo.lit is .Some(l) { l.shade(p.n, fo.cast[i]) } else { Shade {} } })
@@ -520,16 +549,23 @@ pub fn Form.mask(fo: Form, g: Sample -> f32 from {}) -> Mask needs { std.tasks.T
     Mask { f, data: move data }
 }
 priv fn form_mask_band(fo: Form, b: u64, g: Sample -> f32 from {}) -> Vec<f32> {
-    let from = b * MASK_ROWS * fo.f.w
-    let v: Vec<f32> = Vec.filled(umin(fo.f.w * fo.f.h - from, MASK_ROWS * fo.f.w), 0.0)
-    for i in 0..v.len() { if fo.sample_i(from + i) is .Some(s) { v[i] = g(s) } }
+    let y0 = b * MASK_ROWS
+    let y1 = umin(y0 + MASK_ROWS, fo.f.h)
+    let v: Vec<f32> = Vec.filled((y1 - y0) * fo.f.w, 0.0)
+    let a = fo.area
+    for y in umax(a.y0, y0)..umin(a.y0 + a.h, y1) {
+        for x in 0..a.w {
+            if fo.sample_local((y - a.y0) * a.w + x) is .Some(s) { v[(y - y0) * fo.f.w + a.x0 + x] = g(s) }
+        }
+    }
     v
 }
 /// The outline of some parts, faded over the width `soft` gives for what is there.
 pub fn Form.silhouette(fo: Form, parts: [u32], soft: Sample -> f32 from {}) -> Mask needs { std.tasks.Tasks } {
-    let inside: Vec<bool> = Vec.filled(fo.px.len(), false)
-    for i in 0..inside.len() {
-        for p in parts { if fo.px[i].part != 0 && p == fo.px[i].part { inside[i] = true } }
+    let inside: Vec<bool> = Vec.filled(fo.f.w * fo.f.h, false)
+    for i in 0..fo.px.len() {
+        if fo.px[i].part == 0 { continue }
+        for p in parts { if p == fo.px[i].part { inside[fo.area.whole_index(i)] = true; break } }
     }
     soften_region(fo.f, inside, fo.mask(soft).data)
 }
@@ -539,11 +575,14 @@ pub fn Form.edges(fo: Form, turn: f32, step: f32, span: f32) -> Mask needs { std
     let f = fo.f
     let k = fmax((span * f.scale).round(), 1.0).to_i64()
     let m = Mask.empty(f)
-    std.tasks.par_for_chunks_mut(mut m.data, f.w) { y, row => for x in 0..row.len() { row[x] = fo.edge_at(x.to_i64(), y.to_i64(), k, turn, step) } }
+    let a = fo.area
+    std.tasks.par_for_chunks_mut(mut m.data[a.y0 * f.w..(a.y0 + a.h) * f.w], f.w) { y, row =>
+        for x in 0..a.w { row[a.x0 + x] = fo.edge_at(x.to_i64(), y.to_i64(), k, turn, step) }
+    }
     m
 }
 priv fn Form.edge_at(fo: Form, x: i64, y: i64, k: i64, turn: f32, step: f32) -> f32 {
-    let f = fo.f
+    let f = fo.area
     let w = f.w.to_i64()
     let h = f.h.to_i64()
     if fo.px[(y * w + x).to_u64()].part == 0 { return 0.0 }
@@ -633,4 +672,33 @@ test "solids cut, joined and turned" {
     let c = (b.clone()).cut([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10, 0.0)
     assert (c.eval([8.0, 0.0, 0.0]).0 - 3.0).abs() < 1e-5 && c.eval([8.0, 0.0, 0.0]).1 == 10
     assert ((move b).shifted([100.0, 0.0, 0.0])).eval([115.0, 0.0, 0.0]).0 == 5.0
+}
+test "cropping a form preserves samples, shadows and full-frame masks" {
+    provide { std.tasks.PoolTasks } {
+        let f = Frame.new(144, 120, 0.144)
+        let wall: Solid = .Body(Sdf.block([530.0, 500.0, -80.0], [300.0, 320.0, 30.0], 5.0))
+        let ball: Solid = .Body(Sdf.ellipsoid([420.0, 430.0, 0.0], [110.0, 100.0, 95.0]))
+        let box = form_box(f, wall.bounds()).union(form_box(f, ball.bounds()))
+        let full = Form.new(f)
+        let cut = Form.in_window(f, f.window(box))
+        assert cut.px.len() < full.px.len() / 4
+        let _ = full.add(wall, 12.0, 0.0)
+        let _ = cut.add(wall, 12.0, 0.0)
+        let _ = full.add(ball, 4.0, 0.5)
+        let _ = cut.add(ball, 4.0, 0.5)
+        let l = Light.new(-1.0, -0.75, 0.5)
+        full.light(l)
+        cut.light(l)
+        let a = full.edges(0.5, 2.0, 4.0)
+        let b = cut.edges(0.5, 2.0, 4.0)
+        let u = full.silhouette([1, 2], { q => q.dist + 1.0 })
+        let v = cut.silhouette([1, 2], { q => q.dist + 1.0 })
+        for i in 0..f.w * f.h {
+            assert a.data[i] == b.data[i] && u.data[i] == v.data[i]
+            let x = f.ux(i % f.w)
+            let y = f.uy(i / f.w)
+            assert full.part(x, y) == cut.part(x, y) && full.shade(x, y) == cut.shade(x, y)
+            assert full.dist(x, y, 0.0) == cut.dist(x, y, 0.0)
+        }
+    }
 }

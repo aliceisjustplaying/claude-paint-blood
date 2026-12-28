@@ -296,30 +296,43 @@ fn Studio.form_command(mut s: Studio, mut l: lua.Lua) needs { std.tasks.Tasks, s
         if k is .Int(_) { continue }
         if !(k is .Str(_)) || !std.slice.eq(l.bytes_of(k), b"light") { fail bad("form{}: a list of {solid, dist=} entries and light={...}") }
     }
-    s.allocate(mut l, f.w * f.h * 28, "a form")?
-    let form = paint.Form.new(f)
-    let i: i64 = 1
-    while !(l.get_int(o, i) is .Nil) {
-        let e = l.get_int(o, i)
-        i += 1
-        let solid = e
-        let dist: lua.Value = .Nil
-        if e is .Table(_) {
-            check_keys(l, e, ["dist"], "form entry")?
-            solid = item(l, e, 1)
-            dist = field(l, e, "dist")
-        } else if !(e is .User { .. }) { fail bad("form entry: want a solid or {solid, dist=}, got ${e.kind_name()}") }
-        let at = s.held.solid_at(solid)?
-        let (from, per_z) = match dist {
-            .Nil => (0.0f32, 0.0f32)
-            .Table(_) => (item_f32(l, dist, 1)?, opt_item_f32(l, dist, 2)? ?? 0.0)
-            _ => (only_f32(dist)?, 0.0f32)
-        }
+    // Find the bounds before allocating. A collection can move the solids, so
+    // resolve their handles again when filling the form.
+    let box: Option<paint.Rect> = .None
+    let end: i64 = 1
+    while !(l.get_int(o, end) is .Nil) {
+        let (at, _, _) = s.held.form_entry(l, l.get_int(o, end))?
+        let r = paint.form_box(f, s.held.solids.at[at].v.bounds())
+        if !r.is_empty() { box = paint.bounds_union(box, .Some(r)) }
+        end += 1
+    }
+    let area = paint.Frame.new(f.w, f.h, f.scale).window(box ?? paint.Rect.of(0, 0, 1, 1))
+    // Pixels, cast shadows and the temporary depth plane used for lighting.
+    s.allocate(mut l, area.w * area.h * (std.mem.size_of<paint.FormPx>() + 8) + std.mem.size_of<paint.Form>(), "a form")?
+    let form = paint.Form.in_window(f, area)
+    for i in 1..end {
+        let (at, from, per_z) = s.held.form_entry(l, l.get_int(o, i))?
         let _ = form.add(s.held.solids.at[at].v, from, per_z)
     }
     if opt_part(l, o, "light")? is .Some(t) { form.light(light_in(l, t)?) }
     let v = s.held.forms.give(mut l, FORM, .Own(move form))
     l.ret(v)
+}
+fn Things.form_entry(t: Things, l: lua.Lua, e: lua.Value) -> (u64, f32, f32) fails { lua.LuaError } {
+    let solid = e
+    let dist: lua.Value = .Nil
+    if e is .Table(_) {
+        check_keys(l, e, ["dist"], "form entry")?
+        solid = item(l, e, 1)
+        dist = field(l, e, "dist")
+    } else if !(e is .User { .. }) { fail bad("form entry: want a solid or {solid, dist=}, got ${e.kind_name()}") }
+    let at = t.solid_at(solid)?
+    let (from, per_z) = match dist {
+        .Nil => (0.0f32, 0.0f32)
+        .Table(_) => (item_f32(l, dist, 1)?, opt_item_f32(l, dist, 2)? ?? 0.0)
+        _ => (only_f32(dist)?, 0.0f32)
+    }
+    (at, from, per_z)
 }
 /// A number that isn't text.
 pub fn only_f32(v: lua.Value) -> f32 fails { lua.LuaError } { match v { .Num(n) => n.to_f32(), .Int(n) => n.to_f32(), _ => fail bad("want a number, got ${v.kind_name()}") } }
