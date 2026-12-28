@@ -648,6 +648,7 @@ fn Surf.checkout_pages(mut s: Surf, mut whole: Surf, r: Rect, pages: [u64]) {
         let at = y * s.w
         let i = (y + r.y0 - whole.oy) * whole.w + r.x0 - whole.ox
         surf_move_row(mut s, at, whole, i, s.w)
+        if !whole.dry.is_empty() { surf_read(mut s.dry, at, whole.dry, i, s.w, whole.vol.len(), pages) }
         surf_read(mut s.hide, at, whole.hide, i, s.w, whole.vol.len(), pages)
         surf_read(mut s.stroke, at, whole.stroke, i, s.w, whole.vol.len(), pages)
         surf_read(mut s.touched, at, whole.touched, i, s.w, whole.vol.len(), pages)
@@ -669,6 +670,7 @@ fn Surf.checkin_pages(mut s: Surf, mut whole: Surf, pages: [u64]) {
         let at = y * s.w
         let i = (y + s.oy - whole.oy) * whole.w + s.ox - whole.ox
         surf_move_row(mut whole, i, s, at, s.w)
+        if !whole.dry.is_empty() { surf_write(mut whole.dry, i, s.dry, at, s.w, whole.vol.len(), pages) }
         surf_write(mut whole.hide, i, s.hide, at, s.w, whole.vol.len(), pages)
         surf_write(mut whole.stroke, i, s.stroke, at, s.w, whole.vol.len(), pages)
         surf_write(mut whole.touched, i, s.touched, at, s.w, whole.vol.len(), pages)
@@ -706,6 +708,5 @@ priv fn surf_move_row(mut to: Surf, at: u64, from: Surf, i: u64, n: u64) {
     surf_copy_row(mut to.vol, at, from.vol, i, n)
     surf_copy_row(mut to.cover, at, from.cover, i, n)
     surf_copy_row(mut to.solv, at, from.solv, i, n)
-    if from.dry.len() > 0 { surf_copy_row(mut to.dry, at, from.dry, i, n) }
     if from.absorb.len() > 0 { surf_copy_row(mut to.absorb, at, from.absorb, i, n) }
 }

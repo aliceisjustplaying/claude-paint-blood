@@ -927,6 +927,9 @@ fn property_slot(pages: [u64], stored: u64, n: u64, i: u64) -> u64 {
 @inline fn Wet.prop_slot(w: Wet, i: u64) -> u64 { property_slot(w.pages, w.hide.len(), w.vol.len(), i) }
 @inline pub fn Wet.properties(w: Wet, i: u64) -> [f32; 10] { w.hide[w.prop_slot(i)] }
 
+@inline fn Wet.clock_slot(w: Wet, i: u64) -> u64 { property_slot(w.pages, w.dry.len(), w.vol.len(), i) }
+@inline pub fn Wet.clock_at(w: Wet, i: u64) -> DryPx { if w.dry.is_empty() { DRY_FRESH } else { w.dry[w.clock_slot(i)] } }
+pub fn Wet.clock_len(w: Wet) -> u64 { if w.dry.is_empty() { 0 } else { w.vol.len() } }
 @inline pub fn Wet.last_stroke(w: Wet, i: u64) -> u32 { w.stroke[property_slot(w.pages, w.stroke.len(), w.vol.len(), i)] }
 @inline pub fn Wet.last_touch(w: Wet, i: u64) -> u32 { w.touched[property_slot(w.pages, w.touched.len(), w.vol.len(), i)] }
 
@@ -941,6 +944,7 @@ priv fn expand_properties<T: std.Clone + std.Storable>(mut values: Vec<T>, pages
 priv fn Wet.extra_stride(w: Wet) -> u64 {
     let n = w.vol.len()
     let bytes: u64 = if w.hide.len() < n { 40 } else { 0 }
+    if !w.dry.is_empty() && w.dry.len() < n { bytes += std.mem.size_of<DryPx>() }
     for count in [w.stroke.len(), w.touched.len(), w.floor.len(), w.laid.len(), w.laid_id.len()] { if count < n { bytes += 4 } }
     bytes
 }
@@ -956,6 +960,7 @@ pub fn Wet.plane_bytes(w: Wet) -> u64 {
 fn Wet.open_plane(mut w: Wet) {
     if !w.needs_plane() { return }
     let n = w.vol.len()
+    if !w.dry.is_empty() { expand_properties(mut w.dry, w.pages, n) }
     expand_properties(mut w.hide, w.pages, n)
     expand_properties(mut w.stroke, w.pages, n)
     expand_properties(mut w.touched, w.pages, n)
@@ -1052,6 +1057,7 @@ fn Wet.reserve_mark(mut w: Wet, width: u64, r: Rect) -> bool {
         for g in start..end {
             if w.pages[g] != 0 { continue }
             new_page(mut w.lat, mut w.pages, g)
+            if !w.dry.is_empty() { extend_plane(mut w.dry, n) }
             extend_plane(mut w.hide, n)
             extend_plane(mut w.stroke, n)
             extend_plane(mut w.touched, n)
@@ -1095,7 +1101,7 @@ impl keep.Keep for Wet {
         w.solv.save(mut out)
         save_plane(w.laid, w.pages, w.vol.len(), mut out)
         save_plane(w.laid_id, w.pages, w.vol.len(), mut out)
-        w.dry.save(mut out)
+        save_plane(w.dry, w.pages, w.clock_len(), mut out)
         w.now.save(mut out); w.mark.save(mut out); w.tacky.save(mut out)
         w.current.save(mut out); w.dirty.save(mut out)
     }
@@ -1115,28 +1121,32 @@ impl keep.Keep for Wet {
                 lat[slot] = move p
             }
         }?
-        let hide = read_properties(mut r, vol.len(), mut pages, mut lat, HIDE_NONE, true)?
-        let stroke: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, false)?
-        let touched: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, false)?
-        let floor: Vec<f32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0.0, false)?
+        let hide = read_properties(mut r, vol.len(), mut pages, mut lat, HIDE_NONE, .Properties)?
+        let stroke: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, .Stroke)?
+        let touched: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, .Stroke)?
+        let floor: Vec<f32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0.0, .Stroke)?
         let cover: Vec<f32> = keep.Keep.load(mut r)?
         let solv: Vec<f32> = keep.Keep.load(mut r)?
-        let laid: Vec<f32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0.0, false)?
-        let laid_id: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, false)?
+        let laid: Vec<f32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0.0, .Stroke)?
+        let laid_id: Vec<u32> = read_properties(mut r, vol.len(), mut pages, mut lat, 0, .Stroke)?
+        let dry = read_properties(mut r, vol.len(), mut pages, mut lat, DRY_FRESH, .Clock)?
         Wet {
             vol: move vol, lat: move lat, pages: move pages, hide: move hide,
-            stroke, touched, floor, cover, solv, laid, laid_id, dry: keep.Keep.load(mut r)?,
+            stroke, touched, floor, cover, solv, laid, laid_id, dry,
             now: keep.Keep.load(mut r)?, mark: keep.Keep.load(mut r)?, tacky: keep.Keep.load(mut r)?,
             current: keep.Keep.load(mut r)?, dirty: keep.Keep.load(mut r)?,
         }
     }
 }
 
+priv enum WetPlane { Properties, Stroke, Clock }
 /// Dried marks can leave data outside the remaining pigment. The first
 /// plane can extend the page table. Later planes must keep it stable.
-priv fn read_properties<T: keep.Keep + std.Clone + std.Storable>(mut r: keep.In, n: u64, mut pages: Vec<u64>, mut lat: Vec<Latent>, blank: T, extend: bool) -> Vec<T> fails { keep.Bad } {
+priv fn read_properties<T: keep.Keep + std.Clone + std.Storable>(mut r: keep.In, n: u64, mut pages: Vec<u64>, mut lat: Vec<Latent>, blank: T, kind: WetPlane) -> Vec<T> fails { keep.Bad } {
     if lat.len() == n { return keep.Keep.load(mut r)? }
-    if r.b8()? != n { fail keep.Bad { at: 0 } }
+    let stored = r.b8()?
+    if kind is .Clock && stored == 0 { return [] }
+    if stored != n { fail keep.Bad { at: 0 } }
     let values = Vec.filled(umax(1, lat.len()), blank.clone())
     keep.read_runs<T>(mut r, n) { r, at, count, more =>
         for k in 0..count {
@@ -1148,7 +1158,7 @@ priv fn read_properties<T: keep.Keep + std.Clone + std.Storable>(mut r: keep.In,
                 if slot == 0 && values.len() != n {
                     // A trace left by a dried dab is worth one extra page.
                     // Bound those pages so a dried wash stays flat.
-                    if extend && !pages.is_empty() && lat.len() + PIGMENT_PAGE <= n / 64 {
+                    if kind is .Properties && !pages.is_empty() && lat.len() + PIGMENT_PAGE <= n / 64 {
                         new_page(mut lat, mut pages, i / PIGMENT_PAGE)
                         extend_plane(mut values, n)
                         slot = pigment_slot(pages, i)

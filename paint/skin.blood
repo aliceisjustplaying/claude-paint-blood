@@ -729,7 +729,7 @@ pub fn Canvas.skin_bake(mut c: Canvas, i: u64, add_um: f32, cure: f32, end: f64)
     let hd = c.wet.properties(i)
     let drain = c.on.drain
     let mm = c.px_mm()
-    let r = drying_rate(if c.wet.dry.len() > 0 { c.wet.dry[i].th } else { 0.0 }, drying_lean_of(drain, hd), hd[2])
+    let r = drying_rate(c.wet.clock_at(i).th, drying_lean_of(drain, hd), hd[2])
     let born = if cure >= GEL { end - ((cure - GEL) / (r * pace_set())).to_f64() } else { end + ((GEL - cure) / (r * pace_open())).to_f64() }
     let here = skin_uneven(hd, (i % c.f.w + c.f.x0).to_f32() * mm, (i / c.f.w + c.f.y0).to_f32() * mm, born.to_f32())
     let one_coat = fmax(pace_to_dry(0.0, drying_rate(1.0, drying_lean_of(drain, here), here[2])), 1.0)

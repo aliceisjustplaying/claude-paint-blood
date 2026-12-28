@@ -122,7 +122,7 @@ pub fn Canvas.write_state<E>(c: Canvas, header: str, put: [u8] -> () fails E) fa
     put_u64s(mut b, [w.now.to_bits(), w.mark.to_u64()])
     put_rect(mut b, w.tacky)
     b.push_u64_le(if w.dry.is_empty() { 0 } else { 1 })
-    put_each<E>(mut b, w.dry.len(), { b, i => put_f32s(mut b, w.dry[i].all()) }, put)?
+    put_each<E>(mut b, w.clock_len(), { b, i => put_f32s(mut b, w.clock_at(i).all()) }, put)?
     b.push_u32_le(c.ground_um.to_bits())
     put_plane<E>(mut b, w.cover, put)?
     if c.drawing is .Some(d) { put_drawing<E>(mut b, d, put)? } else { b.push_u64_le(0) }
@@ -286,7 +286,8 @@ pub fn Canvas.fits(c: Canvas) -> bool {
         if w.pages.len() != div_ceil(n, PIGMENT_PAGE) || w.lat.is_empty() { return false }
         for g in w.pages { if g > 0 && g + PIGMENT_PAGE > w.lat.len() { return false } }
     } else if !w.lat.is_empty() && w.lat.len() != n { return false }
-    for v in [w.dry.len(), c.skin.top.len()] { if v != 0 && v != n { return false } }
+    if !w.dry.is_empty() && w.dry.len() != n && w.dry.len() != umax(1, w.lat.len()) { return false }
+    if !c.skin.top.is_empty() && c.skin.top.len() != n { return false }
     for row in c.backing { if row.pages.len() != div_ceil(f.w, BACKING_GROUP) { return false } }
     if !(c.backing.is_empty() || c.backing.len() == f.h) || c.micro.len() != (if c.paper.is_some() { n } else { 0 }) { return false }
     if c.drawing is .Some(d) { if d.cells.len() != n || d.guide.len() != f.full_w * f.full_h || (d.guide_floor ?? d.guide).len() != d.guide.len() { return false } }

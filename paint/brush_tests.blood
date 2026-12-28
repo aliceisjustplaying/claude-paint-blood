@@ -325,3 +325,27 @@ test "a saved stroke can outlive every colored pixel in its page" {
     assert r.floor[4901] == 0.125 && r.laid[4901] == 0.0 && r.laid_id[4901] == 0
     assert r.touched.len() == 8192 && r.laid_id.len() == 8192
 }
+
+test "a small mark keeps a small drying clock across a wait, save and second mark" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(360, 1.0, [0.8; 3], .None, Switches {})
+        let d = c.clone()
+        d.wet.open_plane()
+        let a = test_held(Tool.round_sable(8.0), 2, 0x2040a0, 0.0)
+        let b = a.clone()
+        for x in [810.0f32, 180.0] {
+            let t = Touch { at: pt(x, x) }
+            c.press(mut a, t, .Open)?
+            d.press(mut b, t, .Open)?
+            c.wait(11.0)?
+            d.wait(11.0)?
+            assert c.fits() && c.wet.dry.len() == c.wet.lat.len() && c.wet.dry.len() < c.px.len() / 8
+            assert keep.shares(c.wet, 7) == keep.shares(d.wet, 7)
+            assert test_canvas_bytes(c) == test_canvas_bytes(d)
+            c.wet = keep.from_bytes(keep.bytes(c.wet))?
+            assert c.fits() && c.wet.clock_at(1) == DRY_FRESH
+        }
+        c.wet.open_plane()
+        assert c.wet.dry == d.wet.dry
+    }
+}
