@@ -1,86 +1,96 @@
-/// `run --dump-state`: every value of the session after a chunk, as named fields.
-///
-/// "CPSTATE1", the length of a JSON header, the header, then the fields' values, little end first.
+/// `run --dump-state` writes CPSTATE1, a little-endian header length,
+/// a JSON header, then the fields of the session after a chunk.
+/// Walk the field list once for offsets and once for the actual bytes.
 namespace easel
 
-struct Dump { head: Vec<str>, data: std.bytes.Bytes }
-fn Dump.add(mut d: Dump, name: str, dtype: str, shape: [u64], bytes: [u8]) {
+struct Dump { head: Vec<str>, offset: u64 = 0, data: std.bytes.Bytes, planning: bool = true }
+fn Dump.describe(mut d: Dump, name: str, dtype: str, shape: [u64], bytes: u64) {
     let dims: Vec<str> = []
     for n in shape { dims.push("$n") }
-    d.head.push("{\"name\": \"$name\", \"dtype\": \"$dtype\", \"shape\": [${std.text.join(dims, ", ")}], \"offset\": ${d.data.len()}, \"nbytes\": ${bytes.len()}}")
-    d.data.push_bytes(bytes)
+    d.head.push("{\"name\": \"$name\", \"dtype\": \"$dtype\", \"shape\": [${std.text.join(dims, ", ")}], \"offset\": ${d.offset}, \"nbytes\": $bytes}")
+    d.offset += bytes
 }
-fn Dump.f32s(mut d: Dump, name: str, shape: [u64], v: [f32]) {
-    if v.is_empty() { return }
-    let b = std.bytes.Bytes.with_capacity(v.len() * 4)
-    for x in v { b.push_u32_le(x.to_bits()) }
-    d.add(name, "f32", shape, b)
+fn Dump.flush(mut d: Dump, f: std.sys.AtomicFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !d.data.is_empty() { f.write_all(d.data)?; d.data.clear() }
 }
-fn Dump.u32s(mut d: Dump, name: str, shape: [u64], v: [u32]) {
-    if v.is_empty() { return }
-    let b = std.bytes.Bytes.with_capacity(v.len() * 4)
-    for x in v { b.push_u32_le(x) }
-    d.add(name, "u32", shape, b)
-}
-fn Dump.word(mut d: Dump, name: str, dtype: str, v: u64) { let b = std.bytes.Bytes.new(); b.push_u64_le(v); d.add(name, dtype, [1], b) }
-
-fn dump_shares_of(mut v: Vec<f32>, parts: paint.Shares) {
-    let ps = parts.to_vec()
-    v.push(ps.len().to_f32())
-    for q in ps { v.push(q.i.to_f32()); v.push(q.f) }
-}
-fn dump_shares(mut v: Vec<f32>, l: paint.Latent) { dump_shares_of(mut v, l.parts) }
-/// Each pixel's tubes and films, one after another.
-fn dump_films(mut v: Vec<f32>, films: [paint.Layer], width: u64) {
-    v.push(films.len().to_f32())
-    for f in films {
-        v.push(f.share)
-        for x in f.hide { v.push(x) }
-        let col = f.lat.to_array()
-        for x in col[0..width] { v.push(x) }
-        dump_shares_of(mut v, f.lat.parts)
+@inline(always)
+fn Dump.plane(mut d: Dump, f: std.sys.AtomicFile, name: str, dtype: str, shape: [u64], n: u64, pixel: (mut std.bytes.Bytes, u64) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if n == 0 { return }
+    if d.planning {
+        let bytes: u64 = 4
+        for dim in shape { bytes *= dim }
+        d.describe(name, dtype, shape, bytes)
+        return
+    }
+    for i in 0..n {
+        pixel(mut d.data, i)
+        if d.data.len() >= 1 << 20 { d.flush(f)? }
     }
 }
+fn Dump.f32s(mut d: Dump, f: std.sys.AtomicFile, name: str, shape: [u64], v: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    d.plane(f, name, "f32", shape, v.len()) { b, i => b.push_u32_le(v[i].to_bits()) }?
+}
+fn Dump.word(mut d: Dump, name: str, dtype: str, v: u64) {
+    if d.planning { d.describe(name, dtype, [1], 8) } else { d.data.push_u64_le(v) }
+}
 
-pub fn dump_state(q: Session, n: u64, dir: str) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
-    let d = Dump { head: [], data: std.bytes.Bytes.new() }
+fn dump_shares(mut b: std.bytes.Bytes, parts: paint.Shares) {
+    b.push_u32_le(parts.len().to_f32().to_bits())
+    for i in 0..parts.len() {
+        let s = parts.at(i)
+        b.push_u32_le(s.i.to_f32().to_bits())
+        b.push_u32_le(s.f.to_bits())
+    }
+}
+fn dump_color(mut b: std.bytes.Bytes, col: [f32; 52], width: u64) {
+    for v in col[0..width] { b.push_u32_le(v.to_bits()) }
+}
+/// Tube count, pairs, layer count, then thickness, ten properties, color and shares per layer.
+fn dump_film_len(c: paint.Canvas, width: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..c.px.len() {
+        let p = c.wet.pigment(i)
+        total += 2 + 2 * p.parts.len()
+        for l in p.layers { total += 12 + width + 2 * l.lat.parts.len() }
+    }
+    total
+}
+fn Dump.fields(mut d: Dump, f: std.sys.AtomicFile, q: Session) needs { std.sys.Fs } fails { std.sys.IoError } {
     if q.s.has_canvas {
         let c = q.s.canvas
         let hw: [u64; 2] = [c.f.h, c.f.w]
-        let flat: Vec<f32> = []
-        for p in c.px { for v in p { flat.push(v) } }
-        d.f32s("px", [c.f.h, c.f.w, 3], flat)
-        d.f32s("height", hw, c.height)
-        d.f32s("film", hw, c.film)
-        d.f32s("gloss", hw, c.gloss)
-        d.f32s("absorb", hw, c.absorb)
-        d.f32s("wet.vol", hw, c.wet.vol)
-        let hide: Vec<f32> = []
-        for i in 0..c.px.len() { for v in c.wet.properties(i) { hide.push(v) } }
-        d.f32s("wet.hide", [c.f.h, c.f.w, 10], hide)
-        let lat: Vec<f32> = []
-        let width = c.on.model.width()
-        let films: Vec<f32> = []
+        let n = c.px.len()
+        d.plane(f, "px", "f32", [c.f.h, c.f.w, 3], n) { b, i => for v in c.px[i] { b.push_u32_le(v.to_bits()) } }?
+        d.f32s(f, "height", hw, c.height)?
+        d.f32s(f, "film", hw, c.film)?
+        d.f32s(f, "gloss", hw, c.gloss)?
+        d.f32s(f, "absorb", hw, c.absorb)?
+        d.f32s(f, "wet.vol", hw, c.wet.vol)?
+        d.plane(f, "wet.hide", "f32", [c.f.h, c.f.w, 10], n) { b, i => for v in c.wet.properties(i) { b.push_u32_le(v.to_bits()) } }?
         if !c.wet.lat.is_empty() {
-            for i in 0..c.px.len() {
+            let width = c.on.model.width()
+            d.plane(f, "wet.lat", "f32", [c.f.h, c.f.w, width], n) { b, i => dump_color(mut b, c.wet.pigment(i).to_array(), width) }?
+            let words = if d.planning { dump_film_len(c, width) } else { 0 }
+            d.plane(f, "wet.films", "f32", [words], n) { b, i =>
                 let p = c.wet.pigment(i)
-                let col = p.to_array()
-                for v in col[0..width] { lat.push(v) }
-                dump_shares(mut films, p)
-                dump_films(mut films, p.layers, width)
-            }
+                dump_shares(mut b, p.parts)
+                b.push_u32_le(p.layers.len().to_f32().to_bits())
+                for l in p.layers {
+                    b.push_u32_le(l.share.to_bits())
+                    for v in l.hide { b.push_u32_le(v.to_bits()) }
+                    dump_color(mut b, l.lat.to_array(), width)
+                    dump_shares(mut b, l.lat.parts)
+                }
+            }?
         }
-        d.f32s("wet.lat", [c.f.h, c.f.w, width], lat)
-        d.f32s("wet.films", [films.len()], films)
-        d.u32s("wet.stroke", hw, c.wet.stroke)
-        d.u32s("wet.touched", hw, c.wet.touched)
-        d.f32s("wet.cover", hw, c.wet.cover)
-        d.f32s("wet.solv", hw, c.wet.solv)
-        if !c.wet.dry.is_empty() {
-            let dry: Vec<f32> = []
-            for p in c.wet.dry { for v in [p.cure, p.lev, p.seen, p.sub, p.srate, p.th] { dry.push(v) } }
-            d.f32s("wet.clock.px", [c.f.h, c.f.w, 6], dry)
-        }
+        d.plane(f, "wet.stroke", "u32", hw, n) { b, i => b.push_u32_le(c.wet.stroke[i]) }?
+        d.plane(f, "wet.touched", "u32", hw, n) { b, i => b.push_u32_le(c.wet.touched[i]) }?
+        d.f32s(f, "wet.cover", hw, c.wet.cover)?
+        d.f32s(f, "wet.solv", hw, c.wet.solv)?
+        d.plane(f, "wet.clock.px", "f32", [c.f.h, c.f.w, 6], c.wet.dry.len()) { b, i =>
+            let p = c.wet.dry[i]
+            for v in [p.cure, p.lev, p.seen, p.sub, p.srate, p.th] { b.push_u32_le(v.to_bits()) }
+        }?
         d.word("wet.clock.now", "f64", c.wet.now.to_bits())
         d.word("tally.secs", "f64", c.tally.secs.to_bits())
     }
@@ -89,16 +99,22 @@ pub fn dump_state(q: Session, n: u64, dir: str) needs { std.tasks.Tasks, std.sys
     d.word("studio.calls", "u64", q.s.p.calls)
     d.word("studio.clock", "f64", q.s.p.clock.to_bits())
     d.word("studio.clock0", "f64", q.s.p.clock0.to_bits())
-    let piles: Vec<f32> = []
-    for p in q.s.p.piles.piles { for v in p { piles.push(v) } }
-    d.f32s("studio.piles", [q.s.p.piles.piles.len(), 3], piles)
-    let head = "{\"format\": \"CPSTATE1\", \"chunk\": $n, \"digest\": \"${state_digest(q, n, 0.0).trim_end()}\", \"fields\": [${std.text.join(d.head, ", ")}]}\n"
-    let out = std.bytes.Bytes.with_capacity(head.len() + d.data.len() + 16)
-    out.push_str("CPSTATE1")
-    out.push_u64_le(head.len())
-    out.push_str(head)
-    out.push_bytes(d.data)
-    make_dirs(dir)?
+    let piles = q.s.p.piles.piles
+    d.plane(f, "studio.piles", "f32", [piles.len(), 3], piles.len()) { b, i => for v in piles[i] { b.push_u32_le(v.to_bits()) } }?
+}
+
+pub fn dump_state(q: Session, n: u64, dir: str) needs { std.tasks.Tasks, std.sys.Fs } fails { Trouble } {
+    let digest = state_digest(q, n, 0.0).trim_end()
     let path = "$dir/chunk-${pad0(n, 3)}.state"
-    std.sys.Fs.write(path, out.view_of().to_vec()) catch { e => fail path_trouble(path, e) }
+    publish(staged(path) { f => try {
+        let d = Dump { head: [], data: std.bytes.Bytes.with_capacity(1 << 20) }
+        d.fields(f, q)?
+        let head = "{\"format\": \"CPSTATE1\", \"chunk\": $n, \"digest\": \"$digest\", \"fields\": [${std.text.join(d.head, ", ")}]}\n"
+        d.data.push_str("CPSTATE1")
+        d.data.push_u64_le(head.len())
+        d.data.push_str(head)
+        d.planning = false
+        d.fields(f, q)?
+        d.flush(f)?
+    } }?, path)?
 }

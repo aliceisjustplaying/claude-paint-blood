@@ -70,9 +70,14 @@ pub fn Shares.trim(mut s: Shares) {
 /// The tube that came `k`th.
 @inline(always) @overflow(wrap) priv fn Shares.nth(s: Shares, k: u64) -> u64 { ((s.order[(k >> 3) & 1] >> (8 * (k & 7))) & 255) - 1 }
 @inline(always) @overflow(wrap) priv fn Shares.set_nth(mut s: Shares, k: u64, tube: u64) { s.order[(k >> 3) & 1] |= (tube + 1) << (8 * (k & 7)) }
+@inline pub fn Shares.len(s: Shares) -> u64 { if s.is_packed() { s.has.popcount() } else { s.more.len() } }
+@inline pub fn Shares.at(s: Shares, k: u64) -> Share {
+    if !s.is_packed() { return s.more[k] }
+    let i = s.nth(k)
+    Share { i, f: s.f[shares_lane(s.has, 1 << i)] }
+}
 pub fn Shares.to_vec(s: Shares) -> Vec<Share> {
-    if s.more.len() > 0 { return s.more.clone() }
-    Vec.from_fn(s.has.popcount()) { k => Share { i: s.nth(k), f: s.f[shares_lane(s.has, 1 << s.nth(k))] } }
+    Vec.from_fn(s.len()) { k => s.at(k) }
 }
 pub fn Shares.from_vec(move v: Vec<Share>) -> Shares {
     let s = Shares.empty()
