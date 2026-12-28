@@ -474,3 +474,26 @@ test "a wipe that asks for too many samples restores the rag and the painting" {
         let _ = q.run("assert(marker==7 and cloth.damp==damp); cloth:wipe({{110,180},{120,189}})")?
     }
 }
+
+test "an invalid stroke is a catchable argument error before sample budgeting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(false, "/nonexistent")?
+        let ran = q.run("b=brush('round',8); local ok,e=pcall(function() b:rule({0,0},{1e100,1}) end); assert(not ok); print(e)")?
+        assert ran.out.contains("Gesture point") && ran.out.contains("not finite")
+    }
+}
+
+test "only advancing the clock reserves room for solvent flow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = test_session(false, "/nonexistent")?
+        let c = paint.Canvas.new(96, 1.0, [0.8; 3], .None, paint.Switches {})
+        c.wet.solv[0] = 0.1
+        c.wet.touch(paint.Rect.of(0, 0, 1, 1))
+        q.s.canvas = move c
+        assert q.s.canvas.hand_owed_secs() == 0.0 && q.s.canvas.wet.needs_plane()
+        q.s.worker_bytes = 1
+        q.s.flush(true)?
+        let r: Result<(), lua.LuaError> = try q.s.require_flow()
+        assert r is .Err(e) && e.message.contains("flowing wet paint")
+    }
+}

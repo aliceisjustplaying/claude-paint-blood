@@ -34,6 +34,7 @@ pub fn Studio.verb_begin(mut s: Studio, kind: Verb) needs { std.tasks.Tasks, std
     s.start_verb(kind, 0) { _ => .None }?
 }
 fn Studio.begin_stroke(mut s: Studio, tool: paint.Tool, g: paint.Gesture) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError, paint.PaintError } {
+    g.validate()?
     let bytes = g.sample_bytes(s.canvas.f.scale, paint.umin(s.room(), paint.DEFAULT_PLAN_BYTES))?
     s.start_verb(.Marks, bytes) { f => f.stroke_bounds(tool, g) }?
     s.edit()?
@@ -86,18 +87,22 @@ fn Studio.tidy(mut s: Studio) needs { std.tasks.Tasks } {
     s.next_trim = now + paint.umax((now - from) * 100, 1_000_000_000)
     s.trimmed_bare = bare
 }
-/// Puts the hand time not yet clocked on the clock, if a `GRAIN_MIN` of it is owed or with `force`.
-pub fn Studio.flush(mut s: Studio, force: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
-    if !s.has_canvas { return }
-    s.tidy()
-    if !force && s.canvas.hand_owed_secs() / 60.0 < GRAIN_MIN { return }
+fn Studio.require_flow(mut s: Studio) needs { std.sys.Fs } fails { lua.LuaError } {
     // Flow can leave the original stroke's pages when the clock advances.
     // Other operations may have used the space since that stroke was made.
     if s.worker_bytes > 0 && s.canvas.wet.needs_plane() && s.canvas.wet.has_solvent(s.canvas.f.w) {
         s.require_room(s.canvas.wet.plane_bytes(), "flowing wet paint")?
     }
+}
+
+/// Puts the hand time not yet clocked on the clock, if a `GRAIN_MIN` of it is owed or with `force`.
+pub fn Studio.flush(mut s: Studio, force: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { lua.LuaError } {
+    if !s.has_canvas { return }
+    s.tidy()
+    if !force && s.canvas.hand_owed_secs() / 60.0 < GRAIN_MIN { return }
     // Nothing owed: reading the clock must not put the canvas aside.
     if s.canvas.tally.secs.to_bits() != s.canvas.tally.clocked.to_bits() {
+        if s.canvas.hand_owed_secs() > 0.0 { s.require_flow()? }
         s.edit()?
         // The recorders come out of the studio while the canvas is lent.
         let rec = std.mem.take(mut s.frames)
