@@ -72,15 +72,7 @@ priv fn clip_let_by(clip: Clip, at: u64) -> f32 {
         .Fence { .. } => clip_let_by_slow(clip, at)
     }
 }
-/// Makes the pigment and properties what they are in each part of the paint: over its volume.
-@inline
-priv fn Acc.settle_inv(mut a: Acc, inv: f32) {
-    a.lat.scale_color(inv)
-    a.lat.scale_parts(inv)
-    let k = std.simd.f32x4.splat(inv)
-    a.hide = Props { a: a.hide.a * k, b: a.hide.b * k, c: a.hide.c * inv }
-}
-/// The same, divided rather than scaled, as Rust averages what a hair picks up.
+/// Divide by the volume to find what a hair picked up per unit of paint.
 @overflow(wrap)
 priv fn Acc.average(mut a: Acc) {
     a.lat.divide_color(a.vol)
@@ -91,34 +83,25 @@ priv fn Acc.average(mut a: Acc) {
 
 /// A brush's working memory: the pixels a contact hits and the paint it ploughs aside.
 pub struct Window {
-    r: Rect
     generation: u32
     hits: Vec<Hit>
     cells: Vec<Acc>
     stamp: Vec<u32>
     slot: Vec<u16>
-    used_len: u64
     got: Acc
     /// Pigment on its way from one pixel to others.
     lat: Latent
 }
 pub fn Window.new() -> Window {
-    Window { r: Rect.of(0, 0, 0, 0), generation: 0, hits: Vec.with_capacity(WINDOW_CAP), cells: [], stamp: [], slot: [], used_len: 0, got: Acc.empty(), lat: Latent.empty() }
-}
-/// No gathering: only the pixels ploughed paint may reach.
-priv fn Window.straight(mut w: Window, r: Rect) {
-    w.r = r
-    w.used_len = 0
+    Window { generation: 0, hits: Vec.with_capacity(WINDOW_CAP), cells: [], stamp: [], slot: [], got: Acc.empty(), lat: Latent.empty() }
 }
 priv fn Window.begin(mut w: Window, r: Rect, max_cells: u64) {
-    w.r = r
     if w.generation == 0xFFFF_FFFF {
         for i in 0..w.stamp.len() { w.stamp[i] = 0 }
         w.generation = 1
     } else {
         w.generation += 1
     }
-    w.used_len = 0
     let n = r.w() * r.h()
     while w.stamp.len() < n {
         w.stamp.push(0)
@@ -256,7 +239,6 @@ pub fn exchange(mut sf: Surf, un: Under, mut br: Bristle, tool: Tool, c: Contact
     let s_inv = 1.0 / (0.2 + give)
     let inv_seg2: f32 = if seg2 > 1e-8 { 1.0 / seg2 } else { 0.0 }
     let dt = dx * inv_seg2
-    let aging = sf.dry.len() > 0
 
     // Which pixels the hair reaches, and how hard: four at a time, added up in order.
     let max_hits = r.w() * r.h()
@@ -302,7 +284,7 @@ pub fn exchange(mut sf: Surf, un: Under, mut br: Bristle, tool: Tool, c: Contact
         x0: umax(r.x0.saturating_sub(pad), bound.x0), y0: umax(r.y0.saturating_sub(pad), bound.y0),
         x1: umin(r.x1 + pad, bound.x1), y1: umin(r.y1 + pad, bound.y1),
     }
-    if gathers { win.begin(reach, hit_len * 4) } else { win.straight(reach) }
+    if gathers { win.begin(reach, hit_len * 4) }
     win.got.vol = 0.0
     let throw_l = throw_out(exchange_throw(1.0, mx, my, off, !touching))
     let throw_r = throw_out(exchange_throw(-1.0, mx, my, off, !touching))
