@@ -3,7 +3,7 @@ Package {
     name: "easel"
     version: "0.1.0"
     entry: "easel.main"
-    ffi: Ffi { symbols: ["getrlimit", "setrlimit"] }
+    ffi: Ffi { symbols: ["getrlimit", "setrlimit", "mallopt"] }
     deps: [
         Dep { name: "paint", source: .Path { path: "../paint" }, caps: [.Scheduler] }
         Dep { name: "lua", source: .Path { path: "../lua" }, caps: [] }

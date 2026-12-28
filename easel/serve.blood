@@ -402,6 +402,7 @@ pub fn work(h0: House, name: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.E
     match move r {
         .Err(e) => { send_reply(false, "${e.msg}\n"); return }
         .Ok(w) => {
+            worker_heap()
             w.q.s.progress.on = true
             tell_supervisor("log\t${hex_of(w.log_hash())}\t${w.q.log.len()}")
             send_reply(true, "")

@@ -57,6 +57,20 @@ struct ResourceLimit { cur: u64, max: u64 }
 extern service LimitSys {
     fn getrlimit(resource: i32, mut limit: ResourceLimit) -> i32 fails { std.os.Errno } = "getrlimit"
     fn setrlimit(resource: i32, limit: ResourceLimit) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn mallopt(option: i32, value: i32) -> i32 = "mallopt"
+}
+
+/// Blood tunes glibc for reuse when the first large vector is allocated.
+/// A session lives across paintings. Return large buffers to the OS on
+/// release so their writable mappings stop counting toward RLIMIT_DATA.
+fn worker_heap() needs { LimitSys, std.sys.Env } {
+    if std.os.target() is .Linux {
+        if (set_var("GLIBC_TUNABLES") ?? "").contains("glibc.malloc.") { return }
+        let mmap_threshold: i32 = -3
+        let trim_threshold: i32 = -1
+        if set_var("MALLOC_MMAP_THRESHOLD_").is_none() { let _ = LimitSys.mallopt(mmap_threshold, 1024 * 1024) }
+        if set_var("MALLOC_TRIM_THRESHOLD_").is_none() { let _ = LimitSys.mallopt(trim_threshold, 128 * 1024) }
+    }
 }
 
 const LINUX_RLIMIT_DATA: i32 = 2
