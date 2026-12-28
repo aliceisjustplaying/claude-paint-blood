@@ -26,11 +26,17 @@ pub fn MaskBox.pixels(b: MaskBox) -> paint.Mask {
         .Dense(d) => paint.Mask { f: b.f, data: d.clone() }
         .Packed { blocks, pixels } => {
             let n = b.f.w * b.f.h
-            let data: Vec<f32> = Vec.with_capacity(n)
+            let data: Vec<f32> = Vec.filled(n, 0.0)
+            let at: u64 = 0
             for q in blocks {
-                let len = paint.umin(BLOCK, n - data.len())
-                if q.0 == FLAT { let v = f32.from_bits(q.1); for _i in 0..len { data.push(v) } }
-                else { for i in q.0.to_u64()..q.0.to_u64() + len { data.push(pixels[i]) } }
+                let to = paint.umin(at + BLOCK, n)
+                if q.0 == FLAT {
+                    if q.1 != 0 { std.slice.fill(mut data[at..to], f32.from_bits(q.1)) }
+                } else {
+                    let src = q.0.to_u64()
+                    let _ = std.slice.copy_from(mut data[at..to], pixels[src..src + (to - at)])
+                }
+                at = to
             }
             paint.Mask { f: b.f, data }
         }
