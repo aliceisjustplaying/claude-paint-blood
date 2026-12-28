@@ -757,23 +757,16 @@ priv fn exchange_gather_pass(
             let j = (ny - g.oy) * g.w + nx - g.ox
             let cell = (ny - g.r.y0) * rw + (nx - g.r.x0)
             if cell >= cn || j >= n { continue }
-            let idx: u64 = 0
-            if stamp[cell] != g.generation {
-                if used_len >= clen { continue }
-                stamp[cell] = g.generation
-                idx = used_len
-                used_len += 1
-                slot[cell] = idx.to_u16()
-                cells[idx].vol = 0.0
-                cells[idx].j = j
+            // On a thin glaze most neighbours have no room left. Give a
+            // destination an accumulator only once something actually moves.
+            let fresh = stamp[cell] != g.generation
+            let idx = if fresh { used_len } else { slot[cell].to_u64() }
+            if idx >= clen { continue }
+            let k = if fresh {
                 let ck = clip_let_by(clip, ny * g.fw + nx)
                 let rk: f32 = if receptive is .Some(rec) { rec[(ny - g.un_oy) * g.un_w + nx - g.un_ox] } else { 1.0 }
-                cells[idx].k = ck * rk
-            } else {
-                idx = slot[cell].to_u64()
-                if idx >= clen { continue }
-            }
-            let k = cells[idx].k
+                ck * rk
+            } else { cells[idx].k }
             let mm = m * t.share * k
             if mm <= 0.0 { continue }
             if g.capped {
@@ -781,6 +774,14 @@ priv fn exchange_gather_pass(
                 else { mm *= slice_stroke_share(mut laid_buf, mut laid_id, j, g.cap, g.id, mm + src_solv / COAT_UM * mm) }
             }
             if mm > 0.0 {
+                if fresh {
+                    stamp[cell] = g.generation
+                    used_len += 1
+                    slot[cell] = idx.to_u16()
+                    cells[idx].vol = 0.0
+                    cells[idx].j = j
+                    cells[idx].k = k
+                }
                 idxs[cnt] = idx
                 moved[cnt] = mm
                 cnt += 1
