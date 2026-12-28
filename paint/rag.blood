@@ -257,7 +257,7 @@ priv fn rag_contact(mut c: Canvas, mut rag: Rag, bbox: Span4, pressure: f32, tou
             if v <= 1e-6 { continue }
             let q = expo(f.ux(x), f.uy(y))
             if q.pad * q.cloth <= 0.0 { continue }
-            let fl: f32 = if timed { fmax(drying_fluid(c.wet.dry[i].cure), 0.0).sqrt() } else { 1.0 }
+            let fl: f32 = if timed { fmax(drying_fluid(c.wet.clock_at(i).cure), 0.0).sqrt() } else { 1.0 }
             if fl <= 0.0 { continue }
             let j = (y - g.y0) * bw + (x - g.x0)
             let reach = if q.press < 1.0 { RAG_SAG_UM * (0.25 + 1.5 * p * q.press) * (1.0 + RAG_DAMP_REACH * d) } else { reach0 }
@@ -717,4 +717,22 @@ test "the rag planner accounts for each wipe and observes the deadline" {
     assert timed is .Err(e) && e.msg.contains("stopped")
     pass.deadline = Deadline {}
     assert !rag_plan_region(m, 10.0, 0.0, 0.0, pass, mut rng)?.is_empty()
+}
+
+test "a rag lifts the same aged paint from paged and flat clocks" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas.new(360, 1.0, [0.8; 3], .None, Switches {})
+        let h = Held.new(Tool.round_sable(8.0), 2)
+        h.load(Paint.body(hex_rgb(0x2040a0)), 0.8)
+        c.press(mut h, Touch { at: pt(500.0, 500.0) }, .Open)?
+        c.wait(11.0)?
+        assert !c.wet.dry.is_empty() && c.wet.dry.len() < c.wet.vol.len()
+        let flat = c.clone()
+        flat.wet.open_plane()
+        let a = Rag.new(80.0, 7)
+        let b = a.clone()
+        let lifted = flat.rag_blot(mut b, 500.0, 500.0, 0.9, 11)
+        assert lifted > 0.0 && c.rag_blot(mut a, 500.0, 500.0, 0.9, 11) == lifted
+        assert keep.bytes(c.wet) == keep.bytes(flat.wet)
+    }
 }
