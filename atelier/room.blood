@@ -1,0 +1,1066 @@
+/// Pure-Blood persistent Atelier room lifecycle (`atelier room init|seed|start|close-museum|finish|status`).
+/// Replaces legacy `claude-paint/atelier/atelier.py` and `run.py` with zero Python:
+/// - Resident Opus 5.6 & Astra 6.3 studios with persistent `notebook.md`, `walls/`, `walls/journals/`, `cards/`
+/// - Seeding walls + verbatim journals directly from `atelier curate` (`curation.json` + `catalog.json`)
+/// - Composable `--medium oil|pastel`, `--museum <refs-dir>`, `--theme "..."`, `--physical`, `--critic|--no-critic`
+/// - Multi-backend compute: `--backend capy | vps | ssh:<host>` (supporting m1pro/m3p/m5p over Tailscale SSH)
+/// - Pure-Blood post-finish pipeline: replay check, full-res gallery/plain PNG, 1000px dynamic MP4,
+///   1000px YCbCr 4:4:4 `zenjpg` wall hang, notebook/journal carry-home, and optional immutable R2 seal.
+namespace atelier
+
+pub const ATELIER_TOOLS_CRITIC: str = "paint,look,probe,note,notebook,status,log,read,reference,reference_list,finish_painting,ask_critic"
+pub const ATELIER_TOOLS_NO_CRITIC: str = "paint,look,probe,note,notebook,status,log,read,reference,reference_list,finish_painting"
+
+@derive(Eq, Show, std.Json)
+pub struct RoomResident {
+    pub id: str,
+    pub name: str,
+    pub painter: str,
+    pub lane: str,
+    pub seed_key: str,
+    pub since: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoomCard {
+    pub number: u64,
+    pub title: str,
+    pub words: str,
+    pub folder: str,
+    pub finished: str,
+    pub medium: str = "oil",
+    pub wall_file: str = "",
+    pub journal_file: str = "",
+    pub seed_id: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoomWorkManifest {
+    pub studio: str,
+    pub number: u64,
+    pub folder: str,
+    pub medium: str = "oil",
+    pub theme: str = "",
+    pub museum_dir: str = "",
+    pub physical: bool = false,
+    pub critic: bool = true,
+    pub backend: str = "vps",
+    pub capy_vm: str = "",
+    pub ssh_host: str = "",
+    pub painter: str = "",
+    pub commit: str = "",
+    pub easel_sha256: str = "",
+    pub started: str = "",
+    pub finished: str = "",
+    pub sittings: u64 = 0u64,
+    pub timelapse_mp4: str = "",
+    pub r2_uri: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RmOutcome {
+    status: str = "",
+    reason: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RmSitting {
+    sitting: u64 = 0u64,
+    status: str = "",
+}
+
+priv fn rm_join(dir: str, rel: str) -> str {
+    if rel.starts_with("/") { return rel.clone() }
+    if dir.is_empty() { return rel.clone() }
+    if dir.ends_with("/") { "$dir$rel" } else { "$dir/$rel" }
+}
+
+priv fn rm_is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .File } else { false }
+}
+
+priv fn rm_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .Dir } else { false }
+}
+
+priv fn rm_mkdir_all(path: str) needs { std.sys.Fs } fails { AtelierError } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail io_err("mkdir $path", e) }
+}
+
+priv fn rm_copy_file(src: str, dst: str) needs { std.sys.Fs } fails { AtelierError } {
+    let data = std.sys.Fs.read(src) catch { e => fail io_err("read $src", e) }
+    write_atomic(dst, data.view_of(), 0o644)?
+}
+
+priv fn rm_pad3(n: u64) -> str {
+    if n < 10u64 { "00$n" }
+    else if n < 100u64 { "0$n" }
+    else { "$n" }
+}
+
+priv fn rm_slug(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_dash = false
+    let i: u64 = 0u64
+    while i < s.len() && out.len() < 48u64 {
+        let b = s.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if (lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9') {
+            out.push_byte(lo)
+            prev_dash = false
+        } else if !prev_dash && out.len() > 0u64 {
+            out.push_byte('-')
+            prev_dash = true
+        }
+        i += 1u64
+    }
+    let res = out.to_str() catch { _ => "untitled" }
+    while res.ends_with("-") && res.len() > 1u64 {
+        res = res[..res.len() - 1u64].clone()
+    }
+    if res.is_empty() { "untitled" } else { res }
+}
+
+priv fn rm_now_utc() -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "date",
+        args: ["-u", "+%Y-%m-%dT%H:%M:%SZ"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 5_000_000_000,
+    }
+    let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    if r is .Ok(out) {
+        if out.status is .Code { code: 0 } {
+            let s = out.stdout.trim()
+            if !s.is_empty() { return s.clone() }
+        }
+    }
+    "1970-01-01T00:00:00Z"
+}
+
+priv fn rm_run_ok(program: str, args: Vec<str>, cwd: str, timeout_s: u64) -> str needs { std.sys.Process } fails { AtelierError } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: timeout_s * 1_000_000_000u64,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail io_err("run $program", e) }
+    if !(out.status is .Code { code: 0 }) {
+        fail err("$program failed: ${out.stderr.trim()} ${out.stdout.trim()}")
+    }
+    out.stdout.clone()
+}
+
+priv fn rm_pretty(raw: str) -> str {
+    let f = std.json.format_pretty(raw) catch { _ => raw.clone() }
+    "$f\n"
+}
+
+priv fn rm_append_history(root: str, line: str) needs { std.sys.Fs, std.sys.Process } fails { AtelierError } {
+    let hp = rm_join(root, "history.md")
+    let prev = if rm_is_file(hp) { read_text_or_fail(hp)? } else { "# Atelier history\n\n" }
+    let ts = rm_now_utc()
+    write_text_atomic(hp, "$prev- $ts $line\n")?
+}
+
+priv fn rm_default_residents(today: str) -> Vec<RoomResident> {
+    [
+        RoomResident {
+            id: "opus-5-6",
+            name: "Claude Opus 5.6",
+            painter: "anthropic/claude-opus-5-6:xhigh",
+            lane: "OPUS",
+            seed_key: "opus",
+            since: today.clone(),
+        },
+        RoomResident {
+            id: "astra-6-3",
+            name: "GPT 6.3 Astra",
+            painter: "openai-codex/gpt-6.3-astra:xhigh",
+            lane: "ASTRA",
+            seed_key: "astra",
+            since: today.clone(),
+        },
+    ]
+}
+
+priv fn rm_load_residents(root: str) -> Vec<RoomResident> needs { std.sys.Fs } fails { AtelierError } {
+    let p = rm_join(root, "studios.json")
+    if !rm_is_file(p) {
+        fail err("atelier not initialized at $root (run `atelier room init --root $root`)")
+    }
+    let raw = read_text_or_fail(p)?
+    std.json.decode<Vec<RoomResident>>(raw) catch { e => fail err("invalid $p: ${e.format()}") }
+}
+
+priv fn rm_find_resident(residents: [RoomResident], sid: str) -> RoomResident fails { AtelierError } {
+    for r in residents {
+        if r.id == sid || r.seed_key == sid { return r.clone() }
+    }
+    fail err("unknown atelier resident '$sid' (expected opus-5-6 or astra-6-3)")
+}
+
+priv fn rm_load_cards(studio_home: str) -> Vec<RoomCard> needs { std.sys.Fs } fails { AtelierError } {
+    let cdir = rm_join(studio_home, "cards")
+    let out: Vec<RoomCard> = []
+    if !rm_is_dir(cdir) { return out }
+    let entries = std.sys.Fs.list(cdir) catch { e => fail io_err("list $cdir", e) }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".json") { names.push(e.name.clone()) }
+    }
+    // Insertion sort by filename so 001.json < 002.json < ...
+    let i: u64 = 1u64
+    while i < names.len() {
+        let key = names[i].clone()
+        let j = i
+        while j > 0u64 && names[j - 1u64] > key {
+            names[j] = names[j - 1u64].clone()
+            j -= 1u64
+        }
+        names[j] = key
+        i += 1u64
+    }
+    for name in names {
+        let raw = read_text_or_fail(rm_join(cdir, name))?
+        let card = std.json.decode<RoomCard>(raw) catch { e => fail err("invalid card $name: ${e.format()}") }
+        out.push(card)
+    }
+    out
+}
+
+pub fn render_room_walls_list(cards: [RoomCard]) -> str {
+    let parts: Vec<str> = [
+        "# Your walls\n\nThe paintings you finished before this one, oldest first, each with your notes and closing words. You can view any wall image with `read` and read its past working journal under `walls/journals/`.",
+    ]
+    for c in cards {
+        let head = if !c.title.is_empty() { "## ${c.number}. ${c.title}" } else { "## ${c.number}" }
+        let wall_ref = if !c.wall_file.is_empty() { c.wall_file.clone() } else { "walls/${c.number}.jpg" }
+        let meta = "Image: `$wall_ref`"
+        if !c.journal_file.is_empty() {
+            meta = "$meta · Journal: `${c.journal_file}`"
+        }
+        if !c.medium.is_empty() {
+            meta = "$meta · Medium: ${c.medium}"
+        }
+        parts.push("$head\n\n$meta\n\n${c.words.trim()}")
+    }
+    "${std.text.join(parts, "\n\n")}\n"
+}
+
+priv fn rm_render_wall_image(src: str, dst: str, zenjpg_bin: str) needs { std.sys.Fs, std.sys.Process } fails { AtelierError } {
+    if !rm_is_file(src) { fail err("source image missing: $src") }
+    let pr: Result<str, std.NotFound> = try std.path.parent(dst)
+    if pr is .Ok(parent) {
+        if !parent.is_empty() { rm_mkdir_all(parent)? }
+    }
+    let tmp = "$dst.part.jpg"
+    if !zenjpg_bin.is_empty() && rm_is_file(zenjpg_bin) {
+        let _ = rm_run_ok(zenjpg_bin, [src.clone(), tmp.clone(), "--quality", "90", "--max-edge", "1000"], "", 60u64)?
+        std.sys.Fs.rename(tmp, dst) catch { e => fail io_err("rename $tmp -> $dst", e) }
+        return
+    }
+    let _ = rm_run_ok("ffmpeg", [
+        "-y", "-loglevel", "error", "-i", src.clone(),
+        "-vf", "scale='if(gte(iw,ih),min(1000,iw),-2)':'if(gte(iw,ih),-2,min(1000,ih))'",
+        "-pix_fmt", "yuvj444p", "-q:v", "2", "-frames:v", "1", tmp.clone(),
+    ], "", 60u64)?
+    std.sys.Fs.rename(tmp, dst) catch { e => fail io_err("rename $tmp -> $dst", e) }
+}
+
+priv fn rm_extract_title(reply: str) -> str {
+    for line in reply.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let clean = t.clone()
+        while clean.starts_with("#") || clean.starts_with("*") || clean.starts_with("_") {
+            clean = clean[1..].trim().clone()
+        }
+        while clean.ends_with("*") || clean.ends_with("_") {
+            clean = clean[..clean.len() - 1u64].trim().clone()
+        }
+        if !clean.is_empty() && clean.len() <= 120u64 {
+            return clean
+        }
+        break
+    }
+    "Untitled"
+}
+
+priv fn rm_list_works(root: str, sid: str) -> Vec<str> needs { std.sys.Fs } {
+    let wdir = rm_join(root, "works")
+    let out: Vec<str> = []
+    if !rm_is_dir(wdir) { return out }
+    let prefix = "$sid-"
+    let entries = std.sys.Fs.list(wdir) catch { _ => return out }
+    for e in entries {
+        if e.name.starts_with(prefix) {
+            out.push(e.name.clone())
+        }
+    }
+    // Sort ascending
+    let i: u64 = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn rm_work_is_hung(root: str, sid: str, work_name: str) -> bool needs { std.sys.Fs } {
+    let mpath = rm_join(rm_join(rm_join(root, "works"), work_name), "manifest.json")
+    if !rm_is_file(mpath) { return false }
+    let raw = read_text_or_fail(mpath) catch { _ => return false }
+    let m = std.json.decode<RoomWorkManifest>(raw) catch { _ => return false }
+    !m.finished.is_empty()
+}
+
+priv fn rm_on_easel(root: str, sid: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for w in rm_list_works(root, sid) {
+        if !rm_work_is_hung(root, sid, w) {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+priv fn rm_build_atelier_brief(
+    studio_path: str,
+    medium: str,
+    theme: str,
+    has_walls: bool,
+    has_museum: bool,
+    physical: bool,
+    with_critic: bool,
+) -> str {
+    let is_pastel = medium == "pastel"
+    let opening = if is_pastel {
+        if !theme.is_empty() {
+            "Make one original pastel picture on paper around the theme \"$theme\", at the easel. Format, paper tone and grain, pastel stick palette and handling are yours to choose. Work strictly in dry pastel on paper (`canvas{paper={...}}`, `pastel(...)`, `smudge`, `fix`, `erase`, `feel`, `lay_sheet`/`lift_sheet`, `blow`, `tap`, `b:dust`, `k:scrape`) — do not use wet oil paint. Your box holds all 54 studio pigments."
+        } else {
+            "Make one original pastel picture on paper of your choosing, at the easel. What it shows — or whether it shows anything — its format, paper color and texture, sticks and handling are completely yours. Work strictly in dry pastel on paper (`canvas{paper={...}}`, `pastel(...)`, `smudge`, `fix`, `erase`, `feel`, `lay_sheet`/`lift_sheet`, `blow`, `tap`, `b:dust`, `k:scrape`) — do not use wet oil paint. Your box holds all 54 studio pigments."
+        }
+    } else {
+        if !theme.is_empty() {
+            "Paint one original oil picture around the theme \"$theme\", at the easel, a simulator of oil paint on linen or paper. Composition, light, format, support, colors and handling are yours to choose. Your box holds all 54 studio tubes: use as many or as few as serve the picture."
+        } else {
+            "Paint one original oil picture of your choosing, at the easel, a simulator of oil paint on linen or paper. What it shows — or whether it shows anything — its format, support, colors and handling are yours: follow what genuinely holds your interest in light of your own past work. Your box holds all 54 studio tubes: use as many or as few as serve the picture."
+        }
+    }
+
+    let museum_block = if has_museum {
+        "\n\n## Museum visit\nThe folder `museum/` holds reference pictures for this session's study visit. Before beginning your final canvas, you may inspect them with `read`, make small color or handling studies on the scratch canvas (`scratch: true`), and record concrete color/light/spatial observations in `notebook.md`. When your study is finished, wait for `museum/` to be closed (or paint from memory and your notebook without copying any reference directly)."
+    } else { "" }
+
+    let walls_bullet = if has_walls {
+        "- `walls/` holds your previous finished works (`walls/list.md` lists them oldest first, and `walls/journals/` holds your past working journals). Look at them with `read` whenever you want to answer, continue or break away from your earlier work.\n"
+    } else { "" }
+
+    let reading_base = if is_pastel {
+        "notebook.md and walls/list.md (plus walls/journals/); notes/easel_guide.md (especially **Paper** and **Drawing: pencil, chalk, pastel and eraser**); notes/studio_notes.md and notes/research/every_materials.md."
+    } else {
+        "notebook.md and walls/list.md (plus walls/journals/); notes/easel_guide.md; notes/techniques.md; notes/studio_notes.md; notes/research/every_materials.md and notes/research/oil_paint_physics.md as needed."
+    }
+    let reading = "$reading_base\n\n$REF_PARA"
+    if with_critic {
+        reading = "$reading\n\n$CRITIC_PARA_3"
+    }
+
+    let base_tpl = if is_pastel {
+        BRIEF_TEMPLATE_PASTEL
+    } else if physical {
+        BRIEF_TEMPLATE_V6A_PHYSICAL
+    } else {
+        BRIEF_TEMPLATE_V6A
+    }
+
+    let atelier_studio_extra = "- `notebook.md` is yours and persists from one picture to the next; use the `notebook` tool to add to or revise it.\n$walls_bullet"
+    let patched_tpl = base_tpl.replace(
+        "- The folder {STUDIO}: this brief, your notes and the easel.\n",
+        "- The folder {STUDIO}: this brief, your notebook, your walls, your notes and the easel.\n$atelier_studio_extra",
+    )
+    let rendered = pr_expand_placeholders(patched_tpl, PrBriefSlots {
+        opening: "$opening$museum_block",
+        studio_path: studio_path.clone(),
+        reading,
+    })
+    rendered
+}
+
+/// Installs a zero-Python Tailscale SSH offload wrapper at `<studio>/bin/easel` so heavy CPU rendering
+/// executes on an online Apple Silicon Mac (`m1pro`, `m3p`, `sarah-m5p`) while Pi runs on the VPS.
+priv fn rm_install_ssh_easel_wrapper(studio: str, ssh_host: str, remote_easel_bin: str) needs { std.sys.Fs, std.sys.Process } fails { AtelierError } {
+    let _ = rm_run_ok("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host.clone(), "test -x $remote_easel_bin"], "", 20u64)?
+    let sid = st_basename(studio)
+    let local_orig = rm_join(studio, "bin/easel.local")
+    let easel_path = rm_join(studio, "bin/easel")
+    if !rm_is_file(local_orig) && rm_is_file(easel_path) {
+        std.sys.Fs.rename(easel_path, local_orig) catch { e => fail io_err("backup local easel", e) }
+    }
+    let wrapper = r#"#!/usr/bin/env bash
+set -euo pipefail
+STUDIO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+STUDIO_NAME="$(basename "$STUDIO_DIR")"
+HOST="__SSH_HOST__"
+REMOTE_DIR="atelier-remote/$STUDIO_NAME"
+REMOTE_EASEL="__REMOTE_EASEL__"
+
+# Push studio inputs & scripts to remote Mac (excluding large local artifacts that remote owns)
+ssh -o BatchMode=yes "$HOST" "mkdir -p \"\$HOME/$REMOTE_DIR/bin\" \"\$HOME/$REMOTE_DIR/paintings/lua\" \"\$HOME/$REMOTE_DIR/notes\""
+rsync -az --exclude 'bin/easel' --exclude 'bin/easel.local' --exclude 'out/easel/*/hand-frames/' \
+  "$STUDIO_DIR/" "$HOST:$REMOTE_DIR/"
+ssh -o BatchMode=yes "$HOST" "ln -sf \"$REMOTE_EASEL\" \"\$HOME/$REMOTE_DIR/bin/easel\""
+
+# Quote arguments safely and run easel remotely inside the mirrored studio
+qargs=""
+for a in "$@"; do
+  qargs+=" $(printf '%q' "$a")"
+done
+rc=0
+ssh -o BatchMode=yes "$HOST" "cd \"\$HOME/$REMOTE_DIR\" && ./bin/easel$qargs" || rc=$?
+
+# Pull updated logs, looks, checkpoints, and journal back to VPS studio
+rsync -az --exclude 'bin/easel' --exclude 'bin/easel.local' --exclude 'out/easel/*/hand-frames/' \
+  "$HOST:$REMOTE_DIR/" "$STUDIO_DIR/"
+exit $rc
+"#
+    let script = wrapper
+        .replace("__SSH_HOST__", ssh_host)
+        .replace("__REMOTE_EASEL__", remote_easel_bin)
+    write_atomic(easel_path, std.bytes.of_str(script).view_of(), 0o755u32)?
+}
+
+// ---- Subcommand implementations ----
+
+pub fn cmd_room_init(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AtelierError } {
+    rm_mkdir_all(rm_join(root, "studios"))?
+    rm_mkdir_all(rm_join(root, "works"))?
+    let today = rm_now_utc()[0..10].clone()
+    let spath = rm_join(root, "studios.json")
+    let residents = if rm_is_file(spath) {
+        rm_load_residents(root)?
+    } else {
+        let defs = rm_default_residents(today)
+        write_text_atomic(spath, rm_pretty(std.json.encode(defs)))?
+        defs
+    }
+    for r in residents {
+        let sh = rm_join(rm_join(root, "studios"), r.id)
+        rm_mkdir_all(rm_join(sh, "walls/journals"))?
+        rm_mkdir_all(rm_join(sh, "cards"))?
+        rm_mkdir_all(rm_join(sh, "notebook"))?
+        let nb = rm_join(sh, "notebook.md")
+        if !rm_is_file(nb) {
+            write_text_atomic(nb, "# Studio notebook — ${r.name}\n\n")?
+        }
+    }
+    if !rm_is_file(rm_join(root, "history.md")) {
+        rm_append_history(root, "atelier initialized (${residents.len()} residents)")?
+    }
+    say("atelier room initialized at $root (${residents.len()} residents: opus-5-6, astra-6-3)\n")
+}
+
+pub fn cmd_room_seed(root: str, sid: str, curation_path: str, catalog_path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let residents = rm_load_residents(root)?
+    let res = rm_find_resident(residents.view_of(), sid)?
+    let sh = rm_join(rm_join(root, "studios"), res.id)
+    rm_mkdir_all(rm_join(sh, "walls/journals"))?
+    rm_mkdir_all(rm_join(sh, "cards"))?
+
+    if !rm_is_file(curation_path) { fail err("missing curation file: $curation_path") }
+    if !rm_is_file(catalog_path) { fail err("missing catalog file: $catalog_path (run `atelier curate --index-only` first)") }
+
+    let cat_raw = read_text_or_fail(catalog_path)?
+    let catalog = std.json.decode<Vec<CurateItem>>(cat_raw) catch {
+        e => fail err("invalid catalog.json: ${e.format()}")
+    }
+    let curation = cu_load_curation(curation_path)
+    let cards = rm_load_cards(sh)?
+    let zenjpg = cu_find_zenjpg("")
+    let added: u64 = 0u64
+
+    let nb_path = rm_join(sh, "notebook.md")
+    let nb_text = if rm_is_file(nb_path) { read_text_or_fail(nb_path)? } else { "# Studio notebook — ${res.name}\n\n" }
+
+    for pair in curation {
+        let cid = pair.0
+        let dec = pair.1
+        let want = if res.seed_key == "opus" { dec.seed_opus }
+            else if res.seed_key == "astra" { dec.seed_astra }
+            else { false }
+        if !want { continue }
+
+        let already = false
+        for existing in cards {
+            if existing.seed_id == cid { already = true; break }
+        }
+        if already { continue }
+
+        let item_opt: Option<CurateItem> = .None
+        for it in catalog {
+            if it.id == cid { item_opt = .Some(it.clone()); break }
+        }
+        let .Some(item) = item_opt else { continue }
+
+        let next_num = cards.len() + 1u64
+        let wall_rel = "walls/$next_num.jpg"
+        rm_render_wall_image(item.gallery_path, rm_join(sh, wall_rel), zenjpg)?
+
+        let journal_rel = ""
+        if !item.journal_path.is_empty() && rm_is_file(item.journal_path) {
+            journal_rel = "walls/journals/${rm_pad3(next_num)}-${rm_slug(item.title)}.md"
+            rm_copy_file(item.journal_path, rm_join(sh, journal_rel))?
+        }
+
+        let words = if !dec.note.is_empty() {
+            "${item.subject}\n\nCurator note: ${dec.note}"
+        } else if !item.subject.is_empty() {
+            item.subject.clone()
+        } else {
+            "${item.title} (${item.style}, ${item.date})"
+        }
+        let medium = if item.style.contains("pastel") { "pastel" } else { "oil" }
+        let card = RoomCard {
+            number: next_num,
+            title: item.title.clone(),
+            words,
+            folder: if !item.studio_id.is_empty() { item.studio_id.clone() } else { item.id.clone() },
+            finished: item.date.clone(),
+            medium,
+            wall_file: wall_rel.clone(),
+            journal_file: journal_rel.clone(),
+            seed_id: item.id.clone(),
+        }
+        write_text_atomic(rm_join(sh, "cards/${rm_pad3(next_num)}.json"), rm_pretty(std.json.encode(card)))?
+        cards.push(card)
+
+        let j_note = if !journal_rel.is_empty() { " (journal saved at `$journal_rel`)" } else { "" }
+        nb_text = "$nb_text- Wall $next_num — *${item.title}* (`$wall_rel`, ${item.style})$j_note\n"
+        added += 1u64
+    }
+
+    write_text_atomic(rm_join(sh, "walls/list.md"), render_room_walls_list(cards.view_of()))?
+    write_text_atomic(nb_path, nb_text)?
+    if added > 0u64 {
+        rm_append_history(root, "${res.id}: seeded $added work(s) onto walls (total ${cards.len()})")?
+    }
+    say("atelier room seed ${res.id}: added $added painting(s), total ${cards.len()} on walls\n")
+}
+
+pub fn cmd_room_start(
+    root: str,
+    studios_root: str,
+    repo: str,
+    sid: str,
+    backend: str,
+    medium: str,
+    theme: str,
+    museum_src: str,
+    physical: bool,
+    critic: bool,
+    prepare_only: bool,
+    remote_easel_bin: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    if medium != "oil" && medium != "pastel" {
+        fail err("--medium must be 'oil' or 'pastel' (got '$medium')")
+    }
+    let residents = rm_load_residents(root)?
+    let res = rm_find_resident(residents.view_of(), sid)?
+    let sh = rm_join(rm_join(root, "studios"), res.id)
+
+    let lock_fd = std.sys.Fs.open(rm_join(sh, "lock"), .ReadWriteCreate) catch { e => fail io_err("open studio lock", e) }
+    let lock_res: Result<(), std.sys.IoError> = try std.sys.Fs.lock(lock_fd, .Exclusive)
+    if lock_res is .Err(e) {
+        std.sys.Fs.close_quiet(move lock_fd)
+        fail io_err("lock studio", e)
+    }
+    let body_res: Result<(), AtelierError> = try {
+        rm_start_locked(root, studios_root, repo, res, sh, backend, medium, theme, museum_src, physical, critic, prepare_only, remote_easel_bin)?
+    }
+    std.sys.Fs.close_quiet(move lock_fd)
+    if body_res is .Err(e) { fail e }
+}
+
+priv fn rm_start_locked(
+    root: str,
+    studios_root: str,
+    repo: str,
+    res: RoomResident,
+    sh: str,
+    backend: str,
+    medium: str,
+    theme: str,
+    museum_src: str,
+    physical: bool,
+    critic: bool,
+    prepare_only: bool,
+    remote_easel_bin: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let waiting = rm_on_easel(root, res.id)
+    if !waiting.is_empty() {
+        fail err("${res.id}: work ${waiting[waiting.len() - 1u64]} is still on the easel; run `atelier room finish ${res.id}` first")
+    }
+
+    let next_n = rm_list_works(root, res.id).len() + 1u64
+    let work_id = "${res.id}-${rm_pad3(next_n)}"
+    let work_dir = rm_join(rm_join(root, "works"), work_id)
+    let run_dir = rm_join(work_dir, "run")
+    rm_mkdir_all(run_dir)?
+
+    // Generate unique paint-studio-<8hex> folder under studios_root
+    rm_mkdir_all(studios_root)?
+    let folder = ""
+    loop {
+        let cand = rm_join(studios_root, "paint-studio-${random_hex(4u64)?}")
+        if !rm_is_dir(cand) && !rm_is_file(cand) { folder = cand; break }
+    }
+
+    let abs_repo = st_resolve_repo(repo)?
+    let commit = st_git_head(abs_repo)
+    let _ = rm_run_ok(rm_join(abs_repo, "scripts/export_r16_studio"), ["every", folder.clone()], abs_repo.clone(), 600u64)?
+    let _ = rm_run_ok(rm_join(abs_repo, "scripts/build_reference_library"), ["--ref", commit.clone(), rm_join(folder, "notes/reference-library.json")], abs_repo.clone(), 60u64)?
+    if physical {
+        write_text_atomic(rm_join(folder, "bin/physical"), "")?
+    }
+
+    // Strip and copy studio_notes.md
+    let sn_src = rm_join(abs_repo, "notes/round29/runner/studio_notes.md")
+    if rm_is_file(sn_src) {
+        let stripped = strip_sources_text(read_text_or_fail(sn_src)?)?
+        write_text_atomic(rm_join(folder, "notes/studio_notes.md"), stripped)?
+    }
+
+    // Add ask_critic row to easel_guide.md when critic is enabled
+    if critic {
+        let gpath = rm_join(folder, "notes/easel_guide.md")
+        if rm_is_file(gpath) {
+            let gtxt = insert_ask_critic_in_guide(read_text_or_fail(gpath)?, ASK_CRITIC_TOOL_DESC)?
+            write_text_atomic(gpath, gtxt)?
+        }
+    }
+
+    // Carry in persistent notebook.md, walls/, and walls/journals/
+    let nb_src = rm_join(sh, "notebook.md")
+    let nb_text = if rm_is_file(nb_src) { read_text_or_fail(nb_src)? } else { "# Studio notebook — ${res.name}\n\n" }
+    write_text_atomic(rm_join(folder, "notebook.md"), nb_text)?
+    write_text_atomic(rm_join(sh, "notebook/${rm_pad3(next_n)}-before.md"), nb_text)?
+
+    let cards = rm_load_cards(sh)?
+    rm_mkdir_all(rm_join(folder, "walls/journals"))?
+    for c in cards {
+        if !c.wall_file.is_empty() && rm_is_file(rm_join(sh, c.wall_file)) {
+            rm_copy_file(rm_join(sh, c.wall_file), rm_join(folder, c.wall_file))?
+        }
+        if !c.journal_file.is_empty() && rm_is_file(rm_join(sh, c.journal_file)) {
+            rm_copy_file(rm_join(sh, c.journal_file), rm_join(folder, c.journal_file))?
+        }
+    }
+    if !cards.is_empty() && rm_is_file(rm_join(sh, "walls/list.md")) {
+        rm_copy_file(rm_join(sh, "walls/list.md"), rm_join(folder, "walls/list.md"))?
+    }
+
+    // Optional museum visit images
+    let has_museum = false
+    if !museum_src.is_empty() {
+        if !rm_is_dir(museum_src) {
+            fail err("--museum directory does not exist: $museum_src")
+        }
+        let dst_m = rm_join(folder, "museum")
+        rm_mkdir_all(dst_m)?
+        for ent in std.sys.Fs.list(museum_src) catch { e => fail io_err("list $museum_src", e) } {
+            let lo = std.text.lower(ent.name)
+            if lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".png") || lo.ends_with(".webp") {
+                rm_copy_file(rm_join(museum_src, ent.name), rm_join(dst_m, ent.name))?
+                has_museum = true
+            }
+        }
+    }
+
+    let brief = rm_build_atelier_brief(folder, medium, theme, !cards.is_empty(), has_museum, physical, critic)
+    write_text_atomic(rm_join(folder, "BRIEF.md"), brief)?
+    write_text_atomic(rm_join(work_dir, "BRIEF.md"), brief)?
+
+    let easel_bytes = std.sys.Fs.read(rm_join(folder, "bin/easel")) catch { _ => [] }
+    let easel_sha = sha256_hex(easel_bytes.view_of())
+
+    // Configure compute backend: vps | capy | ssh:<host>
+    let capy_vm = ""
+    let ssh_host = ""
+    let threads: u32 = 4u32
+    if backend == "capy" {
+        capy_vm = "atelier-${res.seed_key}-${rm_pad3(next_n)}"
+        let home = std.sys.Env.var("HOME") ?? "/home/agent"
+        let linux_easel = "$home/.config/capy-vm/bin/easel-linux-x86_64"
+        let _ = rm_run_ok("capy-vm", ["up", "--name", capy_vm.clone(), "--size", "large", "--ttl", "6"], "", 300u64)?
+        let _ = rm_run_ok("capy-vm", ["easel-install", capy_vm.clone(), linux_easel], "", 120u64)?
+        let _ = rm_run_ok("capy-vm", ["easel-attach", folder.clone(), "--vm", capy_vm.clone()], "", 120u64)?
+        threads = 4u32
+    } else if backend.starts_with("ssh:") {
+        ssh_host = backend[4..].clone()
+        let reasel = if !remote_easel_bin.is_empty() { remote_easel_bin.clone() } else { "/Users/sarah/src/a/claude-paint-blood/out/easel" }
+        rm_install_ssh_easel_wrapper(folder, ssh_host, reasel)?
+        threads = 4u32
+    } else if backend != "vps" {
+        fail err("unknown --backend '$backend' (expected vps, capy, or ssh:<host>)")
+    }
+
+    let council: Vec<str> = []
+    if critic {
+        for m in DEFAULT_COUNCIL { council.push(m.clone()) }
+    }
+    let tools = if critic { ATELIER_TOOLS_CRITIC } else { ATELIER_TOOLS_NO_CRITIC }
+    let pi_black = "/home/agent/.pi/agent/npm/node_modules/pi-anthropic-compat/extensions/index.ts"
+    let rcfg = RunnerConfig {
+        studio: folder.clone(),
+        source: abs_repo.clone(),
+        source_revision: commit.clone(),
+        run_dir: run_dir.clone(),
+        profile: if medium == "pastel" { "pastel" } else { "every" },
+        expected_box: .Some("every"),
+        lane: res.lane.clone(),
+        blood_threads: threads,
+        critic,
+        die_roll: false,
+        die_roll_count: 16u64,
+        die_roll_cut: 10u64,
+        painter: res.painter.clone(),
+        critic_model: "anthropic/claude-opus-5-6:xhigh",
+        council,
+        tools,
+        pi_black_path: pi_black,
+    }
+    let rcfg_path = rm_join(run_dir, "run-config.json")
+    write_text_atomic(rcfg_path, rm_pretty(std.json.encode(rcfg)))?
+
+    let manifest = RoomWorkManifest {
+        studio: res.id.clone(),
+        number: next_n,
+        folder: folder.clone(),
+        medium: medium.clone(),
+        theme: theme.clone(),
+        museum_dir: museum_src.clone(),
+        physical,
+        critic,
+        backend: backend.clone(),
+        capy_vm: capy_vm.clone(),
+        ssh_host: ssh_host.clone(),
+        painter: res.painter.clone(),
+        commit: commit.clone(),
+        easel_sha256: easel_sha,
+        started: rm_now_utc(),
+    }
+    write_text_atomic(rm_join(work_dir, "manifest.json"), rm_pretty(std.json.encode(manifest)))?
+    rm_append_history(root, "${res.id}: painting $next_n prepared in ${st_basename(folder)} (medium=$medium, backend=$backend, walls=${cards.len()})")?
+
+    if !prepare_only {
+        let atelier_bin = rm_join(abs_repo, "out/atelier")
+        let unit = "atelier-room-$work_id"
+        let log_path = rm_join(run_dir, "launcher.log")
+        let launch_args: Vec<str> = [
+            "--user",
+            "--unit=$unit",
+            "--working-directory=$run_dir",
+            "--setenv=BLOOD_THREADS=$threads",
+            "--property=StandardOutput=append:$log_path",
+            "--property=StandardError=append:$log_path",
+        ]
+        if !capy_vm.is_empty() {
+            // Auto-teardown Capy VM immediately once `atelier run` exits so zero idle VM hours burn overnight.
+            let runner_sh = rm_join(run_dir, "run_with_reap.sh")
+            let sh_body = "#!/usr/bin/env bash\nset -u\n\"$atelier_bin\" run \"$rcfg_path\"\nrc=$$?\ncapy-vm down \"$capy_vm\" || true\nexit $$rc\n"
+            write_atomic(runner_sh, std.bytes.of_str(sh_body).view_of(), 0o755u32)?
+            launch_args.push(runner_sh)
+        } else {
+            launch_args.push(atelier_bin)
+            launch_args.push("run")
+            launch_args.push(rcfg_path)
+        }
+        let _ = rm_run_ok("systemd-run", launch_args, run_dir.clone(), 30u64)?
+        rm_append_history(root, "${res.id}: painting $next_n launched via $unit.service")?
+    }
+
+    say("atelier room start ${res.id}: work $work_id in $folder (medium=$medium, backend=$backend, walls=${cards.len()}, prepare_only=$prepare_only)\n")
+}
+
+pub fn cmd_room_close_museum(studio_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AtelierError } {
+    let mdir = rm_join(studio_dir, "museum")
+    if !rm_is_dir(mdir) {
+        say("no museum/ folder in $studio_dir\n")
+        return
+    }
+    let _ = rm_run_ok("rm", ["-rf", mdir.clone()], "", 30u64)?
+    say("closed museum visit: removed $mdir\n")
+}
+
+pub fn cmd_room_finish(root: str, repo: str, sid: str, r2_seal: bool, r2_remote: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let residents = rm_load_residents(root)?
+    let res = rm_find_resident(residents.view_of(), sid)?
+    let sh = rm_join(rm_join(root, "studios"), res.id)
+
+    let lock_fd = std.sys.Fs.open(rm_join(sh, "lock"), .ReadWriteCreate) catch { e => fail io_err("open studio lock", e) }
+    let lock_res: Result<(), std.sys.IoError> = try std.sys.Fs.lock(lock_fd, .Exclusive)
+    if lock_res is .Err(e) {
+        std.sys.Fs.close_quiet(move lock_fd)
+        fail io_err("lock studio", e)
+    }
+    let body_res: Result<(), AtelierError> = try {
+        rm_finish_locked(root, repo, res, sh, r2_seal, r2_remote)?
+    }
+    std.sys.Fs.close_quiet(move lock_fd)
+    if body_res is .Err(e) { fail e }
+}
+
+priv fn rm_finish_locked(
+    root: str,
+    repo: str,
+    res: RoomResident,
+    sh: str,
+    r2_seal: bool,
+    r2_remote: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    let waiting = rm_on_easel(root, res.id)
+    if waiting.is_empty() {
+        fail err("${res.id}: no unfinished work on the easel")
+    }
+    let work_id = waiting[waiting.len() - 1u64].clone()
+    let work_dir = rm_join(rm_join(root, "works"), work_id)
+    let mpath = rm_join(work_dir, "manifest.json")
+    let mraw = read_text_or_fail(mpath)?
+    let manifest = std.json.decode<RoomWorkManifest>(mraw) catch {
+        e => fail err("invalid manifest: ${e.format()}")
+    }
+    let folder = manifest.folder.clone()
+    let lane_dir = rm_join(rm_join(work_dir, "run"), res.lane)
+    let out_path = rm_join(lane_dir, "p1_outcome.json")
+    if !rm_is_file(out_path) {
+        fail err("$work_id: painter not finished yet (missing $out_path)")
+    }
+    let outcome = std.json.decode<RmOutcome>(read_text_or_fail(out_path)?) catch { _ => RmOutcome {} }
+    if outcome.status != "finished" {
+        fail err("$work_id: outcome status is '${outcome.status}' (expected 'finished')")
+    }
+
+    let reply = read_text_or_fail(rm_join(lane_dir, "p1_final.txt")) catch { _ => "" }
+    let sittings_count: u64 = 0u64
+    let spath = rm_join(lane_dir, "p1_sittings.json")
+    if rm_is_file(spath) {
+        let sraw = read_text_or_fail(spath) catch { _ => "[]" }
+        let svec = std.json.decode<Vec<RmSitting>>(sraw) catch { _ => [] }
+        for s in svec {
+            if s.status == "completed" { sittings_count += 1u64 }
+        }
+    }
+
+    let abs_repo = st_resolve_repo(repo)?
+    let local_easel = rm_join(abs_repo, "out/easel")
+    let lua_path = rm_join(folder, "paintings/lua/painting.lua")
+    let final_dir = rm_join(work_dir, "final")
+    rm_mkdir_all(final_dir)?
+
+    // Close easel if still open
+    let studio_easel = rm_join(folder, "bin/easel")
+    if rm_is_file(studio_easel) {
+        let _ = try rm_run_ok(studio_easel, ["close"], folder.clone(), 300u64)
+    }
+
+    // Tear down Capy VM if this work used one
+    if !manifest.capy_vm.is_empty() {
+        let _ = try rm_run_ok("capy-vm", ["down", manifest.capy_vm.clone()], "", 60u64)
+    }
+
+    // Replay verification + full-res gallery & plain renders
+    let gal_png = rm_join(final_dir, "gallery.png")
+    let plain_png = rm_join(final_dir, "plain.png")
+    let _ = rm_run_ok(local_easel, ["run", lua_path.clone(), "--gallery", "--out", gal_png.clone()], abs_repo.clone(), 1800u64)?
+    let _ = rm_run_ok(local_easel, ["run", lua_path.clone(), "--out", plain_png.clone()], abs_repo.clone(), 1800u64)?
+
+    // 1000px dynamic timelapse MP4
+    let mp4_path = rm_join(final_dir, "timelapse-1000.mp4")
+    let replay_clip = rm_join(abs_repo, "scripts/replay_clip")
+    let _ = rm_run_ok(replay_clip, [lua_path.clone(), mp4_path.clone(), "--pace", "dynamic", "--width", "1000"], abs_repo.clone(), 1800u64)?
+
+    // Carry notebook home
+    let nb_after = read_text_or_fail(rm_join(folder, "notebook.md")) catch { _ => "" }
+    write_text_atomic(rm_join(sh, "notebook/${rm_pad3(manifest.number)}-after.md"), nb_after)?
+    write_text_atomic(rm_join(sh, "notebook.md"), nb_after)?
+    let nb_rev = rm_join(folder, "out/easel/notebook-revisions.jsonl")
+    if rm_is_file(nb_rev) {
+        rm_copy_file(nb_rev, rm_join(sh, "notebook/${rm_pad3(manifest.number)}-revisions.jsonl"))?
+    }
+
+    // Hang 1000px 4:4:4 wall image + copy verbatim journal + rewrite walls/list.md + card
+    let cards = rm_load_cards(sh)?
+    let wall_num = cards.len() + 1u64
+    let title = rm_extract_title(reply)
+    let wall_rel = "walls/$wall_num.jpg"
+    let zenjpg = cu_find_zenjpg("")
+    rm_render_wall_image(gal_png, rm_join(sh, wall_rel), zenjpg)?
+
+    let journal_rel = ""
+    let j_src = rm_join(folder, "notes/journal.md")
+    if rm_is_file(j_src) {
+        journal_rel = "walls/journals/${rm_pad3(wall_num)}-${rm_slug(title)}.md"
+        rm_copy_file(j_src, rm_join(sh, journal_rel))?
+        rm_copy_file(j_src, rm_join(work_dir, "journal.md"))?
+    }
+    rm_copy_file(lua_path, rm_join(work_dir, "painting.lua"))?
+
+    let finished_ts = rm_now_utc()
+    let card = RoomCard {
+        number: wall_num,
+        title: title.clone(),
+        words: reply.trim().clone(),
+        folder: st_basename(folder),
+        finished: finished_ts.clone(),
+        medium: manifest.medium.clone(),
+        wall_file: wall_rel,
+        journal_file: journal_rel,
+        seed_id: "",
+    }
+    write_text_atomic(rm_join(sh, "cards/${rm_pad3(wall_num)}.json"), rm_pretty(std.json.encode(card)))?
+    cards.push(card)
+    write_text_atomic(rm_join(sh, "walls/list.md"), render_room_walls_list(cards.view_of()))?
+
+    let r2_uri = ""
+    if r2_seal {
+        let dest_uri = "$r2_remote/atelier/${res.id}/${rm_pad3(manifest.number)}"
+        let _ = rm_run_ok("rclone", ["copy", "--immutable", work_dir.clone(), dest_uri.clone()], "", 600u64)?
+        r2_uri = dest_uri
+    }
+
+    manifest.finished = finished_ts
+    manifest.sittings = sittings_count
+    manifest.timelapse_mp4 = mp4_path
+    manifest.r2_uri = r2_uri
+    write_text_atomic(mpath, rm_pretty(std.json.encode(manifest)))?
+    rm_append_history(root, "${res.id}: painting ${manifest.number} ($title) hung as wall $wall_num")?
+
+    say("atelier room finish ${res.id}: hung '$title' as wall $wall_num ($work_dir)\n")
+}
+
+pub fn cmd_room_status(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { AtelierError } {
+    let residents = rm_load_residents(root)?
+    say("Atelier root: $root\n")
+    for r in residents {
+        let sh = rm_join(rm_join(root, "studios"), r.id)
+        let cards = rm_load_cards(sh)?
+        let active = rm_on_easel(root, r.id)
+        let nb_len = cu_file_size(rm_join(sh, "notebook.md"))
+        let on_str = if active.is_empty() { "idle" } else { "on easel: ${active[active.len() - 1u64]}" }
+        say("  ${r.id} (${r.name}, ${r.painter}) · walls=${cards.len()} · notebook=${nb_len}B · $on_str\n")
+    }
+}
+
+/// CLI dispatcher for `atelier room <init|seed|start|close-museum|finish|status> ...`
+pub fn cmd_room(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { AtelierError } {
+    if args.is_empty() {
+        fail err("usage: atelier room <init|seed|start|close-museum|finish|status> [options...]")
+    }
+    let sub = args[0]
+    let rest = args[1..args.len()]
+    let root = "/home/agent/stillwet-atelier"
+    let studios_root = "/home/agent/src/a"
+    let repo = ""
+    let sid = ""
+    let curation_path = "/home/agent/stillwet-curation/curation.json"
+    let catalog_path = "/home/agent/stillwet-curation/catalog.json"
+    let backend = "capy"
+    let medium = "oil"
+    let theme = ""
+    let museum = ""
+    let physical = false
+    let critic = true
+    let prepare_only = false
+    let remote_easel = ""
+    let r2_seal = false
+    let r2_remote = "r2:stillwet-paintings"
+
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--root" && i + 1 < rest.len() { root = rest[i + 1].clone(); i += 2 }
+        else if a == "--studios" && i + 1 < rest.len() { studios_root = rest[i + 1].clone(); i += 2 }
+        else if a == "--source" && i + 1 < rest.len() { repo = rest[i + 1].clone(); i += 2 }
+        else if a == "--curation" && i + 1 < rest.len() { curation_path = rest[i + 1].clone(); i += 2 }
+        else if a == "--catalog" && i + 1 < rest.len() { catalog_path = rest[i + 1].clone(); i += 2 }
+        else if a == "--backend" && i + 1 < rest.len() { backend = rest[i + 1].clone(); i += 2 }
+        else if a == "--medium" && i + 1 < rest.len() { medium = rest[i + 1].clone(); i += 2 }
+        else if a == "--theme" && i + 1 < rest.len() { theme = rest[i + 1].clone(); i += 2 }
+        else if a == "--museum" && i + 1 < rest.len() { museum = rest[i + 1].clone(); i += 2 }
+        else if a == "--remote-easel" && i + 1 < rest.len() { remote_easel = rest[i + 1].clone(); i += 2 }
+        else if a == "--r2-remote" && i + 1 < rest.len() { r2_remote = rest[i + 1].clone(); i += 2 }
+        else if a == "--physical" { physical = true; i += 1 }
+        else if a == "--critic" { critic = true; i += 1 }
+        else if a == "--no-critic" { critic = false; i += 1 }
+        else if a == "--prepare" { prepare_only = true; i += 1 }
+        else if a == "--r2-seal" { r2_seal = true; i += 1 }
+        else if !a.starts_with("-") && sid.is_empty() { sid = a.clone(); i += 1 }
+        else { fail err("unexpected option '$a' for `atelier room $sub`") }
+    }
+
+    if sub == "init" { cmd_room_init(root)?; return }
+    if sub == "status" { cmd_room_status(root)?; return }
+    if sub == "seed" {
+        if sid.is_empty() { fail err("usage: atelier room seed <opus-5-6|astra-6-3> [--curation <path>] [--catalog <path>] [--root <dir>]") }
+        cmd_room_seed(root, sid, curation_path, catalog_path)?
+        return
+    }
+    if sub == "start" {
+        if sid.is_empty() { fail err("usage: atelier room start <opus-5-6|astra-6-3> [--backend capy|vps|ssh:<host>] [--medium oil|pastel] [--theme \"...\"] [--museum <dir>] [--physical] [--prepare]") }
+        cmd_room_start(root, studios_root, repo, sid, backend, medium, theme, museum, physical, critic, prepare_only, remote_easel)?
+        return
+    }
+    if sub == "close-museum" {
+        if sid.is_empty() { fail err("usage: atelier room close-museum <studio-dir>") }
+        cmd_room_close_museum(sid)?
+        return
+    }
+    if sub == "finish" {
+        if sid.is_empty() { fail err("usage: atelier room finish <opus-5-6|astra-6-3> [--root <dir>] [--r2-seal]") }
+        cmd_room_finish(root, repo, sid, r2_seal, r2_remote)?
+        return
+    }
+    fail err("unknown room subcommand '$sub' (expected init, seed, start, close-museum, finish, or status)")
+}
+
+test "room_helpers_and_brief" {
+    assert rm_pad3(1u64) == "001"
+    assert rm_pad3(12u64) == "012"
+    assert rm_pad3(123u64) == "123"
+    assert rm_slug("Night Shift, Steam Field") == "night-shift-steam-field"
+    assert rm_extract_title("**The Ferry Bell**\n\nA solitary woman waits.") == "The Ferry Bell"
+
+    let b_oil = rm_build_atelier_brief("/s/p1", "oil", "the quarry", true, true, false, true)
+    assert b_oil.contains("the quarry") && b_oil.contains("walls/list.md") && b_oil.contains("## Museum visit") && b_oil.contains("notebook.md")
+    let b_pastel = rm_build_atelier_brief("/s/p2", "pastel", "", false, false, false, false)
+    assert b_pastel.contains("dry pastel on paper") && !b_pastel.contains("## Museum visit")
+
+    let list = render_room_walls_list([RoomCard {
+        number: 1u64,
+        title: "Chalk Pit, Hazy Sun",
+        words: "Birches over pale chalk.",
+        folder: "paint-studio-0fbdb0ee",
+        finished: "2026-12-28",
+        medium: "oil",
+        wall_file: "walls/1.jpg",
+        journal_file: "walls/journals/001-chalk-pit-hazy-sun.md",
+        seed_id: "paint-studio-0fbdb0ee",
+    }])
+    assert list.contains("## 1. Chalk Pit, Hazy Sun") && list.contains("walls/journals/001-chalk-pit-hazy-sun.md")
+}

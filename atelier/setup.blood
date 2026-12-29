@@ -701,7 +701,7 @@ pub fn prepare_studio(
 
     let tpl = match brief_template {
         .Some(t) => t,
-        .None => BRIEF_TEMPLATE_V6A,
+        .None => if prof == .Pastel { BRIEF_TEMPLATE_PASTEL } else { BRIEF_TEMPLATE_V6A },
     }
     let dr_opt: Option<(u64, u64)> = if cfg.die_roll {
         .Some((cfg.die_roll_count, cfg.die_roll_cut))

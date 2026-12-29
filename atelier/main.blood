@@ -25,11 +25,13 @@ Die roll, inbox & runners:
   stage0 --studio <dir> --run-dir <dir> --model <spec> [--count 10 --cut 4]
   claude-easel <studio> --run <dir> [--concepts N --cut M] [--resume <uuid>]
 
-MCP server, Agy tools, pacing & verification:
+MCP server, Agy tools, pacing, curation, atelier rooms & verification:
   mcp --studio <dir> [--concepts-only | --sittings | --critic-only] [--agy] [--sessions-root <dir>]
   agy-convert [--recorder <path>] --transcript <path> [--output <path>] [--model <id>] [--follow]
   agy-watch --studio <dir> --agy-dir <dir> --work <dir> [--model <id>] [--interval 2] [--once]
   replay-pace <frames-dir | painting.lua> [--length T] [--max-hold 1] [--hold 3] [--fps 24] [--out <path>]
+  curate [--bind 100.84.163.86] [--port 8788] [--state-dir <dir>] [--extra-export <dir>]... [--index-only]
+  room <init|seed|start|close-museum|finish|status> [options...]
   verify [--easel <path>] [--rust <path>] [--root <dir>] [--full] [FILTER...]
 
   help | -h | --help
@@ -67,6 +69,8 @@ priv fn dispatch() -> u8 needs { std.sys.Host } fails { AtelierError } {
     if cmd == "agy-convert" { cmd_agy_convert(rest)?; return 0u8 }
     if cmd == "agy-watch" { cmd_agy_watch(rest)?; return 0u8 }
     if cmd == "replay-pace" { cmd_replay_pace(rest)?; return 0u8 }
+    if cmd == "curate" { cmd_curate(rest)?; return 0u8 }
+    if cmd == "room" { cmd_room(rest)?; return 0u8 }
     if cmd == "verify" { cmd_verify(rest)?; return 0u8 }
 
     fail err("unknown command '$cmd' (run `atelier help` for usage)")

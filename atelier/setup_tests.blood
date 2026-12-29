@@ -77,8 +77,14 @@ test "setup_profiles_and_render_brief_all_six" {
     assert parse_profile("wet-on-wet")? == .WetOnWet
     assert parse_profile("wet_on_wet")? == .WetOnWet
     assert parse_profile("blank")? == .Blank
+    assert parse_profile("every")? == .Every
+    assert parse_profile("pastel")? == .Pastel
     let bad: Result<StudioProfile, AtelierError> = try parse_profile("unknown")
     assert bad.is_err()
+
+    let pastel_brief = render_brief(BRIEF_TEMPLATE_PASTEL, profile_spec(.Pastel), "/studios/pastel-1", true, .None)?
+    assert pastel_brief.contains("Make a pastel picture") && pastel_brief.contains("`canvas{paper={...}}`")
+    assert !pastel_brief.contains("{OPENING}") && !pastel_brief.contains("{STUDIO}") && !pastel_brief.contains("{READING}")
 
     assert CANONICAL_TOOLS == "$CANONICAL_TOOLS_NO_CRITIC,ask_critic"
     for m in DEFAULT_COUNCIL {

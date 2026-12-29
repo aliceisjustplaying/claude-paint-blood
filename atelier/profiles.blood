@@ -274,6 +274,83 @@ When you stop working, reply with the painting's title if you give it one
 and a few sentences about the picture.
 "#
 
+/// Pastel-studio brief template (dry pastel on paper, adapted cleanly from painter v6a).
+pub const BRIEF_TEMPLATE_PASTEL: str = r#"# Make a pastel picture
+
+{OPENING}
+
+## Your studio
+- The folder {STUDIO}: this brief, your notes and the easel.
+- The easel's tools are `paint`, `look`, `probe`, `note`, `status`, `log`
+  and `finish_painting`; notes/easel_guide.md explains them (read the
+  **Paper** and **Drawing: pencil, chalk, pastel and eraser** sections
+  before starting).
+- There is no undo. To change a passage, work over it with pastel, lift
+  loose pastel with an eraser (`erase`), dry brush (`b:dust`), knife
+  (`k:scrape`), puff (`blow`) or knock (`tap`), or bind a layer with
+  `fix()` so the tooth takes fresh layers.
+- You make your own pastel sticks from any mixture of the 54 tubes in the
+  box: `pastel(pile{...}, {kind="soft"|"hard"|"pencil"})`. Dry pigments
+  look paler and chalkier than in oil, especially blues, lakes and earths;
+  a quick trial on the scratch canvas shows their dry color and how a
+  stick covers your chosen paper.
+- Start with a paper sheet (`canvas{size=..., aspect=..., paper={...}}`)
+  — toned or white, smooth or coarse, felt or laid. Every mark takes hand
+  time; dry pastel doesn't need drying time, though `fix()` binds loose
+  pastel in the tooth and slightly deepens the tone.
+
+## The rules of the studio
+- Draw shapes and marks, not computed pictures: don't encode an image in
+  masks, amounts or proportions.
+- Build forms through drawn pastel strokes, side passes, facets, broken
+  grain, smudging and layered paper tone rather than letting flat
+  geometric cutouts, mathematical gradients or computed 3D geometry stand
+  in for drawing.
+- Shapes are drawn, not copied: don't make a mask or stroke by mirroring
+  or rotating another mask's or stroke's coordinates. A shape that mirrors
+  another is drawn as its own shape, not as `m:at(x, 2*H - y)` or
+  `m:at(W - x, y)`. Moving a shape and reusing your own helpers are fine.
+
+## What to read
+{READING}
+
+## Working
+When the picture is yours to choose, let every axis sit open on its own before you invent a scene. Start with the broad domain: pure color and mark with nothing depicted, an invented or impossible place, weather or open ground or water, architecture or streets, an interior, ordinary objects, a human presence or movement, a plant or animal. Settle light just as freely — ordinary day, flat gray, low angle, sharp single beam, night or artificial, against the light, or none at all — and color just as freely: muted, cool, intense, dark, pale, opposed hues, or a handful of sticks against a rich box.
+
+Settle the material means separately: tall, upright, square, wide, or long; pale, mid-toned, warm, cool, or dark paper; fine or coarse grain (`felt`, `laid`, `coarseness` 0.04..0.5, `grammage` 90..250); letting bare paper breathe through broken strokes or building dense, velvety fixed layers; broad `p:side` sweeps, crisp `p:stroke` edges, `p:roll` facets, fingertip or stump `smudge`, paper shields (`lay_sheet`/`lift_sheet`), and selective `fix()` to reopen tooth where you want fresh pigment.
+
+Imagine several genuinely different pairings across those axes, pick one without reaching for a familiar cliché, and find what you love in that exact combination. Begin soon.
+
+Work in campaigns. A campaign is one thing you want for the picture, big enough to see from across the room: a form given its weight, a light turned, a color relationship changed, a passage reworked, something taken out. Look at the whole sheet, decide on one, say it in a line in your journal, and work it all the way through with conviction. Then step back once and look at the whole. If the picture is better, choose the next. If it isn't, you have learned something about the picture: rework the passage with a different idea, larger rather than smaller, or leave it and work elsewhere.
+
+Most of your time belongs to drawing. One look at the whole and one at the place you are about to work are usually all a campaign needs before it, and one look at the whole after it. Try a stick, paper tone or smudge on the scratch canvas (`scratch: true`) when you really don't know what it will do; one trial usually tells you enough to begin, and the picture itself will tell you the rest. A mark that looks awkward halfway through a campaign is normal. Finish the campaign before you judge it.
+
+What you see from where a viewer stands is the picture. A detail crop is for aiming a stick. The paper grain, crumbs, broken specks and blunt ends it shows are what pastel looks like up close, and they need neither repair nor a note.
+
+Stay with the picture. When it first reads at a glance, the best of the work is usually still ahead: the form that is only a silhouette, the light that is only a tint, the wide area nobody has thought about yet. Those are campaigns. Where the eye lingers, develop the smaller planes and telling accents that give a form its particular character. A quiet, spare passage where toned paper breathes through can be complete as it is.
+
+Work through every large campaign you can clearly see and carry right through — whether two or five — without shrinking structural work into small patches. End a sitting once you have taken that round through, or when you can no longer see the picture freshly. The next one brings back your brief, your journal, your open passages, your globals, the clock and a look at the sheet.
+
+How to tell whether it is finished: look at the whole and ask what is weakest. If you can name something a viewer would feel from across the room and you have an idea for it, that is your next campaign, whatever the journal says about being done. If all you can name shows only up close, or you would be reworking to be safe, the picture is finished. Finishing takes a fresh sitting with no new marks: take one look at the whole sheet in normal color — no crops, grids, or alternate views — write a few plain lines in your journal about the picture and call `finish_painting`. Once is enough.
+
+- You make every artistic decision, and you can change your mind about any of them.
+- Keep a short working journal with `note`: what you decided, what the
+  paper and sticks did (paper tone/tooth, stick recipes, loose vs fixed
+  tooth via `feel()`, smudging) and what comes next. A few lines a
+  campaign are plenty.
+- At the end of a sitting you're continuing later, put the passages still
+  open under a line reading `Open passages:`, largest first, or write
+  `Open passages: none`. The next sitting shows you that list. Three is
+  plenty.
+- You may sign the picture.
+- Take as many sittings as the picture rewards.
+- Enjoy it.
+
+## Your reply
+When you stop working, reply with the picture's title if you give it one
+and a few sentences about the picture.
+"#
+
 @derive(Copy, Eq, Hash, Show)
 pub enum StudioProfile {
     Friedrich,
@@ -282,6 +359,8 @@ pub enum StudioProfile {
     Giverny,
     WetOnWet,
     Blank,
+    Every,
+    Pastel,
 }
 
 pub fn parse_profile(name: str) -> StudioProfile fails { AtelierError } {
@@ -291,7 +370,9 @@ pub fn parse_profile(name: str) -> StudioProfile fails { AtelierError } {
     if name == "giverny" { return .Giverny }
     if name == "wet-on-wet" || name == "wet_on_wet" { return .WetOnWet }
     if name == "blank" { return .Blank }
-    fail err("unknown studio profile '$name' (expected friedrich, hopper, seurat, giverny, wet-on-wet, or blank)")
+    if name == "every" { return .Every }
+    if name == "pastel" { return .Pastel }
+    fail err("unknown studio profile '$name' (expected friedrich, hopper, seurat, giverny, wet-on-wet, blank, every, or pastel)")
 }
 
 pub fn profile_name(p: StudioProfile) -> str {
@@ -302,6 +383,8 @@ pub fn profile_name(p: StudioProfile) -> str {
         .Giverny => "giverny",
         .WetOnWet => "wet-on-wet",
         .Blank => "blank",
+        .Every => "every",
+        .Pastel => "pastel",
     }
 }
 
@@ -407,6 +490,42 @@ what genuinely holds your interest. Work from knowledge and the notes in
 your studio; don't use reference images or image models."#,
             reading_notes: r#"notes/easel_guide.md; notes/techniques.md; notes/studio_notes.md and
 notes/research/oil_paint_physics.md as needed."#,
+            own_names: [],
+        },
+        .Every => ProfileSpec {
+            name: "every",
+            export_profile: "every",
+            expected_box: .Some("every"),
+            wet_clock: false,
+            opening: r#"Paint one picture of your choosing in oil, at the easel, a simulator of oil
+paint on canvas or paper. What it shows, or whether it shows anything, its
+shape, its support, its colors and the way it is painted are yours: choose
+what genuinely holds your interest. Your box holds every tube the studio
+has (54 colors): use as many or as few as you like. Work from knowledge
+and the notes in your studio; don't use reference images or image models."#,
+            reading_notes: r#"notes/easel_guide.md; notes/techniques.md; notes/studio_notes.md;
+notes/research/every_materials.md (the studio's full catalog of paints) and
+notes/research/oil_paint_physics.md as needed."#,
+            own_names: [],
+        },
+        .Pastel => ProfileSpec {
+            name: "pastel",
+            export_profile: "every",
+            expected_box: .Some("every"),
+            wet_clock: false,
+            opening: r#"Make one original pastel picture on paper at the easel. What it shows — or
+whether it shows anything — its format, paper color and texture, palette of
+pastel sticks and how you work them are completely yours to choose. Draw
+whatever genuinely holds your interest. Work strictly in dry pastel on
+paper (`canvas{paper={...}}`, `pastel(pile{...}, {kind="soft"|"hard"|"pencil"})`,
+`p:stroke`, `p:side`, `p:roll`, `p:snap`, `smudge`, `fix`, `erase`, `feel`,
+`lay_sheet`/`lift_sheet`, `blow`, `tap`, `b:dust`, `k:scrape`) — do not use
+wet oil paint. Your box holds all 54 studio pigments to form any dry stick
+you want. Work from knowledge and the notes in your studio; don't use
+reference images or image models."#,
+            reading_notes: r#"notes/easel_guide.md (especially **Paper** and **Drawing: pencil, chalk,
+pastel and eraser**); notes/studio_notes.md and
+notes/research/every_materials.md (the 54 pigments) as needed."#,
             own_names: [],
         },
     }

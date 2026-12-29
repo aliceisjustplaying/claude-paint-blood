@@ -1,0 +1,828 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stillwet · Curation</title>
+<style>
+  :root {
+    --bg: #0c0c0e;
+    --panel: #141417;
+    --panel-2: #1b1b20;
+    --border: #27272e;
+    --text: #ececef;
+    --muted: #9898a6;
+    --dim: #666674;
+    --gallery: #34d399;
+    --opus: #f59e0b;
+    --astra: #818cf8;
+    --archive: #60a5fa;
+    --reject: #f87171;
+    --star: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, select, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+
+  /* Header */
+  header {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    padding: 10px 16px;
+    background: rgba(12,12,14,0.92); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    font-family: Georgia, "Iowan Old Style", serif;
+    font-size: 18px; letter-spacing: 0.02em; color: #fff;
+    margin-right: 4px;
+  }
+  .brand span { color: var(--dim); font-family: ui-monospace, monospace; font-size: 11px; margin-left: 6px; }
+  .stats { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel);
+    font-size: 12px; color: var(--muted); transition: 120ms;
+  }
+  .pill:hover { border-color: #444452; color: var(--text); }
+  .pill.active { background: #262630; border-color: #6b6b80; color: #fff; }
+  .pill .dot { width: 7px; height: 7px; border-radius: 50%; }
+  .pill b { font-variant-numeric: tabular-nums; color: #fff; font-weight: 600; }
+
+  .controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    margin-left: auto;
+  }
+  select, input[type="search"] {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 9px; font-size: 12.5px; color: var(--text);
+  }
+  input[type="search"] { width: 170px; }
+  .btn {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 10px; font-size: 12.5px; color: var(--text);
+    transition: 120ms;
+  }
+  .btn:hover { border-color: #4f4f60; background: #24242c; }
+  .btn.active { background: #2d2d3a; border-color: #8b8ba8; color: #fff; }
+
+  /* Grid View */
+  #grid-view {
+    padding: 16px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 14px;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden; display: flex; flex-direction: column;
+    transition: transform 120ms, border-color 120ms;
+    cursor: pointer;
+  }
+  .card:hover { transform: translateY(-2px); border-color: #454556; }
+  .card.selected { border-color: #fff; box-shadow: 0 0 0 1px #fff; }
+  .thumb-wrap {
+    position: relative; aspect-ratio: 4 / 3; background: #070709;
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  .thumb-wrap img {
+    width: 100%; height: 100%; object-fit: contain; display: block;
+    background: #070709;
+  }
+  .badges {
+    position: absolute; top: 7px; left: 7px; right: 7px;
+    display: flex; flex-wrap: wrap; gap: 4px; pointer-events: none;
+  }
+  .badge {
+    padding: 2px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600;
+    letter-spacing: 0.03em; text-transform: uppercase;
+    background: rgba(12,12,14,0.82); backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,0.12);
+  }
+  .badge.gallery { color: var(--gallery); border-color: rgba(52,211,153,0.45); }
+  .badge.opus { color: var(--opus); border-color: rgba(245,158,11,0.45); }
+  .badge.astra { color: var(--astra); border-color: rgba(129,140,248,0.45); }
+  .badge.archive { color: var(--archive); border-color: rgba(96,165,250,0.45); }
+  .badge.reject { color: var(--reject); border-color: rgba(248,113,113,0.45); }
+  .badge.star { color: var(--star); border-color: rgba(251,191,36,0.5); }
+  .badge.video { margin-left: auto; color: #d4d4dc; }
+
+  .card-body { padding: 10px 11px 11px; display: flex; flex-direction: column; gap: 4px; }
+  .card-title {
+    font-family: Georgia, "Iowan Old Style", serif; font-size: 14.5px; color: #fff;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .card-meta {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+    font-size: 11.5px; color: var(--muted);
+  }
+  .model-tag {
+    padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 500;
+    background: #202028; color: #d8d8e6;
+  }
+  .model-tag.m-opus { background: rgba(245,158,11,0.14); color: #fcd34d; }
+  .model-tag.m-astra { background: rgba(129,140,248,0.16); color: #c7d2fe; }
+  .card-subj {
+    font-size: 11.5px; color: var(--dim);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .card-quick {
+    display: flex; gap: 4px; padding: 0 10px 10px;
+  }
+  .qbtn {
+    flex: 1; padding: 4px 0; border-radius: 5px; font-size: 11px; font-weight: 600;
+    background: #1a1a20; border: 1px solid var(--border); color: var(--muted);
+  }
+  .qbtn:hover { border-color: #555568; color: #fff; }
+  .qbtn.on-gallery { background: rgba(52,211,153,0.18); border-color: var(--gallery); color: var(--gallery); }
+  .qbtn.on-opus { background: rgba(245,158,11,0.18); border-color: var(--opus); color: var(--opus); }
+  .qbtn.on-astra { background: rgba(129,140,248,0.18); border-color: var(--astra); color: var(--astra); }
+  .qbtn.on-archive { background: rgba(96,165,250,0.18); border-color: var(--archive); color: var(--archive); }
+  .qbtn.on-reject { background: rgba(248,113,113,0.18); border-color: var(--reject); color: var(--reject); }
+
+  /* Triage / Lightbox View */
+  #triage-view {
+    display: none;
+    height: calc(100vh - 56px);
+    grid-template-columns: minmax(0, 1fr) 390px;
+  }
+  #triage-view.open { display: grid; }
+  .stage {
+    position: relative; background: #070709;
+    display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  }
+  .stage-bar {
+    display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+    border-bottom: 1px solid #1c1c22; font-size: 12px; color: var(--muted);
+  }
+  .stage-media {
+    flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+    padding: 14px; position: relative; overflow: hidden;
+  }
+  .stage-media img, .stage-media video {
+    max-width: 100%; max-height: 100%; object-fit: contain;
+    box-shadow: 0 18px 60px rgba(0,0,0,0.65); border-radius: 2px;
+  }
+  .stage-media img { cursor: zoom-in; }
+  .nav-arrow {
+    position: absolute; top: 50%; transform: translateY(-50%);
+    width: 40px; height: 64px; border-radius: 8px;
+    background: rgba(20,20,25,0.72); border: 1px solid rgba(255,255,255,0.12);
+    color: #fff; font-size: 20px; display: flex; align-items: center; justify-content: center;
+  }
+  .nav-arrow:hover { background: rgba(38,38,48,0.92); }
+  .nav-prev { left: 12px; }
+  .nav-next { right: 12px; }
+
+  .rail {
+    background: var(--panel); border-left: 1px solid var(--border);
+    padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+  }
+  .rail h1 {
+    margin: 0; font-family: Georgia, "Iowan Old Style", serif;
+    font-size: 21px; font-weight: 400; line-height: 1.25; color: #fff;
+  }
+  .meta-grid {
+    display: grid; grid-template-columns: auto 1fr; gap: 4px 12px;
+    font-size: 12.5px; color: var(--muted);
+    padding: 10px 12px; background: var(--panel-2); border-radius: 8px; border: 1px solid var(--border);
+  }
+  .meta-grid dt { color: var(--dim); }
+  .meta-grid dd { margin: 0; color: var(--text); word-break: break-word; }
+
+  .section-label {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--dim); margin-bottom: 5px; font-weight: 600;
+  }
+  .subject-box {
+    background: #101013; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-size: 13px; color: #dcdce4; line-height: 1.5;
+    max-height: 145px; overflow-y: auto; white-space: pre-wrap;
+  }
+  .triage-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 7px;
+  }
+  .tbtn {
+    padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--text); font-size: 13px; font-weight: 500;
+    display: flex; align-items: center; justify-content: space-between;
+    transition: 120ms;
+  }
+  .tbtn:hover { border-color: #555568; }
+  .tbtn kbd {
+    font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px;
+    border-radius: 4px; background: rgba(255,255,255,0.08); color: var(--muted);
+  }
+  .tbtn.on-gallery { background: rgba(52,211,153,0.16); border-color: var(--gallery); color: var(--gallery); }
+  .tbtn.on-opus { background: rgba(245,158,11,0.16); border-color: var(--opus); color: var(--opus); }
+  .tbtn.on-astra { background: rgba(129,140,248,0.16); border-color: var(--astra); color: var(--astra); }
+  .tbtn.on-archive { background: rgba(96,165,250,0.16); border-color: var(--archive); color: var(--archive); }
+  .tbtn.on-reject { background: rgba(248,113,113,0.16); border-color: var(--reject); color: var(--reject); }
+  .tbtn.on-star { background: rgba(251,191,36,0.16); border-color: var(--star); color: var(--star); }
+
+  textarea#note-input {
+    width: 100%; min-height: 58px; resize: vertical;
+    background: #101013; border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; font-size: 12.5px; color: var(--text);
+  }
+  .journal-box {
+    background: #101013; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-size: 12px; line-height: 1.5; color: #c8c8d4;
+    max-height: 280px; overflow-y: auto; white-space: pre-wrap;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .kbd-help {
+    font-size: 11px; color: var(--dim); line-height: 1.6;
+    border-top: 1px solid var(--border); padding-top: 10px;
+  }
+
+  /* Fullscreen Zoom */
+  #zoom-overlay {
+    display: none; position: fixed; inset: 0; z-index: 90;
+    background: rgba(5,5,7,0.96); align-items: center; justify-content: center;
+    padding: 16px; cursor: zoom-out;
+  }
+  #zoom-overlay.open { display: flex; }
+  #zoom-overlay img { max-width: 100%; max-height: 100%; object-fit: contain; }
+
+  .toast {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: #23232c; border: 1px solid #48485a; color: #fff;
+    padding: 7px 14px; border-radius: 8px; font-size: 12.5px; z-index: 100;
+    opacity: 0; pointer-events: none; transition: opacity 180ms;
+  }
+  .toast.show { opacity: 1; }
+
+  @media (max-width: 960px) {
+    #triage-view { grid-template-columns: 1fr; height: auto; }
+    .stage { min-height: 55vh; }
+    .rail { border-left: 0; border-top: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">stillwet <span>curation</span></div>
+  <div class="stats" id="status-pills"></div>
+  <div class="controls">
+    <select id="f-model" title="Filter by model"><option value="">All models</option></select>
+    <select id="f-style" title="Filter by style/era"><option value="">All styles</option></select>
+    <select id="f-source" title="Filter by source"><option value="">All sources</option></select>
+    <select id="f-sort" title="Sort order">
+      <option value="newest">Newest first</option>
+      <option value="oldest">Oldest first</option>
+      <option value="model">By model</option>
+      <option value="style">By style</option>
+      <option value="title">By title</option>
+    </select>
+    <input type="search" id="f-search" placeholder="Search title / subject…">
+    <button class="btn" id="btn-mode" title="Toggle Grid / Triage (V)">Triage view</button>
+    <button class="btn" id="btn-rescan" title="Rescan folders for new paintings">Rescan</button>
+  </div>
+</header>
+
+<main id="grid-view"></main>
+
+<section id="triage-view">
+  <div class="stage">
+    <div class="stage-bar">
+      <span id="stage-pos">0 / 0</span>
+      <span style="flex:1"></span>
+      <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+        <input type="checkbox" id="chk-advance" checked> Auto-advance
+      </label>
+      <button class="btn" id="btn-plain" style="display:none">Plain light (P)</button>
+      <button class="btn" id="btn-video" style="display:none">Timelapse (T)</button>
+      <button class="btn" id="btn-zoom">Zoom (Z)</button>
+      <button class="btn" id="btn-back-grid">Grid (V)</button>
+    </div>
+    <div class="stage-media" id="stage-media">
+      <button class="nav-arrow nav-prev" id="btn-prev" title="Previous (← / K)">‹</button>
+      <div id="media-slot" style="display:flex;align-items:center;justify-content:center;width:100%;height:100%"></div>
+      <button class="nav-arrow nav-next" id="btn-next" title="Next (→ / J)">›</button>
+    </div>
+  </div>
+
+  <aside class="rail">
+    <h1 id="r-title">—</h1>
+    <dl class="meta-grid" id="r-meta"></dl>
+
+    <div>
+      <div class="section-label">Triage Decision</div>
+      <div class="triage-grid">
+        <button class="tbtn" id="act-gallery"><span>Curated Gallery</span><kbd>G / 1</kbd></button>
+        <button class="tbtn" id="act-archive"><span>Studio Archive</span><kbd>A / 4</kbd></button>
+        <button class="tbtn" id="act-reject"><span>Skip / Hide</span><kbd>X / 5</kbd></button>
+        <button class="tbtn" id="act-star"><span>Favorite ★</span><kbd>F</kbd></button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">Atelier Seed (Walls + Journals)</div>
+      <div class="triage-grid">
+        <button class="tbtn" id="act-opus"><span>Seed Opus</span><kbd>O / 2</kbd></button>
+        <button class="tbtn" id="act-astra"><span>Seed Astra</span><kbd>S / 3</kbd></button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">Subject / Brief</div>
+      <div class="subject-box" id="r-subject">—</div>
+    </div>
+
+    <div>
+      <div class="section-label">Curator Note</div>
+      <textarea id="note-input" placeholder="Optional note (auto-saves)…"></textarea>
+    </div>
+
+    <div id="journal-wrap">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">
+        <div class="section-label" style="margin:0">Painter Journal / Process Notes</div>
+        <button class="btn" id="btn-journal" style="padding:2px 8px;font-size:11px">Show journal</button>
+      </div>
+      <div class="journal-box" id="r-journal" style="display:none"></div>
+    </div>
+
+    <div class="kbd-help">
+      Keys: <b>←/→</b> or <b>J/K</b> navigate · <b>G</b> gallery · <b>O</b> seed Opus · <b>S</b> seed Astra ·
+      <b>A</b> archive · <b>X</b> skip · <b>F</b> star · <b>U</b> reset · <b>T</b> timelapse · <b>P</b> plain · <b>Z</b> zoom · <b>V</b> grid
+    </div>
+  </aside>
+</section>
+
+<div id="zoom-overlay"><img id="zoom-img" alt=""></div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const S = {
+    catalog: [],
+    curation: {},   // id -> { decision, seed_opus, seed_astra, favorite, note, updated_at }
+    filtered: [],
+    mode: "grid",   // "grid" | "triage"
+    idx: 0,
+    mediaMode: "gallery", // "gallery" | "plain" | "video"
+    statusFilter: "all",
+    journalCache: {},
+    journalOpen: false,
+    noteTimer: null,
+  };
+
+  const $ = id => document.getElementById(id);
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), 1600);
+  }
+
+  function entry(id) {
+    return S.curation[id] || { decision: "untriaged", seed_opus: false, seed_astra: false, favorite: false, note: "" };
+  }
+
+  function modelClass(m) {
+    const s = (m || "").toLowerCase();
+    if (s.includes("opus")) return "m-opus";
+    if (s.includes("astra") || s.includes("gpt")) return "m-astra";
+    return "";
+  }
+
+  function esc(s) {
+    return (s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  async function api(path, opts) {
+    const r = await fetch(path, opts);
+    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+    return r.json();
+  }
+
+  async function saveItem(id, patch) {
+    const cur = { ...entry(id), ...patch, updated_at: new Date().toISOString() };
+    S.curation[id] = cur;
+    renderStats();
+    if (S.mode === "triage") renderRail();
+    else updateCardDom(id);
+    try {
+      await api("/api/curation", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, ...cur }),
+      });
+    } catch (e) {
+      toast("Save failed: " + e.message);
+    }
+  }
+
+  function buildFilters() {
+    const models = [...new Set(S.catalog.map(x => x.model).filter(Boolean))].sort();
+    const styles = [...new Set(S.catalog.map(x => x.style).filter(Boolean))].sort();
+    const sources = [...new Set(S.catalog.map(x => x.source).filter(Boolean))].sort();
+
+    const fill = (sel, items, allLabel) => {
+      const prev = sel.value;
+      sel.innerHTML = `<option value="">${allLabel}</option>` +
+        items.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      if (items.includes(prev)) sel.value = prev;
+    };
+    fill($("f-model"), models, "All models");
+    fill($("f-style"), styles, "All styles");
+    fill($("f-source"), sources, "All sources");
+  }
+
+  function renderStats() {
+    const counts = { all: S.catalog.length, untriaged: 0, gallery: 0, seed_opus: 0, seed_astra: 0, archive: 0, reject: 0, star: 0 };
+    for (const p of S.catalog) {
+      const e = entry(p.id);
+      if (e.decision === "gallery") counts.gallery++;
+      else if (e.decision === "archive") counts.archive++;
+      else if (e.decision === "reject") counts.reject++;
+      else counts.untriaged++;
+      if (e.seed_opus) counts.seed_opus++;
+      if (e.seed_astra) counts.seed_astra++;
+      if (e.favorite) counts.star++;
+    }
+    const pills = [
+      ["all", "All", null, counts.all],
+      ["untriaged", "Untriaged", "#888", counts.untriaged],
+      ["gallery", "Gallery", "var(--gallery)", counts.gallery],
+      ["seed_opus", "Opus Seed", "var(--opus)", counts.seed_opus],
+      ["seed_astra", "Astra Seed", "var(--astra)", counts.seed_astra],
+      ["archive", "Archive", "var(--archive)", counts.archive],
+      ["reject", "Skip", "var(--reject)", counts.reject],
+      ["star", "★", "var(--star)", counts.star],
+    ];
+    $("status-pills").innerHTML = pills.map(([k, label, col, n]) =>
+      `<button class="pill ${S.statusFilter === k ? "active" : ""}" data-sf="${k}">` +
+      (col ? `<span class="dot" style="background:${col}"></span>` : "") +
+      `${label} <b>${n}</b></button>`
+    ).join("");
+    for (const b of $("status-pills").querySelectorAll("button")) {
+      b.onclick = () => { S.statusFilter = b.dataset.sf; applyFilters(true); };
+    }
+  }
+
+  function applyFilters(resetIdx = false) {
+    const fm = $("f-model").value;
+    const fs = $("f-style").value;
+    const fsrc = $("f-source").value;
+    const q = $("f-search").value.trim().toLowerCase();
+    const sort = $("f-sort").value;
+    const sf = S.statusFilter;
+
+    const prevId = S.filtered[S.idx]?.id;
+    S.filtered = S.catalog.filter(p => {
+      if (fm && p.model !== fm) return false;
+      if (fs && p.style !== fs) return false;
+      if (fsrc && p.source !== fsrc) return false;
+      const e = entry(p.id);
+      if (sf === "untriaged" && e.decision !== "untriaged") return false;
+      if (sf === "gallery" && e.decision !== "gallery") return false;
+      if (sf === "archive" && e.decision !== "archive") return false;
+      if (sf === "reject" && e.decision !== "reject") return false;
+      if (sf === "seed_opus" && !e.seed_opus) return false;
+      if (sf === "seed_astra" && !e.seed_astra) return false;
+      if (sf === "star" && !e.favorite) return false;
+      if (q) {
+        const hay = `${p.title} ${p.model} ${p.style} ${p.subject} ${p.id} ${e.note || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const cmpStr = (a, b) => (a || "").localeCompare(b || "");
+    S.filtered.sort((a, b) => {
+      if (sort === "newest") return cmpStr(b.date, a.date) || cmpStr(a.title, b.title);
+      if (sort === "oldest") return cmpStr(a.date, b.date) || cmpStr(a.title, b.title);
+      if (sort === "model") return cmpStr(a.model, b.model) || cmpStr(b.date, a.date);
+      if (sort === "style") return cmpStr(a.style, b.style) || cmpStr(a.model, b.model);
+      return cmpStr(a.title, b.title);
+    });
+
+    if (resetIdx) S.idx = 0;
+    else if (prevId) {
+      const ni = S.filtered.findIndex(p => p.id === prevId);
+      S.idx = ni >= 0 ? ni : Math.min(S.idx, Math.max(0, S.filtered.length - 1));
+    }
+    renderStats();
+    renderCurrentView();
+  }
+
+  function badgesHtml(p, e) {
+    let h = "";
+    if (e.decision === "gallery") h += `<span class="badge gallery">Gallery</span>`;
+    if (e.decision === "archive") h += `<span class="badge archive">Archive</span>`;
+    if (e.decision === "reject") h += `<span class="badge reject">Skip</span>`;
+    if (e.seed_opus) h += `<span class="badge opus">Opus Seed</span>`;
+    if (e.seed_astra) h += `<span class="badge astra">Astra Seed</span>`;
+    if (e.favorite) h += `<span class="badge star">★</span>`;
+    if (p.has_video) h += `<span class="badge video">▶</span>`;
+    return h;
+  }
+
+  function cardInnerHtml(p) {
+    const e = entry(p.id);
+    return `
+      <div class="thumb-wrap">
+        <img loading="lazy" decoding="async" src="/media/${encodeURIComponent(p.id)}/thumb" alt="${esc(p.title)}">
+        <div class="badges">${badgesHtml(p, e)}</div>
+      </div>
+      <div class="card-body">
+        <div class="card-title" title="${esc(p.title)}">${esc(p.title || "Untitled")}</div>
+        <div class="card-meta">
+          <span class="model-tag ${modelClass(p.model)}">${esc(p.model)}</span>
+          <span>${esc(p.style)}</span>
+          ${p.date ? `<span>· ${esc(p.date)}</span>` : ""}
+        </div>
+        <div class="card-subj">${esc(p.subject)}</div>
+      </div>
+      <div class="card-quick">
+        <button class="qbtn ${e.decision === "gallery" ? "on-gallery" : ""}" data-act="gallery">Gallery</button>
+        <button class="qbtn ${e.seed_opus ? "on-opus" : ""}" data-act="opus">Opus</button>
+        <button class="qbtn ${e.seed_astra ? "on-astra" : ""}" data-act="astra">Astra</button>
+        <button class="qbtn ${e.decision === "reject" ? "on-reject" : ""}" data-act="reject">Skip</button>
+      </div>
+    `;
+  }
+
+  function wireCard(el, p, i) {
+    el.onclick = ev => {
+      const btn = ev.target.closest(".qbtn");
+      if (btn) {
+        ev.stopPropagation();
+        const act = btn.dataset.act;
+        const e = entry(p.id);
+        if (act === "gallery") saveItem(p.id, { decision: e.decision === "gallery" ? "untriaged" : "gallery" });
+        else if (act === "reject") saveItem(p.id, { decision: e.decision === "reject" ? "untriaged" : "reject" });
+        else if (act === "opus") saveItem(p.id, { seed_opus: !e.seed_opus });
+        else if (act === "astra") saveItem(p.id, { seed_astra: !e.seed_astra });
+        return;
+      }
+      S.idx = i;
+      setMode("triage");
+    };
+  }
+
+  function updateCardDom(id) {
+    const el = document.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
+    if (!el) return;
+    const i = S.filtered.findIndex(x => x.id === id);
+    if (i < 0) return;
+    el.innerHTML = cardInnerHtml(S.filtered[i]);
+    wireCard(el, S.filtered[i], i);
+  }
+
+  function renderGrid() {
+    const gv = $("grid-view");
+    gv.innerHTML = "";
+    if (!S.filtered.length) {
+      gv.innerHTML = `<div style="grid-column:1/-1;padding:60px;text-align:center;color:var(--muted)">No paintings match the current filter.</div>`;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    S.filtered.forEach((p, i) => {
+      const el = document.createElement("article");
+      el.className = "card" + (i === S.idx ? " selected" : "");
+      el.dataset.id = p.id;
+      el.innerHTML = cardInnerHtml(p);
+      wireCard(el, p, i);
+      frag.appendChild(el);
+    });
+    gv.appendChild(frag);
+  }
+
+  function renderStageMedia(p) {
+    const slot = $("media-slot");
+    if (S.mediaMode === "video" && p.has_video) {
+      slot.innerHTML = `<video src="/media/${encodeURIComponent(p.id)}/video" controls autoplay loop playsinline></video>`;
+    } else {
+      const kind = (S.mediaMode === "plain" && p.has_plain) ? "plain" : "gallery";
+      slot.innerHTML = `<img id="stage-img" src="/media/${encodeURIComponent(p.id)}/${kind}" alt="${esc(p.title)}">`;
+      $("stage-img").onclick = () => openZoom(`/media/${encodeURIComponent(p.id)}/${kind}`);
+    }
+    $("btn-plain").style.display = p.has_plain ? "" : "none";
+    $("btn-plain").classList.toggle("active", S.mediaMode === "plain");
+    $("btn-video").style.display = p.has_video ? "" : "none";
+    $("btn-video").classList.toggle("active", S.mediaMode === "video");
+  }
+
+  function renderRail() {
+    const p = S.filtered[S.idx];
+    if (!p) return;
+    const e = entry(p.id);
+    $("stage-pos").textContent = `${S.idx + 1} / ${S.filtered.length} · ${p.id}`;
+    $("r-title").textContent = p.title || "Untitled";
+    $("r-meta").innerHTML = `
+      <dt>Model</dt><dd><span class="model-tag ${modelClass(p.model)}">${esc(p.model)}</span></dd>
+      <dt>Style</dt><dd>${esc(p.style || "—")}</dd>
+      <dt>Date</dt><dd>${esc(p.date || "—")}</dd>
+      <dt>Source</dt><dd>${esc(p.source || "—")}${p.dimensions ? ` · ${esc(p.dimensions)}` : ""}</dd>
+      <dt>Journal</dt><dd>${p.has_journal ? "Available (carried into Atelier)" : "None"}</dd>
+    `;
+    $("r-subject").textContent = p.subject || "—";
+
+    $("act-gallery").className = "tbtn" + (e.decision === "gallery" ? " on-gallery" : "");
+    $("act-archive").className = "tbtn" + (e.decision === "archive" ? " on-archive" : "");
+    $("act-reject").className = "tbtn" + (e.decision === "reject" ? " on-reject" : "");
+    $("act-star").className = "tbtn" + (e.favorite ? " on-star" : "");
+    $("act-opus").className = "tbtn" + (e.seed_opus ? " on-opus" : "");
+    $("act-astra").className = "tbtn" + (e.seed_astra ? " on-astra" : "");
+
+    if (document.activeElement !== $("note-input")) {
+      $("note-input").value = e.note || "";
+    }
+    $("journal-wrap").style.display = p.has_journal ? "" : "none";
+    if (S.journalOpen && p.has_journal) loadJournal(p.id);
+    else $("r-journal").style.display = "none";
+    $("btn-journal").textContent = S.journalOpen ? "Hide journal" : "Show journal";
+  }
+
+  async function loadJournal(id) {
+    const box = $("r-journal");
+    box.style.display = "";
+    if (S.journalCache[id] !== undefined) {
+      box.textContent = S.journalCache[id] || "(empty)";
+      return;
+    }
+    box.textContent = "Loading journal…";
+    try {
+      const r = await fetch(`/api/journal/${encodeURIComponent(id)}`);
+      const txt = r.ok ? await r.text() : "(unavailable)";
+      S.journalCache[id] = txt;
+      if (S.filtered[S.idx]?.id === id) box.textContent = txt || "(empty)";
+    } catch {
+      box.textContent = "(failed to load journal)";
+    }
+  }
+
+  function renderTriage() {
+    if (!S.filtered.length) {
+      $("media-slot").innerHTML = `<div style="color:var(--muted)">No paintings match the current filter.</div>`;
+      $("stage-pos").textContent = "0 / 0";
+      return;
+    }
+    S.idx = Math.max(0, Math.min(S.idx, S.filtered.length - 1));
+    const p = S.filtered[S.idx];
+    S.mediaMode = "gallery";
+    renderStageMedia(p);
+    renderRail();
+    // Preload next image for snappy stepping
+    const nxt = S.filtered[S.idx + 1];
+    if (nxt) { const im = new Image(); im.src = `/media/${encodeURIComponent(nxt.id)}/gallery`; }
+  }
+
+  function renderCurrentView() {
+    const isTriage = S.mode === "triage";
+    $("grid-view").style.display = isTriage ? "none" : "grid";
+    $("triage-view").classList.toggle("open", isTriage);
+    $("btn-mode").textContent = isTriage ? "Grid view (V)" : "Triage view (V)";
+    if (isTriage) renderTriage();
+    else renderGrid();
+  }
+
+  function setMode(m) {
+    S.mode = m;
+    renderCurrentView();
+  }
+
+  function step(delta) {
+    if (!S.filtered.length) return;
+    S.idx = (S.idx + delta + S.filtered.length) % S.filtered.length;
+    renderTriage();
+  }
+
+  function openZoom(src) {
+    $("zoom-img").src = src;
+    $("zoom-overlay").classList.add("open");
+  }
+
+  function decide(val) {
+    const p = S.filtered[S.idx];
+    if (!p) return;
+    saveItem(p.id, { decision: val });
+    toast(`${p.title || p.id} → ${val}`);
+    if (S.mode === "triage" && $("chk-advance").checked && val !== "untriaged" && S.idx + 1 < S.filtered.length) {
+      setTimeout(() => step(1), 90);
+    }
+  }
+
+  function toggleField(field, label) {
+    const p = S.filtered[S.idx];
+    if (!p) return;
+    const next = !entry(p.id)[field];
+    saveItem(p.id, { [field]: next });
+    toast(`${p.title || p.id} · ${label}: ${next ? "ON" : "off"}`);
+  }
+
+  // Wiring
+  $("f-model").onchange = () => applyFilters(true);
+  $("f-style").onchange = () => applyFilters(true);
+  $("f-source").onchange = () => applyFilters(true);
+  $("f-sort").onchange = () => applyFilters(false);
+  $("f-search").oninput = () => applyFilters(true);
+  $("btn-mode").onclick = () => setMode(S.mode === "grid" ? "triage" : "grid");
+  $("btn-back-grid").onclick = () => setMode("grid");
+  $("btn-prev").onclick = () => step(-1);
+  $("btn-next").onclick = () => step(1);
+  $("btn-zoom").onclick = () => {
+    const p = S.filtered[S.idx];
+    if (p) openZoom(`/media/${encodeURIComponent(p.id)}/${S.mediaMode === "plain" && p.has_plain ? "plain" : "gallery"}`);
+  };
+  $("zoom-overlay").onclick = () => $("zoom-overlay").classList.remove("open");
+  $("btn-plain").onclick = () => {
+    const p = S.filtered[S.idx];
+    if (!p || !p.has_plain) return;
+    S.mediaMode = S.mediaMode === "plain" ? "gallery" : "plain";
+    renderStageMedia(p);
+  };
+  $("btn-video").onclick = () => {
+    const p = S.filtered[S.idx];
+    if (!p || !p.has_video) return;
+    S.mediaMode = S.mediaMode === "video" ? "gallery" : "video";
+    renderStageMedia(p);
+  };
+  $("btn-journal").onclick = () => {
+    S.journalOpen = !S.journalOpen;
+    renderRail();
+  };
+  $("act-gallery").onclick = () => decide("gallery");
+  $("act-archive").onclick = () => decide("archive");
+  $("act-reject").onclick = () => decide("reject");
+  $("act-star").onclick = () => toggleField("favorite", "Favorite");
+  $("act-opus").onclick = () => toggleField("seed_opus", "Seed Opus");
+  $("act-astra").onclick = () => toggleField("seed_astra", "Seed Astra");
+
+  $("note-input").oninput = () => {
+    const p = S.filtered[S.idx];
+    if (!p) return;
+    clearTimeout(S.noteTimer);
+    const val = $("note-input").value;
+    S.noteTimer = setTimeout(() => saveItem(p.id, { note: val }), 450);
+  };
+
+  $("btn-rescan").onclick = async () => {
+    $("btn-rescan").disabled = true;
+    try {
+      const res = await api("/api/rescan", { method: "POST" });
+      S.catalog = res.catalog || [];
+      buildFilters();
+      applyFilters(false);
+      toast(`Rescanned: ${S.catalog.length} paintings`);
+    } catch (e) {
+      toast("Rescan error: " + e.message);
+    } finally {
+      $("btn-rescan").disabled = false;
+    }
+  };
+
+  document.addEventListener("keydown", ev => {
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      if (ev.key === "Escape") document.activeElement.blur();
+      return;
+    }
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    const k = ev.key.toLowerCase();
+    if ($("zoom-overlay").classList.contains("open")) {
+      if (k === "escape" || k === "z" || k === " ") { ev.preventDefault(); $("zoom-overlay").classList.remove("open"); }
+      return;
+    }
+    if (k === "v") { ev.preventDefault(); setMode(S.mode === "grid" ? "triage" : "grid"); return; }
+    if (S.mode !== "triage") return;
+    if (k === "arrowright" || k === "j") { ev.preventDefault(); step(1); }
+    else if (k === "arrowleft" || k === "k") { ev.preventDefault(); step(-1); }
+    else if (k === "g" || k === "1") { ev.preventDefault(); decide("gallery"); }
+    else if (k === "o" || k === "2") { ev.preventDefault(); toggleField("seed_opus", "Seed Opus"); }
+    else if (k === "s" || k === "3") { ev.preventDefault(); toggleField("seed_astra", "Seed Astra"); }
+    else if (k === "a" || k === "4") { ev.preventDefault(); decide("archive"); }
+    else if (k === "x" || k === "5") { ev.preventDefault(); decide("reject"); }
+    else if (k === "u") { ev.preventDefault(); decide("untriaged"); }
+    else if (k === "f") { ev.preventDefault(); toggleField("favorite", "Favorite"); }
+    else if (k === "t") { ev.preventDefault(); $("btn-video").click(); }
+    else if (k === "p") { ev.preventDefault(); $("btn-plain").click(); }
+    else if (k === "z" || k === " ") { ev.preventDefault(); $("btn-zoom").click(); }
+    else if (k === "escape") { ev.preventDefault(); setMode("grid"); }
+  });
+
+  async function boot() {
+    const [cat, cur] = await Promise.all([api("/api/catalog"), api("/api/curation")]);
+    S.catalog = cat || [];
+    S.curation = cur || {};
+    buildFilters();
+    applyFilters(true);
+  }
+  boot().catch(e => { $("grid-view").innerHTML = `<div style="padding:40px;color:#f87171">Failed to load: ${esc(e.message)}</div>`; });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+repo=$(cd "$(dirname "$0")/.." && pwd)
+bin=${ATELIER_BIN:-"$repo/out/atelier"}
+case "$bin" in /*) ;; *) bin="$PWD/$bin" ;; esac
+if [ ! -x "$bin" ]; then
+  command -v blood >/dev/null 2>&1 || PATH="$HOME/.blood/bin:$PATH"
+  mkdir -p "$(dirname "$bin")"
+  (cd "$repo" && blood build atelier.main -o "$bin") >&2
+fi
+exec "$bin" room "$@"

@@ -1,0 +1,1180 @@
+/// Pure-Blood painting curation catalog indexer and HTTP/1.1 server (`atelier curate`).
+/// Indexes Engine-10 exports, live studios, unchained experiments, live stillwet.art gallery works,
+/// and any extra import bundles, serves a fast dark-gallery curation UI over Tailscale, and
+/// persists Alice's triage + Opus/Astra Atelier seed choices atomically to `curation.json`.
+namespace atelier
+
+@derive(Eq, Show, std.Json)
+pub struct CurateItem {
+    pub id: str,
+    pub title: str,
+    pub model: str,
+    pub style: str,
+    pub date: str,
+    pub source: str,
+    pub subject: str,
+    pub dimensions: str,
+    pub has_plain: bool,
+    pub has_video: bool,
+    pub has_journal: bool,
+    pub studio_id: str,
+    pub studio_dir: str,
+    pub gallery_path: str,
+    pub plain_path: str,
+    pub thumb_path: str,
+    pub video_path: str,
+    pub journal_path: str,
+    pub lua_path: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CuratePublicItem {
+    pub id: str,
+    pub title: str,
+    pub model: str,
+    pub style: str,
+    pub date: str,
+    pub source: str,
+    pub subject: str,
+    pub dimensions: str,
+    pub has_plain: bool,
+    pub has_video: bool,
+    pub has_journal: bool,
+    pub studio_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CurateDecision {
+    pub decision: str = "untriaged",
+    pub seed_opus: bool = false,
+    pub seed_astra: bool = false,
+    pub favorite: bool = false,
+    pub note: str = "",
+    pub updated_at: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CuPostBody {
+    id: str,
+    decision: str = "untriaged",
+    seed_opus: bool = false,
+    seed_astra: bool = false,
+    favorite: bool = false,
+    note: str = "",
+    updated_at: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CuExportRow {
+    stem: str = "",
+    studio_id: str = "",
+    origin: str = "",
+    date: str = "",
+    artist: str = "",
+    model: str = "",
+    title: str = "",
+    width: u64 = 0u64,
+    height: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CuStillwetRow {
+    id: str = "",
+    title: str = "",
+    model: str = "",
+    after: str = "",
+    subject: str = "",
+    kind: str = "",
+    studio: str = "",
+    thumb: str = "",
+}
+
+pub struct CurateConfig {
+    pub bind_host: str,
+    pub port: u16,
+    pub state_dir: str,
+    pub export_dir: str,
+    pub studios_dir: str,
+    pub unchained_dir: str,
+    pub stillwet_dir: str,
+    pub extra_exports: Vec<str>,
+    pub ui_path: str,
+    pub zenjpg_bin: str,
+    pub index_only: bool,
+}
+
+priv fn cu_join(dir: str, rel: str) -> str {
+    if rel.starts_with("/") { return rel.clone() }
+    if dir.is_empty() { return rel.clone() }
+    if dir.ends_with("/") { "$dir$rel" } else { "$dir/$rel" }
+}
+
+priv fn cu_is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .File } else { false }
+}
+
+priv fn cu_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .Dir } else { false }
+}
+
+priv fn cu_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.len } else { 0u64 }
+}
+
+priv fn cu_normalize_model(raw: str) -> str {
+    let s = raw.trim()
+    let lo = std.text.lower(s)
+    if lo.contains("opus-5-6") || lo.contains("opus 5.6") { return "Opus 5.6" }
+    if lo.contains("opus-5-5") || lo.contains("opus 5.5") { return "Opus 5.5" }
+    if lo.contains("astra") || lo.contains("gpt-6.3") { return "Astra 6.3" }
+    if lo.contains("fable-5-2") || lo.contains("fable 5.2") { return "Fable 5.2" }
+    if lo.contains("sonnet-5-6") || lo.contains("sonnet 5.6") { return "Sonnet 5.6" }
+    if s.is_empty() { "Unknown" } else { s.clone() }
+}
+
+priv fn cu_extract_brief_subject(brief_path: str) -> str needs { std.sys.Fs } {
+    if !cu_is_file(brief_path) { return "" }
+    let raw = read_text_or_fail(brief_path) catch { _ => return "" }
+    let para: Vec<str> = []
+    let started = false
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.starts_with("#") {
+            if started { break }
+            continue
+        }
+        if t.is_empty() {
+            if started { break }
+            continue
+        }
+        started = true
+        para.push(t.clone())
+    }
+    std.text.join(para, " ")
+}
+
+priv fn cu_extract_first_journal_line(journal_path: str) -> str needs { std.sys.Fs } {
+    if !cu_is_file(journal_path) { return "" }
+    let raw = read_text_or_fail(journal_path) catch { _ => return "" }
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            if t.len() > 240 { return "${t[..240]}…" }
+            return t.clone()
+        }
+    }
+    ""
+}
+
+priv fn cu_extract_md_title(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    if !cu_is_file(path) { return fallback.clone() }
+    let raw = read_text_or_fail(path) catch { _ => return fallback.clone() }
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.starts_with("# ") {
+            let title = t[2..].trim()
+            if !title.is_empty() { return title.clone() }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn cu_find_zenjpg(explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !explicit.is_empty() && cu_is_file(explicit) { return explicit.clone() }
+    for cand in [
+        "/home/agent/.local/bin/zenjpg",
+        "/var/lib/t3-code/scratch/2026-12-24-find-high-value-ai-projects-d17ba47f/repos/stillwet-website/tools/zenjpg/target/release/zenjpg",
+    ] {
+        if cu_is_file(cand) { return cand.clone() }
+    }
+    ""
+}
+
+priv fn cu_ensure_thumb(src: str, dst: str, zenjpg_bin: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !cu_is_file(src) { return "" }
+    if cu_is_file(dst) && cu_file_size(dst) > 256u64 { return dst.clone() }
+    let pr: Result<str, std.NotFound> = try std.path.parent(dst)
+    if pr is .Ok(parent) {
+        if !parent.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+    }
+    let tmp = "$dst.part.jpg"
+    if !zenjpg_bin.is_empty() && cu_is_file(zenjpg_bin) {
+        let cmd = std.sys.Command {
+            program: zenjpg_bin.clone(),
+            args: [src.clone(), tmp.clone(), "--quality", "84", "--max-edge", "520"],
+            cwd: "",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 30_000_000_000,
+        }
+        let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+        if r is .Ok(out) {
+            if out.status is .Code { code: 0 } && cu_is_file(tmp) {
+                let _ = try std.sys.Fs.rename(tmp, dst)
+                if cu_is_file(dst) { return dst.clone() }
+            }
+        }
+    }
+    // Fallback to ffmpeg 4:4:4 JPEG thumbnail if zenjpg isn't available.
+    let fcmd = std.sys.Command {
+        program: "ffmpeg",
+        args: [
+            "-y", "-loglevel", "error", "-i", src.clone(),
+            "-vf", "scale='if(gte(iw,ih),min(520,iw),-2)':'if(gte(iw,ih),-2,min(520,ih))'",
+            "-pix_fmt", "yuvj444p", "-q:v", "4", "-frames:v", "1", tmp.clone(),
+        ],
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 30_000_000_000,
+    }
+    let fr: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(fcmd)
+    if fr is .Ok(out) {
+        if out.status is .Code { code: 0 } && cu_is_file(tmp) {
+            let _ = try std.sys.Fs.rename(tmp, dst)
+            if cu_is_file(dst) { return dst.clone() }
+        }
+    }
+    let _ = try std.sys.Fs.remove(tmp)
+    src.clone()
+}
+
+priv fn cu_has_id(items: [CurateItem], id: str) -> bool {
+    for it in items {
+        if it.id == id { return true }
+    }
+    false
+}
+
+priv fn cu_index_export_bundle(
+    export_dir: str,
+    studios_dir: str,
+    thumbs_dir: str,
+    source_label: str,
+    zenjpg_bin: str,
+    mut items: Vec<CurateItem>,
+) needs { std.sys.Fs, std.sys.Process } {
+    let manifest_path = cu_join(export_dir, "manifest.json")
+    if !cu_is_file(manifest_path) { return }
+    let raw = read_text_or_fail(manifest_path) catch { _ => return }
+    let rows = std.json.decode<Vec<CuExportRow>>(raw) catch { _ => return }
+    for row in rows {
+        let id = if !row.studio_id.is_empty() { row.studio_id.clone() } else { row.stem.clone() }
+        if id.is_empty() || cu_has_id(items.view_of(), id) { continue }
+        let gal_png = cu_join(export_dir, "stills-gallery/${row.stem}.png")
+        let gal_jpg = cu_join(export_dir, "stills-gallery/${row.stem}.jpg")
+        let gallery_path = if cu_is_file(gal_png) { gal_png } else if cu_is_file(gal_jpg) { gal_jpg } else { "" }
+        if gallery_path.is_empty() { continue }
+
+        let plain_png = cu_join(export_dir, "stills-plain/${row.stem}.png")
+        let plain_path = if cu_is_file(plain_png) { plain_png } else { "" }
+        let mp4 = cu_join(export_dir, "timelapses/${row.stem}.mp4")
+        let video_path = if cu_is_file(mp4) { mp4 } else { "" }
+
+        let sdir = if !studios_dir.is_empty() && !row.studio_id.is_empty() {
+            let cand = cu_join(studios_dir, row.studio_id)
+            if cu_is_dir(cand) { cand } else { "" }
+        } else { "" }
+
+        let j_in_studio = if !sdir.is_empty() { cu_join(sdir, "notes/journal.md") } else { "" }
+        let j_in_bundle = cu_join(export_dir, "journals/${row.stem}.md")
+        let journal_path = if cu_is_file(j_in_studio) && cu_file_size(j_in_studio) > 0u64 {
+            j_in_studio
+        } else if cu_is_file(j_in_bundle) && cu_file_size(j_in_bundle) > 0u64 {
+            j_in_bundle
+        } else { "" }
+
+        let lua_in_studio = if !sdir.is_empty() { cu_join(sdir, "paintings/lua/painting.lua") } else { "" }
+        let lua_path = if cu_is_file(lua_in_studio) { lua_in_studio } else { "" }
+
+        let subj = if !sdir.is_empty() {
+            cu_extract_brief_subject(cu_join(sdir, "BRIEF.md"))
+        } else { "" }
+        let first_j = if !journal_path.is_empty() { cu_extract_first_journal_line(journal_path) } else { "" }
+        let subject = if !subj.is_empty() && !first_j.is_empty() {
+            "$subj\n\nOpening note: $first_j"
+        } else if !subj.is_empty() {
+            subj
+        } else if !first_j.is_empty() {
+            if !row.artist.is_empty() { "${row.artist}\n\nOpening note: $first_j" } else { first_j }
+        } else {
+            row.artist.clone()
+        }
+
+        let dims = if row.width > 0 && row.height > 0 { "${row.width}×${row.height}" } else { "" }
+        let thumb_dst = cu_join(thumbs_dir, "$id.jpg")
+        let thumb_path = cu_ensure_thumb(gallery_path, thumb_dst, zenjpg_bin)
+
+        items.push(CurateItem {
+            id,
+            title: if row.title.is_empty() { "Untitled" } else { row.title.clone() },
+            model: cu_normalize_model(row.model),
+            style: if row.artist.is_empty() { "free" } else { row.artist.clone() },
+            date: row.date.clone(),
+            source: source_label.clone(),
+            subject,
+            dimensions: dims,
+            has_plain: !plain_path.is_empty(),
+            has_video: !video_path.is_empty(),
+            has_journal: !journal_path.is_empty(),
+            studio_id: row.studio_id.clone(),
+            studio_dir: sdir,
+            gallery_path,
+            plain_path,
+            thumb_path,
+            video_path,
+            journal_path,
+            lua_path,
+        })
+    }
+}
+
+priv fn cu_index_live_studios(
+    studios_dir: str,
+    thumbs_dir: str,
+    zenjpg_bin: str,
+    mut items: Vec<CurateItem>,
+) needs { std.sys.Fs, std.sys.Process } {
+    if !cu_is_dir(studios_dir) { return }
+    let entries = std.sys.Fs.list(studios_dir) catch { _ => return }
+    for ent in entries {
+        if !ent.name.starts_with("paint-studio-") { continue }
+        let id = ent.name.clone()
+        if cu_has_id(items.view_of(), id) { continue }
+        let sdir = cu_join(studios_dir, id)
+        if !cu_is_dir(sdir) { continue }
+
+        let gal = ""
+        for rel in [
+            "final/gallery.png",
+            "out/easel/painting/gallery.png",
+            "out/easel/painting/painting.png",
+            "out/easel/painting/live.png",
+        ] {
+            let p = cu_join(sdir, rel)
+            if cu_is_file(p) && cu_file_size(p) > 4096u64 {
+                gal = p
+                break
+            }
+        }
+        if gal.is_empty() { continue }
+
+        let plain_cand = cu_join(sdir, "out/easel/painting/painting.png")
+        let plain_path = if plain_cand != gal && cu_is_file(plain_cand) { plain_cand } else { "" }
+        let vid_cand = cu_join(sdir, "timelapse-1000.mp4")
+        let video_path = if cu_is_file(vid_cand) { vid_cand } else { "" }
+        let j_cand = cu_join(sdir, "notes/journal.md")
+        let journal_path = if cu_is_file(j_cand) && cu_file_size(j_cand) > 0u64 { j_cand } else { "" }
+        let lua_cand = cu_join(sdir, "paintings/lua/painting.lua")
+        let lua_path = if cu_is_file(lua_cand) { lua_cand } else { "" }
+        let brief = cu_extract_brief_subject(cu_join(sdir, "BRIEF.md"))
+        let style = if brief.contains("pastel") || brief.contains("Pastel") { "pastel" }
+            else if brief.contains("Friedrich") { "friedrich" }
+            else if brief.contains("Hopper") { "hopper" }
+            else if brief.contains("wet-on-wet") { "wet-on-wet" }
+            else { "studio" }
+        let thumb_path = cu_ensure_thumb(gal, cu_join(thumbs_dir, "$id.jpg"), zenjpg_bin)
+
+        items.push(CurateItem {
+            id: id.clone(),
+            title: id.clone(),
+            model: "Studio (Live)",
+            style,
+            date: "2026-12-29",
+            source: "VPS Live",
+            subject: brief,
+            dimensions: "",
+            has_plain: !plain_path.is_empty(),
+            has_video: !video_path.is_empty(),
+            has_journal: !journal_path.is_empty(),
+            studio_id: id,
+            studio_dir: sdir,
+            gallery_path: gal,
+            plain_path,
+            thumb_path,
+            video_path,
+            journal_path,
+            lua_path,
+        })
+    }
+}
+
+priv fn cu_index_unchained(
+    unchained_dir: str,
+    thumbs_dir: str,
+    zenjpg_bin: str,
+    mut items: Vec<CurateItem>,
+) needs { std.sys.Fs, std.sys.Process } {
+    if !cu_is_dir(unchained_dir) { return }
+    let entries = std.sys.Fs.list(unchained_dir) catch { _ => return }
+    for ent in entries {
+        let sub = cu_join(unchained_dir, ent.name)
+        if !cu_is_dir(sub) { continue }
+        let gal = cu_join(sub, "final-gallery-full.png")
+        if !cu_is_file(gal) { continue }
+        let id = "unchained-${ent.name}"
+        if cu_has_id(items.view_of(), id) { continue }
+        let vid = cu_join(sub, "timelapse-1000.mp4")
+        let proc = cu_join(sub, "process.md")
+        let lua = cu_join(sub, "painting.lua")
+        let is_opus = ent.name.contains("opus")
+        let fallback_title = if is_opus { "Der Wegbereiter (Winterabend auf dem Bodden)" } else { "The Ferry Bell" }
+        let title = cu_extract_md_title(proc, fallback_title)
+        let model = if is_opus { "Opus 5.6" } else if ent.name.contains("astra") { "Astra 6.3" } else { ent.name.clone() }
+        let thumb_path = cu_ensure_thumb(gal, cu_join(thumbs_dir, "$id.jpg"), zenjpg_bin)
+
+        items.push(CurateItem {
+            id,
+            title,
+            model,
+            style: "friedrich-unchained",
+            date: "2026-12-28",
+            source: "Unchained",
+            subject: "Zero-guardrails original Friedrich (visual refs + full 54-tube box, no critics).",
+            dimensions: "2400px",
+            has_plain: false,
+            has_video: cu_is_file(vid),
+            has_journal: cu_is_file(proc),
+            studio_id: "unchained-friedrich-${ent.name}",
+            studio_dir: sub,
+            gallery_path: gal,
+            plain_path: "",
+            thumb_path,
+            video_path: if cu_is_file(vid) { vid } else { "" },
+            journal_path: if cu_is_file(proc) { proc } else { "" },
+            lua_path: if cu_is_file(lua) { lua } else { "" },
+        })
+    }
+}
+
+priv fn cu_index_stillwet_live(
+    stillwet_dir: str,
+    mut items: Vec<CurateItem>,
+) needs { std.sys.Fs } {
+    let pjson = cu_join(stillwet_dir, "paintings.json")
+    if !cu_is_file(pjson) { return }
+    let raw = read_text_or_fail(pjson) catch { _ => return }
+    let rows = std.json.decode<Vec<CuStillwetRow>>(raw) catch { _ => return }
+    for row in rows {
+        if row.id.is_empty() { continue }
+        let id = "live-${row.id}"
+        if cu_has_id(items.view_of(), id) { continue }
+        let img_large = cu_join(stillwet_dir, "img/${row.id}-large.jpg")
+        let img_full = cu_join(stillwet_dir, "img/${row.id}-full.jpg")
+        let img_thumb = if row.thumb.starts_with("/") {
+            cu_join(stillwet_dir, row.thumb[1..].clone())
+        } else {
+            cu_join(stillwet_dir, "img/${row.id}-thumb.jpg")
+        }
+        let gal = if cu_is_file(img_large) { img_large.clone() }
+            else if cu_is_file(img_full) { img_full.clone() }
+            else if cu_is_file(img_thumb) { img_thumb.clone() }
+            else { "" }
+        if gal.is_empty() { continue }
+
+        let thumb = if cu_is_file(img_thumb) { img_thumb } else { gal.clone() }
+        let vid_cand = cu_join(stillwet_dir, "media/${row.id}.mp4")
+        let video_path = if cu_is_file(vid_cand) { vid_cand } else { "" }
+
+        let style = if !row.after.is_empty() {
+            std.text.lower(row.after)
+        } else if !row.kind.is_empty() {
+            row.kind.clone()
+        } else {
+            "gallery"
+        }
+
+        items.push(CurateItem {
+            id,
+            title: if row.title.is_empty() { "Untitled" } else { row.title.clone() },
+            model: cu_normalize_model(row.model),
+            style,
+            date: "2026-10",
+            source: "stillwet.art",
+            subject: if !row.subject.is_empty() { row.subject.clone() } else { row.after.clone() },
+            dimensions: "",
+            has_plain: false,
+            has_video: !video_path.is_empty(),
+            has_journal: false,
+            studio_id: row.studio.clone(),
+            studio_dir: "",
+            gallery_path: gal,
+            plain_path: "",
+            thumb_path: thumb,
+            video_path,
+            journal_path: "",
+            lua_path: "",
+        })
+    }
+}
+
+pub fn build_curation_catalog(cfg: CurateConfig) -> Vec<CurateItem> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { AtelierError } {
+    let thumbs_dir = cu_join(cfg.state_dir, "thumbs")
+    let zenjpg_bin = cu_find_zenjpg(cfg.zenjpg_bin)
+    let items: Vec<CurateItem> = []
+
+    if !cfg.export_dir.is_empty() {
+        cu_index_export_bundle(cfg.export_dir, cfg.studios_dir, thumbs_dir, "Engine 10", zenjpg_bin, mut items)
+    }
+    for extra in cfg.extra_exports {
+        cu_index_export_bundle(extra, cfg.studios_dir, thumbs_dir, "Imported", zenjpg_bin, mut items)
+    }
+    let imports_root = cu_join(cfg.state_dir, "imports")
+    if cu_is_dir(imports_root) {
+        let imp_entries = std.sys.Fs.list(imports_root) catch { _ => [] }
+        for ent in imp_entries {
+            let sub = cu_join(imports_root, ent.name)
+            if cu_is_dir(sub) {
+                cu_index_export_bundle(sub, cfg.studios_dir, thumbs_dir, "Import: ${ent.name}", zenjpg_bin, mut items)
+            }
+        }
+    }
+    if !cfg.unchained_dir.is_empty() {
+        cu_index_unchained(cfg.unchained_dir, thumbs_dir, zenjpg_bin, mut items)
+    }
+    if !cfg.studios_dir.is_empty() {
+        cu_index_live_studios(cfg.studios_dir, thumbs_dir, zenjpg_bin, mut items)
+    }
+    if !cfg.stillwet_dir.is_empty() {
+        cu_index_stillwet_live(cfg.stillwet_dir, mut items)
+    }
+
+    // Also persist full catalog.json so `atelier room seed` can consume it directly.
+    let cat_path = cu_join(cfg.state_dir, "catalog.json")
+    write_text_atomic(cat_path, "${std.json.encode(items)}\n")?
+    items
+}
+
+priv fn cu_public_catalog_json(items: [CurateItem]) -> str {
+    let pub_items: Vec<CuratePublicItem> = []
+    for it in items {
+        pub_items.push(CuratePublicItem {
+            id: it.id.clone(),
+            title: it.title.clone(),
+            model: it.model.clone(),
+            style: it.style.clone(),
+            date: it.date.clone(),
+            source: it.source.clone(),
+            subject: it.subject.clone(),
+            dimensions: it.dimensions.clone(),
+            has_plain: it.has_plain,
+            has_video: it.has_video,
+            has_journal: it.has_journal,
+            studio_id: it.studio_id.clone(),
+        })
+    }
+    std.json.encode(pub_items)
+}
+
+priv fn cu_load_curation(path: str) -> Vec<(str, CurateDecision)> needs { std.sys.Fs } {
+    let out: Vec<(str, CurateDecision)> = []
+    if !cu_is_file(path) { return out }
+    let raw = read_text_or_fail(path) catch { _ => return out }
+    let val = std.json.Value.parse(raw) catch { _ => return out }
+    if val is .Object { keys, values } {
+        let i: u64 = 0u64
+        while i < keys.len() && i < values.len() {
+            let k = keys.get(i).clone()
+            let enc = std.json.Value.encode(values.get(i))
+            let dec = std.json.decode<CurateDecision>(enc) catch { _ => CurateDecision {} }
+            out.push((k, dec))
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn cu_encode_curation_json(entries: [(str, CurateDecision)]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(entries.len() * 140u64 + 16u64)
+    buf.push_str("{")
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i > 0u64 { buf.push_str(",") }
+        buf.push_str("\n  ")
+        buf.push_str(std.json.encode(entries[i].0))
+        buf.push_str(": ")
+        buf.push_str(std.json.encode(entries[i].1))
+        i += 1u64
+    }
+    if !entries.is_empty() { buf.push_str("\n") }
+    buf.push_str("}\n")
+    buf.to_str() catch { _ => "{}\n" }
+}
+
+priv fn cu_upsert_curation(mut entries: Vec<(str, CurateDecision)>, id: str, dec: CurateDecision) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == id {
+            entries[i] = (id.clone(), dec.clone())
+            return
+        }
+        i += 1u64
+    }
+    entries.push((id.clone(), dec.clone()))
+}
+
+// ---- Minimal, rock-solid HTTP/1.1 helpers ----
+
+priv fn cu_hex_val(b: u8) -> i16 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i16() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i16() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i16() }
+    -1i16
+}
+
+priv fn cu_url_decode(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2u64 < b.len() {
+            let hi = cu_hex_val(b[i + 1u64])
+            let lo = cu_hex_val(b[i + 2u64])
+            if hi >= 0i16 && lo >= 0i16 {
+                out.push_byte((hi * 16i16 + lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn cu_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn cu_eq_icase(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if cu_ascii_lower(a[i]) != cu_ascii_lower(b[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cu_find_hdr_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv struct CuHttpReq {
+    method: str,
+    pathname: str,
+    content_length: u64,
+    range_hdr: str,
+    header_len: u64,
+}
+
+priv fn cu_parse_req(buf: [u8]) -> Option<CuHttpReq> {
+    let .Some(hdr_end) = cu_find_hdr_end(buf) else { return .None }
+    let head = buf[0..hdr_end]
+    let line_end: u64 = 0u64
+    while line_end + 1u64 < head.len() && !(head[line_end] == 13u8 && head[line_end + 1u64] == 10u8) {
+        line_end += 1u64
+    }
+    let req_line = head[0..line_end]
+    let sp1: u64 = 0u64
+    while sp1 < req_line.len() && req_line[sp1] != 32u8 { sp1 += 1u64 }
+    if sp1 == 0u64 || sp1 >= req_line.len() { return .None }
+    let sp2 = sp1 + 1u64
+    while sp2 < req_line.len() && req_line[sp2] != 32u8 { sp2 += 1u64 }
+    if sp2 <= sp1 + 1u64 { return .None }
+
+    let method = std.text.from_utf8_slice(req_line[0..sp1]) catch { _ => return .None }
+    let target = std.text.from_utf8_slice(req_line[sp1 + 1u64..sp2]) catch { _ => return .None }
+    let q_idx = target.find("?") catch { _ => target.len() }
+    let pathname = target[0..q_idx].clone()
+
+    let content_length: u64 = 0u64
+    let range_hdr = ""
+    let pos = line_end + 2u64
+    while pos + 2u64 <= head.len() {
+        let next_end = pos
+        while next_end + 1u64 < head.len() && !(head[next_end] == 13u8 && head[next_end + 1u64] == 10u8) {
+            next_end += 1u64
+        }
+        if next_end == pos { break }
+        let line = head[pos..next_end]
+        let colon: u64 = 0u64
+        while colon < line.len() && line[colon] != 58u8 { colon += 1u64 }
+        if colon > 0u64 && colon < line.len() {
+            let k = line[0..colon]
+            let v_raw = std.text.from_utf8_slice(line[colon + 1u64..line.len()]) catch { _ => "" }
+            let v = v_raw.trim()
+            if cu_eq_icase(k, "content-length") {
+                content_length = std.num.parse_u64(v) catch { _ => 0u64 }
+            } else if cu_eq_icase(k, "range") {
+                range_hdr = v.clone()
+            }
+        }
+        pos = next_end + 2u64
+    }
+    .Some(CuHttpReq { method, pathname, content_length, range_hdr, header_len: hdr_end })
+}
+
+priv fn cu_content_type(path: str) -> str {
+    let lo = std.text.lower(path)
+    if lo.ends_with(".png") { return "image/png" }
+    if lo.ends_with(".jpg") || lo.ends_with(".jpeg") { return "image/jpeg" }
+    if lo.ends_with(".webp") { return "image/webp" }
+    if lo.ends_with(".avif") { return "image/avif" }
+    if lo.ends_with(".mp4") { return "video/mp4" }
+    if lo.ends_with(".html") { return "text/html; charset=utf-8" }
+    if lo.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lo.ends_with(".txt") || lo.ends_with(".md") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn cu_parse_byte_range(hdr: str, total: u64) -> Option<(u64, u64)> {
+    if total == 0u64 || !hdr.starts_with("bytes=") { return .None }
+    let spec = hdr[6..].trim()
+    let comma = spec.find(",") catch { _ => spec.len() }
+    let first = spec[0..comma].trim()
+    let dash = first.find("-") catch { _ => return .None }
+    let a = first[0..dash].trim()
+    let b = first[dash + 1u64..].trim()
+    if a.is_empty() && b.is_empty() { return .None }
+    if a.is_empty() {
+        let suffix = std.num.parse_u64(b) catch { _ => return .None }
+        if suffix == 0u64 { return .None }
+        let start = if suffix >= total { 0u64 } else { total - suffix }
+        return .Some((start, total - 1u64))
+    }
+    let start = std.num.parse_u64(a) catch { _ => return .None }
+    if start >= total { return .None }
+    let end = if b.is_empty() {
+        total - 1u64
+    } else {
+        let parsed_end = std.num.parse_u64(b) catch { _ => return .None }
+        if parsed_end >= total { total - 1u64 } else { parsed_end }
+    }
+    if end < start { return .None }
+    .Some((start, end))
+}
+
+priv linear struct CuConn {
+    id: u64,
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    tx_off: u64,
+    close_after_tx: bool,
+}
+
+priv fn cu_close_conn(mut poller: std.sys.Poller, move conn: CuConn) needs { std.sys.Net, std.sys.Poll } {
+    let CuConn { fd, .. } = move conn
+    let raw = fd.borrow().raw_fd()
+    let _ = try { std.sys.Poll.deregister(mut poller, raw)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn cu_update_interest(mut poller: std.sys.Poller, conn: CuConn) needs { std.sys.Poll } {
+    let raw = conn.fd.borrow().raw_fd()
+    let base = std.sys.Interest.of(.Readable)
+    let interest = if conn.tx_off < conn.tx.len() { base.with(.Writable) } else { base }
+    let _ = try { std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: conn.id }, interest)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn cu_recv_into(mut conn: CuConn, max_bytes: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv_upto(conn.fd, mut conn.rx, max_bytes)?
+}
+
+priv fn cu_flush_tx(mut conn: CuConn) -> bool needs { std.sys.Net } {
+    while conn.tx_off < conn.tx.len() {
+        let sent = try {
+            std.sys.Net.send_from(conn.fd, conn.tx, conn.tx_off)?
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => { return true },
+                _ => { return false },
+            },
+        }
+        if sent == 0u64 { return true }
+        conn.tx_off += sent
+    }
+    conn.tx.clear()
+    conn.tx_off = 0u64
+    true
+}
+
+priv fn cu_queue_resp(mut conn: CuConn, status_line: str, ctype: str, extra_hdrs: str, body: [u8], is_head: bool) -> bool needs { std.sys.Net } {
+    let hdr = std.bytes.Bytes.with_capacity(256u64)
+    hdr.push_str("HTTP/1.1 ")
+    hdr.push_str(status_line)
+    hdr.push_str("\r\nContent-Type: ")
+    hdr.push_str(ctype)
+    hdr.push_str("\r\nContent-Length: ")
+    hdr.push_u64(body.len())
+    hdr.push_str("\r\n")
+    if !extra_hdrs.is_empty() {
+        hdr.push_str(extra_hdrs)
+    }
+    hdr.push_str("Connection: close\r\n\r\n")
+    conn.tx.push_bytes(hdr.view_of())
+    if !is_head && body.len() > 0u64 {
+        conn.tx.push_bytes(body)
+    }
+    conn.close_after_tx = true
+    cu_flush_tx(mut conn)
+}
+
+priv fn cu_find_item(items: [CurateItem], id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cu_handle_http(
+    mut conn: CuConn,
+    req: CuHttpReq,
+    body: [u8],
+    cfg: CurateConfig,
+    mut items: Vec<CurateItem>,
+    mut catalog_json: str,
+    mut curation: Vec<(str, CurateDecision)>,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let p = req.pathname
+    let is_head = req.method == "HEAD"
+
+    if p == "/healthz" {
+        let out = "{\"ok\":true,\"count\":${items.len()}}"
+        return cu_queue_resp(mut conn, "200 OK", "application/json; charset=utf-8", "Cache-Control: no-store\r\n", out, is_head)
+    }
+
+    if p == "/" || p == "/index.html" {
+        let html = read_text_or_fail(cfg.ui_path) catch {
+            _ => return cu_queue_resp(mut conn, "500 Internal Server Error", "text/plain; charset=utf-8", "", "Missing curate_ui.html at ${cfg.ui_path}", is_head)
+        }
+        return cu_queue_resp(mut conn, "200 OK", "text/html; charset=utf-8", "Cache-Control: no-cache\r\n", html, is_head)
+    }
+
+    if p == "/api/catalog" && (req.method == "GET" || is_head) {
+        return cu_queue_resp(mut conn, "200 OK", "application/json; charset=utf-8", "Cache-Control: no-store\r\n", catalog_json, is_head)
+    }
+
+    if p == "/api/curation" && (req.method == "GET" || is_head) {
+        let out = cu_encode_curation_json(curation.view_of())
+        return cu_queue_resp(mut conn, "200 OK", "application/json; charset=utf-8", "Cache-Control: no-store\r\n", out, is_head)
+    }
+
+    if p == "/api/curation" && req.method == "POST" {
+        let raw_body = std.text.from_utf8_slice(body) catch {
+            _ => return cu_queue_resp(mut conn, "400 Bad Request", "application/json", "", "{\"error\":\"invalid utf8\"}", false)
+        }
+        let post = std.json.decode<CuPostBody>(raw_body) catch {
+            _ => return cu_queue_resp(mut conn, "400 Bad Request", "application/json", "", "{\"error\":\"invalid json\"}", false)
+        }
+        if post.id.is_empty() {
+            return cu_queue_resp(mut conn, "400 Bad Request", "application/json", "", "{\"error\":\"missing id\"}", false)
+        }
+        let dec = CurateDecision {
+            decision: post.decision.clone(),
+            seed_opus: post.seed_opus,
+            seed_astra: post.seed_astra,
+            favorite: post.favorite,
+            note: post.note.clone(),
+            updated_at: post.updated_at.clone(),
+        }
+        cu_upsert_curation(mut curation, post.id, dec)
+        let cur_path = cu_join(cfg.state_dir, "curation.json")
+        let encoded = cu_encode_curation_json(curation.view_of())
+        let wr: Result<(), AtelierError> = try write_text_atomic(cur_path, encoded)
+        if wr is .Err(e) {
+            return cu_queue_resp(mut conn, "500 Internal Server Error", "application/json", "", "{\"error\":${std.json.encode(e.msg)}}", false)
+        }
+        return cu_queue_resp(mut conn, "200 OK", "application/json; charset=utf-8", "Cache-Control: no-store\r\n", "{\"ok\":true}", false)
+    }
+
+    if p == "/api/rescan" && req.method == "POST" {
+        let rescanned = try { build_curation_catalog(cfg)? } catch {
+            e => return cu_queue_resp(mut conn, "500 Internal Server Error", "application/json", "", "{\"error\":${std.json.encode(e.msg)}}", false)
+        }
+        items = rescanned
+        catalog_json = cu_public_catalog_json(items.view_of())
+        let out = "{\"ok\":true,\"catalog\":$catalog_json}"
+        return cu_queue_resp(mut conn, "200 OK", "application/json; charset=utf-8", "Cache-Control: no-store\r\n", out, false)
+    }
+
+    if p.starts_with("/api/journal/") && (req.method == "GET" || is_head) {
+        let id = cu_url_decode(p[13..].clone())
+        let .Some(idx) = cu_find_item(items.view_of(), id) else {
+            return cu_queue_resp(mut conn, "404 Not Found", "text/plain; charset=utf-8", "", "not found", is_head)
+        }
+        let jp = items[idx].journal_path.clone()
+        if jp.is_empty() || !cu_is_file(jp) {
+            return cu_queue_resp(mut conn, "404 Not Found", "text/plain; charset=utf-8", "", "no journal", is_head)
+        }
+        let txt = read_text_or_fail(jp) catch { _ => "" }
+        return cu_queue_resp(mut conn, "200 OK", "text/plain; charset=utf-8", "Cache-Control: no-cache\r\n", txt, is_head)
+    }
+
+    if p.starts_with("/media/") && (req.method == "GET" || is_head) {
+        let rest = p[7..].clone()
+        let slash = rest.find("/") catch {
+            _ => return cu_queue_resp(mut conn, "404 Not Found", "text/plain", "", "bad media path", is_head)
+        }
+        let id = cu_url_decode(rest[0..slash].clone())
+        let kind = rest[slash + 1u64..].clone()
+        let .Some(idx) = cu_find_item(items.view_of(), id) else {
+            return cu_queue_resp(mut conn, "404 Not Found", "text/plain", "", "unknown painting", is_head)
+        }
+        let fpath = if kind == "thumb" { items[idx].thumb_path.clone() }
+            else if kind == "gallery" { items[idx].gallery_path.clone() }
+            else if kind == "plain" { items[idx].plain_path.clone() }
+            else if kind == "video" { items[idx].video_path.clone() }
+            else { "" }
+        if fpath.is_empty() || !cu_is_file(fpath) {
+            return cu_queue_resp(mut conn, "404 Not Found", "text/plain", "", "media not available", is_head)
+        }
+        let raw_bytes: Vec<u8> = std.sys.Fs.read(fpath) catch {
+            _ => return cu_queue_resp(mut conn, "500 Internal Server Error", "text/plain", "", "read error", is_head)
+        }
+        let total = raw_bytes.len()
+        let ctype = cu_content_type(fpath)
+        if !req.range_hdr.is_empty() {
+            if cu_parse_byte_range(req.range_hdr, total) is .Some((start, end)) {
+                let slice = raw_bytes.view_of()[start..end + 1u64]
+                let extra = "Accept-Ranges: bytes\r\nContent-Range: bytes $start-$end/$total\r\nCache-Control: public, max-age=86400\r\n"
+                return cu_queue_resp(mut conn, "206 Partial Content", ctype, extra, slice, is_head)
+            }
+        }
+        let extra = "Accept-Ranges: bytes\r\nCache-Control: public, max-age=86400\r\n"
+        return cu_queue_resp(mut conn, "200 OK", ctype, extra, raw_bytes.view_of(), is_head)
+    }
+
+    cu_queue_resp(mut conn, "404 Not Found", "application/json", "", "{\"error\":\"not found\"}", is_head)
+}
+
+priv fn cu_parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { AtelierError } {
+    if host == "localhost" || host == "127.0.0.1" {
+        return .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    }
+    let ip = std.sys.Ipv4Addr.parse(host) catch {
+        _ => fail err("invalid bind IPv4 address '$host'")
+    }
+    .V4 { ip, port }
+}
+
+priv fn cu_resolve_ui_path(explicit: str) -> str needs { std.sys.Fs } {
+    if !explicit.is_empty() && cu_is_file(explicit) { return explicit.clone() }
+    for cand in [
+        "atelier/curate_ui.html",
+        "/var/lib/t3-code/scratch/2026-12-24-find-high-value-ai-projects-d17ba47f/repos/claude-paint-blood/atelier/curate_ui.html",
+    ] {
+        if cu_is_file(cand) { return cand.clone() }
+    }
+    explicit.clone()
+}
+
+pub fn run_curate_server(cfg: CurateConfig) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { AtelierError } {
+    let items = build_curation_catalog(cfg)?
+    let catalog_json = cu_public_catalog_json(items.view_of())
+    let curation = cu_load_curation(cu_join(cfg.state_dir, "curation.json"))
+
+    if cfg.index_only {
+        say("atelier curate: indexed ${items.len()} paintings (${curation.len()} saved decisions) -> ${cu_join(cfg.state_dir, "catalog.json")}\n")
+        return
+    }
+
+    let addr = cu_parse_bind_addr(cfg.bind_host, cfg.port)?
+    let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 }
+    let listener = std.sys.Net.listen(addr, lopts) catch { e => fail io_err("listen ${cfg.bind_host}:${cfg.port}", e) }
+    std.sys.Net.set_nonblocking(listener, true) catch { e => { std.sys.Net.close_quiet(move listener); fail io_err("set_nonblocking", e) } }
+    let actual_port = std.sys.Net.local_port(listener) catch { _ => cfg.port }
+
+    let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move listener); fail io_err("poll open", e) } }
+    let LISTENER_TOK: u64 = 1u64 << 63u8
+    std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER_TOK }, std.sys.Interest.of(.Readable)) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = try std.sys.Poll.close(mut poller)
+            fail io_err("poll register", e)
+        }
+    }
+
+    say("atelier curate listening on http://${cfg.bind_host}:$actual_port/ (${items.len()} paintings, state=${cfg.state_dir})\n")
+
+    let conns: Vec<CuConn> = []
+    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let next_id: u64 = 1u64
+    let running = true
+
+    while running {
+        let n_ev = std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64)) catch { _ => 0u64 }
+        let ei: u64 = 0u64
+        while ei < n_ev {
+            let ev = events[ei]
+            ei += 1u64
+            if ev.token.raw == LISTENER_TOK {
+                loop {
+                    let cfd = try { std.sys.Net.accept_nonblocking(listener)? } catch { std.sys.IoError { .. } => break }
+                    let cid = next_id
+                    next_id += 1u64
+                    let ok = try {
+                        std.sys.Poll.register(mut poller, cfd.borrow().raw_fd(), std.sys.Token { raw: cid }, std.sys.Interest.of(.Readable))?
+                        true
+                    } catch { std.sys.IoError { .. } => false }
+                    if !ok {
+                        std.sys.Net.close_quiet(move cfd)
+                        continue
+                    }
+                    conns.push(CuConn {
+                        id: cid,
+                        fd: move cfd,
+                        rx: std.bytes.Bytes.with_capacity(2048u64),
+                        tx: std.bytes.Bytes.new(),
+                        tx_off: 0u64,
+                        close_after_tx: false,
+                    })
+                }
+            } else {
+                let found: Option<u64> = .None
+                let ci: u64 = 0u64
+                while ci < conns.len() {
+                    if conns[ci].id == ev.token.raw { found = .Some(ci); break }
+                    ci += 1u64
+                }
+                let .Some(idx) = found else { continue }
+                let alive = true
+                if ev.error || (ev.hangup && !ev.readable) { alive = false }
+                if alive && ev.writable && conns[idx].tx_off < conns[idx].tx.len() {
+                    if !cu_flush_tx(mut conns[idx]) {
+                        alive = false
+                    } else if conns[idx].tx.len() == 0u64 && conns[idx].close_after_tx {
+                        alive = false
+                    } else {
+                        cu_update_interest(mut poller, conns[idx])
+                    }
+                }
+                if alive && ev.readable && !conns[idx].close_after_tx {
+                    let got = try { cu_recv_into(mut conns[idx], 65536u64)? } catch {
+                        std.sys.IoError { kind, .. } => match kind {
+                            .WouldBlock => 1u64,
+                            _ => 0u64,
+                        },
+                    }
+                    if got == 0u64 {
+                        alive = false
+                    } else if conns[idx].rx.len() > 2_097_152u64 {
+                        alive = false
+                    } else {
+                        if cu_parse_req(conns[idx].rx.view_of()) is .Some(req) {
+                            let need = req.header_len + req.content_length
+                            if conns[idx].rx.len() >= need {
+                                let body_bytes = conns[idx].rx.view_of()[req.header_len..need].to_vec()
+                                let ok = cu_handle_http(
+                                    mut conns[idx],
+                                    req,
+                                    body_bytes.view_of(),
+                                    cfg,
+                                    mut items,
+                                    mut catalog_json,
+                                    mut curation,
+                                )
+                                if !ok || (conns[idx].tx.len() == 0u64 && conns[idx].close_after_tx) {
+                                    alive = false
+                                } else {
+                                    cu_update_interest(mut poller, conns[idx])
+                                }
+                            }
+                        }
+                    }
+                }
+                if !alive {
+                    try {
+                        let dead = conns.swap_remove(idx)?
+                        cu_close_conn(mut poller, move dead)
+                    } catch { std.NotFound { .. } => () }
+                }
+            }
+        }
+    }
+    std.Vec.drain_with(move conns) { move dead => cu_close_conn(mut poller, move dead) }
+    let _ = try { std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd())? } catch { std.sys.IoError { .. } => () }
+    std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// CLI: `atelier curate [--bind 100.84.163.86] [--port 8788] [--state-dir /home/agent/stillwet-curation] [--export-dir <dir>] [--studios-dir <dir>] [--unchained-dir <dir>] [--stillwet-dir <dir>] [--extra-export <dir>]... [--ui <file>] [--zenjpg <bin>] [--index-only]`
+pub fn cmd_curate(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { AtelierError } {
+    let bind_host = "100.84.163.86"
+    let port: u16 = 8788u16
+    let state_dir = "/home/agent/stillwet-curation"
+    let export_dir = "/home/agent/tmp/stillwet-fullsize-export"
+    let studios_dir = "/home/agent/src/a"
+    let unchained_dir = "/home/agent/tmp/unchained-friedrich"
+    let stillwet_dir = "/var/lib/stillwet"
+    let extra_exports: Vec<str> = []
+    let ui_path = ""
+    let zenjpg_bin = ""
+    let index_only = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--bind" && i + 1 < args.len() { bind_host = args[i + 1].clone(); i += 2 }
+        else if a == "--port" && i + 1 < args.len() {
+            let p64 = std.num.parse_u64(args[i + 1]) catch { _ => fail err("invalid --port '${args[i + 1]}'") }
+            if p64 > 65535u64 { fail err("port out of range: $p64") }
+            port = p64.to_u16()
+            i += 2
+        }
+        else if a == "--state-dir" && i + 1 < args.len() { state_dir = args[i + 1].clone(); i += 2 }
+        else if a == "--export-dir" && i + 1 < args.len() { export_dir = args[i + 1].clone(); i += 2 }
+        else if a == "--studios-dir" && i + 1 < args.len() { studios_dir = args[i + 1].clone(); i += 2 }
+        else if a == "--unchained-dir" && i + 1 < args.len() { unchained_dir = args[i + 1].clone(); i += 2 }
+        else if a == "--stillwet-dir" && i + 1 < args.len() { stillwet_dir = args[i + 1].clone(); i += 2 }
+        else if a == "--extra-export" && i + 1 < args.len() { extra_exports.push(args[i + 1].clone()); i += 2 }
+        else if a == "--ui" && i + 1 < args.len() { ui_path = args[i + 1].clone(); i += 2 }
+        else if a == "--zenjpg" && i + 1 < args.len() { zenjpg_bin = args[i + 1].clone(); i += 2 }
+        else if a == "--index-only" { index_only = true; i += 1 }
+        else { fail err("unknown curate option '$a'") }
+    }
+
+    let cfg = CurateConfig {
+        bind_host,
+        port,
+        state_dir,
+        export_dir,
+        studios_dir,
+        unchained_dir,
+        stillwet_dir,
+        extra_exports,
+        ui_path: cu_resolve_ui_path(ui_path),
+        zenjpg_bin,
+        index_only,
+    }
+    run_curate_server(cfg)?
+}
+
+test "curate_range_and_url_decode" {
+    assert cu_url_decode("paint-studio-53887883") == "paint-studio-53887883"
+    assert cu_url_decode("live-r01%2Dwinter%20test") == "live-r01-winter test"
+    assert cu_parse_byte_range("bytes=0-99", 500u64) == .Some((0u64, 99u64))
+    assert cu_parse_byte_range("bytes=100-", 500u64) == .Some((100u64, 499u64))
+    assert cu_parse_byte_range("bytes=-50", 500u64) == .Some((450u64, 499u64))
+    assert cu_parse_byte_range("bytes=600-700", 500u64).is_none()
+    assert cu_normalize_model("claude-opus-5-6") == "Opus 5.6"
+    assert cu_normalize_model("gpt-6.3-astra") == "Astra 6.3"
+}
