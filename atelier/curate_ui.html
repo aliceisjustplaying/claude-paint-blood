@@ -543,7 +543,7 @@
     if (m.includes("opus 5.6") || m.includes("opus-5-6")) {
       return `<button class="qbtn ${e.seed_opus ? "on-opus" : ""}" data-act="opus" title="Include on Opus 5.6's starting Atelier wall (+ journal)">Atelier</button>`;
     }
-    if (m.includes("astra")) {
+    if (m.includes("astra 6.3") || m.includes("6.3-astra")) {
       return `<button class="qbtn ${e.seed_astra ? "on-astra" : ""}" data-act="astra" title="Include on Astra 6.3's starting Atelier wall (+ journal)">Atelier</button>`;
     }
     return "";
@@ -657,7 +657,7 @@
     $("act-astra").className = "tbtn" + (e.seed_astra ? " on-astra" : "");
     const ml = (p.model || "").toLowerCase();
     const isOpus56 = ml.includes("opus 5.6") || ml.includes("opus-5-6");
-    const isAstra = ml.includes("astra");
+    const isAstra = ml.includes("astra 6.3") || ml.includes("6.3-astra");
     $("act-opus").style.display = (isOpus56 || e.seed_opus) ? "" : "none";
     $("act-astra").style.display = (isAstra || e.seed_astra) ? "" : "none";
     $("act-opus").closest(".triage-grid").parentElement.style.display = (isOpus56 || isAstra || e.seed_opus || e.seed_astra) ? "" : "none";
