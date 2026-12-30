@@ -22,20 +22,22 @@
   }
   * { box-sizing: border-box; }
   html, body {
-    margin: 0; padding: 0; height: 100%;
+    margin: 0; padding: 0; min-height: 100%;
     background: var(--bg); color: var(--text);
     font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
     -webkit-font-smoothing: antialiased;
   }
+  body { display: flex; flex-direction: column; }
+  body.mode-triage { height: 100vh; overflow: hidden; }
   button, select, input, textarea { font: inherit; color: inherit; }
   button { cursor: pointer; }
 
   /* Header */
   header {
-    position: sticky; top: 0; z-index: 30;
-    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
-    padding: 10px 16px;
-    background: rgba(12,12,14,0.92); backdrop-filter: blur(12px);
+    position: sticky; top: 0; z-index: 30; flex-shrink: 0;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+    padding: 8px 14px;
+    background: rgba(12,12,14,0.94); backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--border);
   }
   .brand {
@@ -150,15 +152,16 @@
   /* Triage / Lightbox View */
   #triage-view {
     display: none;
-    height: calc(100vh - 56px);
+    flex: 1; min-height: 0; overflow: hidden;
     grid-template-columns: minmax(0, 1fr) 390px;
   }
   #triage-view.open { display: grid; }
   .stage {
     position: relative; background: #070709;
-    display: flex; flex-direction: column; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
   }
   .stage-bar {
+    flex-shrink: 0;
     display: flex; align-items: center; gap: 8px; padding: 8px 14px;
     border-bottom: 1px solid #1c1c22; font-size: 12px; color: var(--muted);
   }
@@ -183,11 +186,14 @@
 
   .rail {
     background: var(--panel); border-left: 1px solid var(--border);
-    padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+    padding: 14px 16px 24px; min-height: 0;
+    overflow-y: auto; overscroll-behavior: contain;
+    scrollbar-width: thin; scrollbar-color: #32323d transparent;
+    display: flex; flex-direction: column; gap: 13px;
   }
   .rail h1 {
     margin: 0; font-family: Georgia, "Iowan Old Style", serif;
-    font-size: 21px; font-weight: 400; line-height: 1.25; color: #fff;
+    font-size: 20px; font-weight: 400; line-height: 1.25; color: #fff;
   }
   .meta-grid {
     display: grid; grid-template-columns: auto 1fr; gap: 4px 12px;
@@ -203,8 +209,8 @@
   }
   .subject-box {
     background: #101013; border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 12px; font-size: 13px; color: #dcdce4; line-height: 1.5;
-    max-height: 145px; overflow-y: auto; white-space: pre-wrap;
+    padding: 10px 12px; font-size: 12.5px; color: #dcdce4; line-height: 1.5;
+    white-space: pre-wrap;
   }
   .triage-grid {
     display: grid; grid-template-columns: 1fr 1fr; gap: 7px;
@@ -228,14 +234,14 @@
   .tbtn.on-star { background: rgba(251,191,36,0.16); border-color: var(--star); color: var(--star); }
 
   textarea#note-input {
-    width: 100%; min-height: 58px; resize: vertical;
+    width: 100%; min-height: 54px; resize: vertical;
     background: #101013; border: 1px solid var(--border); border-radius: 8px;
     padding: 8px 10px; font-size: 12.5px; color: var(--text);
   }
   .journal-box {
     background: #101013; border: 1px solid var(--border); border-radius: 8px;
     padding: 10px 12px; font-size: 12px; line-height: 1.5; color: #c8c8d4;
-    max-height: 280px; overflow-y: auto; white-space: pre-wrap;
+    white-space: pre-wrap;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   .kbd-help {
@@ -374,6 +380,8 @@
     journalCache: {},
     journalOpen: false,
     noteTimer: null,
+    gridScrollY: 0,
+    lastGridId: null,
   };
 
   const $ = id => document.getElementById(id);
@@ -530,6 +538,17 @@
     return h;
   }
 
+  function atelierSeedBtnHtml(p, e) {
+    const m = (p.model || "").toLowerCase();
+    if (m.includes("opus 5.6") || m.includes("opus-5-6")) {
+      return `<button class="qbtn ${e.seed_opus ? "on-opus" : ""}" data-act="opus" title="Include on Opus 5.6's starting Atelier wall (+ journal)">Atelier</button>`;
+    }
+    if (m.includes("astra")) {
+      return `<button class="qbtn ${e.seed_astra ? "on-astra" : ""}" data-act="astra" title="Include on Astra 6.3's starting Atelier wall (+ journal)">Atelier</button>`;
+    }
+    return "";
+  }
+
   function cardInnerHtml(p) {
     const e = entry(p.id);
     return `
@@ -547,10 +566,9 @@
         <div class="card-subj">${esc(p.subject)}</div>
       </div>
       <div class="card-quick">
-        <button class="qbtn ${e.decision === "gallery" ? "on-gallery" : ""}" data-act="gallery">Gallery</button>
-        <button class="qbtn ${e.seed_opus ? "on-opus" : ""}" data-act="opus">Opus</button>
-        <button class="qbtn ${e.seed_astra ? "on-astra" : ""}" data-act="astra">Astra</button>
-        <button class="qbtn ${e.decision === "reject" ? "on-reject" : ""}" data-act="reject">Skip</button>
+        <button class="qbtn ${e.decision === "gallery" ? "on-gallery" : ""}" data-act="gallery" title="Include in curated stillwet.art gallery">Gallery</button>
+        ${atelierSeedBtnHtml(p, e)}
+        <button class="qbtn ${e.decision === "reject" ? "on-reject" : ""}" data-act="reject" title="Skip / hide">Skip</button>
       </div>
     `;
   }
@@ -637,6 +655,12 @@
     $("act-star").className = "tbtn" + (e.favorite ? " on-star" : "");
     $("act-opus").className = "tbtn" + (e.seed_opus ? " on-opus" : "");
     $("act-astra").className = "tbtn" + (e.seed_astra ? " on-astra" : "");
+    const ml = (p.model || "").toLowerCase();
+    const isOpus56 = ml.includes("opus 5.6") || ml.includes("opus-5-6");
+    const isAstra = ml.includes("astra");
+    $("act-opus").style.display = (isOpus56 || e.seed_opus) ? "" : "none";
+    $("act-astra").style.display = (isAstra || e.seed_astra) ? "" : "none";
+    $("act-opus").closest(".triage-grid").parentElement.style.display = (isOpus56 || isAstra || e.seed_opus || e.seed_astra) ? "" : "none";
 
     if (document.activeElement !== $("note-input")) {
       $("note-input").value = e.note || "";
@@ -683,6 +707,7 @@
 
   function renderCurrentView() {
     const isTriage = S.mode === "triage";
+    document.body.classList.toggle("mode-triage", isTriage);
     $("grid-view").style.display = isTriage ? "none" : "grid";
     $("triage-view").classList.toggle("open", isTriage);
     $("btn-mode").textContent = isTriage ? "Grid view (V)" : "Triage view (V)";
@@ -691,8 +716,22 @@
   }
 
   function setMode(m) {
+    if (S.mode === "grid" && m === "triage") {
+      S.gridScrollY = window.scrollY;
+      S.lastGridId = S.filtered[S.idx]?.id || null;
+    }
     S.mode = m;
     renderCurrentView();
+    if (m === "grid") {
+      const curId = S.filtered[S.idx]?.id;
+      requestAnimationFrame(() => {
+        if (curId && curId !== S.lastGridId) {
+          const el = document.querySelector(`.card[data-id="${CSS.escape(curId)}"]`);
+          if (el) { el.scrollIntoView({ block: "center", behavior: "instant" }); return; }
+        }
+        window.scrollTo({ top: S.gridScrollY, behavior: "instant" });
+      });
+    }
   }
 
   function step(delta) {
