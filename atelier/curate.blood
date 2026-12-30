@@ -161,14 +161,22 @@ priv fn cu_extract_brief_subject(brief_path: str) -> str needs { std.sys.Fs } {
 priv fn cu_extract_first_journal_line(journal_path: str) -> str needs { std.sys.Fs } {
     if !cu_is_file(journal_path) { return "" }
     let raw = read_text_or_fail(journal_path) catch { _ => return "" }
+    let out: Vec<str> = []
+    let started = false
     for line in raw.lines() {
         let t = line.trim()
-        if !t.is_empty() {
-            if t.len() > 240 { return "${t[..240]}…" }
-            return t.clone()
+        if !started {
+            if t.is_empty() { continue }
+            started = true
+            out.push(t.clone())
+        } else {
+            if t.is_empty() || t.starts_with("- day ") || t.starts_with("Open passages:") {
+                break
+            }
+            out.push(t.clone())
         }
     }
-    ""
+    std.text.join(out, "\n")
 }
 
 priv fn cu_extract_md_title(path: str, fallback: str) -> str needs { std.sys.Fs } {
