@@ -325,13 +325,30 @@ impl<T: Keep> Keep for Vec<T> {
         let size = std.mem.size_of<T>()
         if n > 1 << 33 { fail Bad { at: 0 } }
         let x: Vec<T> = Vec.with_capacity(if n * size < 1 << 30 { n } else { 0 })
-        read_runs<T>(mut r, n) { r, _, count, more =>
-            for _i in 0..count { x.push(Keep.load(mut r)?) }
-            for _i in 0..more {
-                let t = x[x.len() - 1].twin()?
-                x.push(move t)
+        if r.depth > 0 || n * size < SHARED {
+            for _i in 0..n { x.push(Keep.load(mut r)?) }
+            return x
+        }
+        r.depth = 1
+        let at: u64 = 0
+        let shares = r.streams.len()
+        for s in 0..shares {
+            r.cur = s
+            let end = n * (s + 1) / shares
+            while at < end {
+                let count = r.b8()?
+                let more = r.b8()?
+                if count == 0 || count > end - at || more > end - at - count { fail Bad { at: 0 } }
+                for _i in 0..count { x.push(Keep.load(mut r)?) }
+                for _i in 0..more {
+                    let t = x[x.len() - 1].twin()?
+                    x.push(move t)
+                }
+                at += count + more
             }
-        }?
+        }
+        r.cur = 0
+        r.depth = 0
         x
     }
 }
